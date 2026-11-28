@@ -196,9 +196,9 @@
     {
       "id": "MF26",
       "file": "services/gateway/src/v13-issue.js",
-      "find": "        const parked = bookAwaiting(intake, {\n          paymentRef: key.hex,\n          caller: input.caller,\n          paymentHash: input.paymentHash,\n          txHash: observation.txHash || null,\n        });\n        const id = parked && parked.row ? parked.row.pendingId : null;\n        return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', id);",
-      "replace": "        return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending');",
-      "note": "a not-ready observation returns an unbound random id"
+      "find": "        if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {\n          return refundOwed(input, key.hex);\n        }",
+      "replace": "        if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {\n          return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', null);\n        }",
+      "note": "a failed park returns an unbound random id"
     },
     {
       "id": "MF27",
@@ -220,6 +220,20 @@
       "find": "  const finalized = tx.confirmationStatus == null\n    ? tx.finalized !== false\n    : (tx.confirmationStatus === 'finalized' || tx.finalized === true);",
       "replace": "  const finalized = tx.confirmationStatus === 'finalized' || tx.finalized === true;",
       "note": "a getTransaction result without confirmationStatus is not final"
+    },
+    {
+      "id": "MF30",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    from: `0x${Buffer.from(pay.from).toString('hex')}`,\n",
+      "replace": "",
+      "note": "rebook skips the transfer sender"
+    },
+    {
+      "id": "MF31",
+      "file": "services/chit-sealer/close.js",
+      "find": "    const finality = row.finality === 'final' ? 'final' : 'pending';\n    void finality;\n    if (!point || point.ok !== true || typeof point.F !== 'bigint') continue;\n    const F = point.F;\n    if (!(leaf.blockNumber <= F)) continue;\n    if (!blockHashMatches(point, leaf)) continue;",
+      "replace": "    const finality = row.finality === 'final' ? 'final' : 'pending';\n    if (finality !== 'final') {\n      if (!point || point.ok !== true || typeof point.F !== 'bigint') continue;\n      const F = point.F;\n      if (!(leaf.blockNumber <= F)) continue;\n      if (!blockHashMatches(point, leaf)) continue;\n    }",
+      "note": "a stored final skips the block check"
     }
   ]
 }

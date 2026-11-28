@@ -237,3 +237,64 @@ test('DOC-D1 an RPC error on the Solana retry stays settle_pending', async () =>
     await fac.close();
   }
 });
+
+test('FA13 a finalized Solana error is not_settled', async () => {
+  const rpc = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { slot: 3, meta: { err: { InstructionError: [0, 'Custom'] } } },
+      }));
+    });
+  });
+  const rpcUrl = await new Promise((resolve) => {
+    rpc.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${rpc.address().port}`));
+  });
+  const fac = await listenFacilitator();
+  let finalized = false;
+  const cfg = {
+    network: 'solana',
+    payTo: SOL_HOUSE,
+    facilitatorProvider: 'zan',
+    gatewayUrl: fac.url,
+    apiKey: 'k',
+    asset: USDC,
+    allowUnboundPayments: false,
+    solanaRpcUrl: rpcUrl,
+    solana: { enabled: true, network: 'solana', payTo: SOL_HOUSE, facilitatorUrl: fac.url, rpcUrl },
+    chainReader: async (args) => {
+      if (!finalized) return { ok: false, pending: true };
+      return confirmSolanaTransaction({
+        confirmationStatus: 'finalized',
+        meta: { err: 'boom' },
+        transaction: { signatures: [SOL_SIG], message: { accountKeys: [], instructions: [] } },
+      }, {
+        challenge: args.challenge,
+        expectedPayTo: args.expectedPayTo,
+        facilitatorPayer: args.facilitator?.payer,
+        signature: SOL_SIG,
+      });
+    },
+  };
+  try {
+    const store = new ChallengeStore();
+    const nonce = `0x${'44'.repeat(32)}`;
+    store.put(nonce, {
+      taskId: 'task-1', amount: '2000', asset: SOL_MINT, network: 'solana', payTo: SOL_HOUSE,
+      resource: '/task-request', state: 'issued', expiresAt: Date.now() + 60_000, feePayer: SOL_FEE, nonce,
+    });
+    const header = solHeader();
+    const first = await settle(cfg, store, nonce, header);
+    assert.equal(first.code, 'settle_pending');
+    finalized = true;
+    const again = await settle(cfg, store, nonce, header);
+    assert.equal(again.code, 'not_settled', again.reason);
+    assert.equal(fac.hits.filter((url) => url.endsWith('/settle')).length, 1);
+  } finally {
+    await fac.close();
+    await new Promise((done) => rpc.close(done));
+  }
+});

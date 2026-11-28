@@ -367,33 +367,57 @@ function bindHold(dir, keyHex, caller, held) {
   });
 }
 
+function liveHold(input, keyHex, row) {
+  const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
+  const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
+  if (row.state === 'reorged') {
+    held.body.state = 'reorged';
+    held.body.code = 'pending_anchor';
+    held.bytes = Buffer.from(JSON.stringify(held.body));
+  }
+  return held;
+}
+
+function refundWithoutId(input) {
+  note(input, 'refund_owed');
+  const body = { error: 'refund_owed', code: 'refund_owed', state: 'refund_owed' };
+  return {
+    status: 409,
+    retryAfter: null,
+    paid: true,
+    body,
+    bytes: Buffer.from(JSON.stringify(body)),
+  };
+}
+
 function refundOwed(input, keyHex) {
   let row = null;
   try {
     const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
-    const written = writeRefund(intake, {
-      paymentRef: keyHex,
-      caller: input.caller,
-      hourStart: input.observation?.hourStart,
-      paymentHash: input.paymentHash,
-    });
-    row = written && written.ok && written.row ? written.row : null;
+    const existing = findByPaymentRef(intake, keyHex);
+    if (existing && existing.state !== 'refund_owed') {
+      row = existing;
+    } else {
+      const written = writeRefund(intake, {
+        paymentRef: keyHex,
+        caller: input.caller,
+        hourStart: input.observation?.hourStart,
+        paymentHash: input.paymentHash,
+      });
+      row = written && written.ok && written.row && written.row.state === 'refund_owed' ? written.row : null;
+    }
   } catch {
     note(input, 'refund_owed');
-  }
-  // A live parked or booked row keeps its own state. A 409 on that id would
-  // tell the client to stop while GET still returns 202.
-  if (row && row.state !== 'refund_owed') {
-    const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
-    const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
-    if (row.state === 'reorged') {
-      held.body.state = 'reorged';
-      held.body.code = 'pending_anchor';
-      held.bytes = Buffer.from(JSON.stringify(held.body));
+    try {
+      const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
+      row = findByPaymentRef(intake, keyHex);
+    } catch {
+      row = null;
     }
-    return held;
   }
-  const held = holdResponse('refund_owed', keyHex, input.baseUrl, 'pending', row ? row.pendingId : null);
+  if (row && row.state !== 'refund_owed') return liveHold(input, keyHex, row);
+  if (!row || row.state !== 'refund_owed') return refundWithoutId(input);
+  const held = holdResponse('refund_owed', keyHex, input.baseUrl, 'pending', row.pendingId);
   try {
     if (input.dir && input.caller) bindHold(input.dir, keyHex, input.caller, held);
   } catch {
@@ -513,14 +537,21 @@ async function issueV13(input) {
         } catch {
           return refundOwed(input, key.hex);
         }
-        const parked = bookAwaiting(intake, {
-          paymentRef: key.hex,
-          caller: input.caller,
-          paymentHash: input.paymentHash,
-          txHash: observation.txHash || null,
-        });
-        const id = parked && parked.row ? parked.row.pendingId : null;
-        return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', id);
+        let parked;
+        try {
+          parked = bookAwaiting(intake, {
+            paymentRef: key.hex,
+            caller: input.caller,
+            paymentHash: input.paymentHash,
+            txHash: observation.txHash || null,
+          });
+        } catch {
+          parked = { ok: false };
+        }
+        if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
+          return refundOwed(input, key.hex);
+        }
+        return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', parked.row.pendingId);
       });
     }
     const dir = input.dir;

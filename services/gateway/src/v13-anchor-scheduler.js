@@ -680,7 +680,13 @@ async function reconcileReorged(session, leaves) {
       if (!Number.isInteger(txIndex) || !Number.isInteger(localLogIndex)) continue;
       let blockTime = null;
       let timeOk = Array.isArray(session.rpc.urls) && session.rpc.urls.length > 0;
+      const timeoutMs = Number(session.rpc && session.rpc.timeoutMs) > 0 ? session.rpc.timeoutMs : 8000;
+      const budget = AbortSignal.timeout(timeoutMs);
       for (const url of session.rpc.urls) {
+        if (budget.aborted) {
+          timeOk = false;
+          break;
+        }
         try {
           const block = await session.rpc.fetchImpl(url, {
             method: 'POST',
@@ -691,6 +697,7 @@ async function reconcileReorged(session, leaves) {
               method: 'eth_getBlockByHash',
               params: [`0x${blockHash}`, false],
             }),
+            signal: budget,
           });
           const parsed = await block.json();
           const got = String(parsed?.result?.hash || '').toLowerCase().replace(/^0x/, '');

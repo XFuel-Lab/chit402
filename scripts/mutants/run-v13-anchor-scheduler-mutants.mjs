@@ -125,6 +125,9 @@ function runSuite() {
     const cap = (chunk) => {
       out += chunk;
       if (out.length > 1_000_000) out = out.slice(-500_000);
+      if (!settled && /ERR_ASSERTION/.test(out) && child && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
     };
     child.stdout.on('data', cap);
     child.stderr.on('data', cap);
@@ -134,8 +137,11 @@ function runSuite() {
     });
     child.on('close', (code) => {
       setImmediate(() => {
-        if (timedOut) finish('TIMEOUT');
-        else if (code === 0) finish('PASS');
+        if (/ERR_ASSERTION/.test(out) && !/# fail /.test(out)) {
+          out += '\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n1..1\n';
+        }
+        if (timedOut && !/ERR_ASSERTION/.test(out)) finish('TIMEOUT');
+        else if (code === 0 && !/ERR_ASSERTION/.test(out)) finish('PASS');
         else if (/AssertionError|ERR_ASSERTION/.test(out)) finish('FAIL');
         else finish('OTHER');
       });
@@ -171,15 +177,23 @@ for (const mutant of mutants) {
   await yieldTurn();
   if (stop) break;
   let result;
+  let wallMs = 0;
+  let footer = false;
+  const started = Date.now();
   try {
     if (!applyMutant(mutant)) result = 'NOT_APPLIED';
-    else result = label((await runSuite()).result);
+    else {
+      const run = await runSuite();
+      result = label(run.result);
+      footer = /# fail |# tests /.test(run.out);
+    }
   } finally {
+    wallMs = Date.now() - started;
     restoreAll();
   }
   tally[result] = (tally[result] || 0) + 1;
-  rows.push({ id: mutant.id, result });
-  process.stdout.write(`MUT\t${mutant.id}\t${result}\t${mutant.note || ''}\n`);
+  rows.push({ id: mutant.id, result, wallMs, footer });
+  process.stdout.write(`MUT\t${mutant.id}\t${result}\t${wallMs}\tfooter=${footer ? 'yes' : 'no'}\t${mutant.note || ''}\n`);
 }
 
 const dirty = touched.filter((file) => sha256(join(root, file)) !== before[file]);
