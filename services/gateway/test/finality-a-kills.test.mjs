@@ -958,4 +958,59 @@ test('a booked leaf keeps the payment hash and a refund id is the stored row', a
   }
 });
 
+test('a refund does not relabel a live parked pending id', async () => {
+  resetHouseState();
+  const box = world();
+  mkdirSync(join(box.root, 'bind'), { recursive: true });
+  try {
+    const parked = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      payment: payment(90, 10, 'ab'.repeat(32)),
+      observation: {
+        blockNumber: 10,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: null,
+        localLogIndex: 0,
+        txHash: 'cd'.repeat(32),
+        hourStart: 1_699_999_200,
+      },
+    });
+    assert.equal(parked.status, 202);
+    const again = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      payment: { ...payment(90, 10, 'ab'.repeat(32)), from: 'zz' },
+      observation: {
+        blockNumber: 10,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: 1,
+        localLogIndex: 0,
+        txHash: 'cd'.repeat(32),
+        hourStart: 1_699_999_200,
+      },
+    });
+    assert.equal(again.status, 202);
+    assert.equal(again.body.state, 'pending_anchor');
+    assert.equal(again.body.pending_id, parked.body.pending_id);
+    assert.equal(again.retryAfter, 30);
+    const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === parked.body.pending_id);
+    assert.ok(row);
+    assert.equal(row.state, 'awaiting_block');
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
 void createPublicKey;
