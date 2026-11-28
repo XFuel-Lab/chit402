@@ -813,6 +813,7 @@ test('M8 a status-1 read with no block hash is 202 and a later read books one le
     const booked = readIntakeLeaves(box.store.dir).leaves;
     assert.equal(booked.length, 1);
     assert.equal(typeof booked[0].line, 'string');
+    assert.equal(booked[0].hourStart, 0);
   } finally {
     rmSync(box.root, { recursive: true, force: true });
   }
@@ -891,6 +892,69 @@ test('M7 an empty eth_call word does not mean the authorization is clear', async
     assert.equal(cleared, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('a booked leaf keeps the payment hash and a refund id is the stored row', async () => {
+  resetHouseState();
+  const box = world();
+  mkdirSync(join(box.root, 'bind'), { recursive: true });
+  const paymentHash = createHash('sha256').update('holder-header', 'utf8').digest('hex');
+  try {
+    const booked = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      paymentHash,
+      payment: payment(80, 10, 'ab'.repeat(32)),
+      observation: {
+        blockNumber: 10,
+        finalizedNumber: null,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: 1,
+        localLogIndex: 0,
+        txHash: 'cd'.repeat(32),
+        hourStart: 1_699_999_200,
+      },
+    });
+    assert.equal(booked.status, 202);
+    const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === booked.body.pending_id);
+    assert.ok(row);
+    assert.equal(row.paymentHash, paymentHash);
+    assert.equal(row.hourStart, 1_699_999_200);
+    assert.equal(row.txHash, 'cd'.repeat(32));
+
+    const owed = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      paymentHash,
+      payment: { ...payment(81, 10, 'ab'.repeat(32)), from: 'zz' },
+      observation: {
+        blockNumber: 10,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: 1,
+        localLogIndex: 0,
+        txHash: 'ee'.repeat(32),
+        hourStart: 1_699_999_200,
+      },
+    });
+    assert.equal(owed.status, 409);
+    assert.equal(owed.body.code, 'refund_owed');
+    const refund = readIntakeLeaves(box.store.dir).leaves.find((item) => item.state === 'refund_owed');
+    assert.ok(refund);
+    assert.equal(refund.pendingId, owed.body.pending_id);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
   }
 });
 

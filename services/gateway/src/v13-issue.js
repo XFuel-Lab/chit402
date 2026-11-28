@@ -368,17 +368,20 @@ function bindHold(dir, keyHex, caller, held) {
 }
 
 function refundOwed(input, keyHex) {
-  const held = holdResponse('refund_owed', keyHex, input.baseUrl);
+  let pendingId = null;
   try {
     const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
-    writeRefund(intake, {
+    const written = writeRefund(intake, {
       paymentRef: keyHex,
       caller: input.caller,
       hourStart: input.observation?.hourStart,
+      paymentHash: input.paymentHash,
     });
+    pendingId = written && written.row ? written.row.pendingId : null;
   } catch {
     note(input, 'refund_owed');
   }
+  const held = holdResponse('refund_owed', keyHex, input.baseUrl, 'pending', pendingId);
   try {
     if (input.dir && input.caller) bindHold(input.dir, keyHex, input.caller, held);
   } catch {

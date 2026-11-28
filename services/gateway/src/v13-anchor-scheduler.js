@@ -575,6 +575,7 @@ function lineLeaf(lineHex) {
     blockHash: Buffer.from(pay.blockHash).toString('hex'),
     txHash: `0x${Buffer.from(pay.txHash).toString('hex')}`,
     token: `0x${Buffer.from(pay.token).toString('hex')}`,
+    from: `0x${Buffer.from(pay.from).toString('hex')}`,
     to: `0x${Buffer.from(pay.to).toString('hex')}`,
     authorizer: Buffer.from(pay.authorizer).toString('hex'),
     nonce: Buffer.from(pay.nonce).toString('hex'),
@@ -614,21 +615,13 @@ function receiptStatusOk(receipt) {
 }
 
 function sameTransfer(receipt, leaf) {
-  if (!receiptStatusOk(receipt) || !Array.isArray(receipt.logs)) return false;
-  const to = leaf.to.toLowerCase();
-  const token = leaf.token.toLowerCase();
-  for (let i = 0; i < receipt.logs.length; i += 1) {
-    const log = receipt.logs[i];
-    if (!log || String(log.address || '').toLowerCase() !== token) continue;
-    const topics = Array.isArray(log.topics) ? log.topics : [];
-    if (topics.length < 3) continue;
-    const dest = `0x${String(topics[2]).toLowerCase().replace(/^0x/, '').slice(-40)}`;
-    if (dest !== to) continue;
-    let value = -1n;
-    try { value = BigInt(log.data || '0x0'); } catch { value = -1n; }
-    if (value === leaf.value) return true;
-  }
-  return false;
+  if (!receiptStatusOk(receipt)) return false;
+  return localTransferIndex(receipt.logs, {
+    token: leaf.token,
+    from: leaf.from,
+    to: leaf.to,
+    value: leaf.value,
+  }) != null;
 }
 
 function markHashMismatches(session, point, leaves) {

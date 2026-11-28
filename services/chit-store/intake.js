@@ -257,6 +257,7 @@ export function bookLeaf(intake, input) {
       existing.line = lineHex;
       existing.state = 'pending_anchor';
       existing.finality = 'pending';
+      if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
       if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
       if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
         existing.paymentHash = input.paymentHash;
@@ -303,6 +304,8 @@ export function bookLeaf(intake, input) {
     bookId,
     tokenHash,
     hourStart: input.hourStart,
+    paymentHash: input.paymentHash,
+    txHash: input.txHash,
   }, lineHex);
   intake.leaves.push(row);
   try {
@@ -376,7 +379,9 @@ export function writeRefund(intake, input) {
   }
   const row = {
     paymentRef,
-    pendingId: randomBytes(16).toString('hex'),
+    pendingId: /^[0-9a-f]{32}$/.test(String(input.pendingId || ''))
+      ? input.pendingId
+      : randomBytes(16).toString('hex'),
     bookId,
     tokenHash: tokenHashHex(token),
     line: null,
@@ -385,6 +390,9 @@ export function writeRefund(intake, input) {
     receiptId: null,
     epoch: null,
   };
+  if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
+    row.paymentHash = input.paymentHash;
+  }
   intake.leaves.push(row);
   try {
     persist(intake);
