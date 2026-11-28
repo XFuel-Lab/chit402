@@ -672,7 +672,7 @@ function blockHashMatches(point, leaf) {
 
 /**
  * Base leaves that may enter this close. A missing finality field is pending.
- * A reorged row is not sealable. finality final skips the Base block check.
+ * A reorged row is not sealable. Every remaining row is checked against F.
  */
 export function sealCandidates(leaves, point) {
   const out = [];
@@ -685,15 +685,11 @@ export function sealCandidates(leaves, point) {
     const leaf = leafFromHex(row.line);
     if (!leaf) continue;
     const finality = row.finality === 'final' ? 'final' : 'pending';
-    const declaredFinal = row.finality === 'final';
-    // A stored final is still checked. Only a missing field that was
-    // classified as final skips, and that classification is not produced here.
-    if (finality !== 'final' || declaredFinal) {
-      if (!point || point.ok !== true || typeof point.F !== 'bigint') continue;
-      const F = point.F;
-      if (!(leaf.blockNumber <= F)) continue;
-      if (!blockHashMatches(point, leaf)) continue;
-    }
+    void finality;
+    if (!point || point.ok !== true || typeof point.F !== 'bigint') continue;
+    const F = point.F;
+    if (!(leaf.blockNumber <= F)) continue;
+    if (!blockHashMatches(point, leaf)) continue;
     out.push({
       line: leaf.line,
       bookId: row.bookId,

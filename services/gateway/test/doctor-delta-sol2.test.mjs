@@ -243,30 +243,32 @@ test('D-S2 one Transfer wins when a decoy log names the payee first', () => {
   assert.equal(localTransferIndex(logs, { token, from, to: payTo, value: '2000' }), 1);
 });
 
-test('FA12-poll readSolanaTransaction returns a finalized getTransaction without confirmationStatus', async () => {
-  let calls = 0;
-  const server = http.createServer((req, res) => {
-    let raw = '';
-    req.on('data', (chunk) => { raw += chunk; });
-    req.on('end', () => {
-      calls += 1;
-      const body = calls < 2
-        ? { jsonrpc: '2.0', id: 1, result: null }
-        : { jsonrpc: '2.0', id: 1, result: { slot: 9, meta: { err: null }, transaction: { signatures: ['s'] } } };
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify(body));
-    });
-  });
-  const url = await new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
-  });
+test('FA12 a finalized Solana poll waits 1000 ms and does not sleep the 30 s deadline', async () => {
+  const times = [];
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => {
+    times.push(Date.now());
+    const n = times.length;
+    return {
+      ok: true,
+      json: async () => ({
+        result: n < 3
+          ? null
+          : { slot: 9, meta: { err: null }, transaction: { signatures: ['s'] } },
+      }),
+    };
+  };
   try {
-    const tx = await readSolanaTransaction(url, 'sig', { waitMs: 2500, intervalMs: 1000 });
-    assert.equal(calls >= 2, true);
+    const started = Date.now();
+    const tx = await readSolanaTransaction('http://127.0.0.1:9', 'sig');
+    const elapsed = Date.now() - started;
+    assert.equal(times.length, 3);
+    assert.ok(times[1] - times[0] >= 900, `interval ${times[1] - times[0]}`);
+    assert.ok(elapsed < 8000, `slept ${elapsed}`);
     assert.equal(tx.finalized, true);
     assert.equal(tx.confirmationStatus, undefined);
   } finally {
-    await new Promise((done) => server.close(done));
+    globalThis.fetch = orig;
   }
 });
 

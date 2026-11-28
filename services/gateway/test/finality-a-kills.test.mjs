@@ -4,7 +4,7 @@
  */
 import { createHash, createPublicKey } from 'node:crypto';
 import http from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1004,9 +1004,289 @@ test('a refund does not relabel a live parked pending id', async () => {
     assert.equal(again.body.state, 'pending_anchor');
     assert.equal(again.body.pending_id, parked.body.pending_id);
     assert.equal(again.retryAfter, 30);
+    setV13Runtime({
+      store: box.store,
+      dir: join(box.root, 'bind'),
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+    });
+    const page = serveHousePending({ receiptId: parked.body.pending_id });
+    assert.equal(page.status, 202);
+    assert.equal(page.body.state, 'pending_anchor');
+    assert.equal(page.body.pending_id, parked.body.pending_id);
     const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === parked.body.pending_id);
     assert.ok(row);
     assert.equal(row.state, 'awaiting_block');
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+function throwingIo() {
+  return {
+    ...fs,
+    openSync() { throw new Error('disk'); },
+    writeSync() { throw new Error('disk'); },
+    renameSync() { throw new Error('disk'); },
+  };
+}
+
+test('F6 a persist failure does not mint a dead pending id', async () => {
+  resetHouseState();
+  const box = world();
+  mkdirSync(join(box.root, 'bind'), { recursive: true });
+  try {
+    const parked = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      intakeIo: throwingIo(),
+      payment: payment(91, 10, 'ab'.repeat(32)),
+      observation: {
+        blockNumber: 10,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: null,
+        localLogIndex: 0,
+        txHash: 'cd'.repeat(32),
+      },
+    });
+    assert.equal(parked.body.pending_id, undefined);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves.length, 0);
+    const owed = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      intakeIo: throwingIo(),
+      payment: { ...payment(92, 10, 'ab'.repeat(32)), from: 'zz' },
+      observation: {
+        blockNumber: 10,
+        blockHash: 'ab'.repeat(32),
+        blockTime: 1_700_000_000,
+        txIndex: 1,
+        localLogIndex: 0,
+        txHash: 'ee'.repeat(32),
+        hourStart: 1_699_999_200,
+      },
+    });
+    assert.equal(owed.status, 409);
+    assert.equal(owed.body.pending_id, undefined);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves.some((row) => row.state === 'refund_owed'), false);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+function transferLog(from, to) {
+  return {
+    address: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+    topics: [
+      '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+      `0x${'00'.repeat(12)}${from}`,
+      `0x${'00'.repeat(12)}${to}`,
+    ],
+    data: `0x${(2000).toString(16).padStart(64, '0')}`,
+  };
+}
+
+test('F1 a re-included transfer from another address is not rebooked', { timeout: 20000 }, async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const right = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const clock = { now: 7200 };
+  try {
+    await book(box, 70, 10, 'ab'.repeat(32));
+    const tx = `0x${createHash('sha256').update('tx-70').digest('hex')}`;
+    const receipt = {
+      txHash: tx,
+      blockNumber: 12,
+      status: '0x1',
+      transactionIndex: '0x1',
+      logs: [transferLog('33'.repeat(20), '22'.repeat(20))],
+    };
+    left.putReceipt(receipt);
+    right.putReceipt(receipt);
+    const handle = await boot(box, left, right, clock);
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(row.state, 'reorged');
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('F2 a hung block-hash read does not rebook and stays inside the timeout', { timeout: 20000 }, async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const right = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const clock = { now: 7200 };
+  const timeoutMs = 400;
+  const hangMs = 8000;
+  const inner = routeLagFetch(left, right);
+  const fetch = async (url, opts) => {
+    let method = '';
+    try { method = JSON.parse(opts && opts.body || '{}').method; } catch { method = ''; }
+    if (method === 'eth_getBlockByHash') {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, hangMs);
+        const signal = opts && opts.signal;
+        const abort = () => {
+          clearTimeout(timer);
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (signal) {
+          if (signal.aborted) abort();
+          else signal.addEventListener('abort', abort, { once: true });
+        }
+      });
+    }
+    return inner(url, opts);
+  };
+  try {
+    await book(box, 71, 10, 'ab'.repeat(32));
+    const tx = `0x${createHash('sha256').update('tx-71').digest('hex')}`;
+    const receipt = {
+      txHash: tx,
+      blockNumber: 12,
+      status: '0x1',
+      transactionIndex: '0x1',
+      logs: [transferLog('11'.repeat(20), '22'.repeat(20))],
+    };
+    left.putReceipt(receipt);
+    right.putReceipt(receipt);
+    const who = await signer();
+    const env = flags({
+      CHIT_V13_SEALER_DIR: box.sealerDir,
+      CHIT_SEALER_RPC_URL: PRIMARY,
+      CHIT_SEALER_RPC_URL_2: SECONDARY,
+    });
+    setV13Runtime({ store: box.store, dir: join(box.root, 'bind'), caller: box.caller, client: who.client, send: async () => '0x1' });
+    const handle = await startV13AnchorScheduler({
+      env,
+      clock: () => clock.now,
+      runtime: { store: box.store, client: who.client },
+      deps: { testInjection: true, signer: who.signer, fetch, timeoutMs },
+    });
+    const started = Date.now();
+    await handle.tick();
+    const elapsed = Date.now() - started;
+    await stopV13AnchorScheduler();
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'reorged');
+    assert.ok(elapsed < hangMs, `tick waited ${elapsed}ms`);
+    assert.ok(elapsed < timeoutMs * 3, `tick ${elapsed}ms exceeded the RPC budget`);
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('FA10 a gone transfer with a cleared authorization becomes not_settled', { timeout: 20000 }, async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const right = await startLagRpc({ lag: 0, latest: 30, salt: 'same' });
+  const clock = { now: 7200 };
+  try {
+    left.setAuthorization('*', false);
+    right.setAuthorization('*', false);
+    await book(box, 72, 10, 'ab'.repeat(32));
+    const handle = await boot(box, left, right, clock);
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'not_settled');
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('F4 pending ids are indexed and a rebooked row is still found', async () => {
+  resetHouseState();
+  const box = world();
+  mkdirSync(join(box.root, 'bind'), { recursive: true });
+  try {
+    const first = await book(box, 73, 10, 'ab'.repeat(32));
+    const second = await book(box, 74, 11, 'cd'.repeat(32));
+    const { findLeafByPendingId } = await import('../../chit-store/intake.js');
+    assert.equal(findLeafByPendingId(box.store.dir, first.body.pending_id).paymentRef.length, 160);
+    assert.equal(findLeafByPendingId(box.store.dir, second.body.pending_id).state, 'pending_anchor');
+    assert.equal(findLeafByPendingId(box.store.dir, 'ab'.repeat(16)), null);
+    const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === first.body.pending_id);
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    const { rebuildHouseLine } = await import('../src/v13-issue.js');
+    const rebuilt = rebuildHouseLine(Buffer.from(row.line, 'hex'), {
+      blockNumber: 12,
+      blockHash: 'ef'.repeat(32),
+      blockTime: 1_700_000_100,
+      txIndex: 2,
+      localLogIndex: 0,
+    });
+    assert.ok(rebuilt);
+    const intake = openIntake(box.store.dir);
+    const booked = bookLeaf(intake, {
+      paymentRef: row.paymentRef,
+      line: rebuilt,
+      caller: box.caller,
+      rebookedFrom: createHash('sha256').update(Buffer.from(row.line, 'hex')).digest('hex'),
+      hourStart: row.hourStart,
+    });
+    assert.equal(booked.ok, true, booked.reason);
+    const found = findLeafByPendingId(box.store.dir, first.body.pending_id);
+    assert.equal(found.state, 'pending_anchor');
+    assert.equal(found.pendingId, first.body.pending_id);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('FA16 an unknown receipt id is a miss and a known pending id is 202', async () => {
+  resetHouseState();
+  const box = world();
+  mkdirSync(join(box.root, 'bind'), { recursive: true });
+  try {
+    const parked = await issueHouseReceipt({
+      env: flags(),
+      dir: join(box.root, 'bind'),
+      store: box.store,
+      caller: box.caller,
+      client: mockKms(),
+      send: async () => '0x1',
+      payment: payment(75, 10, 'ab'.repeat(32)),
+      observation: {
+        blockNumber: 10, blockHash: 'ab'.repeat(32), blockTime: 1_700_000_000,
+        txIndex: null, localLogIndex: 0, txHash: 'cd'.repeat(32),
+      },
+    });
+    setV13Runtime({
+      store: box.store, dir: join(box.root, 'bind'), caller: box.caller,
+      client: mockKms(), send: async () => '0x1',
+    });
+    assert.equal(serveHousePending({ receiptId: 'ab'.repeat(16) }), null);
+    const known = serveHousePending({ receiptId: parked.body.pending_id });
+    assert.equal(known.status, 202);
+    assert.equal(known.body.state, 'pending_anchor');
   } finally {
     rmSync(box.root, { recursive: true, force: true });
     setV13Runtime(null);

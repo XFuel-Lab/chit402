@@ -444,6 +444,89 @@ test('FA2 and FA3 a leaf waits for finality, then seals into the close window', 
   }
 });
 
+test('FA4 a released house receipt is byte-equal on a second read', async () => {
+  const { fetchReceipt, noteAnchored } = await import('../../chit-store/store.js');
+  resetHouseState();
+  const box = freshBox();
+  const left = await startLagRpc({ lag: 0, latest: 1000, salt: 'left' });
+  const right = await startLagRpc({ lag: 0, latest: 1000, salt: 'left' });
+  const sealerDir = join(box.root, 'sealer');
+  mkdirSync(sealerDir, { recursive: true, mode: 0o700 });
+  chmodSync(sealerDir, 0o700);
+  const signer = await injectedSigner();
+  const clock = { now: 10_800 };
+  const block = 1000;
+  const hash = left.hashOf(block).slice(2);
+  try {
+    await withFlags(schedulerEnv(sealerDir, [PRIMARY, SECONDARY]), async () => {
+      const booked = await issueHouseReceipt({
+        env: flagsOn(),
+        dir: box.bind,
+        store: box.store,
+        caller: box.caller,
+        client: mockKms(),
+        send: async () => '0x1',
+        payment: {
+          chainId: 8453,
+          token: USDC.slice(2).toLowerCase(),
+          from: PAYER.slice(2).toLowerCase(),
+          to: PAY_TO.slice(2).toLowerCase(),
+          authorizer: PAYER.slice(2).toLowerCase(),
+          value: AMOUNT,
+          method: 1,
+          nonce: '41'.repeat(32),
+          saltP: '55'.repeat(32),
+        },
+        observation: {
+          blockNumber: block,
+          finalizedNumber: null,
+          blockHash: hash,
+          blockTime: 1_700_000_000,
+          txIndex: 1,
+          localLogIndex: 0,
+          txHash: 'cd'.repeat(32),
+          hourStart: 7200,
+        },
+      });
+      assert.equal(booked.status, 202, JSON.stringify(booked.body));
+      setV13Runtime({ store: box.store, dir: box.bind, caller: box.caller, client: mockKms(), send: async () => '0x1' });
+      const handle = await startV13AnchorScheduler({
+        env: schedulerEnv(sealerDir, [PRIMARY, SECONDARY]),
+        clock: () => clock.now,
+        runtime: { store: box.store, client: signer.client },
+        deps: { testInjection: true, signer: signer.signer, fetch: routeLagFetch(left, right), timeoutMs: 1000 },
+      });
+      const sealed = await handle.tick();
+      assert.equal(sealed.ok, true, sealed.reason);
+      await stopV13AnchorScheduler();
+      const epoch = box.store.epochs.get('1');
+      assert.ok(epoch);
+      const noted = noteAnchored(box.store, {
+        finalized: true,
+        epoch: epoch.epoch,
+        hourStart: epoch.hourStart,
+        size: epoch.size,
+        root: epoch.root,
+        stateRoot: epoch.stateRoot,
+        chainId: epoch.chainId,
+        contract: epoch.contract,
+        from: epoch.checkpoint,
+      });
+      assert.equal(noted.released, true, JSON.stringify(noted));
+      const args = { receiptId: booked.body.pending_id, bookId: box.book.id, token: box.book.token };
+      const first = fetchReceipt(box.store, args);
+      const second = fetchReceipt(box.store, args);
+      assert.equal(first.status, 200);
+      assert.deepEqual(second.body, first.body);
+      assert.equal(typeof first.body.line, 'string');
+    });
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test('FA14 flags-off receipt has no v13 pending fields', async () => {
   const { buildReceipt } = await import('../src/openai-gateway.js');
   const prev = {};

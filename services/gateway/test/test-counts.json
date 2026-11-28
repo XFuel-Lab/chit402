@@ -1,6 +1,6 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 2929,
+  "total": 2937,
   "skipped": 3,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
@@ -52,7 +52,7 @@
     "test/cs2-smt.test.mjs": 1,
     "test/demo-mode.test.mjs": 6,
     "test/discovery-copy-brand.test.mjs": 3,
-    "test/doctor-delta-sol.test.mjs": 2,
+    "test/doctor-delta-sol.test.mjs": 3,
     "test/doctor-delta-sol2.test.mjs": 5,
     "test/doctor-delta.test.mjs": 1,
     "test/doctor-repro-sol.test.mjs": 2,
@@ -71,8 +71,8 @@
     "test/explorer-url-security.test.mjs": 10,
     "test/export-coverage.test.mjs": 6,
     "test/export-universe-hash-recompute.test.mjs": 3,
-    "test/finality-a-kills.test.mjs": 21,
-    "test/finality-a.test.mjs": 3,
+    "test/finality-a-kills.test.mjs": 27,
+    "test/finality-a.test.mjs": 4,
     "test/first-paid-settlement.test.mjs": 3,
     "test/fixed-head-eip712.test.mjs": 45,
     "test/foreign-x402-ingest.test.mjs": 53,

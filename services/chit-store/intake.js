@@ -98,17 +98,33 @@ export function openIntake(dir, { io = fs } = {}) {
     err.code = 'intake_unreadable';
     throw err;
   }
-  return {
+  const intake = {
     dir,
     file,
     io,
     leaves: loaded.leaves,
   };
+  indexPending(intake);
+  return intake;
+}
+
+function indexPending(intake) {
+  const map = new Map();
+  if (intake && Array.isArray(intake.leaves)) {
+    for (let i = 0; i < intake.leaves.length; i += 1) {
+      const row = intake.leaves[i];
+      if (row && typeof row.pendingId === 'string' && PENDING_ID.test(row.pendingId)) {
+        map.set(row.pendingId, row);
+      }
+    }
+  }
+  intake.byPendingId = map;
 }
 
 function persist(intake) {
   const text = JSON.stringify({ v: 1, leaves: intake.leaves });
   atomicWrite(intake.io, intake.dir, intake.file, text);
+  indexPending(intake);
 }
 
 export function tokenHashHex(token) {
@@ -230,10 +246,11 @@ export function bookAwaiting(intake, input) {
     persist(intake);
   } catch (err) {
     intake.leaves.pop();
+    indexPending(intake);
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
-    throw wrapped;
+    return { ok: false, reason: wrapped.code };
   }
   return { ok: true, row };
 }
@@ -443,10 +460,8 @@ export function findLeafByPendingId(dir, pendingId, io = fs) {
   } catch {
     return null;
   }
-  for (let i = 0; i < intake.leaves.length; i += 1) {
-    if (intake.leaves[i].pendingId === pendingId) return intake.leaves[i];
-  }
-  return null;
+  if (!intake.byPendingId) indexPending(intake);
+  return intake.byPendingId.get(pendingId) || null;
 }
 
 export function findByPaymentRef(intake, paymentRef) {
