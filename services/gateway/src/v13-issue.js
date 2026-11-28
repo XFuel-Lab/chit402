@@ -368,7 +368,7 @@ function bindHold(dir, keyHex, caller, held) {
 }
 
 function refundOwed(input, keyHex) {
-  let pendingId = null;
+  let row = null;
   try {
     const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
     const written = writeRefund(intake, {
@@ -377,11 +377,23 @@ function refundOwed(input, keyHex) {
       hourStart: input.observation?.hourStart,
       paymentHash: input.paymentHash,
     });
-    pendingId = written && written.row ? written.row.pendingId : null;
+    row = written && written.ok && written.row ? written.row : null;
   } catch {
     note(input, 'refund_owed');
   }
-  const held = holdResponse('refund_owed', keyHex, input.baseUrl, 'pending', pendingId);
+  // A live parked or booked row keeps its own state. A 409 on that id would
+  // tell the client to stop while GET still returns 202.
+  if (row && row.state !== 'refund_owed') {
+    const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
+    const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
+    if (row.state === 'reorged') {
+      held.body.state = 'reorged';
+      held.body.code = 'pending_anchor';
+      held.bytes = Buffer.from(JSON.stringify(held.body));
+    }
+    return held;
+  }
+  const held = holdResponse('refund_owed', keyHex, input.baseUrl, 'pending', row ? row.pendingId : null);
   try {
     if (input.dir && input.caller) bindHold(input.dir, keyHex, input.caller, held);
   } catch {
