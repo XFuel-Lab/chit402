@@ -94,7 +94,12 @@ let anchorStall = null;
 let legacyUnreleased = 0;
 
 const STALL_SEEN_FILE = 'anchor-stall-seen.json';
+const PARKED_STALL_FILE = 'parked-stall-seen.json';
+const PARKED_STALL_DEFAULT = 900;
+const PARKED_STALL_MIN = 600;
+const PARKED_STALL_MAX = 1800;
 const stallSeenMem = new Map();
+const parkedStallMem = new Map();
 
 /** Allow-listed stall code for /health. Null when the scheduler is moving. */
 export function anchorStallStatus() {
@@ -521,6 +526,19 @@ export function stallHours(env) {
   if (!/^\d+$/.test(text)) return STALL_HOURS_DEFAULT;
   const value = Number(text);
   if (!Number.isSafeInteger(value) || value < 0 || value > 168) return STALL_HOURS_DEFAULT;
+  return value;
+}
+
+/** Seconds a line-less parked row may wait before anchor_stalled. Out of range is the default. */
+export function parkedStallSec(env) {
+  const raw = env == null ? undefined : env.CHIT_SEALER_PARKED_STALL_SEC;
+  if (raw == null || String(raw).trim() === '') return PARKED_STALL_DEFAULT;
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) return PARKED_STALL_DEFAULT;
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < PARKED_STALL_MIN || value > PARKED_STALL_MAX) {
+    return PARKED_STALL_DEFAULT;
+  }
   return value;
 }
 
@@ -1152,6 +1170,63 @@ function writeStallSeen(dir, at) {
   atomicReplace(dir, stallSeenFile(dir), `${JSON.stringify({ v: 1, at })}\n`);
 }
 
+function parkedSeenFile(dir) {
+  return path.join(dir, PARKED_STALL_FILE);
+}
+
+function readParkedSeen(dir, now) {
+  let text;
+  try {
+    text = readRegularText(parkedSeenFile(dir));
+  } catch (err) {
+    if (!err || err.code === 'ENOENT') return { rows: Object.create(null), missing: true };
+    const kept = parkedStallMem.get(dir);
+    return { rows: kept ? { ...kept } : Object.create(null), unreadable: true };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { rows: Object.create(null), missing: true };
+  }
+  const rows = Object.create(null);
+  const source = parsed && parsed.v === 1 && parsed.rows && typeof parsed.rows === 'object' ? parsed.rows : null;
+  if (!source) return { rows, missing: true };
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const at = source[key];
+    if (!/^[0-9a-f]{160}$/.test(key)) continue;
+    if (!Number.isSafeInteger(at) || at < 0 || at > now) continue;
+    rows[key] = at;
+  }
+  return { rows };
+}
+
+function writeParkedSeen(dir, rows) {
+  const clean = Object.create(null);
+  const keys = Object.keys(rows);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const at = rows[key];
+    if (!/^[0-9a-f]{160}$/.test(key)) continue;
+    if (!Number.isSafeInteger(at) || at < 0) continue;
+    clean[key] = at;
+  }
+  atomicReplace(dir, parkedSeenFile(dir), `${JSON.stringify({ v: 1, rows: clean })}\n`);
+}
+
+function legacyParkedAt(dir, rows, paymentRef, now, unreadable) {
+  let at = rows[paymentRef];
+  if (!Number.isSafeInteger(at) || at < 0 || at > now) {
+    at = now;
+    rows[paymentRef] = at;
+    if (unreadable) parkedStallMem.set(dir, { ...rows });
+    return { at, dirty: true };
+  }
+  return { at, dirty: false };
+}
+
 function unminedPastStuck(session, current) {
   let rows = [];
   try {
@@ -1173,6 +1248,7 @@ function intakeStall(session) {
   let origin = null;
   let nullHour = false;
   let legacy = 0;
+  let parkedLate = false;
   try {
     const pending = readPendingLines(session.sealer.store.dir, session.sealer.store.io);
     if (pending.ok && Array.isArray(pending.lines)) {
@@ -1200,6 +1276,28 @@ function intakeStall(session) {
         }
         origin = earlier(origin, fromHour);
       }
+    }
+    const threshold = parkedStallSec(session.env);
+    const seen = readParkedSeen(session.dir, now);
+    let parkedDirty = false;
+    if (heldLeaves.ok && Array.isArray(heldLeaves.leaves)) {
+      for (let i = 0; i < heldLeaves.leaves.length; i += 1) {
+        const row = heldLeaves.leaves[i];
+        if (!row || row.state !== 'awaiting_block' || row.line != null) continue;
+        let originAt = null;
+        if (Number.isSafeInteger(row.parkedAt) && row.parkedAt >= 0) {
+          if (row.parkedAt <= now) originAt = row.parkedAt;
+        } else if (typeof row.paymentRef === 'string' && /^[0-9a-f]{160}$/.test(row.paymentRef)) {
+          const noted = legacyParkedAt(session.dir, seen.rows, row.paymentRef, now, seen.unreadable === true);
+          originAt = noted.at;
+          if (noted.dirty) parkedDirty = true;
+        }
+        if (originAt != null && now - originAt > threshold) parkedLate = true;
+      }
+    }
+    if (parkedDirty && seen.unreadable !== true) {
+      parkedStallMem.delete(session.dir);
+      try { writeParkedSeen(session.dir, seen.rows); } catch { /* the next tick rewrites a missing file */ }
     }
   } catch {
     // A missing intake file is not a stall by itself.
@@ -1234,6 +1332,7 @@ function intakeStall(session) {
     }
   }
   legacyUnreleased = legacy;
+  if (parkedLate) return 'anchor_stalled';
   if (origin == null) return '';
   const elapsed = now - origin;
   if (elapsed > stallHours(session.env) * 3600) return 'anchor_stalled';
@@ -1412,6 +1511,7 @@ export async function stopV13AnchorScheduler() {
   const current = active;
   active = null;
   setAnchorStall(null);
+  parkedStallMem.clear();
   if (!current) return;
   if (current.timer) clearInterval(current.timer);
   const inflight = current.inflight && current.inflight();

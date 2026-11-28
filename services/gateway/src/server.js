@@ -28,7 +28,7 @@ import { assertV13Boot } from './v13-flags.js';
 import { wireV13Runtime } from './v13-boot.js';
 import { anchorStallStatus, legacyUnreleasedEpochs, stopV13AnchorScheduler } from './v13-anchor-scheduler.js';
 import { serveHousePending } from './v13-issue.js';
-import { serveSolanaHold, startSolanaHoldSweep } from './x402-settle.js';
+import { serveSolanaHold, startBaseAwaitingSweep, startSolanaHoldSweep, stopBaseAwaitingSweep } from './x402-settle.js';
 import { openDurableChallengeStore, markChallengeStoreFailed, challengeStorePlan, getActiveChallengeStore, assertReserveTxInstances } from './x402-durable-store.js';
 import { findLatePublicReceipt, listLateIssueOwnerView, startLateIssueResolver } from './late-issue.js';
 import { holdPageForReceiptId, holdPagePayload, terminalStampHold } from './hold-handle.js';
@@ -6226,6 +6226,7 @@ export async function startServer() {
         // A missing file is not a fresh spent-set. Refuse x402 and say so.
         const opened = openDurableChallengeStore(storePath, { createIfMissing: false });
         startSolanaHoldSweep(opened, { ...config.x402, intervalMs: 15000 });
+        startBaseAwaitingSweep(opened, { env: process.env, intervalMs: 15000 });
         startLateIssueResolver(opened, {
           cfg: config.x402,
           recordLedger: async (receipt) => {
@@ -6387,6 +6388,7 @@ export async function startServer() {
       logger.info({ signal }, 'Shutting down M2M API server…');
       void (async () => {
       try {
+        stopBaseAwaitingSweep();
         await stopV13AnchorScheduler();
       } catch {
         // The stop is already bounded. Shutdown continues.

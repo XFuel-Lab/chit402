@@ -99,6 +99,33 @@ function verifyRoot(baseUrl) {
   return baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
 }
 
+/**
+ * Public stage for a house row that is not sealed. Terminal, released, and
+ * sealed rows stay unstaged so older bodies keep their bytes.
+ */
+function publicStage(row) {
+  if (!row) return null;
+  if (row.state === 'awaiting_block' && row.line == null && row.receiptId == null) return 'awaiting_block';
+  if (row.state === 'pending_anchor' && typeof row.line === 'string' && row.receiptId == null) return 'awaiting_finality';
+  return null; // terminal and released bodies stay unstaged
+}
+
+function attachStage(body, row) {
+  if (!body || typeof body !== 'object') return body;
+  const stage = publicStage(row);
+  if (stage !== 'awaiting_block' && stage !== 'awaiting_finality') return body;
+  return { ...body, stage };
+}
+
+function stampHeld(held, row) {
+  if (!held || !held.body) return held;
+  const body = attachStage(held.body, row);
+  if (body === held.body) return held;
+  held.body = body;
+  held.bytes = Buffer.from(JSON.stringify(body));
+  return held;
+}
+
 function holdResponse(kind, keyHex, baseUrl, finality = 'pending', pendingId = null) {
   const id = typeof pendingId === 'string' && /^[0-9a-f]{32}$/.test(pendingId)
     ? pendingId
@@ -340,6 +367,47 @@ async function armIfSealer(env, input) {
   if (mainnetSealerEnabled(env) === true) await armSealer(input);
 }
 
+/**
+ * A booked row stays one line. bookLeaf refuses a second line. A conflict
+ * is the stored answer, never a refund of a live row.
+ */
+function recallBooked(input, intake, existing, keyHex, observation, payment, txIndex, localLogIndex) {
+  const blockHash = String(observation.blockHash || '').replace(/^0x/, '').toLowerCase();
+  const txHash = String(observation.txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
+  let line;
+  try {
+    line = coreLine({
+      ...payment,
+      blockHash,
+      blockNumber: observation.blockNumber,
+      blockTime: observation.blockTime,
+      txIndex,
+      localLogIndex,
+      txHash,
+      saltP: randomBytes(32).toString('hex'),
+    });
+  } catch {
+    return answerRow(input, existing, keyHex);
+  }
+  let booked;
+  try {
+    booked = bookLeaf(intake, {
+      paymentRef: keyHex,
+      line,
+      caller: input.caller,
+      hourStart: observation.hourStart,
+      finality: 'pending',
+      paymentHash: input.paymentHash,
+      txHash,
+    });
+  } catch {
+    return answerRow(input, existing, keyHex);
+  }
+  if (booked && booked.reason === 'not_owner') return notFound();
+  const fresh = findByPaymentRef(intake, keyHex) || existing;
+  return { ...answerRow(input, fresh, keyHex), replay: true };
+}
+
 export async function issueHouseReceipt(input) {
   houseIssueCalls += 1;
   const env = input.env || {};
@@ -375,7 +443,7 @@ function liveHold(input, keyHex, row) {
     held.body.code = 'pending_anchor';
     held.bytes = Buffer.from(JSON.stringify(held.body));
   }
-  return held;
+  return stampHeld(held, row);
 }
 
 function refundWithoutId(input) {
@@ -458,28 +526,32 @@ function releasedReceipt(store, row) {
 function answerRow(input, row, keyHex) {
   if (!row) return null;
   if (row.state === 'not_settled') {
-    const body = {
+    const body = attachStage({
       error: { code: 'not_settled', type: 'server_error' },
       code: 'not_settled',
       state: 'not_settled',
       retryable: false,
       pending_id: row.pendingId,
       finality: row.finality === 'final' ? 'final' : 'pending',
-    };
+    }, row);
     return { status: 409, paid: true, body, bytes: Buffer.from(JSON.stringify(body)) };
   }
   const released = releasedReceipt(input.store, row);
-  if (released) return { status: 200, body: released, bytes: Buffer.from(JSON.stringify(released)) };
+  if (released) {
+    const body = attachStage(released, row);
+    return { status: 200, body, bytes: Buffer.from(JSON.stringify(body)) };
+  }
   if (row.state === 'reorged') {
     const held = holdResponse('pending_anchor', keyHex, input.baseUrl, 'pending', row.pendingId);
     held.body.state = 'reorged';
     held.body.code = 'pending_anchor';
     held.bytes = Buffer.from(JSON.stringify(held.body));
-    return { ...held, replay: true };
+    const stamped = stampHeld(held, row);
+    return { ...stamped, replay: true };
   }
   const kind = row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor';
   const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
-  return { ...held, replay: true };
+  return { ...stampHeld(held, row), replay: true };
 }
 
 /** Replay answer for a booked house row. No inference. */
@@ -551,12 +623,16 @@ async function issueV13(input) {
         if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
           return refundOwed(input, key.hex);
         }
-        return holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', parked.row.pendingId);
+        return stampHeld(
+          holdResponse('pending_anchor', key.hex, input.baseUrl, 'pending', parked.row.pendingId),
+          parked.row,
+        );
       });
     }
     const dir = input.dir;
     if (!dir) return refundOwed(input, key.hex);
     return await withLock(key.hex, async () => {
+      if (typeof input.beforeBook === 'function') await input.beforeBook();
       let intake;
       try {
         intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
@@ -566,6 +642,9 @@ async function issueV13(input) {
         return refundOwed(input, key.hex);
       }
       const existing = findByPaymentRef(intake, key.hex);
+      if (existing && existing.state === 'pending_anchor' && typeof existing.line === 'string' && blockReady) {
+        return recallBooked(input, intake, existing, key.hex, observation, payment, txIndex, localLogIndex);
+      }
       if (existing && !(existing.state === 'awaiting_block' && blockReady)) {
         return answerRow(input, existing, key.hex);
       }
@@ -616,7 +695,10 @@ async function issueV13(input) {
       const kind = booked.row && booked.row.state === 'refund_owed'
         ? 'refund_owed'
         : (booked.row && booked.row.state === 'not_settled' ? 'not_settled' : 'pending_anchor');
-      const held = holdResponse(kind, key.hex, input.baseUrl, booked.row && booked.row.finality, booked.row && booked.row.pendingId);
+      const held = stampHeld(
+        holdResponse(kind, key.hex, input.baseUrl, booked.row && booked.row.finality, booked.row && booked.row.pendingId),
+        booked.row,
+      );
       try {
         bindHold(dir, key.hex, input.caller, held);
       } catch (err) {
@@ -699,13 +781,13 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   if (row.state === 'not_settled') {
     return {
       status: 409,
-      body: {
+      body: attachStage({
         code: 'not_settled',
         state: 'not_settled',
         retryable: false,
         pending_id: row.pendingId,
         finality,
-      },
+      }, row),
     };
   }
   const store = readV13Runtime() && readV13Runtime().store;
@@ -714,15 +796,18 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   const holder = typeof row.paymentHash === 'string' && typeof digest === 'string'
     && row.paymentHash.length === digest.length
     && timingSafeEqual(Buffer.from(row.paymentHash), Buffer.from(digest));
-  if (released && holder) return { status: 200, body: released };
+  if (released && holder) return { status: 200, body: attachStage(released, row) };
   if (released) {
-    return { status: 200, body: { state: 'released', finality, pending_id: row.pendingId } };
+    return {
+      status: 200,
+      body: attachStage({ state: 'released', finality, pending_id: row.pendingId }, row),
+    };
   }
   const state = row.state === 'reorged' ? 'reorged' : (row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor');
   return {
     status: state === 'refund_owed' ? 409 : 202,
     retryAfter: state === 'refund_owed' ? null : 30,
-    body: { state, finality, pending_id: row.pendingId },
+    body: attachStage({ state, finality, pending_id: row.pendingId }, row),
   };
 }
 
@@ -778,10 +863,7 @@ export async function handleHouse(request, ctx) {
   });
 }
 
-/** Book an awaiting row once the block fields are known. Same pending id. */
-export async function resumeAwaitingHouse({ row, observation, paymentHeader, challenge, baseUrl }) {
-  const runtime = readV13Runtime();
-  if (!runtime || !runtime.store || !runtime.caller) return null;
+function paymentFromHeader(paymentHeader, challenge) {
   let auth = {};
   try {
     const decoded = JSON.parse(Buffer.from(String(paymentHeader || ''), 'base64').toString('utf8'));
@@ -794,25 +876,39 @@ export async function resumeAwaitingHouse({ row, observation, paymentHeader, cha
     if (!raw || raw.length > bytes * 2 || !/^[0-9a-f]+$/.test(raw)) return '';
     return raw.padStart(bytes * 2, '0');
   };
+  return {
+    chainId: 8453,
+    token: fixed(challenge?.asset, 20),
+    authorizer: fixed(auth.from, 20),
+    nonce: fixed(auth.nonce, 32),
+    from: fixed(auth.from, 20),
+    to: fixed(auth.to || challenge?.payTo, 20),
+    value: auth.value || challenge?.amount,
+    method: 1,
+  };
+}
+
+/** Book an awaiting row once the block fields are known. Same pending id. */
+export async function resumeAwaitingHouse({
+  row, observation, paymentHeader, challenge, baseUrl, payment, caller, beforeBook, intakeIo, env,
+}) {
+  const runtime = readV13Runtime();
+  if (!runtime || !runtime.store || !runtime.caller) return null;
+  const supplied = payment && typeof payment === 'object';
+  const built = supplied ? payment : paymentFromHeader(paymentHeader, challenge);
+  const who = supplied && caller ? caller : runtime.caller;
   return issueHouseReceipt({
-    env: process.env,
+    env: env || process.env,
     observation,
-    payment: {
-      chainId: 8453,
-      token: fixed(challenge?.asset, 20),
-      authorizer: fixed(auth.from, 20),
-      nonce: fixed(auth.nonce, 32),
-      from: fixed(auth.from, 20),
-      to: fixed(auth.to || challenge?.payTo, 20),
-      value: auth.value || challenge?.amount,
-      method: 1,
-    },
+    payment: built,
     paymentHash: row?.paymentHash || null,
     baseUrl,
     store: runtime.store,
     dir: runtime.dir,
-    caller: runtime.caller,
+    caller: who,
     client: runtime.client,
     send: runtime.send,
+    beforeBook,
+    intakeIo,
   });
 }
