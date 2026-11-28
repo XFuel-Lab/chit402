@@ -372,7 +372,7 @@ async function injectedSigner(cap) {
     },
   };
   const real = await createCheckpointSigner({
-    client: guardKmsClient(client),
+    client: guardKmsClient(client, { address }),
     env: {
       CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/DUMMY_KEY_CANARY',
       CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',

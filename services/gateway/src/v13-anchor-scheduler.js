@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MAX_BACKLOG, feeBump, hourIsFinished, openSealer, pendingCommits, recover, sealCandidates } from '../../chit-sealer/close.js';
-import { guardCloseHour, withSealerGuard } from '../../chit-sealer/guard.js';
+import { classifyCloseFailure, guardCloseHour, sealerGuardLogged, withSealerGuard } from '../../chit-sealer/guard.js';
 import { assertFeeCeiling, bumpFeeQuote, createCheckpointSigner } from '../../chit-sealer/kms-secp256k1.js';
 import { guardKmsClient } from '../../chit-sealer/anchor-mainnet.js';
 import { MAINNET_ANCHOR, MAINNET_CHAIN_ID } from '../../chit-sealer/mainnet-pin.js';
@@ -37,8 +37,22 @@ import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } 
 import { readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
+import { retireLegacyRows } from './v13-retire.js';
 import { testSwitchesOn } from './test-switch.js';
 import { mainnetSealerEnabled, readClosedFlag, storeEnabled } from './v13-flags.js';
+
+export const retireTrace = [];
+
+async function runRetire(session, where) {
+  if (testSwitchesOn()) retireTrace.push(where);
+  if (!session || typeof session.lookup !== 'function') return { retired: 0, unresolved: 0 };
+  return retireLegacyRows({
+    dir: session.sealer.store.dir,
+    io: session.sealer.store.io,
+    lookup: session.lookup,
+    log: session.log,
+  });
+}
 
 export const ANCHOR_SCHEDULER_FLAG = 'CHIT_V13_ANCHOR_SCHEDULER';
 export const ANCHOR_TICK_MS = 60_000;
@@ -85,6 +99,7 @@ const REASONS = new Set([
   'anchor_stalled',
   'anchor_hold_unreadable',
   'anchor_finality_unavailable',
+  'intake_track_unresolved',
 ]);
 
 const HOLD_REASONS = new Set(['anchor_reverted', 'anchor_nonce_conflict', 'anchor_nonce_retired']);
@@ -129,18 +144,42 @@ function allowed(code) {
 }
 
 function defaultReport(fields, msg) {
-  logger.error({ code: fields.code, reason: fields.reason }, msg);
+  if (fields && fields.code === 'sealer_unavailable') {
+    const line = { code: fields.code, reason: fields.reason };
+    if (fields.reason === 'close_refused' && typeof fields.closeReason === 'string') {
+      line.closeReason = fields.closeReason;
+    }
+    logger.error(line, msg);
+    return;
+  }
+  logger.error({ code: fields && fields.code, reason: fields && fields.reason }, msg);
 }
 
-function report(log, code, reason) {
-  const fields = { code: allowed(code) ? code : 'sealer_unavailable' };
-  if (reason && allowed(reason)) fields.reason = reason;
+function emitLine(log, fields, msg) {
   try {
     const sink = typeof log === 'function' ? log : defaultReport;
-    sink(fields, 'v13 anchor tick');
+    sink(fields, msg);
   } catch {
     // The tick result is already decided.
   }
+}
+
+function report(log, code, extra) {
+  if (typeof code === 'string' && allowed(code) && code !== 'sealer_unavailable') {
+    const fields = { code };
+    if (typeof extra === 'string' && allowed(extra)) fields.reason = extra;
+    emitLine(log, fields, 'v13 anchor tick');
+    return;
+  }
+  const input = extra && typeof extra === 'object'
+    ? extra
+    : { ok: false, reason: typeof code === 'string' ? code : '' };
+  emitLine(log, classifyCloseFailure(input, REASONS), 'v13 anchor tick');
+}
+
+function reportGuard(log, fields, msg) {
+  const text = msg === 'sealer close refused' ? msg : 'sealer close refused';
+  emitLine(log, fields, text);
 }
 
 function stuckAfterMs(env) {
@@ -791,7 +830,10 @@ function end(ok, reason) {
 async function loadSigner(env, client, deps) {
   if (deps && deps.testInjection === true && testSwitchesOn(env) && deps.signer) return deps.signer;
   try {
-    return await createCheckpointSigner({ client: guardKmsClient(client), env });
+    return await createCheckpointSigner({
+      client: guardKmsClient(client, { address: env && env.CHIT_CHECKPOINT_ADDRESS }),
+      env,
+    });
   } catch {
     throw bootRefused();
   }
@@ -861,6 +903,7 @@ async function openSession(opts) {
     send,
     rpc,
     stuckMs: stuckAfterMs(env),
+    lookup: typeof deps.legacyLookup === 'function' ? deps.legacyLookup : null,
   };
 }
 
@@ -1096,11 +1139,11 @@ async function maybeBump(session) {
     nonce: current.nonce,
     send: (wire) => session.send(wire, { signal }),
     signal,
-  }), { env: session.env, log: (fields) => report(session.log, fields && fields.code) });
+  }), { env: session.env, log: (fields, msg) => reportGuard(session.log, fields, msg), knownCodes: REASONS });
   rememberBump(session.dir, current.epoch, txHashesFor(session, current));
   const reason = bumped && bumped.ok === true ? null : (bumped && bumped.reason) || 'broadcast_failed';
   if (reason === 'anchor_nonce_conflict') writeHold(session.dir, 'anchor_nonce_conflict');
-  if (reason) report(session.log, reason);
+  if (reason && !(bumped && bumped[sealerGuardLogged])) report(session.log, reason);
   return end(bumped && bumped.ok === true, reason);
 }
 
@@ -1167,7 +1210,7 @@ function unminedPastStuck(session, current) {
   return Date.now() - at >= session.stuckMs;
 }
 
-function intakeStall(session) {
+export function intakeStall(session) {
   const now = session.sealer.clock();
   if (!Number.isSafeInteger(now) || now < 0) return '';
   let origin = null;
@@ -1291,14 +1334,14 @@ export async function runAnchorTick(session) {
       const recovered = await withSealerGuard(({ signal }) => recover(session.sealer, {
         send: (wire) => session.send(wire, { signal }),
         signal,
-      }), { env: session.env, log: (fields) => report(session.log, fields && fields.code) });
+      }), { env: session.env, log: (fields, msg) => reportGuard(session.log, fields, msg), knownCodes: REASONS });
       const reason = recovered && recovered.ok === true ? null : (recovered && recovered.reason) || 'broadcast_failed';
       if (reason === 'anchor_nonce_conflict') {
         writeHold(session.dir, 'anchor_nonce_conflict');
         report(session.log, 'anchor_nonce_conflict');
         return finish(session, end(false, 'anchor_nonce_conflict'));
       }
-      if (reason) report(session.log, reason);
+      if (reason && !(recovered && recovered[sealerGuardLogged])) report(session.log, reason);
       if (recovered && recovered.ok === true) {
         const again = await releaseFinalized(session);
         if (again && again.held === true) return finish(session, end(false, again.reason || 'anchor_reverted'));
@@ -1308,6 +1351,13 @@ export async function runAnchorTick(session) {
     }
     const bumped = await maybeBump(session);
     if (bumped) return finish(session, bumped);
+    const retiredPass = await runRetire(session, 'tick');
+    if (retiredPass.unresolved > 0) {
+      report(session.log, 'intake_track_unresolved');
+      setAnchorStall('intake_track_unresolved');
+      return finish(session, end(false, 'intake_track_unresolved'));
+    }
+    if (testSwitchesOn()) retireTrace.push('leaves');
     const loaded = readIntakeLeaves(session.sealer.store.dir, session.sealer.store.io);
     if (!loaded.ok) {
       report(session.log, 'intake_unreadable');
@@ -1354,15 +1404,18 @@ export async function runAnchorTick(session) {
       finalityPoint: point,
     }, {
       env: session.env,
-      log: (fields) => report(session.log, fields && fields.code),
+      log: (fields, msg) => reportGuard(session.log, fields, msg),
+      knownCodes: REASONS,
     });
     const reason = closed && closed.ok === true ? (plan.reason || null) : (closed && closed.reason) || 'broadcast_failed';
     if (reason === 'anchor_nonce_conflict') writeHold(session.dir, 'anchor_nonce_conflict');
-    if (closed && closed.ok !== true) report(session.log, reason);
+    if (closed && closed.ok !== true && !closed[sealerGuardLogged]) report(session.log, reason);
     return finish(session, end(closed && closed.ok === true, reason));
   } catch (err) {
-    report(session.log, err && err.code, err && err.reason);
-    return finish(session, end(false, allowed(err && err.code) ? err.code : 'sealer_unavailable'));
+    const code = err && err.code;
+    if (typeof code === 'string' && allowed(code) && code !== 'sealer_unavailable') report(session.log, code, err && err.reason);
+    else report(session.log, code, err);
+    return finish(session, end(false, allowed(code) ? code : 'sealer_unavailable'));
   }
 }
 
@@ -1394,6 +1447,12 @@ export async function startV13AnchorScheduler(opts = {}) {
     const code = err && err.code;
     if (code === 'anchor_chain_mismatch' || code === 'v13_pin_refused') throw bootRefused();
     report(session.log, code);
+  }
+  try {
+    await runRetire(session, 'boot');
+  } catch {
+    report(session.log, 'intake_track_unresolved');
+    return { started: false, async tick() { return { ok: false, reason: 'intake_track_unresolved' }; }, stop() {} };
   }
   stopV13AnchorScheduler();
   const timer = setInterval(() => {

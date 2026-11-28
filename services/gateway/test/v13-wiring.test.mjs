@@ -289,7 +289,7 @@ test('T2 flags unset: no KMS, anchor, or RPC call', async () => {
   assert.deepEqual(counts, { kms: 0, send: 0, rpc: 0 });
 });
 
-test('T3 high-S signature is refused and does not broadcast', async () => {
+test('T3 high-S signature is normalised and a different key still does not broadcast', async () => {
   resetAnchorLedger();
   const client = mockKms({ high: true });
   let sends = 0;
@@ -303,9 +303,10 @@ test('T3 high-S signature is refused and does not broadcast', async () => {
       digest: new Uint8Array(32).fill(4),
       send: async () => { sends += 1; return '0x1'; },
     }),
-    (err) => err.code === 'checkpoint_sign_invalid',
+    (err) => err.code === 'checkpoint_address_mismatch',
   );
   assert.equal(sends, 0);
+  assert.equal(client.calls.includes('Sign'), true);
 });
 
 test('T4 a recovery that is not the pinned checkpoint does not broadcast', async () => {
@@ -341,9 +342,10 @@ test('T4 a signature that does not recover to the checkpoint key is invalid', as
       digest: new Uint8Array(32).fill(6),
       send: async () => { sends += 1; return '0x1'; },
     }),
-    (err) => err.code === 'checkpoint_sign_invalid',
+    (err) => err.code === 'checkpoint_address_mismatch',
   );
   assert.equal(sends, 0);
+  assert.equal(client.calls.includes('Sign'), true);
 });
 
 test('T4 a low-S signature for a different key is not broadcast', async () => {
@@ -1274,6 +1276,7 @@ test('B8 a paid hook throw is retryable JSON, 202 with a hold and 503 without', 
     assert.equal(pendingOpen(closed.body.pending_id), false);
 
     const box = fresh();
+    box.store.bookRecord(box.caller.bookId).wallets.add(payer.toLowerCase());
     await wireOpenedHouse(box);
     const held = await withProcessFlags(true, () => settle('b8-hold'));
     assert.equal(held.status, 202);
@@ -2667,7 +2670,8 @@ test('K6 a malformed Sign response is not a signature', async () => {
   } catch (caught) {
     highErr = caught;
   }
-  assert.equal(highErr && highErr.code, 'checkpoint_sign_invalid');
+  assert.equal(highErr && highErr.code, 'checkpoint_address_mismatch');
+  assert.equal(high.calls.some((call) => String(call).endsWith('.Sign')), true);
 });
 
 test('K7 an unknown command name is refused before the client sends', async () => {

@@ -1673,6 +1673,7 @@ export async function recordSettleBookRow({
   attemptIndex = null,
   issuanceCommitment = null,
   disputeWindow = null,
+  receiptTrack = null,
 } = {}) {
   if (!taskId || !paymentRef) {
     return { ok: false, reason: 'taskId and paymentRef required', code: 'invalid_settle_row' };
@@ -1708,6 +1709,7 @@ export async function recordSettleBookRow({
     result.entry.ingress_receipt = null;
     if (issuanceCommitment) result.entry.issuance_commitment = issuanceCommitment;
     if (disputeWindow) result.entry.dispute_window = disputeWindow;
+    if (receiptTrack === 'v13') result.entry.receipt_track = 'v13';
   }
   return result;
 }

@@ -38,6 +38,7 @@ import { testSwitchesOn } from './test-switch.js';
 import { v13Flags } from './v13-flags.js';
 import { sendCheckpointKms } from './checkpoint-kms.js';
 import { readV13Runtime, setV13Runtime } from './v13-issue.js';
+import { setLegacyLookup } from './legacy-for-payment.js';
 import {
   anchorSchedulerEnabled,
   assertAnchorSchedulerBoot,
@@ -641,6 +642,7 @@ async function guardListen(env, deps) {
  * @param {object} [deps]
  */
 export async function wireV13Runtime(env = process.env, deps = {}) {
+  if (deps && typeof deps.legacyLookup === 'function') setLegacyLookup(deps.legacyLookup);
   const source = env || {};
   const flags = v13Flags(source);
   const schedule = anchorSchedulerEnabled(source);

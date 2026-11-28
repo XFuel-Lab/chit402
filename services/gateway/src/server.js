@@ -102,6 +102,7 @@ import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
 import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
+import { byTxLocation, receiptGetAction, setLegacyLookup } from './legacy-for-payment.js';
 import { withRefusal, presentRefusal, renderRefusalHtml, renderRefusalNotFound } from './refusal-receipt.js';
 import {
   getReceiptMerkleTree,
@@ -3303,6 +3304,17 @@ export async function createApp() {
     return null;
   }
 
+  function serverLegacyLookup(tx, chain) {
+    let task = null;
+    try {
+      task = _findTaskByPaymentRef(getAIListener(), tx);
+    } catch (err) {
+      if (!String(err?.message || '').includes('not initialized')) throw err;
+    }
+    const ledgerRow = task ? null : usageSettled.findByPaymentQuery(tx, { chain });
+    return { task, ledgerRow };
+  }
+
   app.get('/receipt/by-tx', rateLimit, (req, res) => {
     res.vary('Accept');
     res.set('Cache-Control', 'private, no-store');
@@ -3314,16 +3326,9 @@ export async function createApp() {
           message: 'tx query parameter is required',
         });
       }
-      let task = null;
-      try {
-        task = _findTaskByPaymentRef(getAIListener(), tx);
-      } catch (err) {
-        // The book still answers when the listener has not started.
-        if (!String(err?.message || '').includes('not initialized')) throw err;
-      }
-      const ledgerRow = task
-        ? null
-        : usageSettled.findByPaymentQuery(tx, { chain: req.query.chain });
+      const found = serverLegacyLookup(tx, req.query.chain);
+      const task = found.task;
+      const ledgerRow = found.ledgerRow;
       const taskId = task?.taskId || ledgerRow?.task_id || null;
       // Only json, html and auditor are carried into a redirect. Anything else is dropped.
       const fmt = publicFormat(req.query.format);
@@ -3341,7 +3346,7 @@ export async function createApp() {
 
       // Redirect to canonical verify_url so the URL shape is consistent.
       // GET /receipt/:id rebuilds a foreign row from its snapshot, including the issuer JWS.
-      const canonicalUrl = `${baseUrl}/receipt/${taskId}${fmt ? `?format=${fmt}` : ''}`;
+      const canonicalUrl = byTxLocation(task, ledgerRow, baseUrl, fmt);
       return res.redirect(302, canonicalUrl);
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'GET /receipt/by-tx error');
@@ -3670,6 +3675,11 @@ export async function createApp() {
       // ?tx= may confirm this id. It must not select a different receipt.
       const task = _findTask(aiListener, lookupId);
 
+      const getAction = receiptGetAction(task, baseUrl);
+      if (getAction.kind === 'redirect') {
+        return res.redirect(302, getAction.location);
+      }
+
       if (!task) {
         const spendReceipt = spendHoldService?.lookup(taskId) || spendHoldService?.lookup(rawTaskId);
         if (spendReceipt) return await publishShell(spendReceipt, null);
@@ -3684,7 +3694,7 @@ export async function createApp() {
         reqHost,
         // Ledger seat wins on a write. A GET returns the stored JWS and does not re-sign it.
         agentId: ledgerRow?.agent_id ?? task.meta?.agentId ?? task.meta?.agent_id ?? null,
-        persistSignature: true,
+        persistSignature: receiptGetAction(task, baseUrl).persistSignature,
         readOnly: true,
       });
       if (rejectsTx(receipt, task)) return sendPublicMissing(res, wantsJson);
@@ -6206,6 +6216,7 @@ export async function startServer() {
     throw err;
   }
   try {
+    setLegacyLookup((tx) => serverLegacyLookup(tx));
     await wireV13Runtime(process.env);
   } catch (err) {
     logger.error({ code: 'v13_boot_refused', checkpointKey: 'set' }, 'v13 boot refused');

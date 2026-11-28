@@ -10,7 +10,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { LAYOUT, encodeLine, authorizationKey } from '../../../packages/cs2-core/line/index.mjs';
 import { SAMPLE } from '../../../packages/cs2-core/line/sample.mjs';
+import { bookAdmits } from '../../chit-sealer/close.js';
 import { MAINNET_USDC, assertLivePin, mainnetPin, normHex } from '../../chit-sealer/mainnet-pin.js';
+import { legacyVerifyUrl } from './legacy-for-payment.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import {
   bookAwaiting,
@@ -263,7 +265,7 @@ function callerMatches(row, caller) {
   return timingSafeEqual(got, want);
 }
 
-async function withLock(key, fn) {
+export async function withLock(key, fn) {
   const prev = tails.get(key) || Promise.resolve();
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -368,6 +370,7 @@ function bindHold(dir, keyHex, caller, held) {
 }
 
 function liveHold(input, keyHex, row) {
+  if (row && row.state === 'retired') return retiredAnswer(row);
   const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
   const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
   if (row.state === 'reorged') {
@@ -455,8 +458,19 @@ function releasedReceipt(store, row) {
   };
 }
 
+function retiredAnswer(row) {
+  const body = {
+    state: 'retired',
+    code: 'retired',
+    reason: row && row.retiredReason,
+    receipt_url: legacyVerifyUrl(row && row.txHash),
+  };
+  return { status: 410, paid: true, body, bytes: Buffer.from(JSON.stringify(body)), retryAfter: null };
+}
+
 function answerRow(input, row, keyHex) {
   if (!row) return null;
+  if (row.state === 'retired') return retiredAnswer(row);
   if (row.state === 'not_settled') {
     const body = {
       error: { code: 'not_settled', type: 'server_error' },
@@ -513,6 +527,15 @@ async function issueV13(input) {
     if (Number(payment.chainId) !== 8453) return closed(400, 'verify_failed');
     if (normHex(payment.token) !== normHex(MAINNET_USDC).replace(/^0x/, '')) {
       return closed(400, 'verify_failed');
+    }
+    const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';
+    const fromIsAddress = /^[0-9a-fA-F]{40}$/.test(fromHex);
+    if (fromIsAddress && input.store && typeof input.store.bookRecord === 'function' && input.caller && payment && payment.from) {
+      const admitted = bookAdmits(input.store, input.caller.bookId, payment.from);
+      if (!admitted.ok) {
+        const body = { code: 'house_wallet_refused' };
+        return { status: 200, paid: false, body, bytes: Buffer.from(JSON.stringify(body)) };
+      }
     }
     if (!issuanceRuntimeReady(input)) {
       const err = new Error('v13 boot refused');
@@ -695,6 +718,7 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   if (!dir) return null;
   const row = findLeafByPendingId(dir, receiptId);
   if (!row) return null;
+  if (row.state === 'retired') return retiredAnswer(row);
   const finality = row.finality === 'final' ? 'final' : 'pending';
   if (row.state === 'not_settled') {
     return {

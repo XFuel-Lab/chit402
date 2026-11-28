@@ -224,6 +224,7 @@ export function bookAwaiting(intake, input) {
     return { ok: false, reason: 'bad_owner' };
   }
   const existing = findRef(intake, paymentRef);
+  if (existing && existing.state === 'retired') return { ok: true, replay: true, row: existing };
   if (existing) return { ok: true, row: existing };
   const row = {
     paymentRef,
@@ -268,6 +269,7 @@ export function bookLeaf(intake, input) {
   }
   const tokenHash = tokenHashHex(token);
   const existing = findRef(intake, paymentRef);
+  if (existing && existing.state === 'retired') return { ok: true, replay: true, row: existing };
   if (existing) {
     if (!sameOwner(existing, input.caller)) return { ok: false, reason: 'not_owner' };
     if (existing.state === 'awaiting_block' && existing.line == null) {

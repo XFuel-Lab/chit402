@@ -158,6 +158,29 @@ function aggregateWindow(doorTasks, windowMs, now) {
  * @param {Array<object>} tasks - all task snapshots (e.g. task store allSnapshots())
  * @param {{ now?: number }} [opts]
  */
+/** One payment with a settle row and a v13 receipt counts once. */
+export function countPaymentsOnce(rows = []) {
+  const groups = new Map();
+  let bare = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i] || {};
+    const ref = row.payment_ref || row.paymentRef || (row.intent && row.intent.paymentRef) || null;
+    if (!ref) {
+      bare += 1;
+      continue;
+    }
+    const list = groups.get(ref) || [];
+    list.push(row);
+    groups.set(ref, list);
+  }
+  let n = bare;
+  for (const list of groups.values()) {
+    const v13 = list.some((row) => (row.receipt_track || row.receiptTrack || (row.meta && row.meta.receiptTrack)) === 'v13');
+    n += v13 ? 1 : list.length;
+  }
+  return n;
+}
+
 export function computeDoorMetrics(tasks = [], { now = Date.now() } = {}) {
   const doorTasks = tasks.filter(isDoorTrafficTask);
   return {

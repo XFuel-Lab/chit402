@@ -11,7 +11,9 @@ import {
   buildVerifyUrl, baseUrlFromReq, buildReceipt as buildSignedReceipt, mergeReceiptView, privacyOf,
 } from './receipt.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
+import { testSwitchesOn } from './test-switch.js';
 import { issueHouseReceipt, readV13Runtime } from './v13-issue.js';
+import { bookAdmits } from '../../chit-sealer/close.js';
 import {
   resolvePrivateSpendContext,
   bodyForPrivacyPricing,
@@ -1432,7 +1434,9 @@ async function registerTaskAndProve({
   status = 'completed', failureReason = null,
   session = null,
   request = null,
+  receiptTrack = null,
 }) {
+  noteHouseRoute('register');
   const taskId = providedTaskId || `xfuel-${crypto.randomUUID()}`;
   let aiListener = null;
   try {
@@ -1496,6 +1500,7 @@ async function registerTaskAndProve({
       privacyMode: privateSpend ? 'vendor_blind' : null,
       privacyProduct: privacyProduct || (privateSpend ? 'private_desk' : null),
       privacyAttest: privacyAttest || null,
+      ...(receiptTrack === 'v13' ? { receiptTrack: 'v13' } : {}),
       ...(requestedModel ? { requestedModel, modelSubstituted } : {}),
       ...(failureReason ? { failureReason } : {}),
     },
@@ -1516,6 +1521,7 @@ async function registerTaskAndProve({
     callbackSecret: null,
   };
 
+  noteHouseRoute(task.meta && task.meta.receiptTrack === 'v13' ? 'visible-v13' : 'visible');
   if (!aiListener) return { taskId, proverConfigured: false, proveAllowed, task };
 
   aiListener.activeTasks.set(taskId, task);
@@ -1712,6 +1718,39 @@ export function isBaseHousePayment(payment) {
   return true;
 }
 
+export const houseRouteTrace = [];
+
+export function resetHouseRouteTrace() {
+  houseRouteTrace.length = 0;
+}
+
+function noteHouseRoute(step) {
+  if (testSwitchesOn()) houseRouteTrace.push(step);
+}
+
+/** Decide the house route, then register the task. The marker is on the task before it is visible. */
+export async function openPaidHouseTask(shell) {
+  const houseV13 = admitPaidHouseRoute(process.env, shell.payment);
+  const registered = await registerPaidV1Shell({
+    ...shell,
+    receiptTrack: houseV13 ? 'v13' : 'legacy',
+  });
+  return { houseV13, registered };
+}
+
+/** v13 only when the flags, the rail, the runtime, and W_x all agree. */
+export function admitPaidHouseRoute(env, payment) {
+  noteHouseRoute('admit');
+  const source = env || process.env;
+  if (!(issuanceEnabled(source) && mainnetSealerEnabled(source) && storeEnabled(source) && isBaseHousePayment(payment))) {
+    return false;
+  }
+  const runtime = readV13Runtime();
+  if (!runtime || !runtime.store || !runtime.caller || !runtime.caller.bookId) return false;
+  const payer = payment.payer || payment.from || payment.authorizer;
+  return bookAdmits(runtime.store, runtime.caller.bookId, payer).ok === true;
+}
+
 export function stampLegacySolana(res, payment) {
   if (!res || typeof res.set !== 'function') return;
   if (!(issuanceEnabled(process.env) && mainnetSealerEnabled(process.env) && storeEnabled(process.env))) return;
@@ -1757,7 +1796,11 @@ export async function buildReceipt({
   baseUrl = '', privateSpend = false, payment = null, requestedModel = null, resolvedModel = null,
   reqHost = null,
 }) {
-  if (issuanceEnabled(process.env) && mainnetSealerEnabled(process.env) && storeEnabled(process.env) && isBaseHousePayment(payment)) {
+  const markedV13 = task?.meta?.receiptTrack === 'v13';
+  const unmarkedHouse = task?.meta?.receiptTrack == null
+    && issuanceEnabled(process.env) && mainnetSealerEnabled(process.env) && storeEnabled(process.env)
+    && isBaseHousePayment(payment);
+  if (markedV13 || unmarkedHouse) {
     const runtime = readV13Runtime();
     const issued = await issueHouseReceipt({
       env: process.env,
@@ -1773,6 +1816,9 @@ export async function buildReceipt({
       client: runtime?.client,
       send: runtime?.send,
     });
+    if (issued?.body?.code === 'house_wallet_refused') {
+      // The allowlist refused the payer. The legacy receipt below is the answer.
+    } else {
     if (issued?.body?.v === 13) return issued.body;
     const err = new Error('v13 house receipt was not issued');
     err.code = issued?.body?.code || issued?.body?.state || 'verify_failed';
@@ -1783,6 +1829,7 @@ export async function buildReceipt({
       err.verify_url = issued.body.verify_url;
     }
     throw err;
+    }
   }
   const requestedForSub = requestedModel
     || task?.meta?.requestedModel
@@ -2180,6 +2227,7 @@ async function writeSettleBookRow({
   taskId, payment, model, req, ledger, registry, boundSession, agentId = null,
   issuanceCommitment = null,
   disputeWindow = null,
+  receiptTrack = null,
 }) {
   if (!ledger || !registry || !payment?.ref) return null;
   const bookable = agentId != null && typeof registry.get === 'function'
@@ -2204,6 +2252,7 @@ async function writeSettleBookRow({
       attemptIndex: intentFields.attempt_index,
       issuanceCommitment: issuanceCommitment ?? payment?.issuance_commitment ?? null,
       disputeWindow: disputeWindow ?? payment?.dispute_window ?? null,
+      receiptTrack,
     });
     if (!recorded.ok) {
       logger.warn(
@@ -2228,6 +2277,7 @@ export async function registerPaidV1Shell({
   taskId, payment, model, messages, apiKeyHash, privateSpend, privacyProduct = null,
   privacyAttest = null, session = null, requestedModel = null,
   req = null, resourcePath = '/v1/chat/completions',
+  receiptTrack = null,
 }) {
   const request = req ? clientRequestForRefusal(req, resourcePath) : null;
   if (request) {
@@ -2251,6 +2301,7 @@ export async function registerPaidV1Shell({
     session,
     request,
     status: 'processing',
+    receiptTrack,
   });
 }
 
@@ -2525,6 +2576,7 @@ const V13_HOOK_CODES = new Set([
   'gateway_not_configured',
   'pending_anchor',
   'refund_owed',
+  'house_wallet_refused',
 ]);
 
 /**
@@ -2533,6 +2585,7 @@ const V13_HOOK_CODES = new Set([
  */
 export function v13PaidHookFailure(err, payment) {
   const raw = err?.code;
+  if (raw === 'house_wallet_refused') return { legacy: true, status: 200, body: { code: 'house_wallet_refused' }, retryAfter: null };
   const pendingId = typeof err?.pending_id === 'string' && err.pending_id ? err.pending_id : null;
   if (raw === 'refund_owed' || err?.state === 'refund_owed') {
     const body = {
@@ -2662,6 +2715,18 @@ export function registerOpenAIRoutes(app, {
       return await bookSpend(req, settleRecord, task, build);
     } catch (err) {
       const failure = v13PaidHookFailure(err, metering?.payment || null);
+      if (failure.legacy === true && task) {
+        task.meta = task.meta || {};
+        task.meta.receiptTrack = 'legacy';
+        try {
+          return await bookSpend(req, settleRecord, task, build);
+        } catch (again) {
+          const second = v13PaidHookFailure(again, metering?.payment || null);
+          setPaidRetryAfter(res, second);
+          res.status(second.status).json(second.body);
+          return null;
+        }
+      }
       const code = failure.body && failure.body.code;
       if (code === 'pending_anchor' || code === 'not_settled' || code === 'refund_owed' || failure.status === 202 || failure.status === 409) {
         abortServedReceipt(extractPaymentNonce(req));
@@ -2920,7 +2985,7 @@ export function registerOpenAIRoutes(app, {
           // The session cap must not keep a hold for a payer that is not the session.
           dropSessionHold = true;
         }
-        ({ task: paidTask } = await registerPaidV1Shell({
+        const opened = await openPaidHouseTask({
           taskId,
           payment: metering.payment,
           model: servedModel,
@@ -2933,7 +2998,9 @@ export function registerOpenAIRoutes(app, {
           session: boundSession,
           req,
           resourcePath,
-        }));
+        });
+        const houseV13 = opened.houseV13;
+        ({ task: paidTask } = opened.registered);
         await attachQuotedPricing(paidTask, req, privacyCtx, { byok: orAccess.mode === 'byok' });
         settleRecord = await writeSettleBookRow({
           taskId,
@@ -2944,6 +3011,7 @@ export function registerOpenAIRoutes(app, {
           registry,
           boundSession,
           agentId: resolveBookableAgent(req, registry)?.agent_id ?? null,
+          receiptTrack: houseV13 ? 'v13' : null,
         });
         if (dropSessionHold && metering.hold && spendHolds && settleRecord) {
           await spendHolds.release(metering.hold.request_id);
@@ -3446,7 +3514,7 @@ export function registerOpenAIRoutes(app, {
           boundSession = null;
           dropSessionHold = true;
         }
-        ({ task: paidTask } = await registerPaidV1Shell({
+        const opened = await openPaidHouseTask({
           taskId,
           payment: metering.payment,
           model: servedModel,
@@ -3459,7 +3527,9 @@ export function registerOpenAIRoutes(app, {
           session: boundSession,
           req,
           resourcePath: '/v1/responses',
-        }));
+        });
+        const houseV13 = opened.houseV13;
+        ({ task: paidTask } = opened.registered);
         settleRecord = await writeSettleBookRow({
           taskId,
           payment: metering.payment,
@@ -3469,6 +3539,7 @@ export function registerOpenAIRoutes(app, {
           registry,
           boundSession,
           agentId: resolveBookableAgent(req, registry)?.agent_id ?? null,
+          receiptTrack: houseV13 ? 'v13' : null,
         });
         if (dropSessionHold && metering.hold && spendHolds && settleRecord) {
           await spendHolds.release(metering.hold.request_id);
