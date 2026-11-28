@@ -380,7 +380,7 @@ function liveHold(input, keyHex, row) {
 
 function refundWithoutId(input) {
   note(input, 'refund_owed');
-  const body = { error: 'refund_owed', code: 'refund_owed', state: 'refund_owed' };
+  const body = { error: 'refund_owed', code: 'refund_owed', state: 'refund_owed', status: 'refund_owed' };
   return {
     status: 409,
     retryAfter: null,

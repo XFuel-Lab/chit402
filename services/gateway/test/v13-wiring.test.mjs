@@ -505,7 +505,7 @@ test('T8 the authorization key keeps chain, token, authorizer, and nonce', async
   assert.equal(JSON.stringify(zero.body).includes('pay again'), false);
 });
 
-test('T9 a store throw after the payment is final returns a pending id and verify url', async () => {
+test('T9 a store throw after the payment is final does not mint an unbound id', async () => {
   resetHouseState();
   let sends = 0;
   const log = [];
@@ -535,8 +535,8 @@ test('T9 a store throw after the payment is final returns a pending id and verif
   assert.equal(issued.body.status, 'refund_owed');
   assert.equal(issued.retryAfter, null);
   assert.equal(issued.body.v, undefined);
-  assert.match(issued.body.pending_id, /^[0-9a-f]{32}$/);
-  assert.match(issued.body.verify_url, /^http:\/\/127\.0\.0\.1\/receipt\/[0-9a-f]{32}$/);
+  assert.equal(issued.body.pending_id, undefined);
+  assert.equal(issued.body.verify_url, undefined);
   assert.equal(JSON.stringify(issued.body).toLowerCase().includes('pay again'), false);
   assert.equal(sends, 0);
   assert.equal(JSON.stringify(issued.body).includes(secret), false);
