@@ -128,6 +128,7 @@ function bookPending(world, n) {
     line: coreLine(n),
     caller: { bookId: world.book.id, token: world.book.token },
     hourStart: 0,
+    txHash: tagged(n, 0x71),
   });
   if (!booked.ok) throw new Error(booked.reason);
   return booked;

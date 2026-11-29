@@ -87,7 +87,7 @@
     {
       "id": "M11",
       "file": "services/gateway/src/v13-anchor-scheduler.js",
-      "find": "      client: guardKmsClient(client, { address: env && env.CHIT_CHECKPOINT_ADDRESS }),",
+      "find": "      client: guardKmsClient(client, { address: MAINNET_CHECKPOINT }),",
       "replace": "      client: guardKmsClient(client),",
       "note": "loadSigner calls guardKmsClient without the pin"
     },
@@ -423,8 +423,8 @@
     {
       "id": "D1m",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "      ...(receiptTrack === 'v13' ? { receiptTrack: 'v13' } : {}),",
-      "replace": "      ...(false ? { receiptTrack: 'v13' } : {}),",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
+      "replace": "      ...(false ? { receiptTrack } : {}),",
       "note": "marker not set"
     },
     {
@@ -458,8 +458,8 @@
     {
       "id": "RM1",
       "file": "services/gateway/src/v13-anchor-scheduler.js",
-      "find": "    await runRetire(session, 'boot');",
-      "replace": "    await Promise.resolve();",
+      "find": "    const pass = await runRetire(session, 'boot');",
+      "replace": "    const pass = { retired: 0, unresolved: 0 };",
       "note": "boot pass removed"
     },
     {
@@ -493,8 +493,8 @@
     {
       "id": "RM6",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "  if (!task && !ledger) return '';",
-      "replace": "  if (!task) return '';",
+      "find": "  if (!task && !ledger) return 'unresolved';",
+      "replace": "  if (!task) return 'unresolved';",
       "note": "ledger-only rows ignored"
     },
     {
@@ -507,7 +507,7 @@
     {
       "id": "RM8",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target || target.state === 'retired') return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.retiredFrom === prior) retired += 1;\n    });",
+      "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target || target.receiptId != null) return;\n        if (target.state === 'retired' || !OPEN.has(target.state)) return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;\n    });\n  }",
       "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });",
       "note": "retire deletes the row"
     },
@@ -584,8 +584,8 @@
     {
       "id": "RM19",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "      ...(receiptTrack === 'v13' ? { receiptTrack: 'v13' } : {}),",
-      "replace": "      ...(false ? { receiptTrack: 'v13' } : {}),",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
+      "replace": "      ...(false ? { receiptTrack } : {}),",
       "note": "marker missing at visibility"
     },
     {
@@ -598,7 +598,7 @@
     {
       "id": "RM21",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "      ...(receiptTrack === 'v13' ? { receiptTrack: 'v13' } : {}),",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
       "replace": "      ...(receiptTrack ? { receiptTrack: 'v13' } : {}),",
       "note": "marker set for legacy routes"
     },
@@ -615,6 +615,34 @@
       "find": "  const fields = { retired, unresolved };",
       "replace": "  const fields = { retired, unresolved, txHash: leaves[0] && leaves[0].txHash };",
       "note": "retire log includes txHash"
+    },
+    {
+      "id": "WL1",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    err.code = 'intake_track_unresolved';\n    err.retired = 0;\n    err.unresolved = 1;\n    throw err;",
+      "replace": "    return { retired: 0, unresolved: 0 };",
+      "note": "missing lookup returns zero"
+    },
+    {
+      "id": "WL2",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;",
+      "replace": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}${id.toLowerCase()}`;",
+      "note": "bare tx hash is not prefixed"
+    },
+    {
+      "id": "WL3",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  if (!task && !ledger) return 'unresolved';",
+      "replace": "  if (!task && !ledger) return '';",
+      "note": "not-found stays open"
+    },
+    {
+      "id": "WL4",
+      "file": "services/gateway/src/receipt.js",
+      "find": "  if (v13Receipt) {\n    return {\n      schema: draft.schema,\n      task_id: draft.task_id,\n      status: draft.status,\n      proof_outcome: 'pending',\n      verify_url: draft.verify_url,\n      issuer_signature: null,\n    };\n  }\n",
+      "replace": "",
+      "note": "v13 tasks are signed"
     }
   ]
 }

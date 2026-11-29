@@ -13,7 +13,7 @@ export function legacyReason(found) {
   if (!found || found.unresolved === true) return 'unresolved';
   const task = found.task || null;
   const ledger = found.ledgerRow || found.ledger || null;
-  if (!task && !ledger) return '';
+  if (!task && !ledger) return 'unresolved';
   if (trackOf(task, ledger) === 'v13' && !taskHasLegacyJws(task)) return '';
   if (taskHasLegacyJws(task)) return 'legacy_receipt_exists';
   if (trackOf(task, ledger) !== 'v13') return 'legacy_track';
@@ -55,12 +55,13 @@ export async function retireLegacyRows(input = {}) {
     const prior = row.state;
     await withLock(row.paymentRef, async () => {
       const wrote = updateLeaf(dir, row.paymentRef, (target) => {
-        if (!target || target.state === 'retired') return;
+        if (!target || target.receiptId != null) return;
+        if (target.state === 'retired' || !OPEN.has(target.state)) return;
         target.retiredFrom = target.state;
         target.retiredReason = reason;
         target.state = 'retired';
       }, io);
-      if (wrote && wrote.ok && wrote.row && wrote.row.retiredFrom === prior) retired += 1;
+      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;
     });
   }
   const fields = { retired, unresolved };

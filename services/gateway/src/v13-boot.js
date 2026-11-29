@@ -38,7 +38,7 @@ import { testSwitchesOn } from './test-switch.js';
 import { v13Flags } from './v13-flags.js';
 import { sendCheckpointKms } from './checkpoint-kms.js';
 import { readV13Runtime, setV13Runtime } from './v13-issue.js';
-import { setLegacyLookup } from './legacy-for-payment.js';
+import { legacyLookupBound, lookupLegacyPayment, setLegacyLookup } from './legacy-for-payment.js';
 import {
   anchorSchedulerEnabled,
   assertAnchorSchedulerBoot,
@@ -653,7 +653,11 @@ export async function wireV13Runtime(env = process.env, deps = {}) {
   if (flags.issuance === true || flags.mainnetSealer === true || flags.store === true) {
     const wired = await guardListen(source, deps);
     if (schedule === true) {
-      await startV13AnchorScheduler({ env: source, deps, runtime: readV13Runtime() });
+      const next = { ...deps };
+      if (typeof next.legacyLookup !== 'function' && legacyLookupBound()) {
+        next.legacyLookup = (tx, opts) => lookupLegacyPayment(tx, opts);
+      }
+      await startV13AnchorScheduler({ env: source, deps: next, runtime: readV13Runtime() });
     }
     return wired;
   }

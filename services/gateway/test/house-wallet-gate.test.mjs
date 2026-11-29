@@ -295,7 +295,7 @@ test('MK-4 a legacy route does not set the marker', async () => {
     messages: [],
     receiptTrack: 'legacy',
   });
-  assert.equal(registered.task.meta.receiptTrack, undefined);
+  assert.equal(registered.task.meta.receiptTrack, 'legacy');
 });
 
 test('MK-5 only a v13 route stamps the settle row', () => {

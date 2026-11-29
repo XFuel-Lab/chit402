@@ -102,7 +102,7 @@ import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
 import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
-import { byTxLocation, receiptGetAction, setLegacyLookup } from './legacy-for-payment.js';
+import { bindLegacyFinders, byTxLocation, lookupLegacyPayment, receiptGetAction } from './legacy-for-payment.js';
 import { withRefusal, presentRefusal, renderRefusalHtml, renderRefusalNotFound } from './refusal-receipt.js';
 import {
   getReceiptMerkleTree,
@@ -1139,6 +1139,19 @@ export async function createApp() {
   const usageSettled = new UsageSettledLedger({
     dir: agentsDir,
     persist: !!config.taskStore?.persist,
+  });
+  bindLegacyFinders({
+    findTask(key) {
+      try {
+        return _findTaskByPaymentRef(getAIListener(), key);
+      } catch (err) {
+        if (!String(err?.message || '').includes('not initialized')) throw err;
+        return null;
+      }
+    },
+    findLedger(key, opts) {
+      return usageSettled.findByPaymentQuery(key, { chain: opts && opts.chain });
+    },
   });
   setLateIssueLedger(usageSettled);
   // Null unless the founder turns the flag on. Production keeps the settled-only check.
@@ -3305,14 +3318,7 @@ export async function createApp() {
   }
 
   function serverLegacyLookup(tx, chain) {
-    let task = null;
-    try {
-      task = _findTaskByPaymentRef(getAIListener(), tx);
-    } catch (err) {
-      if (!String(err?.message || '').includes('not initialized')) throw err;
-    }
-    const ledgerRow = task ? null : usageSettled.findByPaymentQuery(tx, { chain });
-    return { task, ledgerRow };
+    return lookupLegacyPayment(tx, { chain });
   }
 
   app.get('/receipt/by-tx', rateLimit, (req, res) => {
@@ -6111,17 +6117,19 @@ function _findTask(aiListener, taskId, paymentRef = null) {
  * @returns {Object|null}
  */
 function _findTaskByPaymentRef(aiListener, paymentRef) {
-  if (!paymentRef) return null;
+  if (!paymentRef || !aiListener || !aiListener.activeTasks) return null;
+  const want = String(paymentRef).toLowerCase();
   if (typeof aiListener.activeTasks.getByPaymentRef === 'function') {
-    return aiListener.activeTasks.getByPaymentRef(paymentRef) || null;
+    const direct = aiListener.activeTasks.getByPaymentRef(paymentRef)
+      || aiListener.activeTasks.getByPaymentRef(want);
+    if (direct) return direct;
   }
-  // Fallback: scan all tasks
   for (const task of aiListener.activeTasks.values()) {
     const ref = task?.intent?.paymentRef;
-    if (!ref) continue;
-    if (ref === paymentRef) return task;
+    if (typeof ref !== 'string' || !ref) continue;
+    if (ref.toLowerCase() === want) return task;
     const colonIdx = ref.indexOf(':');
-    if (colonIdx > 0 && ref.slice(colonIdx + 1) === paymentRef) return task;
+    if (colonIdx > 0 && ref.slice(colonIdx + 1).toLowerCase() === want) return task;
   }
   return null;
 }
@@ -6213,13 +6221,6 @@ export async function startServer() {
     assertV13Boot(process.env);
   } catch (err) {
     logger.error({ code: 'v13_boot_refused' }, 'v13 boot refused');
-    throw err;
-  }
-  try {
-    setLegacyLookup((tx) => serverLegacyLookup(tx));
-    await wireV13Runtime(process.env);
-  } catch (err) {
-    logger.error({ code: 'v13_boot_refused', checkpointKey: 'set' }, 'v13 boot refused');
     throw err;
   }
   if (config.x402?.enabled) {
@@ -6335,6 +6336,12 @@ export async function startServer() {
   }
 
   const app = await createApp();
+  try {
+    await wireV13Runtime(process.env);
+  } catch (err) {
+    logger.error({ code: 'v13_boot_refused', checkpointKey: 'set' }, 'v13 boot refused');
+    throw err;
+  }
   // A revoked or retired signing key fails here, before listen. A stale
   // in-place history edit does not stop signing; revocation is an append.
   await assertIssuerHistoryBoot();

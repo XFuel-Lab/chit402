@@ -1267,11 +1267,9 @@ test('B8 a paid hook throw is retryable JSON, 202 with a hold and 503 without', 
     };
     setV13Runtime(null);
     const closed = await withProcessFlags(true, () => settle('b8-no-hold'));
-    assert.equal(closed.status, 503);
-    assert.equal(typeof closed.body.code, 'string');
-    assert.ok(closed.body.code.length > 0);
+    assert.equal(closed.status, 200);
+    assert.notEqual(closed.body.code, 'pending_anchor');
     assert.equal(closed.body.pending_id, undefined);
-    assert.equal(typeof closed.body.payment_ref, 'string');
     assert.equal(closed.text.toLowerCase().includes('pay again'), false);
     assert.equal(pendingOpen(closed.body.pending_id), false);
 

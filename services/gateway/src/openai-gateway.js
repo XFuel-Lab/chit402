@@ -1500,7 +1500,7 @@ async function registerTaskAndProve({
       privacyMode: privateSpend ? 'vendor_blind' : null,
       privacyProduct: privacyProduct || (privateSpend ? 'private_desk' : null),
       privacyAttest: privacyAttest || null,
-      ...(receiptTrack === 'v13' ? { receiptTrack: 'v13' } : {}),
+      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),
       ...(requestedModel ? { requestedModel, modelSubstituted } : {}),
       ...(failureReason ? { failureReason } : {}),
     },

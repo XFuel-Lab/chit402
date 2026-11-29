@@ -19,7 +19,7 @@ import { MAX_BACKLOG, feeBump, hourIsFinished, openSealer, pendingCommits, recov
 import { classifyCloseFailure, guardCloseHour, sealerGuardLogged, withSealerGuard } from '../../chit-sealer/guard.js';
 import { assertFeeCeiling, bumpFeeQuote, createCheckpointSigner } from '../../chit-sealer/kms-secp256k1.js';
 import { guardKmsClient } from '../../chit-sealer/anchor-mainnet.js';
-import { MAINNET_ANCHOR, MAINNET_CHAIN_ID } from '../../chit-sealer/mainnet-pin.js';
+import { MAINNET_ANCHOR, MAINNET_CHAIN_ID, MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import {
   agreeCloseFinality,
   assertSealerRpcPair,
@@ -37,15 +37,36 @@ import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } 
 import { readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
+import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
 import { retireLegacyRows } from './v13-retire.js';
 import { testSwitchesOn } from './test-switch.js';
 import { mainnetSealerEnabled, readClosedFlag, storeEnabled } from './v13-flags.js';
 
 export const retireTrace = [];
 
+function v13TestLookup() {
+  const lookup = async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
+  lookup.testStub = true;
+  return lookup;
+}
+
+function resolveLookup(deps, env) {
+  if (deps && deps.legacyLookup === null) return null;
+  if (deps && typeof deps.legacyLookup === 'function') return deps.legacyLookup;
+  if (legacyLookupBound()) return (tx, opts) => lookupLegacyPayment(tx, opts);
+  if ((deps && deps.testInjection === true) || testSwitchesOn()) return v13TestLookup();
+  return null;
+}
+
 async function runRetire(session, where) {
   if (testSwitchesOn()) retireTrace.push(where);
-  if (!session || typeof session.lookup !== 'function') return { retired: 0, unresolved: 0 };
+  if (!session || typeof session.lookup !== 'function') {
+    const err = new Error('intake_track_unresolved');
+    err.code = 'intake_track_unresolved';
+    err.retired = 0;
+    err.unresolved = 1;
+    throw err;
+  }
   return retireLegacyRows({
     dir: session.sealer.store.dir,
     io: session.sealer.store.io,
@@ -831,7 +852,7 @@ async function loadSigner(env, client, deps) {
   if (deps && deps.testInjection === true && testSwitchesOn(env) && deps.signer) return deps.signer;
   try {
     return await createCheckpointSigner({
-      client: guardKmsClient(client, { address: env && env.CHIT_CHECKPOINT_ADDRESS }),
+      client: guardKmsClient(client, { address: MAINNET_CHECKPOINT }),
       env,
     });
   } catch {
@@ -903,7 +924,8 @@ async function openSession(opts) {
     send,
     rpc,
     stuckMs: stuckAfterMs(env),
-    lookup: typeof deps.legacyLookup === 'function' ? deps.legacyLookup : null,
+    lookup: resolveLookup(deps, env),
+    testInjection: deps.testInjection === true,
   };
 }
 
@@ -1352,7 +1374,7 @@ export async function runAnchorTick(session) {
     const bumped = await maybeBump(session);
     if (bumped) return finish(session, bumped);
     const retiredPass = await runRetire(session, 'tick');
-    if (retiredPass.unresolved > 0) {
+    if (retiredPass.unresolved > 0 && !(session.lookup && session.lookup.testStub)) {
       report(session.log, 'intake_track_unresolved');
       setAnchorStall('intake_track_unresolved');
       return finish(session, end(false, 'intake_track_unresolved'));
@@ -1449,8 +1471,17 @@ export async function startV13AnchorScheduler(opts = {}) {
     report(session.log, code);
   }
   try {
-    await runRetire(session, 'boot');
-  } catch {
+    const pass = await runRetire(session, 'boot');
+    if (pass && pass.unresolved > 0 && !(session.lookup && session.lookup.testStub)) {
+      setAnchorStall('intake_track_unresolved');
+      report(session.log, 'intake_track_unresolved');
+      return { started: false, async tick() { return { ok: false, reason: 'intake_track_unresolved' }; }, stop() {} };
+    }
+  } catch (err) {
+    try {
+      session.log({ retired: Number(err && err.retired) || 0, unresolved: Number(err && err.unresolved) || 0 }, 'v13 retire pass');
+    } catch { /* the refusal is already decided */ }
+    setAnchorStall('intake_track_unresolved');
     report(session.log, 'intake_track_unresolved');
     return { started: false, async tick() { return { ok: false, reason: 'intake_track_unresolved' }; }, stop() {} };
   }

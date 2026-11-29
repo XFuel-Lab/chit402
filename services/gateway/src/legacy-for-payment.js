@@ -4,15 +4,57 @@
  */
 
 let injected = null;
+let findTask = null;
+let findLedger = null;
+
+/** Lowercase hex id, always `0x`. A `chain:` prefix is kept. */
+export function txLookupKey(tx) {
+  const raw = String(tx ?? '').trim();
+  if (!raw) return '';
+  const colon = raw.indexOf(':');
+  const prefix = colon > 0 ? raw.slice(0, colon + 1) : '';
+  const id = colon > 0 ? raw.slice(colon + 1).trim() : raw;
+  if (/^0x[0-9a-fA-F]+$/i.test(id)) return `${prefix}0x${id.slice(2).toLowerCase()}`;
+  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;
+  return raw.toLowerCase();
+}
 
 export function setLegacyLookup(fn) {
   injected = typeof fn === 'function' ? fn : null;
 }
 
+/** Production finders. createApp binds these. A missing pair is not a lookup. */
+export function bindLegacyFinders(finders = {}) {
+  findTask = typeof finders.findTask === 'function' ? finders.findTask : null;
+  findLedger = typeof finders.findLedger === 'function' ? finders.findLedger : null;
+}
+
+export function legacyLookupBound() {
+  return typeof findTask === 'function' || typeof findLedger === 'function';
+}
+
+function unresolvedLookup() {
+  const err = new Error('intake_track_unresolved');
+  err.code = 'intake_track_unresolved';
+  throw err;
+}
+
+export function lookupLegacyPayment(tx, opts = {}) {
+  const key = txLookupKey(tx);
+  if (typeof injected === 'function') return injected(key, opts);
+  if (!findTask && !findLedger) unresolvedLookup();
+  let task = null;
+  if (findTask) task = findTask(key, opts);
+  const ledgerRow = task || !findLedger ? null : findLedger(key, opts);
+  return { task, ledgerRow };
+}
+
 export function legacyForPayment(tx, deps = {}) {
-  if (injected) return injected(tx);
-  if (typeof deps.lookup === 'function') return deps.lookup(tx);
-  return { task: null, ledgerRow: null };
+  const key = txLookupKey(tx);
+  if (injected) return injected(key, deps);
+  if (typeof deps.lookup === 'function') return deps.lookup(key, deps);
+  if (findTask || findLedger) return lookupLegacyPayment(tx, deps);
+  unresolvedLookup();
 }
 
 export function v13ReceiptTarget(task, baseUrl) {

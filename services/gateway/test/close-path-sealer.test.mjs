@@ -225,6 +225,7 @@ function bookPending(world, n) {
     line: coreLine(n),
     caller: { bookId: world.book.id, token: world.book.token },
     hourStart: 0,
+    txHash: tagged(n, 0x71),
   });
   if (!booked.ok) throw new Error(booked.reason);
   return booked;
@@ -415,12 +416,21 @@ async function openTick(opts = {}) {
   const pair = await rpcPair(state);
   const logs = [];
   const deps = { fetch: pair.fetchImpl, timeoutMs: 1000 };
-  if (opts.inject !== false) {
+  if (opts.signer) {
+    deps.testInjection = true;
+    deps.signer = opts.signer;
+  } else if (opts.inject !== false) {
     deps.testInjection = true;
     deps.signer = injected.signer;
   }
   if (opts.log !== false) deps.log = (fields, msg) => logs.push({ fields, msg });
-  if (typeof opts.lookup === 'function') deps.legacyLookup = opts.lookup;
+  if (opts.lookup === null) deps.legacyLookup = null;
+  else if (opts.lookup === 'module') { /* the app bind supplies the lookup */ }
+  else if (typeof opts.lookup === 'function') deps.legacyLookup = opts.lookup;
+  else {
+    deps.legacyLookup = async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
+    deps.legacyLookup.testStub = true;
+  }
   const handle = await startV13AnchorScheduler({
     env: schedulerEnv(world.sealerDir, opts.env),
     clock: opts.clock || (() => world.clock.now),
@@ -713,10 +723,24 @@ describe('close-path sealer', { concurrency: false }, () => {
         return { Signature: der };
       },
     };
+    const real = await createCheckpointSigner({
+      client: guardKmsClient(client, { address: ADDRESS }),
+      env: {
+        CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/test-checkpoint',
+        CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
+        CHIT_CHECKPOINT_ADDRESS: ADDRESS,
+        CHIT_CHECKPOINT_MAX_FEE_PER_GAS: CAP,
+      },
+    });
     const ctx = await openTick({
-      inject: false,
       client,
-      env: { CHIT_CHECKPOINT_ADDRESS: ADDRESS },
+      signer: {
+        kind: real.kind,
+        address: MAINNET_CHECKPOINT.toLowerCase(),
+        feeCeiling: CAP,
+        signDigest: (digest, signOpts) => real.signDigest(digest, signOpts),
+        signEip1559: (tx, signOpts) => real.signEip1559(tx, signOpts),
+      },
     });
     try {
       const closed = await ctx.handle.tick();
@@ -1551,6 +1575,119 @@ describe('close-path sealer', { concurrency: false }, () => {
       assert.equal(JSON.stringify(emptyHealth), JSON.stringify(retiredHealth));
     } finally {
       await ctx.close();
+    }
+  });
+
+  test('W1 a missing lookup refuses the tick and does not report zero', async () => {
+    const ctx = await openTick({ lookup: null });
+    try {
+      const closed = await ctx.handle.tick();
+      assert.equal(closed.ok, false);
+      assert.equal(closed.reason, 'intake_track_unresolved');
+      assert.equal(ctx.state.sends.length, 0);
+      const line = ctx.logs.find((row) => row.msg === 'v13 retire pass');
+      assert.ok(line);
+      assert.equal(line.fields.unresolved > 0, true);
+      assert.equal(anchorStallStatus(), 'intake_track_unresolved');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('W3 a payment with no legacy row is unresolved and the stall counts it', async () => {
+    const ctx = await openTick({
+      lookup: async () => ({ task: null, ledgerRow: null }),
+      patch: stampTx,
+    });
+    try {
+      const closed = await ctx.handle.tick();
+      assert.equal(closed.reason, 'intake_track_unresolved');
+      assert.equal(readIntakeLeaves(ctx.world.store.dir).leaves[0].state, 'pending_anchor');
+      assert.equal(ctx.state.sends.length, 0);
+      assert.equal(anchorStallStatus(), 'intake_track_unresolved');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('W2 the app lookup retires a bare tx hash with no injected lookup', async () => {
+    const { createApp } = await import('../src/server.js');
+    const { getAIListener, initAIListener } = await import('../src/ai-listener.js');
+    try { getAIListener(); } catch { await initAIListener(); }
+    await createApp();
+    const bare = 'cd'.repeat(32);
+    getAIListener().activeTasks.set('task-bare-wire', {
+      taskId: 'task-bare-wire',
+      intent: { paymentRef: `base:0x${bare}`, paymentRail: 'usdc' },
+      issuerSignature: { jws: 'eyJhbGciOiJFUzI1NiJ9.e30.sig' },
+      meta: { source: 'openai-gateway' },
+    });
+    const ctx = await openTick({
+      lookup: 'module',
+      patch(world) {
+        const loaded = readIntakeLeaves(world.store.dir);
+        updateLeaf(world.store.dir, loaded.leaves[0].paymentRef, (row) => { row.txHash = bare; });
+      },
+    });
+    try {
+      const row = readIntakeLeaves(ctx.world.store.dir).leaves[0];
+      assert.equal(row.state, 'retired');
+      assert.equal(row.retiredReason, 'legacy_receipt_exists');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('W4 a v13 task is not signed by the public receipt readers', async () => {
+    const { createApp } = await import('../src/server.js');
+    const { getAIListener, initAIListener } = await import('../src/ai-listener.js');
+    const { buildReceipt } = await import('../src/receipt.js');
+    const { registerPaidV1Shell } = await import('../src/openai-gateway.js');
+    try { getAIListener(); } catch { await initAIListener(); }
+    const app = await createApp();
+    const registered = await registerPaidV1Shell({
+      taskId: 'task-v13-readers',
+      receiptTrack: 'v13',
+      payment: { amount: '1', ref: `base:0x${'ab'.repeat(32)}`, payer: PAYER },
+      model: 'example/model',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    const task = registered.task;
+    delete task.issuerSignature;
+    delete task.issuer_signature;
+    getAIListener().activeTasks.set(task.taskId, task);
+    const server = await new Promise((resolve) => {
+      const httpServer = app.listen(0, '127.0.0.1', () => {
+        resolve({
+          base: `http://127.0.0.1:${httpServer.address().port}`,
+          close: () => new Promise((done) => httpServer.close(done)),
+        });
+      });
+    });
+    try {
+      let threw = false;
+      try {
+        await fetch(`${server.base}/receipt/${task.taskId}/og.png`);
+        await fetch(`${server.base}/receipt/${task.taskId}/preimage`);
+        await fetch(`${server.base}/erc8004/validate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ task_id: task.taskId, request_hash: 'ab'.repeat(32), agent_id: 1 }),
+        });
+        await buildReceipt(task, {
+          persistSignature: true,
+          signingSecret: 'reader-secret',
+          baseUrl: server.base,
+          readOnly: true,
+        });
+      } catch {
+        threw = true;
+      }
+      assert.equal(threw, false);
+      assert.equal(task.issuerSignature, undefined);
+      assert.equal(task.issuer_signature, undefined);
+    } finally {
+      await server.close();
     }
   });
 });
