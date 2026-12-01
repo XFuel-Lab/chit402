@@ -1665,29 +1665,121 @@ describe('close-path sealer', { concurrency: false }, () => {
       });
     });
     try {
-      let threw = false;
-      try {
-        await fetch(`${server.base}/receipt/${task.taskId}/og.png`);
-        await fetch(`${server.base}/receipt/${task.taskId}/preimage`);
-        await fetch(`${server.base}/erc8004/validate`, {
+      const reads = await Promise.all([
+        fetch(`${server.base}/receipt/${task.taskId}/og.png`),
+        fetch(`${server.base}/receipt/${task.taskId}/preimage`),
+        fetch(`${server.base}/erc8004/validate`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ task_id: task.taskId, request_hash: 'ab'.repeat(32), agent_id: 1 }),
-        });
-        await buildReceipt(task, {
+        }),
+      ]);
+      const bodies = await Promise.all(reads.map((res) => res.text()));
+      let built = null;
+      let readerError = null;
+      try {
+        built = await buildReceipt(task, {
           persistSignature: true,
           signingSecret: 'reader-secret',
           baseUrl: server.base,
           readOnly: true,
         });
-      } catch {
-        threw = true;
+      } catch (err) {
+        readerError = err;
       }
-      assert.equal(threw, false);
+      const signed = (text) => String(text).includes('eyJ');
+      assert.equal(readerError, null);
+      assert.equal(built && built.issuer_signature, null);
+      assert.equal(signed(JSON.stringify(built)), false);
+      for (const body of bodies) assert.equal(signed(body), false);
       assert.equal(task.issuerSignature, undefined);
       assert.equal(task.issuer_signature, undefined);
     } finally {
       await server.close();
+    }
+  });
+
+  test('W5 a mixed-case base58 signature resolves through by-tx', async () => {
+    const { createApp } = await import('../src/server.js');
+    const { getAIListener, initAIListener } = await import('../src/ai-listener.js');
+    const { lateIssueLedger } = await import('../src/usage-settled.js');
+    try { getAIListener(); } catch { await initAIListener(); }
+    const app = await createApp();
+    const sig = '5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnb';
+    const other = '4tNXr7LMuYaILDjW7wmQjDzRy8BpXoJ9HtCfVgSeUaKm';
+    getAIListener().activeTasks.set('task-sol-saved', {
+      taskId: 'task-sol-saved',
+      status: 'completed',
+      intent: { paymentRef: `solana:${sig}`, paymentRail: 'solana' },
+      meta: { source: 'openai-gateway' },
+    });
+    const recorded = await lateIssueLedger().append({
+      task_id: 'task-sol-ledger',
+      payment: { rail: 'solana', collected: true, ref: other, amount: '1' },
+    }, { agentId: 1 });
+    assert.equal(recorded.ok === true || recorded.code === 'duplicate_ref', true, recorded.reason);
+    const server = await new Promise((resolve) => {
+      const httpServer = app.listen(0, '127.0.0.1', () => {
+        resolve({
+          base: `http://127.0.0.1:${httpServer.address().port}`,
+          close: () => new Promise((done) => httpServer.close(done)),
+        });
+      });
+    });
+    try {
+      const saved = await fetch(`${server.base}/receipt/by-tx?tx=${encodeURIComponent(sig)}`, { redirect: 'manual' });
+      const booked = await fetch(`${server.base}/receipt/by-tx?tx=${encodeURIComponent(other)}`, { redirect: 'manual' });
+      assert.equal(saved.status, 302);
+      assert.equal(saved.headers.get('location').endsWith('/receipt/task-sol-saved'), true);
+      assert.equal(booked.status, 302);
+      assert.equal(booked.headers.get('location').endsWith('/receipt/task-sol-ledger'), true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('S5 an unresolved row at boot still runs recovery', async () => {
+    const { anchorSchedulerTimerForTest } = await import('../src/v13-anchor-scheduler.js');
+    const world = freshWorld();
+    bookPending(world, 7);
+    const injected = await injectedSigner();
+    const state = chainState();
+    state.failSend = true;
+    const pair = await rpcPair(state);
+    let missing = false;
+    const lookup = async () => (missing
+      ? { task: null, ledgerRow: null }
+      : { task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
+    const start = () => startV13AnchorScheduler({
+      env: schedulerEnv(world.sealerDir),
+      clock: () => world.clock.now,
+      runtime: { store: world.store, client: injected.client },
+      deps: {
+        testInjection: true,
+        signer: injected.signer,
+        fetch: pair.fetchImpl,
+        timeoutMs: 1000,
+        legacyLookup: lookup,
+      },
+    });
+    try {
+      const first = await start();
+      const failed = await first.tick();
+      assert.equal(failed.reason, 'broadcast_failed');
+      await first.stop();
+      missing = true;
+      const second = await start();
+      assert.equal(second.started, true);
+      assert.ok(anchorSchedulerTimerForTest());
+      state.failSend = false;
+      const recovered = await second.tick();
+      assert.notEqual(recovered.reason, 'intake_track_unresolved');
+      assert.equal(state.sends.length, 1);
+      await second.stop();
+    } finally {
+      await pair.close();
+      rmSync(world.root, { recursive: true, force: true });
+      stopV13AnchorScheduler();
     }
   });
 });

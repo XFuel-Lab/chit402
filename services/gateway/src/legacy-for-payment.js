@@ -7,7 +7,7 @@ let injected = null;
 let findTask = null;
 let findLedger = null;
 
-/** Lowercase hex id, always `0x`. A `chain:` prefix is kept. */
+/** Lowercase an EVM id and keep `0x`. Any other id, including base58, is unchanged. */
 export function txLookupKey(tx) {
   const raw = String(tx ?? '').trim();
   if (!raw) return '';
@@ -16,7 +16,7 @@ export function txLookupKey(tx) {
   const id = colon > 0 ? raw.slice(colon + 1).trim() : raw;
   if (/^0x[0-9a-fA-F]+$/i.test(id)) return `${prefix}0x${id.slice(2).toLowerCase()}`;
   if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;
-  return raw.toLowerCase();
+  return raw;
 }
 
 export function setLegacyLookup(fn) {

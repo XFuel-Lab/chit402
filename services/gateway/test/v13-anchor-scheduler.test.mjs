@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { describe, test, afterEach } from 'node:test';
+
+process.env.NODE_ENV = 'test';
 import { inspect } from 'node:util';
 import { SECP256K1, bytesToBig, ethereumAddress } from '../../../packages/cs2-core/ecdsa/index.js';
 import { publicPoint, signRawDigest } from '../../../packages/cs2-core/ecdsa/sign.js';
