@@ -177,21 +177,49 @@ function paymentSlotValue(salted, leaf) {
 }
 
 function walletHex(from) {
-  if (from instanceof Uint8Array) return `0x${Buffer.from(from).toString('hex')}`;
-  return '';
+  if (from instanceof Uint8Array) {
+    if (from.length !== 20) return '';
+    return `0x${Buffer.from(from).toString('hex')}`;
+  }
+  if (typeof from !== 'string') return '';
+  const hex = from.trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(hex)) return '';
+  return `0x${hex}`;
 }
 
 function walletInBook(record, from) {
-  return record.wallets.has(walletHex(from));
+  if (!record || !record.wallets || typeof record.wallets.has !== 'function') return false;
+  const hex = walletHex(from);
+  if (!hex) return false;
+  if (record.wallets.has(hex)) return true;
+  if (typeof record.wallets[Symbol.iterator] !== 'function') return false;
+  for (const item of record.wallets) {
+    if (String(item).toLowerCase() === hex) return true;
+  }
+  return false;
 }
 
-function bindBooks(sealer, lines) {
+/**
+ * House allowlist. `unknown_book` when the book is missing. `unknown_wallet`
+ * when `wallets` is missing or does not contain `from`. Compare is lowercase.
+ * @param {object} store
+ * @param {string} bookId
+ * @param {Uint8Array|string} from
+ */
+export function bookAdmits(store, bookId, from) {
+  const record = store && typeof store.bookRecord === 'function' ? store.bookRecord(bookId) : null;
+  if (!record) return { ok: false, reason: 'unknown_book' };
+  if (!walletInBook(record, from)) return { ok: false, reason: 'unknown_wallet' };
+  return { ok: true };
+}
+
+export function bindBooks(sealer, lines) {
   const tree = sealer.state.tree || createTree();
   for (let i = 0; i < lines.length; i += 1) {
     const row = lines[i];
+    const admitted = bookAdmits(sealer.store, row.bookId, row.payment && row.payment.from);
+    if (!admitted.ok) return fail(admitted.reason);
     const record = sealer.store.bookRecord(row.bookId);
-    if (!record) return fail('unknown_book');
-    if (!walletInBook(record, row.payment.from)) return fail('unknown_wallet');
     const key = slotKey({ kind: KIND_PAYMENT, chainId: row.payment.chainId, id: row.paymentId });
     if (!key.ok) return fail(key.reason);
     if (hasLeaf(tree, key.bytes)) return fail('duplicate_payment');

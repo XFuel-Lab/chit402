@@ -47,8 +47,26 @@ function coded(message, code) {
   return err;
 }
 
-function unavailable() {
-  return coded('checkpoint sign unavailable', 'checkpoint_sign_unavailable');
+function kmsKindOf(err) {
+  const name = err && typeof err === 'object' && typeof err.name === 'string' ? err.name : '';
+  if (name === 'TimeoutError' || name === 'AbortError') return 'timeout';
+  if (
+    name === 'AccessDeniedException'
+    || name === 'UnrecognizedClientException'
+    || name === 'InvalidSignatureException'
+    || name === 'IncompleteSignatureException'
+    || name === 'ExpiredTokenException'
+    || name === 'CredentialsProviderError'
+  ) return 'denied';
+  const kind = err && err.kmsKind;
+  if (kind === 'timeout' || kind === 'denied' || kind === 'other') return kind;
+  return 'other';
+}
+
+function unavailable(err) {
+  const wrapped = coded('checkpoint sign unavailable', 'checkpoint_sign_unavailable');
+  wrapped.kmsKind = kmsKindOf(err);
+  return wrapped;
 }
 
 const CHECKPOINT_KMS_TIMEOUT_DEFAULT_MS = 10000;
@@ -128,7 +146,9 @@ export function boundCheckpointAttempt(ms, fn) {
     };
     timer = setTimeout(() => {
       logCheckpointRefusal('checkpoint_sign_unavailable');
-      finish(false, unavailable());
+      const timed = unavailable();
+      timed.kmsKind = 'timeout';
+      finish(false, timed);
     }, ms);
     work.then((value) => finish(true, value), (err) => finish(false, err));
   });
@@ -203,7 +223,7 @@ export async function createCheckpointSigner({ client, env = {} } = {}) {
     if (err?.code === 'checkpoint_key_type' || err?.code === 'checkpoint_address_mismatch' || err?.code === 'checkpoint_kms_config') {
       throw err;
     }
-    throw unavailable();
+    throw unavailable(err);
   }
   const material = publicKeyFromSpki(pub, pinned);
   return {
@@ -228,8 +248,8 @@ export async function createCheckpointSigner({ client, env = {} } = {}) {
           },
         }, { abortSignal }));
       } catch (err) {
-        if (err?.code === 'checkpoint_sign_invalid') throw err;
-        throw unavailable();
+        if (err?.code === 'checkpoint_sign_invalid' || err?.code === 'checkpoint_address_mismatch') throw err;
+        throw unavailable(err);
       }
       let raw;
       try {

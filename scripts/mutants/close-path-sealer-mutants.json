@@ -1,0 +1,648 @@
+{
+  "suite": {
+    "cwd": ".",
+    "argv": [
+      "node",
+      "--test",
+      "--test-force-exit",
+      "--test-concurrency=1",
+      "services/gateway/test/house-wallet-gate.test.mjs",
+      "services/gateway/test/v13-retire.test.mjs",
+      "services/gateway/test/close-path-sealer.test.mjs",
+      "services/gateway/test/v13-anchor-scheduler.test.mjs",
+      "services/gateway/test/v13-wiring.test.mjs"
+    ]
+  },
+  "mutants": [
+    {
+      "id": "M1",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (s > half) s = order - s;",
+      "replace": "  if (s > half) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');",
+      "note": "guard rejects high-S again"
+    },
+    {
+      "id": "M2",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (s > half) s = order - s;",
+      "replace": "  if (s > half) s = s;",
+      "note": "flip skipped: high-S returned unchanged"
+    },
+    {
+      "id": "M3",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (s > half) s = order - s;",
+      "replace": "  if (s >= half) s = order - s;",
+      "note": "half-order test > becomes >="
+    },
+    {
+      "id": "M4",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (s > half) s = order - s;",
+      "replace": "  if (s > half) s = order - s - 1n;",
+      "note": "n - s off by one"
+    },
+    {
+      "id": "M5",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  const rBytes = raw.subarray(0, 32);",
+      "replace": "  const rBytes = new Uint8Array(32);",
+      "note": "r zeroed in the output"
+    },
+    {
+      "id": "M6",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (hits.length !== 1) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "replace": "  if (false) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "note": "address verification removed"
+    },
+    {
+      "id": "M7",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "        if (!pinned) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "replace": "        if (false) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "note": "missing pin allowed"
+    },
+    {
+      "id": "M8",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "        if (!message || message.length !== 32) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');",
+      "replace": "        if (false) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');",
+      "note": "message-length check removed"
+    },
+    {
+      "id": "M9",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "      if (command?.name === 'Sign') {",
+      "replace": "      if (command?.name !== 'GetPublicKey' || true) {",
+      "note": "wrapper touches non-Sign commands"
+    },
+    {
+      "id": "M10",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  return { ...out, Signature: next };",
+      "replace": "  return { Signature: next };",
+      "note": "wrapper returns a new object dropping other fields"
+    },
+    {
+      "id": "M11",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      client: guardKmsClient(client, { address: MAINNET_CHECKPOINT }),",
+      "replace": "      client: guardKmsClient(client),",
+      "note": "loadSigner calls guardKmsClient without the pin"
+    },
+    {
+      "id": "M12",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  const guarded = guardKmsClient(ctx.client, { address: MAINNET_CHECKPOINT });",
+      "replace": "  const guarded = guardKmsClient(ctx.client);",
+      "note": "signMainnetCheckpoint drops the pin"
+    },
+    {
+      "id": "M13",
+      "file": "services/chit-sealer/anchor-mainnet.js",
+      "find": "  if (hits.length !== 1) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "replace": "  if (hits.length > 2) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');",
+      "note": "exactly-one-parity rule loosened"
+    },
+    {
+      "id": "M14",
+      "file": "services/chit-sealer/kms-secp256k1.js",
+      "find": "      const timed = unavailable();\n      timed.kmsKind = 'timeout';",
+      "replace": "      const timed = unavailable();",
+      "note": "kmsKind timeout marker never set"
+    },
+    {
+      "id": "M15",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  if (kmsKind === 'denied' || DENIED_NAMES.has(name)) return finishReason('kms_sign_denied');",
+      "replace": "  if (false) return finishReason('kms_sign_denied');",
+      "note": "kmsKind denied marker never set and denied names removed"
+    },
+    {
+      "id": "M16",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  if (SIGN_INVALID.has(code)) return finishReason('sign_invalid');",
+      "replace": "  if (false) return finishReason('sign_invalid');",
+      "note": "sign_invalid mapping removed"
+    },
+    {
+      "id": "M17",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  if (STORE_CODES.has(code) || isFsError(input)) return finishReason('store_throw');",
+      "replace": "  if (false) return finishReason('store_throw');",
+      "note": "store_throw mapping removed"
+    },
+    {
+      "id": "M18",
+      "file": "services/chit-sealer/guard.js",
+      "find": "    return finishReason('close_timeout');",
+      "replace": "    return { code: 'sealer_unavailable' };",
+      "note": "guard timer logs without a reason"
+    },
+    {
+      "id": "M19",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  if (kmsKind === 'timeout' || name === 'TimeoutError' || name === 'AbortError') return finishReason('kms_timeout');\n  if (kmsKind === 'denied' || DENIED_NAMES.has(name)) return finishReason('kms_sign_denied');",
+      "replace": "  if (kmsKind === 'denied' || DENIED_NAMES.has(name)) return finishReason('kms_sign_denied');\n  if (kmsKind === 'timeout' || name === 'TimeoutError' || name === 'AbortError') return finishReason('kms_timeout');",
+      "note": "precedence swapped: denied before timeout"
+    },
+    {
+      "id": "M20",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  const line = { code: 'sealer_unavailable', reason: fields.reason };",
+      "replace": "  const line = { code: 'sealer_unavailable', reason: fields.reason, message: input && input.message };",
+      "note": "err.message copied into the log fields"
+    },
+    {
+      "id": "M21",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  return finishReason('other');",
+      "replace": "  return { code: 'sealer_unavailable', reason: input && input.name ? input.name : String(input) };",
+      "note": "raw err.name or String(err) logged as reason"
+    },
+    {
+      "id": "M22",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  const locked = SUB_REASONS.has(reason) ? reason : 'other';",
+      "replace": "  const locked = reason;",
+      "note": "allowlist check removed"
+    },
+    {
+      "id": "M23",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    const fields = { code };\n    if (typeof extra === 'string' && allowed(extra)) fields.reason = extra;",
+      "replace": "    const fields = { code, reason: 'other' };\n    if (typeof extra === 'string' && allowed(extra)) fields.reason = extra;",
+      "note": "sub-reason added to codes other than sealer_unavailable"
+    },
+    {
+      "id": "M24",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (closed && closed.ok !== true && !closed[sealerGuardLogged]) report(session.log, reason);",
+      "replace": "    if (closed && closed.ok !== true) report(session.log, reason);",
+      "note": "double log: guard callback and tick both log"
+    },
+    {
+      "id": "M25",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    report(session.log, code);\n    setAnchorStall(code);",
+      "replace": "    report(session.log, code);\n    setAnchorStall(typeof code === 'string' ? code + ':kms_sign_denied' : code);",
+      "note": "sub-reason added to an anchor_stall value"
+    },
+    {
+      "id": "M26",
+      "file": "services/chit-sealer/guard.js",
+      "find": "    return finishReason(reason);",
+      "replace": "    return { code: 'sealer_unavailable', reason, closeReason: reason };",
+      "note": "unlisted returned reason logged as closeReason"
+    },
+    {
+      "id": "M27",
+      "file": "services/chit-sealer/guard.js",
+      "find": "    if (CLOSE_REASON_SET.has(reason)) return finishReason('close_refused', reason);",
+      "replace": "    if (CLOSE_REASON_SET.has(reason)) return { code: 'sealer_unavailable', reason };",
+      "note": "closeReason omitted"
+    },
+    {
+      "id": "M28",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  const line = { code: 'sealer_unavailable', reason: fields.reason };",
+      "replace": "  const line = { code: 'sealer_unavailable', reason: fields.reason, wallet: input && input.wallet, bookId: input && input.bookId };",
+      "note": "wallet address or book id copied into the log"
+    },
+    {
+      "id": "M29",
+      "file": "services/chit-sealer/guard.js",
+      "find": "    if (CLOSE_REASON_SET.has(reason)) return finishReason('close_refused', reason);",
+      "replace": "    if (false) return finishReason('close_refused', reason);",
+      "note": "close_refused mapping removed"
+    },
+    {
+      "id": "M30",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      log: (fields, msg) => reportGuard(session.log, fields, msg),\n      knownCodes: REASONS,\n    });\n    const reason = closed && closed.ok === true ? (plan.reason || null) : (closed && closed.reason) || 'broadcast_failed';",
+      "replace": "      log: (fields) => report(session.log, fields && fields.code),\n      knownCodes: REASONS,\n    });\n    const reason = closed && closed.ok === true ? (plan.reason || null) : (closed && closed.reason) || 'broadcast_failed';",
+      "note": "scheduler close callback drops the msg"
+    },
+    {
+      "id": "M31",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  emitLine(log, fields, text);",
+      "replace": "  emitLine(log, { code: fields && fields.code }, text);",
+      "note": "scheduler callback drops reason and closeReason"
+    },
+    {
+      "id": "M32",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (closed && closed.ok !== true && !closed[sealerGuardLogged]) report(session.log, reason);",
+      "replace": "    if (closed && closed.ok !== true) { report(session.log, reason); }",
+      "note": "tick re-reports closed.reason after a guard throw"
+    },
+    {
+      "id": "M33",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  }), { env: session.env, log: (fields, msg) => reportGuard(session.log, fields, msg), knownCodes: REASONS });\n  rememberBump(session.dir, current.epoch, txHashesFor(session, current));",
+      "replace": "  }), { env: session.env, log: (fields) => report(session.log, fields && fields.code), knownCodes: REASONS });\n  rememberBump(session.dir, current.epoch, txHashesFor(session, current));",
+      "note": "feeBump callback left on the old report form"
+    },
+    {
+      "id": "M34",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  try { sink(fields, msg); } catch { /* the caller still gets the named code */ }",
+      "replace": "  try { sink({ code: 'sealer_unavailable' }, 'dropped'); } catch { /* the caller still gets the named code */ }",
+      "note": "default sink drops the msg and the fields"
+    },
+    {
+      "id": "M-CR-backlog_too_large",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'backlog_too_large',",
+      "replace": "  'dropped_backlog_too_large',",
+      "note": "backlog_too_large dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-bad_epoch",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'bad_epoch',",
+      "replace": "  'dropped_bad_epoch',",
+      "note": "bad_epoch dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-bad_line",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'bad_line',",
+      "replace": "  'dropped_bad_line',",
+      "note": "bad_line dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-bad_random",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'bad_random',",
+      "replace": "  'dropped_bad_random',",
+      "note": "bad_random dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-bad_type",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'bad_type',",
+      "replace": "  'dropped_bad_type',",
+      "note": "bad_type dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-duplicate_payment",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'duplicate_payment',",
+      "replace": "  'dropped_duplicate_payment',",
+      "note": "duplicate_payment dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-epoch_house_conflict",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'epoch_house_conflict',",
+      "replace": "  'dropped_epoch_house_conflict',",
+      "note": "epoch_house_conflict dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-epoch_not_next",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'epoch_not_next',",
+      "replace": "  'dropped_epoch_not_next',",
+      "note": "epoch_not_next dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-intake_conflict",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'intake_conflict',",
+      "replace": "  'dropped_intake_conflict',",
+      "note": "intake_conflict dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-intake_not_booked",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'intake_not_booked',",
+      "replace": "  'dropped_intake_not_booked',",
+      "note": "intake_not_booked dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-size_cap",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'size_cap',",
+      "replace": "  'dropped_size_cap',",
+      "note": "size_cap dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-store_conflict",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'store_conflict',",
+      "replace": "  'dropped_store_conflict',",
+      "note": "store_conflict dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-tier_exceeded",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'tier_exceeded',",
+      "replace": "  'dropped_tier_exceeded',",
+      "note": "tier_exceeded dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-unknown_book",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'unknown_book',",
+      "replace": "  'dropped_unknown_book',",
+      "note": "unknown_book dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "M-CR-unknown_wallet",
+      "file": "services/chit-sealer/guard.js",
+      "find": "  'unknown_wallet',",
+      "replace": "  'dropped_unknown_wallet',",
+      "note": "unknown_wallet dropped from CLOSE_REASONS"
+    },
+    {
+      "id": "G1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  return bookAdmits(runtime.store, runtime.caller.bookId, payer).ok === true;",
+      "replace": "  return true;",
+      "note": "route gate removed"
+    },
+    {
+      "id": "G2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  return bookAdmits(runtime.store, runtime.caller.bookId, payer).ok === true;",
+      "replace": "  return bookAdmits(runtime.store, runtime.caller.bookId, payer).ok !== true;",
+      "note": "route gate inverted"
+    },
+    {
+      "id": "G3",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  const payer = payment.payer || payment.from || payment.authorizer;",
+      "replace": "  const payer = payment.payTo || payment.to;",
+      "note": "allowlist reads payTo"
+    },
+    {
+      "id": "G4",
+      "file": "services/chit-sealer/close.js",
+      "find": "    if (String(item).toLowerCase() === hex) return true;",
+      "replace": "    if (String(item) === hex) return true;",
+      "note": "case-sensitive compare"
+    },
+    {
+      "id": "G5",
+      "file": "services/chit-sealer/close.js",
+      "find": "  if (!walletInBook(record, from)) return { ok: false, reason: 'unknown_wallet' };",
+      "replace": "  if (!record.wallets || record.wallets.size === 0) return { ok: true };\n  if (!walletInBook(record, from)) return { ok: false, reason: 'unknown_wallet' };",
+      "note": "missing wallets admitted"
+    },
+    {
+      "id": "G6",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "export async function openPaidHouseTask(shell) {\n  const houseV13 = admitPaidHouseRoute(process.env, shell.payment);\n  const registered = await registerPaidV1Shell({\n    ...shell,\n    receiptTrack: houseV13 ? 'v13' : 'legacy',\n  });\n  return { houseV13, registered };\n}",
+      "replace": "export async function openPaidHouseTask(shell) {\n  const registered = await registerPaidV1Shell({\n    ...shell,\n    receiptTrack: shell.receiptTrack === 'v13' ? 'v13' : 'legacy',\n  });\n  const houseV13 = admitPaidHouseRoute(process.env, shell.payment);\n  return { houseV13, registered };\n}",
+      "note": "gate after register"
+    },
+    {
+      "id": "G7",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';\n    const fromIsAddress = /^[0-9a-fA-F]{40}$/.test(fromHex);\n    if (fromIsAddress && input.store && typeof input.store.bookRecord === 'function' && input.caller && payment && payment.from) {\n      const admitted = bookAdmits(input.store, input.caller.bookId, payment.from);\n      if (!admitted.ok) {\n        const body = { code: 'house_wallet_refused' };\n        return { status: 200, paid: false, body, bytes: Buffer.from(JSON.stringify(body)) };\n      }\n    }\n",
+      "replace": "    const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';\n    const fromIsAddress = /^[0-9a-fA-F]{40}$/.test(fromHex);\n    if (false && fromIsAddress && input.store && typeof input.store.bookRecord === 'function' && input.caller && payment && payment.from) {\n      const admitted = bookAdmits(input.store, input.caller.bookId, payment.from);\n      if (!admitted.ok) {\n        const body = { code: 'house_wallet_refused' };\n        return { status: 200, paid: false, body, bytes: Buffer.from(JSON.stringify(body)) };\n      }\n    }\n",
+      "note": "issue entry check removed"
+    },
+    {
+      "id": "G8",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  if (raw === 'house_wallet_refused') return { legacy: true, status: 200, body: { code: 'house_wallet_refused' }, retryAfter: null };",
+      "replace": "  if (raw === 'house_wallet_refused') return { legacy: false, status: 409, body: { code: 'house_wallet_refused' }, retryAfter: null };",
+      "note": "refusal mapped to 409"
+    },
+    {
+      "id": "G9",
+      "file": "services/chit-sealer/close.js",
+      "find": "    const admitted = bookAdmits(sealer.store, row.bookId, row.payment && row.payment.from);\n    if (!admitted.ok) return fail(admitted.reason);\n",
+      "replace": "",
+      "note": "bindBooks stops calling bookAdmits"
+    },
+    {
+      "id": "D1m",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
+      "replace": "      ...(false ? { receiptTrack } : {}),",
+      "note": "marker not set"
+    },
+    {
+      "id": "D2m",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (target) return { kind: 'redirect', location: target, persistSignature: false };",
+      "replace": "  if (false) return { kind: 'redirect', location: target, persistSignature: false };",
+      "note": "lazy sign not gated"
+    },
+    {
+      "id": "D3m",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
+      "replace": "  const v13Url = null;\n  if (v13Url) return v13Url;",
+      "note": "by-tx ignores the marker"
+    },
+    {
+      "id": "D4m",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (!task || !task.meta || task.meta.receiptTrack !== 'v13') return null;",
+      "replace": "  if (!task) return null;",
+      "note": "gate applied to legacy tasks"
+    },
+    {
+      "id": "D5m",
+      "file": "services/gateway/src/door-metrics.js",
+      "find": "    n += v13 ? 1 : list.length;",
+      "replace": "    n += list.length;",
+      "note": "S8 dedupe dropped"
+    },
+    {
+      "id": "RM1",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    const pass = await runRetire(session, 'boot');",
+      "replace": "    const pass = { retired: 0, unresolved: 0 };",
+      "note": "boot pass removed"
+    },
+    {
+      "id": "RM2",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    const retiredPass = await runRetire(session, 'tick');",
+      "replace": "    const retiredPass = { retired: 0, unresolved: 0 };",
+      "note": "tick pass removed"
+    },
+    {
+      "id": "RM3",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    const retiredPass = await runRetire(session, 'tick');\n    if (retiredPass.unresolved > 0) {\n      report(session.log, 'intake_track_unresolved');\n      setAnchorStall('intake_track_unresolved');\n      return finish(session, end(false, 'intake_track_unresolved'));\n    }\n    if (testSwitchesOn()) retireTrace.push('leaves');",
+      "replace": "    if (testSwitchesOn()) retireTrace.push('leaves');\n    const retiredPass = await runRetire(session, 'tick');\n    if (retiredPass.unresolved > 0) {\n      report(session.log, 'intake_track_unresolved');\n      setAnchorStall('intake_track_unresolved');\n      return finish(session, end(false, 'intake_track_unresolved'));\n    }",
+      "note": "pass after leaves"
+    },
+    {
+      "id": "RM4",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  if (trackOf(task, ledger) === 'v13' && !taskHasLegacyJws(task)) return '';\n  if (taskHasLegacyJws(task)) return 'legacy_receipt_exists';\n  if (trackOf(task, ledger) !== 'v13') return 'legacy_track';",
+      "replace": "  if (taskHasLegacyJws(task)) return 'legacy_receipt_exists';\n  if (task || ledger) return 'legacy_track';",
+      "note": "any ledger row retires"
+    },
+    {
+      "id": "RM5",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  if (taskHasLegacyJws(task)) return 'legacy_receipt_exists';",
+      "replace": "  if (false) return 'legacy_receipt_exists';",
+      "note": "JWS ignored"
+    },
+    {
+      "id": "RM6",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  if (!task && !ledger) return 'unresolved';",
+      "replace": "  if (!task) return 'unresolved';",
+      "note": "ledger-only rows ignored"
+    },
+    {
+      "id": "RM7",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "const OPEN = new Set(['pending_anchor', 'awaiting_block', 'reorged']);",
+      "replace": "const OPEN = new Set(['pending_anchor', 'reorged']);",
+      "note": "awaiting_block not eligible"
+    },
+    {
+      "id": "RM8",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target || target.receiptId != null) return;\n        if (target.state === 'retired' || !OPEN.has(target.state)) return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;\n    });\n  }",
+      "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });",
+      "note": "retire deletes the row"
+    },
+    {
+      "id": "RM9",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "        target.retiredFrom = target.state;",
+      "replace": "        target.line = null;\n        target.pendingId = null;\n        target.retiredFrom = target.state;",
+      "note": "retire clears line"
+    },
+    {
+      "id": "RM10",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!row || row.state === 'retired' || row.receiptId != null || !OPEN.has(row.state)) continue;",
+      "replace": "    if (!row || row.receiptId != null || (!OPEN.has(row.state) && row.state !== 'retired')) continue;",
+      "note": "rewrites retired rows"
+    },
+    {
+      "id": "RM11",
+      "file": "services/chit-store/intake.js",
+      "find": "  const tokenHash = tokenHashHex(token);\n  const existing = findRef(intake, paymentRef);\n  if (existing && existing.state === 'retired') return { ok: true, replay: true, row: existing };",
+      "replace": "  const tokenHash = tokenHashHex(token);\n  const existing = findRef(intake, paymentRef);\n  if (existing && existing.state === 'retired') { existing.state = 'pending_anchor'; return { ok: true, replay: true, row: existing }; }",
+      "note": "replay revives retired"
+    },
+    {
+      "id": "RM12",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    state: 'retired',\n    code: 'retired',",
+      "replace": "    state: 'pending_anchor',\n    code: 'pending_anchor',",
+      "note": "retired mapped to pending"
+    },
+    {
+      "id": "RM13",
+      "file": "services/chit-sealer/close.js",
+      "find": "    if (row.state !== 'pending_anchor' && row.state !== 'reorged') continue;",
+      "replace": "    if (row.state !== 'pending_anchor' && row.state !== 'reorged' && row.state !== 'retired') continue;",
+      "note": "sealCandidates admits retired"
+    },
+    {
+      "id": "RM14",
+      "file": "services/chit-store/intake.js",
+      "find": "    if (!row || row.state !== 'pending_anchor' || row.receiptId != null) continue;\n    if (typeof row.line !== 'string' || !LINE_HEX.test(row.line)) {",
+      "replace": "    if (!row || (row.state !== 'pending_anchor' && row.state !== 'retired') || row.receiptId != null) continue;\n    if (typeof row.line !== 'string' || !LINE_HEX.test(row.line)) {",
+      "note": "stall counts retired"
+    },
+    {
+      "id": "RM15",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (retiredPass.unresolved > 0) {\n      report(session.log, 'intake_track_unresolved');\n      setAnchorStall('intake_track_unresolved');\n      return finish(session, end(false, 'intake_track_unresolved'));\n    }",
+      "replace": "    if (false) {\n      report(session.log, 'intake_track_unresolved');\n      setAnchorStall('intake_track_unresolved');\n      return finish(session, end(false, 'intake_track_unresolved'));\n    }",
+      "note": "unresolved rows are sealed"
+    },
+    {
+      "id": "RM16",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!row.txHash || typeof lookup !== 'function') {\n      unresolved += 1;\n      continue;\n    }",
+      "replace": "    if (typeof lookup !== 'function') {\n      unresolved += 1;\n      continue;\n    }\n    if (!row.txHash) {\n      await withLock(row.paymentRef, async () => {\n        updateLeaf(dir, row.paymentRef, (target) => {\n          if (!target) return;\n          target.retiredFrom = target.state;\n          target.retiredReason = 'legacy_track';\n          target.state = 'retired';\n        }, io);\n      });\n      retired += 1;\n      continue;\n    }",
+      "note": "unresolved rows are retired"
+    },
+    {
+      "id": "RM17",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    await withLock(row.paymentRef, async () => {",
+      "replace": "    await (async () => {",
+      "note": "pass skips the lock"
+    },
+    {
+      "id": "RM18",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
+      "replace": "  if (task && task.meta && task.meta.pendingId) return `${baseUrl}/receipt/${encodeURIComponent(task.meta.pendingId)}`;\n  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
+      "note": "by-tx prefers the pending url"
+    },
+    {
+      "id": "RM19",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
+      "replace": "      ...(false ? { receiptTrack } : {}),",
+      "note": "marker missing at visibility"
+    },
+    {
+      "id": "RM20",
+      "file": "services/gateway/src/task-store.js",
+      "find": "      if (task?.meta?.receiptTrack === 'v13') {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = 'v13';\n      }",
+      "replace": "      if (false && task?.meta?.receiptTrack === 'v13') {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = 'v13';\n      }",
+      "note": "marker not persisted"
+    },
+    {
+      "id": "RM21",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "      ...(receiptTrack === 'v13' || receiptTrack === 'legacy' ? { receiptTrack } : {}),",
+      "replace": "      ...(receiptTrack ? { receiptTrack: 'v13' } : {}),",
+      "note": "marker set for legacy routes"
+    },
+    {
+      "id": "RM22",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (target) return { kind: 'redirect', location: target, persistSignature: false };",
+      "replace": "  if (target) return { kind: 'legacy', location: target, persistSignature: true };",
+      "note": "GET lazy-sign stays on"
+    },
+    {
+      "id": "RM23",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  const fields = { retired, unresolved };",
+      "replace": "  const fields = { retired, unresolved, txHash: leaves[0] && leaves[0].txHash };",
+      "note": "retire log includes txHash"
+    },
+    {
+      "id": "WL1",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    err.code = 'intake_track_unresolved';\n    err.retired = 0;\n    err.unresolved = 1;\n    throw err;",
+      "replace": "    return { retired: 0, unresolved: 0 };",
+      "note": "missing lookup returns zero"
+    },
+    {
+      "id": "WL2",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;",
+      "replace": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}${id.toLowerCase()}`;",
+      "note": "bare tx hash is not prefixed"
+    },
+    {
+      "id": "WL3",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "  if (!task && !ledger) return 'unresolved';",
+      "replace": "  if (!task && !ledger) return '';",
+      "note": "not-found stays open"
+    },
+    {
+      "id": "WL4",
+      "file": "services/gateway/src/receipt.js",
+      "find": "  if (v13Receipt) {\n    return {\n      schema: draft.schema,\n      task_id: draft.task_id,\n      status: draft.status,\n      proof_outcome: 'pending',\n      verify_url: draft.verify_url,\n      issuer_signature: null,\n    };\n  }\n",
+      "replace": "",
+      "note": "v13 tasks are signed"
+    }
+  ]
+}

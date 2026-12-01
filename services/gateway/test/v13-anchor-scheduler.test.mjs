@@ -128,6 +128,7 @@ function bookPending(world, n) {
     line: coreLine(n),
     caller: { bookId: world.book.id, token: world.book.token },
     hourStart: 0,
+    txHash: tagged(n, 0x71),
   });
   if (!booked.ok) throw new Error(booked.reason);
   return booked;
@@ -372,7 +373,7 @@ async function injectedSigner(cap) {
     },
   };
   const real = await createCheckpointSigner({
-    client: guardKmsClient(client),
+    client: guardKmsClient(client, { address }),
     env: {
       CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/DUMMY_KEY_CANARY',
       CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
