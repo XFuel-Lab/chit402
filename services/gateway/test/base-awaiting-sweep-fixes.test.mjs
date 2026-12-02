@@ -19,7 +19,7 @@ import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { guardKmsClient } from '../../chit-sealer/anchor-mainnet.js';
 import { createCheckpointSigner } from '../../chit-sealer/kms-secp256k1.js';
 import { startLagRpc, routeLagFetch } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
-import { anchorStallStatus, parkedStallSec, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
+import { anchorStallStatus, intakeStall, parkedStallSec, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 import {
   houseAuthorizationKey,
   houseRowRetired,
@@ -727,6 +727,47 @@ test('WA-5 bookAdmits is called with the payer (from), not payTo', async () => {
   }
 });
 
+test('WA-6 a house_wallet_refused resume is skipped, not counted as promoted', async () => {
+  resetHouseState();
+  stopBaseAwaitingSweep();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 1000, salt: 'wa6' });
+  const right = await startLagRpc({ lag: 0, latest: 1000, salt: 'wa6' });
+  const challenges = new ChallengeStore();
+  const nonce = digest('wa6');
+  const txHash = digest('wa6-tx');
+  let drop = true;
+  const fetchImpl = (url, opts) => {
+    if (drop) box.store.bookRecord(box.book.id).wallets.delete(`0x${FROM}`);
+    return routeLagFetch(left, right)(url, opts);
+  };
+  try {
+    await park(box, nonce, txHash, { blockNumber: 1000 });
+    remember(challenges, nonce, txHash);
+    putBoth(left, right, txHash, 1000);
+    runtime(box);
+    const before = intakeBytes(box);
+    const swept = await sweepBaseAwaiting(sweepOpts(box, left, right, { store: challenges, fetchImpl }));
+    assert.equal(swept.promoted, 0);
+    assert.equal(swept.retried, 0);
+    assert.equal(swept.attempted, 1);
+    assert.equal(intakeBytes(box).equals(before), true);
+    assert.equal(leafOf(box)[0].state, 'awaiting_block');
+    assert.equal(leafOf(box)[0].line, null);
+    drop = false;
+    box.store.bookRecord(box.book.id).wallets.add(`0x${FROM}`);
+    const again = await sweepBaseAwaiting(sweepOpts(box, left, right, { store: challenges, fetchImpl }));
+    assert.equal(again.promoted, 1);
+    assert.equal(again.retried, 0);
+    assert.equal(leafOf(box)[0].state, 'pending_anchor');
+  } finally {
+    finish();
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test('AG-1 RPCs agree on the receipt but disagree on the Transfer log index: row stays parked', async () => {
   resetHouseState();
   stopBaseAwaitingSweep();
@@ -1216,6 +1257,40 @@ test('PR-4 a corrupt file does not throw and is rewritten valid; the stall is st
       await rpc.left.close();
       await rpc.right.close();
     }
+    finish();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('PR-5 an unreadable intake leaves parked-stall-seen.json bytes unchanged', () => {
+  resetHouseState();
+  const box = world();
+  const live = 'd4'.repeat(80);
+  const seenPath = join(box.sealerDir, 'parked-stall-seen.json');
+  const body = `${JSON.stringify({ v: 1, rows: { [live]: 40 } })}\n`;
+  writeFileSync(seenPath, body);
+  writeFileSync(join(box.store.dir, 'pending-intake.json'), '{');
+  const before = readFileSync(seenPath);
+  try {
+    let threw = false;
+    try {
+      intakeStall({
+        dir: box.sealerDir,
+        env: flags(),
+        sealer: {
+          clock: () => 1_000,
+          store: box.store,
+          state: { commits: [] },
+          intentLog: { read() { return []; } },
+        },
+      });
+    } catch {
+      threw = true;
+    }
+    assert.equal(threw, false);
+    assert.equal(readFileSync(seenPath).equals(before), true);
+    assert.equal(JSON.parse(readFileSync(seenPath, 'utf8')).rows[live], 40);
+  } finally {
     finish();
     rmSync(box.root, { recursive: true, force: true });
   }

@@ -508,7 +508,7 @@
       "id": "RM8",
       "file": "services/gateway/src/v13-retire.js",
       "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target || target.receiptId != null) return;\n        if (target.state === 'retired' || !OPEN.has(target.state)) return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;\n    });\n  }",
-      "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });",
+      "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });\n  }",
       "note": "retire deletes the row"
     },
     {

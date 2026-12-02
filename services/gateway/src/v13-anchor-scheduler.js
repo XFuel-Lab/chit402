@@ -867,7 +867,7 @@ function end(ok, reason) {
   return body;
 }
 
-async function loadSigner(env, client, deps) {
+export async function loadSigner(env, client, deps) {
   if (deps && deps.testInjection === true && testSwitchesOn(env) && deps.signer) return deps.signer;
   try {
     return await createCheckpointSigner({
@@ -1391,13 +1391,14 @@ export function intakeStall(session) {
         if (originAt != null && now - originAt > threshold) parkedLate = true;
       }
     }
-    const leaves = heldLeaves.ok ? heldLeaves.leaves : [];
-    const pruned = pruneParkedRows(seen.rows, leaves);
-    const prunedCount = Object.keys(pruned).length;
-    const priorCount = Object.keys(seen.rows).length;
-    if ((parkedDirty || prunedCount !== priorCount || seen.corrupt === true) && seen.unreadable !== true) {
-      parkedStallMem.delete(session.dir);
-      try { writeParkedSeen(session.dir, pruned); } catch { /* the next tick rewrites a missing file */ }
+    if (heldLeaves.ok) {
+      const pruned = pruneParkedRows(seen.rows, heldLeaves.leaves);
+      const prunedCount = Object.keys(pruned).length;
+      const priorCount = Object.keys(seen.rows).length;
+      if ((parkedDirty || prunedCount !== priorCount || seen.corrupt === true) && seen.unreadable !== true) {
+        parkedStallMem.delete(session.dir);
+        try { writeParkedSeen(session.dir, pruned); } catch { /* the next tick rewrites a missing file */ }
+      }
     }
   } catch {
     // A missing intake file is not a stall by itself.

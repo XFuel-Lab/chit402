@@ -28,7 +28,7 @@ import logger from '../src/logger.js';
 import { publicHealthBody } from '../src/public-metrics.js';
 import { admitPaidHouseRoute } from '../src/openai-gateway.js';
 import { setV13Runtime } from '../src/v13-issue.js';
-import { anchorStallStatus, intakeStall, retireTrace, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
+import { anchorStallStatus, intakeStall, loadSigner, retireTrace, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -784,6 +784,41 @@ describe('close-path sealer', { concurrency: false }, () => {
       (err) => err.code === 'checkpoint_address_mismatch',
     );
     assert.equal(calls.includes('Sign'), true);
+  });
+
+  test('KS-18 loadSigner without testInjection sends one checkpoint Sign and refuses a signature that does not recover to MAINNET_CHECKPOINT', async () => {
+    const calls = [];
+    let signed = null;
+    const digest = new Uint8Array(32);
+    digest[0] = 4;
+    const client = {
+      async send(command) {
+        calls.push(command?.name);
+        if (command?.name === 'GetPublicKey') return spkiOf(PUB);
+        const message = new Uint8Array(command.input.Message);
+        const sig = signUntil(message, D);
+        signed = { message, der: sig.der, yParity: sig.yParity };
+        return { Signature: sig.der };
+      },
+    };
+    const deps = {};
+    const signer = await loadSigner({
+      CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/test-checkpoint',
+      CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
+      CHIT_CHECKPOINT_ADDRESS: ADDRESS,
+      CHIT_CHECKPOINT_MAX_FEE_PER_GAS: CAP,
+    }, client, deps);
+    assert.equal(deps.testInjection, undefined);
+    assert.equal(signer.address, ADDRESS);
+    await assert.rejects(
+      () => signer.signDigest(digest),
+      (err) => err && err.code === 'checkpoint_address_mismatch',
+    );
+    assert.equal(calls.filter((name) => name === 'Sign').length, 1);
+    assert.ok(signed);
+    const raw = derToRaw(signed.der, SECP256K1);
+    const point = recoverPublicKey(signed.message, raw.subarray(0, 32), raw.subarray(32), signed.yParity, SECP256K1);
+    assert.equal(ethereumAddress(point), ADDRESS);
   });
 
   test('SR-1 kms_sign_denied: AccessDeniedException name and the wrapped kmsKind denied', async () => {
