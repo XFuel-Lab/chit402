@@ -30,6 +30,7 @@ import {
   setV13Runtime,
 } from '../src/v13-issue.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
+import { normalizePaymentRef } from '../src/payment-ref.js';
 import {
   baseSweepIntervalMs,
   startBaseAwaitingSweep,
@@ -193,11 +194,13 @@ function rememberChallenge(challenges, nonce, txHash, value = '2000', overrides 
     txRef: `0x${txHash}`,
     amount: overrides.amount || value,
     payTo: `0x${TO}`,
-    chainId: 8453,
+    chainId: overrides.chainId === undefined ? 8453 : overrides.chainId,
     authNonce: overrides.authNonce || nonce,
     token: overrides.token || USDC,
     authorizer: overrides.authorizer || FROM,
   });
+  const ref = normalizePaymentRef('eip155:8453', `0x${txHash}`);
+  if (ref.ok) challenges.markTxSpent(ref.key, { nonce: id });
 }
 
 function putBoth(left, right, txHash, blockNumber, status = '0x1', value = '2000') {
@@ -244,7 +247,7 @@ async function signer() {
   const address = ethereumAddress(pub);
   const client = mockKms();
   const real = await createCheckpointSigner({
-    client: guardKmsClient(client),
+    client: guardKmsClient(client, { address }),
     env: {
       CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/DUMMY_KEY_CANARY',
       CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
