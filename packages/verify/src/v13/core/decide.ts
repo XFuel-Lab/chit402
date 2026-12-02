@@ -436,6 +436,7 @@ const MESSAGES: Record<string, string> = {
   above_safe_integer: 'The receipt index or epoch is above the verifier cap.',
   sigma_not_core: 'The core line has no seller signature. The sigma slot must be algorithm 0 and zeros.',
   not_in_state: 'The slot is not in the anchored state tree.',
+  newer_rules: 'needs a newer verifier',
   state_unproven: 'The state inclusion could not be checked.',
   payment_after_anchor: 'The payment block is after the anchor that covers the line.',
   payment_unchecked: 'The payment header could not be checked.',

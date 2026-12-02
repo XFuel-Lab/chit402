@@ -26,6 +26,7 @@ import { readTestSnapshot } from '../internal/test-seam.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS } from '../jws.js';
 import { activeVersionWindows, checkSignedTime, type VersionWindows } from '../version-windows.js';
 import type { VerifyVerdict } from '../verdict.js';
+import { parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
   UNAUDITED_NOTE,
@@ -434,12 +435,21 @@ function paymentSlotOk(line: LineModule, smt: SmtModule, view: LineView) {
   };
 }
 
+function knownPayToEncoding(bytes: Uint8Array): boolean {
+  return parsePayToSlot(bytes).ok || parseSlotValue(bytes).ok;
+}
+
+function knownKeySlotEncoding(bytes: Uint8Array): boolean {
+  return parseSlotValue(bytes).ok;
+}
+
 function stateOk(
   smt: SmtModule,
   derived: Uint8Array | null,
   callerKey: Uint8Array,
   slotValue: Uint8Array | null,
   slotProof: Uint8Array,
+  keySlotValue: Uint8Array | null,
 ) {
   return (stateRoot: string): { ok: boolean; reason: string | null; exit?: 1 | 2 } => {
     if (!derived || derived.length !== 32) return { ok: false, reason: 'state_unproven', exit: 2 };
@@ -452,6 +462,11 @@ function stateOk(
     const root = hexToBytes(stateRoot);
     if (!root || root.length !== 32) return { ok: false, reason: 'state_unproven', exit: 2 };
     if (!foldProof(smt, derived, slotValue, slotProof, root)) return { ok: false, reason: 'not_in_state', exit: 1 };
+    // Inclusion is not enough. A carried slot this build cannot parse is exit 2.
+    if (!knownPayToEncoding(slotValue)) return { ok: false, reason: 'newer_rules', exit: 2 };
+    if (keySlotValue != null && keySlotValue.length > 0 && !knownKeySlotEncoding(keySlotValue)) {
+      return { ok: false, reason: 'newer_rules', exit: 2 };
+    }
     return { ok: true, reason: null };
   };
 }
@@ -958,6 +973,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       parsed.receipt.slotKey,
       parsed.receipt.slotValue,
       parsed.receipt.slotProof,
+      parsed.receipt.keySlotValue,
     ),
     paymentOk: paymentSlotOk(loaded.line, loaded.smt, line),
   };

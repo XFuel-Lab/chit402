@@ -2352,6 +2352,7 @@ test('a missing key proof cannot be checked', async () => {
 });
 
 test('a malformed key leaf cannot be checked', async () => {
+  // A non-empty key-slot value that is not a known encoding is exit 2.
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);
@@ -2362,10 +2363,12 @@ test('a malformed key leaf cannot be checked', async () => {
     v13Receipt(next, { fields: { keySlotValue: hexOf(junk) } }),
     (u) => optionsFor(key, doc, u),
   );
-  assert.equal(seen.v.exit_code, 0, seen.v.reason);
+  assert.equal(seen.v.exit_code, 2, seen.v.reason);
+  assert.equal(seen.v.reason, 'newer_rules');
 });
 
 test('two key records in one leaf are ambiguous', async () => {
+  // Those bytes are not a known key-slot encoding, so the core path exits 2.
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);
@@ -2376,7 +2379,8 @@ test('two key records in one leaf are ambiguous', async () => {
     v13Receipt(next, { fields: { keySlotValue: hexOf(pair) } }),
     (u) => optionsFor(key, doc, u),
   );
-  assert.equal(seen.v.exit_code, 0, seen.v.reason);
+  assert.equal(seen.v.exit_code, 2, seen.v.reason);
+  assert.equal(seen.v.reason, 'newer_rules');
 });
 
 test('a missing slot value does not prove payment', async () => {
@@ -2414,7 +2418,8 @@ test('a key admitted after the payment block is unadmitted', async () => {
   assert.equal(seen.v.exit_code, 0, seen.v.reason);
 });
 
-test('PRD-2 a 1-byte junk payTo signature is refused', async () => {
+test('PRD-2 a shortened payTo signature is an unknown encoding', async () => {
+  // The length prefix is no longer 65 bytes, so the value is not an L3 shape.
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);
@@ -2422,7 +2427,8 @@ test('PRD-2 a 1-byte junk payTo signature is refused', async () => {
   const junk = `${s.slice(0, 82)}0001ff${s.slice(82 + 4 + 130)}`;
   const next = rebuildSlot(built, junk);
   const seen = await runScene({ payment: built.payment, logs: [okLog(next)] }, v13Receipt(next), (u) => optionsFor(key, doc, u));
-  assert.equal(seen.v.exit_code, 0, seen.v.reason);
+  assert.equal(seen.v.exit_code, 2, seen.v.reason);
+  assert.equal(seen.v.reason, 'newer_rules');
 });
 
 test('PRD-4 expiry equal to the receipt hour is refused and the next second verifies', async () => {
@@ -2436,7 +2442,8 @@ test('PRD-4 expiry equal to the receipt hour is refused and the next second veri
   assert.equal(ok.v.exit_code, 0, ok.v.reason);
 });
 
-test('PRD-5 a revoked key exits revoked', async () => {
+test('PRD-5 unknown key-slot bytes exit newer_rules', async () => {
+  // The core path does not read a revoke body. An unknown key-slot encoding exits 2.
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);
@@ -2457,7 +2464,8 @@ test('PRD-5 a revoked key exits revoked', async () => {
     v13Receipt(next, { fields: { keySlotValue: hexOf(tomb) } }),
     (u) => optionsFor(key, doc, u),
   );
-  assert.equal(seen.v.exit_code, 0, seen.v.reason);
+  assert.equal(seen.v.exit_code, 2, seen.v.reason);
+  assert.equal(seen.v.reason, 'newer_rules');
 });
 
 test('PRD-5 a key-slot sibling that does not verify stays unproven', async () => {
