@@ -907,6 +907,43 @@ test('OW-1 a replay of a booked row by a different owner gets not_found and the 
   }
 });
 
+test('OW-2 a not-owner row makes zero RPC calls and stays parked', async () => {
+  resetHouseState();
+  stopBaseAwaitingSweep();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 1000, salt: 'ow2' });
+  const right = await startLagRpc({ lag: 0, latest: 1000, salt: 'ow2' });
+  const challenges = new ChallengeStore();
+  const nonce = digest('ow2');
+  const txHash = digest('ow2-tx');
+  try {
+    await park(box, nonce, txHash, { blockNumber: 1000 });
+    remember(challenges, nonce, txHash);
+    putBoth(left, right, txHash, 1000);
+    const before = intakeBytes(box);
+    setV13Runtime({
+      store: box.store,
+      dir: box.bind,
+      caller: { bookId: box.book.id, token: 'other-house-token' },
+      client: mockKms(),
+      send: async () => '0x1',
+    });
+    const swept = await sweepBaseAwaiting(sweepOpts(box, left, right, { store: challenges }));
+    assert.equal(swept.promoted, 0);
+    assert.equal(left.methods.length, 0);
+    assert.equal(right.methods.length, 0);
+    const row = leafOf(box)[0];
+    assert.equal(row.state, 'awaiting_block');
+    assert.equal(row.line, null);
+    assert.equal(intakeBytes(box).equals(before), true);
+  } finally {
+    finish();
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test('BW-1 boot wiring: store opens → Base sweep started with that store; store open throws or path missing → sweep not started', { timeout: 20000 }, async () => {
   resetHouseState();
   stopBaseAwaitingSweep();

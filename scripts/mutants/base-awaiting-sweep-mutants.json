@@ -201,7 +201,7 @@
       "file": "services/gateway/src/x402-settle.js",
       "find": "  if (!runtime || !runtime.caller || !ownerMatches(row, runtime.caller)) return 'skip';",
       "replace": "  if (!runtime || !runtime.caller) return 'skip';",
-      "note": "declared equivalent: bookLeaf refuses not_owner"
+      "note": "not-owner returns before any RPC"
     },
     {
       "id": "X3",
