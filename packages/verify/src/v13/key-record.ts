@@ -1,5 +1,7 @@
 /**
- * Parked seller-key add-on. The core v13 path does not call this module.
+ * Parked seller-key add-on. The v13 core path calls parsePayToSlot,
+ * parseSlotValue, and keySlotKey only to recognize a carried slot shape.
+ * It does not check expiry, signatures, admission, or key status.
  * A missing payTo key is not a core failure and is not an unproven state.
  *
  * The registry, keyHash, admission, tombstone, range check, and key status

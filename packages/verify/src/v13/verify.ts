@@ -26,7 +26,7 @@ import { readTestSnapshot } from '../internal/test-seam.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS } from '../jws.js';
 import { activeVersionWindows, checkSignedTime, type VersionWindows } from '../version-windows.js';
 import type { VerifyVerdict } from '../verdict.js';
-import { parsePayToSlot, parseSlotValue } from './key-record.js';
+import { keySlotKey, parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
   UNAUDITED_NOTE,
@@ -381,6 +381,11 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
+function addressBytes(hex: string): Uint8Array {
+  const body = hex.startsWith('0x') ? hex.slice(2) : hex;
+  return hexToBytes(body) ?? new Uint8Array();
+}
+
 function payToKey(line: LineModule, view: LineView): Uint8Array | null {
   const id = view.to.startsWith('0x') ? view.to.slice(2) : view.to;
   const derived = line.slotKey({ kind: 1, chainId: view.chainId, id });
@@ -435,12 +440,50 @@ function paymentSlotOk(line: LineModule, smt: SmtModule, view: LineView) {
   };
 }
 
-function knownPayToEncoding(bytes: Uint8Array): boolean {
-  return parsePayToSlot(bytes).ok || parseSlotValue(bytes).ok;
+const ISSUER_PAYTO_TAG = 'cs2-payto-slot';
+const ISSUER_PAYTO_LEN = 32;
+
+/** sha256(utf8("cs2-payto-slot") || payTo), the leaf placePayTo writes. */
+function issuerPayToValue(payTo: Uint8Array): Uint8Array {
+  const hash = createHash('sha256');
+  hash.update(new TextEncoder().encode(ISSUER_PAYTO_TAG));
+  hash.update(payTo);
+  return new Uint8Array(hash.digest());
+}
+
+function knownPayToEncoding(bytes: Uint8Array, payTo: Uint8Array): boolean {
+  if (parsePayToSlot(bytes).ok || parseSlotValue(bytes).ok) return true;
+  if (bytes.length !== ISSUER_PAYTO_LEN || payTo.length !== 20) return false;
+  return bytesEqual(bytes, issuerPayToValue(payTo));
 }
 
 function knownKeySlotEncoding(bytes: Uint8Array): boolean {
   return parseSlotValue(bytes).ok;
+}
+
+function payToKeyMaterial(slotValue: Uint8Array): Uint8Array | null {
+  const registered = parsePayToSlot(slotValue);
+  if (registered.ok) return registered.key;
+  const bare = parseSlotValue(slotValue);
+  return bare.ok ? bare.key : null;
+}
+
+function keySlotProved(
+  smt: SmtModule,
+  chainId: number,
+  slotValue: Uint8Array,
+  keySlotValue: Uint8Array,
+  keySlotProof: Uint8Array,
+  root: Uint8Array,
+): boolean {
+  const material = payToKeyMaterial(slotValue);
+  if (!material || keySlotProof.length < 32) return false;
+  const hash = createHash('sha256');
+  hash.update(Uint8Array.of(1));
+  hash.update(material);
+  const key = keySlotKey(chainId, new Uint8Array(hash.digest()));
+  if (!key) return false;
+  return smt.verifyProof(key, keySlotValue, keySlotProof, root).ok;
 }
 
 function stateOk(
@@ -449,7 +492,6 @@ function stateOk(
   callerKey: Uint8Array,
   slotValue: Uint8Array | null,
   slotProof: Uint8Array,
-  keySlotValue: Uint8Array | null,
 ) {
   return (stateRoot: string): { ok: boolean; reason: string | null; exit?: 1 | 2 } => {
     if (!derived || derived.length !== 32) return { ok: false, reason: 'state_unproven', exit: 2 };
@@ -462,10 +504,25 @@ function stateOk(
     const root = hexToBytes(stateRoot);
     if (!root || root.length !== 32) return { ok: false, reason: 'state_unproven', exit: 2 };
     if (!foldProof(smt, derived, slotValue, slotProof, root)) return { ok: false, reason: 'not_in_state', exit: 1 };
-    // Inclusion is not enough. A carried slot this build cannot parse is exit 2.
-    if (!knownPayToEncoding(slotValue)) return { ok: false, reason: 'newer_rules', exit: 2 };
-    if (keySlotValue != null && keySlotValue.length > 0 && !knownKeySlotEncoding(keySlotValue)) {
-      return { ok: false, reason: 'newer_rules', exit: 2 };
+    return { ok: true, reason: null };
+  };
+}
+
+function slotShape(
+  smt: SmtModule,
+  chainId: number,
+  payTo: Uint8Array,
+  slotValue: Uint8Array | null,
+  keySlotValue: Uint8Array | null,
+  keySlotProof: Uint8Array,
+) {
+  return (stateRoot: string): { ok: boolean; reason: string | null } => {
+    if (slotValue == null || slotValue.length === 0) return { ok: true, reason: null };
+    // Inclusion already passed. A carried slot this build cannot parse is exit 2.
+    if (!knownPayToEncoding(slotValue, payTo)) return { ok: false, reason: 'newer_rules' };
+    const root = hexToBytes(stateRoot);
+    if (keySlotValue != null && keySlotValue.length > 0 && root && root.length === 32 && keySlotProved(smt, chainId, slotValue, keySlotValue, keySlotProof, root) && !knownKeySlotEncoding(keySlotValue)) {
+      return { ok: false, reason: 'newer_rules' };
     }
     return { ok: true, reason: null };
   };
@@ -973,7 +1030,14 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       parsed.receipt.slotKey,
       parsed.receipt.slotValue,
       parsed.receipt.slotProof,
+    ),
+    slotShape: slotShape(
+      loaded.smt,
+      line.chainId,
+      addressBytes(line.to),
+      parsed.receipt.slotValue,
       parsed.receipt.keySlotValue,
+      parsed.receipt.keySlotProof,
     ),
     paymentOk: paymentSlotOk(loaded.line, loaded.smt, line),
   };

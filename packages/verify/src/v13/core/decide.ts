@@ -274,6 +274,7 @@ export interface V13Hooks {
     proof: string[],
   ) => { ok: boolean; reason?: string };
   stateOk: (stateRoot: string) => boolean | { ok: boolean; reason: string | null; exit?: 1 | 2 };
+  slotShape?: (stateRoot: string) => { ok: boolean; reason: string | null };
   paymentOk?: (
     leaf: Uint8Array,
     saltedBook: Uint8Array | null,
@@ -1063,6 +1064,13 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
       return fail(exit, bound.reason || 'payment_unchecked', world, {
         payment_binding: exit === 1 ? 'fail' : 'could_not_check',
       }, messageOf(bound.reason || 'payment_unchecked'));
+    }
+  }
+  // After payment, so a payment mismatch stays exit 1.
+  if (hooks.slotShape) {
+    const shape = hooks.slotShape(stateRoot);
+    if (!shape.ok) {
+      return fail(2, shape.reason || 'newer_rules', world, { log_inclusion: 'could_not_check' }, messageOf(shape.reason || 'newer_rules'));
     }
   }
   if (world.line.blockNumber > head.blockNumber) {

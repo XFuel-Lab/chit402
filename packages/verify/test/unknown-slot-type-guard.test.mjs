@@ -395,13 +395,29 @@ function withSlot(built, slotValue, extraLeaves = []) {
     ...extraLeaves,
   ];
   const tree = treeOf(leaves);
+  const keyProof = extraLeaves.length === 1 ? hexOf(tree.proof(extraLeaves[0].key)) : built.keySlotProof;
   return {
     ...built,
     slotValue: hexOf(slotValue),
     stateRoot: hexOf(tree.root),
     slotProof: hexOf(tree.proof(pay.bytes)),
     paymentProof: hexOf(tree.proof(paySlotKey)),
+    keySlotProof: keyProof,
   };
+}
+
+function issuerPayToValue(payToHex) {
+  // placePayTo in services/chit-sealer/close.js:
+  // sha256(utf8("cs2-payto-slot") || payment.to).
+  return createHash('sha256').update(Buffer.from('cs2-payto-slot')).update(Buffer.from(payToHex, 'hex')).digest();
+}
+
+function sellerKeySlot(built) {
+  const slot = Buffer.from(built.slotValue, 'hex');
+  const digest = sha256(Buffer.concat([Buffer.from([1]), slot.subarray(0, 33)]));
+  const key = keySlotKey(84532, digest, sha256);
+  if (!key) throw new Error('key slot');
+  return key;
 }
 
 function longSlot(key) {
@@ -749,12 +765,80 @@ test('existing-vector regression run', async () => {
 test('non-empty unknown keySlotValue exits 2 newer_rules', async () => {
   const junk = Buffer.alloc(7, 7);
   assert.equal(parseSlotValue(junk).ok, false);
-  const unknown = await runCase(base, { keySlotValue: hexOf(junk) });
+  const proved = withSlot(base, Buffer.from(base.slotValue, 'hex'), [{ key: sellerKeySlot(base), value: junk }]);
+  const unknown = await runCase(proved, { keySlotValue: hexOf(junk) });
   assertNewer(unknown.verdict);
   const known = await runCase(base, { keySlotValue: hexOf(bare) });
   assert.equal(known.verdict.exit_code, 0, known.verdict.reason);
   assert.equal(known.verdict.reason, null);
   assert.equal(JSON.stringify(known.verdict).includes('newer_rules'), false);
+});
+
+test('issuer payTo hash from the sealer formula exits 0', async () => {
+  const value = issuerPayToValue(base.payment.to);
+  assert.equal(value.length, 32);
+  assert.equal(parsePayToSlot(value).ok, false);
+  assert.equal(parseSlotValue(value).ok, false);
+  const built = withSlot(base, value);
+  const seen = await runCase(built, {}, { cli: true });
+  assert.equal(seen.verdict.exit_code, 0, seen.verdict.reason);
+  assert.equal(seen.verdict.reason, null);
+  assert.equal(seen.verdict.message, 'PAYMENT PROVEN');
+  assert.equal(JSON.stringify(seen.verdict).includes('newer_rules'), false);
+  assert.deepEqual(seen.verdict, seen.cli.verdict);
+});
+
+test('unknown payTo with a bad payment proof stays payment_mismatch', async () => {
+  const proof = unknownBuilt.paymentProof;
+  const flipped = `${proof.slice(0, -1)}${proof.endsWith('0') ? '1' : '0'}`;
+  const seen = await runCase(unknownBuilt, { paymentProof: flipped });
+  assert.equal(seen.verdict.exit_code, 1, seen.verdict.reason);
+  assert.equal(seen.verdict.reason, 'payment_mismatch');
+  assert.notEqual(seen.verdict.reason, 'newer_rules');
+});
+
+test('appended unproved keySlotValue is unchanged', async () => {
+  const plain = await runCase(base);
+  const appended = await runCase(base, { keySlotValue: hexOf(Buffer.alloc(7, 7)) });
+  assert.equal(plain.verdict.exit_code, 0, plain.verdict.reason);
+  assert.equal(appended.verdict.exit_code, plain.verdict.exit_code);
+  assert.equal(appended.verdict.reason, plain.verdict.reason);
+  assert.equal(appended.verdict.message, plain.verdict.message);
+  assert.deepEqual(appended.verdict.checks, plain.verdict.checks);
+  assert.equal(JSON.stringify(appended.verdict).includes('newer_rules'), false);
+});
+
+test('unknown payTo that does not prove inclusion stays not_in_state', async () => {
+  const seen = await runCase(base, { slotValue: fixture.body });
+  assert.equal(seen.verdict.exit_code, 1, seen.verdict.reason);
+  assert.equal(seen.verdict.reason, 'not_in_state');
+  assert.notEqual(seen.verdict.reason, 'newer_rules');
+});
+
+test('a proved key slot in the payTo hash shape exits 2', async () => {
+  const hash = Buffer.from(issuerPayToValue(base.payment.to));
+  assert.equal(parseSlotValue(hash).ok, false);
+  const proved = withSlot(base, Buffer.from(base.slotValue, 'hex'), [{ key: sellerKeySlot(base), value: hash }]);
+  const seen = await runCase(proved, { keySlotValue: hexOf(hash) });
+  assertNewer(seen.verdict);
+});
+
+test('a payTo body of 41 or more bytes is not known from its length', async () => {
+  const body = Buffer.alloc(41, 0xa5);
+  assert.equal(parsePayToSlot(body).ok, false);
+  assert.equal(parseSlotValue(body).ok, false);
+  const seen = await runCase(withSlot(base, body));
+  assertNewer(seen.verdict);
+});
+
+test('a length-32 payTo that is not the issuer hash exits 2', async () => {
+  const body = Buffer.alloc(32, 0x11);
+  const hashed = issuerPayToValue(base.payment.to);
+  assert.equal(body.equals(hashed), false);
+  assert.equal(parsePayToSlot(body).ok, false);
+  assert.equal(parseSlotValue(body).ok, false);
+  const seen = await runCase(withSlot(base, body));
+  assertNewer(seen.verdict);
 });
 
 test('absent keySlotValue is unchanged', async () => {
