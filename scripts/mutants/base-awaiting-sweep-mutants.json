@@ -80,7 +80,7 @@
     {
       "id": "M10",
       "file": "services/gateway/src/x402-settle.js",
-      "find": "  const batch = eligible.slice(0, cap);",
+      "find": "  const batch = eligible.slice(0, BASE_ROW_CAP);",
       "replace": "  const batch = eligible.slice(0);",
       "note": "drop the row cap"
     },
@@ -344,18 +344,18 @@
       "note": "sweep reads leaves before the retire check"
     },
     {
-      "id": "F15",
-      "file": "services/gateway/src/x402-settle.js",
-      "find": "  const cap = retiredCount < 0 ? 0 : BASE_ROW_CAP;",
-      "replace": "  const cap = BASE_ROW_CAP - retiredCount;",
-      "note": "retired rows count toward the row cap"
-    },
-    {
       "id": "F16",
       "file": "services/gateway/src/x402-settle.js",
       "find": "    if (houseRowRetired(row) || row.state !== 'awaiting_block') continue;",
       "replace": "    if (row.state !== 'awaiting_block' && !houseRowRetired(row)) continue;",
       "note": "retired rows are eligible for promotion"
+    },
+    {
+      "id": "F17",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (heldLeaves.ok) {\n      const pruned = pruneParkedRows(seen.rows, heldLeaves.leaves);",
+      "replace": "    if (true) {\n      const pruned = pruneParkedRows(seen.rows, heldLeaves.ok ? heldLeaves.leaves : []);",
+      "note": "an unreadable intake still prunes parked-stall stamps"
     }
   ]
 }
