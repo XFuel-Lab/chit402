@@ -1945,6 +1945,10 @@ export function setLateIssueLedger(ledger) {
   _lateLedger = ledger || null;
 }
 
+export function lateIssueLedger() {
+  return _lateLedger;
+}
+
 // Writers run one at a time. Dedupe, seq and sign must not interleave across an await.
 for (const name of ['append', 'appendInflow', 'appendInflowCorrection', 'recordPolicyBlocked',
   'recordIngestStamp', 'recordBoardEvent', 'recordLateIssue']) {

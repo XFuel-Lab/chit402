@@ -6116,20 +6116,37 @@ function _findTask(aiListener, taskId, paymentRef = null) {
  * @param {string}  paymentRef  payment ref (tx signature) to find
  * @returns {Object|null}
  */
+function hexPaymentId(value) {
+  const text = String(value ?? '');
+  const colon = text.indexOf(':');
+  const id = colon > 0 ? text.slice(colon + 1) : text;
+  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id);
+}
+
+function samePaymentRef(stored, query) {
+  if (stored === query) return true;
+  if (!hexPaymentId(stored) || !hexPaymentId(query)) return false;
+  return stored.toLowerCase() === query.toLowerCase();
+}
+
 function _findTaskByPaymentRef(aiListener, paymentRef) {
   if (!paymentRef || !aiListener || !aiListener.activeTasks) return null;
-  const want = String(paymentRef).toLowerCase();
+  const want = String(paymentRef);
   if (typeof aiListener.activeTasks.getByPaymentRef === 'function') {
-    const direct = aiListener.activeTasks.getByPaymentRef(paymentRef)
-      || aiListener.activeTasks.getByPaymentRef(want);
+    const direct = aiListener.activeTasks.getByPaymentRef(want);
     if (direct) return direct;
+    if (hexPaymentId(want)) {
+      const folded = aiListener.activeTasks.getByPaymentRef(want.toLowerCase());
+      if (folded) return folded;
+    }
   }
+  if (typeof aiListener.activeTasks.values !== 'function') return null;
   for (const task of aiListener.activeTasks.values()) {
     const ref = task?.intent?.paymentRef;
     if (typeof ref !== 'string' || !ref) continue;
-    if (ref.toLowerCase() === want) return task;
+    if (samePaymentRef(ref, want)) return task;
     const colonIdx = ref.indexOf(':');
-    if (colonIdx > 0 && ref.slice(colonIdx + 1).toLowerCase() === want) return task;
+    if (colonIdx > 0 && samePaymentRef(ref.slice(colonIdx + 1), want)) return task;
   }
   return null;
 }

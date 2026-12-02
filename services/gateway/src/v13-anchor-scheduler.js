@@ -54,7 +54,7 @@ function resolveLookup(deps, env) {
   if (deps && deps.legacyLookup === null) return null;
   if (deps && typeof deps.legacyLookup === 'function') return deps.legacyLookup;
   if (legacyLookupBound()) return (tx, opts) => lookupLegacyPayment(tx, opts);
-  if ((deps && deps.testInjection === true) || testSwitchesOn()) return v13TestLookup();
+  if (deps && deps.testInjection === true && testSwitchesOn()) return v13TestLookup();
   return null;
 }
 
@@ -1314,13 +1314,14 @@ function finish(session, body) {
   }
   const spent = body && body.ok === false && body.reason === 'anchor_bump_spent' ? 'anchor_bump_spent' : '';
   const tempHold = body && body.ok === false && body.reason === 'anchor_hold_unreadable' ? 'anchor_hold_unreadable' : '';
+  const unresolved = body && body.ok === false && body.reason === 'intake_track_unresolved' ? 'intake_track_unresolved' : '';
   let stalled = '';
   try {
     stalled = intakeStall(session) || '';
   } catch {
     stalled = held || tempHold ? '' : 'sealer_unavailable';
   }
-  const code = held || tempHold || spent || stalled;
+  const code = held || tempHold || spent || unresolved || stalled;
   if (code) {
     report(session.log, code);
     setAnchorStall(code);
@@ -1475,7 +1476,6 @@ export async function startV13AnchorScheduler(opts = {}) {
     if (pass && pass.unresolved > 0 && !(session.lookup && session.lookup.testStub)) {
       setAnchorStall('intake_track_unresolved');
       report(session.log, 'intake_track_unresolved');
-      return { started: false, async tick() { return { ok: false, reason: 'intake_track_unresolved' }; }, stop() {} };
     }
   } catch (err) {
     try {
@@ -1483,7 +1483,6 @@ export async function startV13AnchorScheduler(opts = {}) {
     } catch { /* the refusal is already decided */ }
     setAnchorStall('intake_track_unresolved');
     report(session.log, 'intake_track_unresolved');
-    return { started: false, async tick() { return { ok: false, reason: 'intake_track_unresolved' }; }, stop() {} };
   }
   stopV13AnchorScheduler();
   const timer = setInterval(() => {
