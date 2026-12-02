@@ -22,7 +22,10 @@ import { canonicalAuthNonce, confirmSettlement, evmAuthorizationRefusalDetail, e
 import { authorizationKey } from '../../../packages/cs2-core/line/index.mjs';
 import { findByPaymentRef, houseIntakeDir, openIntake, readIntakeLeaves, tokenHashHex } from '../../chit-store/intake.js';
 import { readPaymentReceipts } from '../../chit-sealer/rpc-base.js';
-import { answerStoredHouseRow, houseAuthorizationKey, readV13Runtime, resumeAwaitingHouse } from './v13-issue.js';
+import { bookAdmits } from '../../chit-sealer/close.js';
+import { answerStoredHouseRow, houseAuthorizationKey, houseRowRetired, readV13Runtime, resumeAwaitingHouse } from './v13-issue.js';
+import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
+import { legacyReason, retireLegacyRows } from './v13-retire.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled, v13Flags } from './v13-flags.js';
 import { recordReceiptFailure, refusalNetworkName, refusalSubReason } from './receipt-failures.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
@@ -678,7 +681,8 @@ function paymentFromSettlement(rec) {
     ? String(settlement.amount)
     : (rec.amount != null ? String(rec.amount) : '');
   if (!authorizer || !nonce || !token || !from || !to || value === '') return null;
-  if (Number(settlement.chainId || rec.chainId || 8453) !== 8453) return null;
+  const chainRaw = settlement.chainId != null ? settlement.chainId : rec.chainId;
+  if (chainRaw == null || Number(chainRaw) !== 8453) return null;
   return {
     chainId: 8453,
     token,
@@ -698,22 +702,15 @@ function txMatches(txRef, want) {
 function paymentForRow(store, row) {
   const want = normTxHex(row && row.txHash);
   if (!want || !store) return null;
-  if (store.map && typeof store.map[Symbol.iterator] === 'function') {
-    for (const [, rec] of store.map) {
-      const tx = rec && rec.settlement && rec.settlement.txRef;
-      if (!txMatches(tx, want)) continue;
-      return paymentFromSettlement(rec);
-    }
-  }
-  if (typeof store.txFactsOf === 'function' && typeof store.replayRecord === 'function') {
-    const facts = store.txFactsOf(`0x${want}`) || store.txFactsOf(want);
-    const nonce = facts && facts.nonce;
-    if (nonce) {
-      const rec = store.replayRecord(nonce);
-      if (rec && txMatches(rec.settlement && rec.settlement.txRef, want)) return paymentFromSettlement(rec);
-    }
-  }
-  return null;
+  if (typeof store.txFactsOf !== 'function' || typeof store.replayRecord !== 'function') return null;
+  const ref = normalizePaymentRef('eip155:8453', `0x${want}`);
+  if (!ref.ok) return null;
+  const facts = store.txFactsOf(ref.key);
+  const nonce = facts && facts.nonce;
+  if (!nonce) return null;
+  const rec = store.replayRecord(nonce);
+  if (!rec || !txMatches(rec.settlement && rec.settlement.txRef, want)) return null;
+  return paymentFromSettlement(rec);
 }
 
 function noteBackoff(ref, now, interval) {
@@ -844,9 +841,39 @@ async function promoteParkedBody(row, opts) {
   return 'promoted';
 }
 
+function sweepRetireLookup(opts) {
+  if (opts && opts.legacyLookup === null) return null;
+  if (opts && typeof opts.legacyLookup === 'function') return opts.legacyLookup;
+  if (legacyLookupBound()) return (tx, extra) => lookupLegacyPayment(tx, extra);
+  if (testSwitchesOn(opts && opts.env)) {
+    return async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
+  }
+  return null;
+}
+
+async function retireBeforePromote(dir, io, lookup) {
+  if (typeof lookup !== 'function') return { retired: 0, unresolved: 1 };
+  try {
+    return await retireLegacyRows({ dir, io, lookup });
+  } catch {
+    return { retired: 0, unresolved: 1 };
+  }
+}
+
+async function rowBlocksSweep(row, lookup) {
+  if (typeof lookup !== 'function' || !row || !row.txHash) return true;
+  try {
+    const found = await lookup(row.txHash);
+    return legacyReason(found) === 'unresolved';
+  } catch {
+    return true;
+  }
+}
+
 /**
  * One pass over durable awaiting_block rows. Promotion goes through
  * resumeAwaitingHouse. A miss, a disagreement, or an RPC error writes nothing.
+ * Retire runs before any promotion. Retired and unresolved rows stay put.
  */
 export async function sweepBaseAwaiting(opts = {}) {
   const env = opts.env || process.env;
@@ -864,6 +891,8 @@ export async function sweepBaseAwaiting(opts = {}) {
     }
   }
   if (!Array.isArray(urls) || urls.length < 2) return { ok: false, promoted: 0, reason: 'anchor_rpc_unavailable' };
+  const lookup = sweepRetireLookup(opts);
+  await retireBeforePromote(dir, runtime.store.io, lookup);
   const loaded = readIntakeLeaves(dir, runtime.store.io);
   if (!loaded.ok || !Array.isArray(loaded.leaves)) return { ok: false, promoted: 0, reason: 'intake_unreadable' };
   const now = typeof opts.now === 'function' ? Number(opts.now()) : Date.now();
@@ -873,18 +902,32 @@ export async function sweepBaseAwaiting(opts = {}) {
     : BASE_RPC_TIMEOUT_MS;
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
   const parked = [];
+  let retiredCount = 0;
   for (let i = 0; i < loaded.leaves.length; i += 1) {
     const row = loaded.leaves[i];
-    if (!row || row.state !== 'awaiting_block' || row.line != null) continue;
+    if (!row || row.line != null) continue;
+    if (houseRowRetired(row)) retiredCount += 1;
+    if (houseRowRetired(row) || row.state !== 'awaiting_block') continue;
     parked.push(row);
   }
-  const batch = parked.slice(0, BASE_ROW_CAP);
+  const eligible = [];
+  for (let i = 0; i < parked.length; i += 1) {
+    const row = parked[i];
+    const mark = baseBackoff.get(row.paymentRef);
+    if (mark && Number.isFinite(now) && now < mark.until) continue;
+    if (await rowBlocksSweep(row, lookup)) continue;
+    const payment = paymentForRow(opts.store || getActiveChallengeStore(), row);
+    if (!payment) continue;
+    const admitted = bookAdmits(runtime.store, row.bookId, payment.from);
+    if (!admitted.ok) continue;
+    eligible.push(row);
+  }
+  const cap = retiredCount < 0 ? 0 : BASE_ROW_CAP;
+  const batch = eligible.slice(0, cap);
   let promoted = 0;
   let retried = 0;
   for (let i = 0; i < batch.length; i += 1) {
     const row = batch[i];
-    const mark = baseBackoff.get(row.paymentRef);
-    if (mark && Number.isFinite(now) && now < mark.until) continue;
     const outcome = await promoteParkedRow(row, {
       ...opts,
       urls,
