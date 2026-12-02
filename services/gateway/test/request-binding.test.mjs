@@ -280,7 +280,7 @@ test('replaying a refusal against a different request does not match', () => {
 
 test('a paid settle signs request_digest without publishing an unsalted body hash', async () => {
   const gatewaySrc = fs.readFileSync(fileURLToPath(new URL('../src/openai-gateway.js', import.meta.url)), 'utf8');
-  const settleCalls = [...gatewaySrc.matchAll(/registerPaidV1Shell\(\{([\s\S]*?)\}\)/g)]
+  const settleCalls = [...gatewaySrc.matchAll(/openPaidHouseTask\(\{([\s\S]*?)\}\)/g)]
     .map((match) => match[1])
     .filter((body) => body.includes('payment:'));
   assert.equal(settleCalls.length, 2);

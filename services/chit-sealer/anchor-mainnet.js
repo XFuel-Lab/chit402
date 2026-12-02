@@ -2,17 +2,18 @@
  * Mainnet anchor path. The KMS client is injected. This module does not
  * build an AWS client and does not read a private key. Sign goes through
  * kms-secp256k1.js: DIGEST, strict DER, low-S, then y-parity.
- * A high-S signature, a recovery that is not the pinned checkpoint, or a
- * GetPublicKey that is not that checkpoint is refused before broadcast.
+ * A high-S signature is rewritten to low-S. A recovery that is not the
+ * pinned checkpoint, or a GetPublicKey that is not that checkpoint, is
+ * refused before broadcast.
  */
 
 import { createPublicKey } from 'node:crypto';
+import { bigToBytes, bytesToBig, concat } from '../../packages/cs2-core/ecdsa/bytes.js';
 import {
   SECP256K1,
   bytesToHex,
   derToRaw,
   ethereumAddress,
-  lowS,
   recoverPublicKey,
 } from '../../packages/cs2-core/ecdsa/index.js';
 import { boundCheckpointAttempt, checkpointKmsTimeoutMs, createCheckpointSigner } from './kms-secp256k1.js';
@@ -34,6 +35,13 @@ function coded(message, code) {
   return err;
 }
 
+function carryKind(err) {
+  const wrapped = coded('checkpoint sign unavailable', 'checkpoint_sign_unavailable');
+  const kind = err && err.kmsKind;
+  if (kind === 'denied' || kind === 'timeout' || kind === 'other') wrapped.kmsKind = kind;
+  return wrapped;
+}
+
 function sameBytes(left, right) {
   if (!left || !right || left.length !== right.length) return false;
   for (let i = 0; i < left.length; i += 1) {
@@ -46,24 +54,78 @@ export function resetAnchorLedger() {
   ledger.clear();
 }
 
-/** Refuse a high-S secp256k1 signature. low-S is unchanged. */
-export function guardKmsClient(client) {
+function derInt(bytes) {
+  let i = 0;
+  while (i < bytes.length - 1 && bytes[i] === 0x00) i += 1;
+  let body = bytes.subarray(i);
+  if (body[0] & 0x80) body = concat([Uint8Array.of(0x00), body]);
+  if (body.length >= 128) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
+  return concat([Uint8Array.of(0x02, body.length), body]);
+}
+
+/** Strict SEQUENCE { INTEGER r, INTEGER s }. Minimal integers, no trailing bytes. */
+function strictDer(r, s) {
+  const body = concat([derInt(r), derInt(s)]);
+  if (body.length >= 128) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
+  return concat([Uint8Array.of(0x30, body.length), body]);
+}
+
+function messageBytes(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  return null;
+}
+
+/**
+ * Low-S the KMS signature and require exactly one parity to recover `pinned`.
+ * The original object is kept when the canonical bytes already match.
+ */
+function canonicalSign(out, message, pinned) {
+  let raw;
+  try {
+    raw = derToRaw(Buffer.from(out?.Signature || []), SECP256K1);
+  } catch {
+    throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
+  }
+  const order = SECP256K1.order;
+  const half = order >> 1n;
+  let s = bytesToBig(raw.subarray(32));
+  if (s > half) s = order - s;
+  const rBytes = raw.subarray(0, 32);
+  const sBytes = bigToBytes(s, 32);
+  const hits = [];
+  for (const bit of [0, 1]) {
+    const point = recoverPublicKey(message, rBytes, sBytes, bit, SECP256K1);
+    if (!point) continue;
+    if (normHex(ethereumAddress(point)) === pinned) hits.push(bit);
+  }
+  if (hits.length !== 1) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');
+  const next = Buffer.from(strictDer(rBytes, sBytes));
+  if (sameBytes(next, Buffer.from(out?.Signature || []))) return out;
+  return { ...out, Signature: next };
+}
+
+/**
+ * Normalise a high-S Sign result to canonical low-S. No pinned address
+ * refuses Sign. GetPublicKey and every other command are returned unchanged.
+ * @param {{ send: Function }} client
+ * @param {{ address?: string }} [opts]
+ */
+export function guardKmsClient(client, opts) {
   if (!client || typeof client.send !== 'function') {
     throw coded('checkpoint kms client is missing', 'checkpoint_kms_config');
   }
+  const pinned = normHex(opts && opts.address);
   return {
     async send(command, options) {
-      const out = await client.send(command, options);
-      if (command?.name !== 'Sign') return out;
-      let raw;
-      try {
-        raw = derToRaw(Buffer.from(out?.Signature || []), SECP256K1);
-      } catch {
-        throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
+      if (command?.name === 'Sign') {
+        if (!pinned) throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');
+        const message = messageBytes(command.input && command.input.Message);
+        if (!message || message.length !== 32) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
+        const out = await client.send(command, options);
+        return canonicalSign(out, message, pinned);
       }
-      const lowered = lowS(raw, SECP256K1);
-      if (!sameBytes(lowered, raw)) throw coded('checkpoint sign invalid', 'checkpoint_sign_invalid');
-      return out;
+      return client.send(command, options);
     },
   };
 }
@@ -102,7 +164,7 @@ async function checkpointPoint(client, env) {
     }, { abortSignal: AbortSignal.timeout(timeoutMs) }));
   } catch (err) {
     if (err?.code === 'checkpoint_key_type' || err?.code === 'checkpoint_address_mismatch') throw err;
-    throw coded('checkpoint sign unavailable', 'checkpoint_sign_unavailable');
+    throw carryKind(err);
   }
   return pointFromSpki(out);
 }
@@ -119,7 +181,7 @@ export async function signMainnetCheckpoint(ctx) {
   if (normHex(env.CHIT_CHECKPOINT_ADDRESS) !== normHex(MAINNET_CHECKPOINT)) {
     throw coded('checkpoint address does not match', 'checkpoint_address_mismatch');
   }
-  const guarded = guardKmsClient(ctx.client);
+  const guarded = guardKmsClient(ctx.client, { address: MAINNET_CHECKPOINT });
   const point = await checkpointPoint(guarded, env);
   const real = normHex(ethereumAddress(point));
   const derived = addressOfPoint(point, ctx.addressOf);
@@ -138,7 +200,7 @@ export async function signMainnetCheckpoint(ctx) {
     sig = await signer.signDigest(digest);
   } catch (err) {
     if (err?.code === 'checkpoint_sign_invalid' || err?.code === 'checkpoint_address_mismatch') throw err;
-    throw coded('checkpoint sign unavailable', 'checkpoint_sign_unavailable');
+    throw carryKind(err);
   }
   const parity = sig.yParity;
   const recoveredPoint = recoverPublicKey(digest, sig.raw.subarray(0, 32), sig.raw.subarray(32), parity, SECP256K1);

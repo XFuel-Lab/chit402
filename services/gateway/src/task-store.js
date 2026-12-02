@@ -153,7 +153,15 @@ export class PersistentTaskStore extends Map {
     try {
       const target = this._fileFor(task.taskId);
       const tmp = `${target}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, safeStringify(scrubTaskForDisk(task)));
+      const disk = scrubTaskForDisk(task);
+      if (disk.meta && Object.prototype.hasOwnProperty.call(disk.meta, 'receiptTrack')) {
+        delete disk.meta.receiptTrack;
+      }
+      if (task?.meta?.receiptTrack === 'v13') {
+        disk.meta = disk.meta || {};
+        disk.meta.receiptTrack = 'v13';
+      }
+      fs.writeFileSync(tmp, safeStringify(disk));
       fs.renameSync(tmp, target); // atomic replace
     } catch (err) {
       throw err?.code === 'persist_failed' ? err : persistFailed(err, 'task-store: snapshot write failed');

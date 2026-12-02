@@ -2769,7 +2769,9 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
   // A stored JWS is reused. Assigning a new one (first seal, or a settlement
   // update the cache does not already cover) must hit disk immediately when
   // this task is a rehydrated snapshot: flushAll only walks the hot map.
+  const v13Receipt = task?.meta?.receiptTrack === 'v13';
   const rememberIssuerSignature = (signature) => {
+    if (v13Receipt) return;
     if (!persistSignature || !task || typeof task !== 'object' || !signature?.jws) return;
     // A read may seal the first JWS. It must not replace one that is already stored.
     if (readOnly && (task.issuerSignature?.jws || task.issuer_signature?.jws)) return;
@@ -2826,6 +2828,16 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
       if (coveringHead && task && typeof task === 'object') task.coveringHead = coveringHead;
       rememberIssuerSignature(issuer_signature);
     }
+  }
+  if (v13Receipt) {
+    return {
+      schema: draft.schema,
+      task_id: draft.task_id,
+      status: draft.status,
+      proof_outcome: 'pending',
+      verify_url: draft.verify_url,
+      issuer_signature: null,
+    };
   }
   if (!keepStoredSignature && !issuer_signature?.jws) {
     try {

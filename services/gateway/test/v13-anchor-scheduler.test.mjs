@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { describe, test, afterEach } from 'node:test';
+
+process.env.NODE_ENV = 'test';
 import { inspect } from 'node:util';
 import { SECP256K1, bytesToBig, ethereumAddress } from '../../../packages/cs2-core/ecdsa/index.js';
 import { publicPoint, signRawDigest } from '../../../packages/cs2-core/ecdsa/sign.js';
@@ -128,6 +130,7 @@ function bookPending(world, n) {
     line: coreLine(n),
     caller: { bookId: world.book.id, token: world.book.token },
     hourStart: 0,
+    txHash: tagged(n, 0x71),
   });
   if (!booked.ok) throw new Error(booked.reason);
   return booked;
@@ -372,7 +375,7 @@ async function injectedSigner(cap) {
     },
   };
   const real = await createCheckpointSigner({
-    client: guardKmsClient(client),
+    client: guardKmsClient(client, { address }),
     env: {
       CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/DUMMY_KEY_CANARY',
       CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
