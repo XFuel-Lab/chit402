@@ -438,7 +438,7 @@ function bindHold(dir, keyHex, caller, held) {
 }
 
 function liveHold(input, keyHex, row) {
-  if (row && row.state === 'retired') return retiredAnswer(row);
+  if (houseRowRetired(row)) return retiredAnswer(row);
   const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
   const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
   if (row.state === 'reorged') {
@@ -526,6 +526,11 @@ function releasedReceipt(store, row) {
   };
 }
 
+/** Terminal state written by the close-path retire pass. */
+export function houseRowRetired(row) {
+  return !!(row && row.state === 'retired');
+}
+
 function retiredAnswer(row) {
   const body = {
     state: 'retired',
@@ -538,7 +543,7 @@ function retiredAnswer(row) {
 
 function answerRow(input, row, keyHex) {
   if (!row) return null;
-  if (row.state === 'retired') return retiredAnswer(row);
+  if (houseRowRetired(row)) return retiredAnswer(row);
   if (row.state === 'not_settled') {
     const body = attachStage({
       error: { code: 'not_settled', type: 'server_error' },
@@ -800,7 +805,7 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   if (!dir) return null;
   const row = findLeafByPendingId(dir, receiptId);
   if (!row) return null;
-  if (row.state === 'retired') return retiredAnswer(row);
+  if (houseRowRetired(row)) return retiredAnswer(row);
   const finality = row.finality === 'final' ? 'final' : 'pending';
   if (row.state === 'not_settled') {
     return {
