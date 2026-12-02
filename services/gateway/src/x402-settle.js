@@ -838,6 +838,7 @@ async function promoteParkedBody(row, opts) {
     env: opts.env,
   });
   if (!resumed || (resumed.status !== 202 && resumed.status !== 200)) return 'retry';
+  if (resumed.paid === false || (resumed.body && resumed.body.code === 'house_wallet_refused')) return 'skip';
   return 'promoted';
 }
 
@@ -902,11 +903,9 @@ export async function sweepBaseAwaiting(opts = {}) {
     : BASE_RPC_TIMEOUT_MS;
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
   const parked = [];
-  let retiredCount = 0;
   for (let i = 0; i < loaded.leaves.length; i += 1) {
     const row = loaded.leaves[i];
     if (!row || row.line != null) continue;
-    if (houseRowRetired(row)) retiredCount += 1;
     if (houseRowRetired(row) || row.state !== 'awaiting_block') continue;
     parked.push(row);
   }
@@ -922,8 +921,7 @@ export async function sweepBaseAwaiting(opts = {}) {
     if (!admitted.ok) continue;
     eligible.push(row);
   }
-  const cap = retiredCount < 0 ? 0 : BASE_ROW_CAP;
-  const batch = eligible.slice(0, cap);
+  const batch = eligible.slice(0, BASE_ROW_CAP);
   let promoted = 0;
   let retried = 0;
   for (let i = 0; i < batch.length; i += 1) {
