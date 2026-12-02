@@ -1,0 +1,361 @@
+{
+  "suite": {
+    "cwd": ".",
+    "argv": [
+      "node",
+      "--test",
+      "--test-force-exit",
+      "--test-concurrency=1",
+      "--test-name-pattern",
+      "DS-|WA-|AG-|OW-|BW-|LG-|PR-|RX-|SW-|ST-|GT-|DOC-D2",
+      "services/gateway/test/base-awaiting-sweep-fixes.test.mjs",
+      "services/gateway/test/base-awaiting-sweep.test.mjs",
+      "services/gateway/test/doctor-delta.test.mjs"
+    ]
+  },
+  "mutants": [
+    {
+      "id": "M1",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const first = tick();\n  baseSweepTimer = setInterval(tick, interval);",
+      "replace": "  const first = Promise.resolve(null);\n  baseSweepTimer = setInterval(tick, interval);",
+      "note": "sweep never started"
+    },
+    {
+      "id": "M2",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const right = seen.receipts[1];",
+      "replace": "  const right = seen.receipts[0];",
+      "note": "sweep promotes on one RPC only"
+    },
+    {
+      "id": "M3",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!leftHash || leftHash !== rightHash) return { ok: false, retry: true };\n",
+      "replace": "",
+      "note": "sweep promotes without comparing the two block hashes"
+    },
+    {
+      "id": "M4",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!receiptReady(left) || !receiptReady(right)) return { ok: false, retry: true };",
+      "replace": "  if (false) return { ok: false, retry: true };",
+      "note": "treat status != 1 as ready"
+    },
+    {
+      "id": "M5",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!payment || !bound.ok || bound.hex !== row.paymentRef) return 'skip';",
+      "replace": "  if (!payment) return 'skip';",
+      "note": "skip the paymentRef binding check"
+    },
+    {
+      "id": "M6",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    if (agreed.failed) return 'retry'; // rpc failure leaves the row parked",
+      "replace": "    if (agreed.failed) { const { updateLeaf: writeLeaf } = await import('../../chit-store/intake.js'); const dir = readV13Runtime() && readV13Runtime().store && readV13Runtime().store.dir; if (dir) writeLeaf(dir, row.paymentRef, (target) => { target.state = 'refund_owed'; }); return 'retry'; }",
+      "note": "on RPC error, write refund_owed"
+    },
+    {
+      "id": "M7",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    if (mark && Number.isFinite(now) && now < mark.until) continue;",
+      "replace": "    if (false && mark) continue;",
+      "note": "drop the per-row backoff"
+    },
+    {
+      "id": "M8",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const delay = !prev ? interval : Math.min(prev.delay * 2, BASE_BACKOFF_CAP_MS);",
+      "replace": "  const delay = !prev ? interval : prev.delay * 2;",
+      "note": "drop the backoff cap"
+    },
+    {
+      "id": "M9",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0\n    ? Number(opts.timeoutMs)\n    : BASE_RPC_TIMEOUT_MS;",
+      "replace": "  const timeoutMs = BASE_RPC_TIMEOUT_MS;",
+      "note": "drop the per-call timeout"
+    },
+    {
+      "id": "M10",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const batch = eligible.slice(0, cap);",
+      "replace": "  const batch = eligible.slice(0);",
+      "note": "drop the row cap"
+    },
+    {
+      "id": "M11",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  await prev.catch(() => {});",
+      "replace": "  void prev;",
+      "note": "bypass withLock in the sweep path"
+    },
+    {
+      "id": "M12",
+      "file": "services/chit-store/intake.js",
+      "find": "    if (existing.state === 'awaiting_block' && existing.line == null) {",
+      "replace": "    if (existing.state === 'awaiting_block' || existing.state === 'pending_anchor') {",
+      "note": "bookLeaf re-promotes an already-booked row"
+    },
+    {
+      "id": "M13",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const caller = runtime.caller;",
+      "replace": "  const caller = { bookId: '00'.repeat(32), token: 'other-owner' };",
+      "note": "sweep books with a different owner than the parker"
+    },
+    {
+      "id": "M14",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  return issuanceEnabled(env) === true\n    && mainnetSealerEnabled(env) === true\n    && storeEnabled(env) === true;",
+      "replace": "  return mainnetSealerEnabled(env) === true\n    && storeEnabled(env) === true;",
+      "note": "sweep runs with issuance off"
+    },
+    {
+      "id": "M15",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "} else if (typeof row.paymentRef === 'string' && /^[0-9a-f]{160}$/.test(row.paymentRef)) {",
+      "replace": "} else if (false) {",
+      "note": "legacy row without parkedAt never starts a stall clock"
+    },
+    {
+      "id": "M16",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      try { writeParkedSeen(session.dir, pruned); } catch { /* the next tick rewrites a missing file */ }",
+      "replace": "      void pruned;",
+      "note": "stall clock resets on restart"
+    },
+    {
+      "id": "M17",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "        if (!row || houseRowRetired(row) || row.state !== 'awaiting_block' || row.line != null) continue;",
+      "replace": "        if (!row || houseRowRetired(row) || (row.state !== 'awaiting_block' && row.state !== 'pending_anchor')) continue;",
+      "note": "stall counts promoted rows"
+    },
+    {
+      "id": "M18",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "        if (originAt != null && now - originAt > threshold) parkedLate = true;",
+      "replace": "        if (originAt != null && now - originAt >= threshold) parkedLate = true;",
+      "note": "threshold compared with >= instead of >"
+    },
+    {
+      "id": "M19",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  if (!Number.isSafeInteger(value) || value < PARKED_STALL_MIN || value > PARKED_STALL_MAX) {\n    return PARKED_STALL_DEFAULT;\n  }",
+      "replace": "  if (!Number.isSafeInteger(value)) {\n    return PARKED_STALL_DEFAULT;\n  }",
+      "note": "threshold env parse accepts values above the cap"
+    },
+    {
+      "id": "M20",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "function publicStage(row) {\n  if (!row) return null;\n  if (row.state === 'awaiting_block' && row.line == null && row.receiptId == null) return 'awaiting_block';\n  if (row.state === 'pending_anchor' && typeof row.line === 'string' && row.receiptId == null) return 'awaiting_finality';\n  return null; // terminal and released bodies stay unstaged\n}",
+      "replace": "function publicStage() {\n  return null;\n}",
+      "note": "stage omitted for pending rows"
+    },
+    {
+      "id": "M21",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  return null; // terminal and released bodies stay unstaged",
+      "replace": "  return 'awaiting_block';",
+      "note": "stage added to refund_owed, reorged, and released bodies"
+    },
+    {
+      "id": "M22",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (row.state === 'awaiting_block' && row.line == null && row.receiptId == null) return 'awaiting_block';",
+      "replace": "  if (row.state === 'awaiting_block' && row.line == null && row.receiptId == null) return row.txHash || 'awaiting_block';",
+      "note": "stage leaks a row field"
+    },
+    {
+      "id": "M23",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  const state = row.state === 'reorged' ? 'reorged' : (row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor');",
+      "replace": "  const state = row.state === 'reorged' ? 'reorged' : (row.state === 'refund_owed' ? 'refund_owed' : 'awaiting_block');",
+      "note": "state changed from pending_anchor for parked rows"
+    },
+    {
+      "id": "M24",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const loaded = readIntakeLeaves(dir, runtime.store.io);",
+      "replace": "  const loaded = { ok: true, leaves: [] };",
+      "note": "sweep ignores a restart and holds no durable rows"
+    },
+    {
+      "id": "M25",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    authorizer: fixed(auth.from, 20),",
+      "replace": "    authorizer: fixed('33'.repeat(20), 20),",
+      "note": "resumeAwaitingHouse header path altered"
+    },
+    {
+      "id": "X1",
+      "file": "services/gateway/src/x402-boot.js",
+      "find": "    const base = startBaseAwaitingSweep(opened, sweepCfg);",
+      "replace": "    const base = { started: false };",
+      "note": "boot does not start the Base sweep"
+    },
+    {
+      "id": "X2",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!runtime || !runtime.caller || !ownerMatches(row, runtime.caller)) return 'skip';",
+      "replace": "  if (!runtime || !runtime.caller) return 'skip';",
+      "note": "not-owner returns before any RPC"
+    },
+    {
+      "id": "X3",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!Number.isInteger(logLeft) || logLeft !== logRight) return { ok: false, retry: true };",
+      "replace": "  if (!Number.isInteger(logLeft)) return { ok: false, retry: true };",
+      "note": "accept disagreeing Transfer log indexes"
+    },
+    {
+      "id": "X4",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (leftStamp.hash !== leftHash || rightStamp.hash !== rightHash) return { ok: false, retry: true };\n",
+      "replace": "",
+      "note": "skip the block-hash agreement"
+    },
+    {
+      "id": "X5",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (leftIndex == null || rightIndex == null || leftIndex !== rightIndex) return { ok: false, retry: true };\n",
+      "replace": "",
+      "note": "skip the tx-index agreement"
+    },
+    {
+      "id": "X6",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (booked && booked.reason === 'not_owner') return notFound();\n  const fresh = findByPaymentRef(intake, keyHex) || existing;",
+      "replace": "  const fresh = findByPaymentRef(intake, keyHex) || existing;",
+      "note": "recallBooked no longer returns not_found for a different owner"
+    },
+    {
+      "id": "X7",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (chainRaw == null || Number(chainRaw) !== 8453) return null;\n",
+      "replace": "",
+      "note": "drop the settlement chain-id check"
+    },
+    {
+      "id": "X8",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (!receiptReady(left) || !receiptReady(right)) return { ok: false, retry: true };",
+      "replace": "  if (!receiptReady(left)) return { ok: false, retry: true };",
+      "note": "one RPC status is enough"
+    },
+    {
+      "id": "F1",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const facts = store.txFactsOf(ref.key);",
+      "replace": "  const facts = store.txFactsOf(`0x${want}`) || store.txFactsOf(want);",
+      "note": "durable lookup uses the bare tx key"
+    },
+    {
+      "id": "F2",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const facts = store.txFactsOf(ref.key);",
+      "replace": "  const facts = store.map ? store.map.get(want) : null;",
+      "note": "lookup reads store.map only"
+    },
+    {
+      "id": "F3",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    const admitted = bookAdmits(runtime.store, row.bookId, payment.from);\n    if (!admitted.ok) continue;",
+      "replace": "    const admitted = { ok: true };",
+      "note": "sweep skips the bookAdmits call"
+    },
+    {
+      "id": "F4",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    const admitted = bookAdmits(runtime.store, row.bookId, payment.from);",
+      "replace": "    const admitted = bookAdmits(runtime.store, row.bookId, payment.to);",
+      "note": "bookAdmits sees payTo instead of the payer"
+    },
+    {
+      "id": "F5",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    if (!admitted.ok) continue;\n    eligible.push(row);",
+      "replace": "    eligible.push(row);",
+      "note": "a refused row is still resumed"
+    },
+    {
+      "id": "F6",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  for (let i = 0; i < parked.length; i += 1) {",
+      "replace": "  for (let i = 0; i < parked.slice(0, BASE_ROW_CAP).length; i += 1) {",
+      "note": "refused rows count toward the row cap"
+    },
+    {
+      "id": "F7",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    if (!payment) continue;",
+      "replace": "    if (!payment) {\n      const { updateLeaf: writeLeaf } = await import('../../chit-store/intake.js');\n      if (runtime.store && runtime.store.dir) writeLeaf(runtime.store.dir, row.paymentRef, (target) => { target.state = 'refund_owed'; });\n      continue;\n    }",
+      "note": "a missing record is written refund_owed"
+    },
+    {
+      "id": "F8",
+      "file": "services/gateway/src/x402-boot.js",
+      "find": "  sink({ code: 'base_sweep_not_started', reason: 'challenge_store_unavailable' }, 'base sweep not started');\n",
+      "replace": "",
+      "note": "store-gate refusal is not logged"
+    },
+    {
+      "id": "F9",
+      "file": "services/gateway/src/x402-boot.js",
+      "find": "  sink({ code: 'base_sweep_not_started', reason: 'challenge_store_unavailable' }, 'base sweep not started');",
+      "replace": "  sink({ code: 'base_sweep_not_started', reason: 'challenge_store_unavailable', err: detail && detail.message }, 'base sweep not started');",
+      "note": "store-gate log includes the error text"
+    },
+    {
+      "id": "F10",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (!live.has(key)) continue;",
+      "replace": "    if (false) continue;",
+      "note": "prune keeps every parked-seen ref"
+    },
+    {
+      "id": "F11",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (legacyParkedRow(list[i])) live.add(list[i].paymentRef);",
+      "replace": "    if (false) live.add(list[i].paymentRef);",
+      "note": "prune drops still-parked legacy refs"
+    },
+    {
+      "id": "F12",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  const capped = kept.slice(0, PARKED_SEEN_CAP);",
+      "replace": "  const capped = kept;",
+      "note": "parked-seen cap is not enforced"
+    },
+    {
+      "id": "F13",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  } catch {\n    const kept = parkedStallMem.get(dir);\n    return { rows: kept ? { ...kept } : Object.create(null), corrupt: true };\n  }",
+      "replace": "  } catch {\n    throw new Error('parked_seen_corrupt');\n  }",
+      "note": "a corrupt parked-seen file throws"
+    },
+    {
+      "id": "F14",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  await retireBeforePromote(dir, runtime.store.io, lookup);\n  const loaded = readIntakeLeaves(dir, runtime.store.io);",
+      "replace": "  const loaded = readIntakeLeaves(dir, runtime.store.io);\n  await retireBeforePromote(dir, runtime.store.io, lookup);",
+      "note": "sweep reads leaves before the retire check"
+    },
+    {
+      "id": "F15",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  const cap = retiredCount < 0 ? 0 : BASE_ROW_CAP;",
+      "replace": "  const cap = BASE_ROW_CAP - retiredCount;",
+      "note": "retired rows count toward the row cap"
+    },
+    {
+      "id": "F16",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "    if (houseRowRetired(row) || row.state !== 'awaiting_block') continue;",
+      "replace": "    if (row.state !== 'awaiting_block' && !houseRowRetired(row)) continue;",
+      "note": "retired rows are eligible for promotion"
+    }
+  ]
+}

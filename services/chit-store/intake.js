@@ -237,6 +237,7 @@ export function bookAwaiting(intake, input) {
     finality: 'pending',
     receiptId: null,
     epoch: null,
+    parkedAt: Math.floor(Date.now() / 1000),
   };
   if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
     row.paymentHash = input.paymentHash;

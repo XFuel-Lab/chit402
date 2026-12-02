@@ -20,8 +20,12 @@ import { normalizePaymentRef, sameNetwork, canonicalNetwork, encodeBase58 } from
 import { testSwitchesOn } from './test-switch.js';
 import { canonicalAuthNonce, confirmSettlement, evmAuthorizationRefusalDetail, evmFinality, expectedEvmChainId, facilitatorFieldsOk, localTransferIndex, readEvmAuthorization, readEvmReceipt, getChainReaderForTests, settlementRefusal, settlementSolanaRpcUrl } from './x402-chain.js';
 import { authorizationKey } from '../../../packages/cs2-core/line/index.mjs';
-import { findByPaymentRef, houseIntakeDir, openIntake } from '../../chit-store/intake.js';
-import { answerStoredHouseRow } from './v13-issue.js';
+import { findByPaymentRef, houseIntakeDir, openIntake, readIntakeLeaves, tokenHashHex } from '../../chit-store/intake.js';
+import { readPaymentReceipts } from '../../chit-sealer/rpc-base.js';
+import { bookAdmits } from '../../chit-sealer/close.js';
+import { answerStoredHouseRow, houseAuthorizationKey, houseRowRetired, readV13Runtime, resumeAwaitingHouse } from './v13-issue.js';
+import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
+import { legacyReason, retireLegacyRows } from './v13-retire.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled, v13Flags } from './v13-flags.js';
 import { recordReceiptFailure, refusalNetworkName, refusalSubReason } from './receipt-failures.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
@@ -604,6 +608,368 @@ export function startSolanaHoldSweep(store, cfg = {}) {
 export function stopSolanaHoldSweep() {
   if (solanaSweepTimer) clearInterval(solanaSweepTimer);
   solanaSweepTimer = null;
+}
+
+const BASE_SWEEP_MIN_MS = 5_000;
+const BASE_SWEEP_MAX_MS = 60_000;
+const BASE_SWEEP_DEFAULT_MS = 15_000;
+const BASE_BACKOFF_CAP_MS = 5 * 60 * 1000;
+const BASE_ROW_CAP = 20;
+const BASE_RPC_TIMEOUT_MS = 8_000;
+
+let baseSweepTimer = null;
+let baseSweepInflight = null;
+const baseBackoff = new Map();
+
+export function baseSweepIntervalMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return BASE_SWEEP_DEFAULT_MS;
+  return Math.min(Math.max(Math.floor(n), BASE_SWEEP_MIN_MS), BASE_SWEEP_MAX_MS);
+}
+
+function sweepArmed(env) {
+  return issuanceEnabled(env) === true
+    && mainnetSealerEnabled(env) === true
+    && storeEnabled(env) === true;
+}
+
+function normTxHex(value) {
+  const raw = String(value || '').toLowerCase().replace(/^0x/, '');
+  if (!/^[0-9a-f]{64}$/.test(raw)) return '';
+  return raw;
+}
+
+function fixedHex(value, bytes) {
+  const raw = String(value || '').trim().toLowerCase().replace(/^0x/, '');
+  if (!raw || raw.length > bytes * 2 || !/^[0-9a-f]+$/.test(raw)) return '';
+  return raw.padStart(bytes * 2, '0');
+}
+
+function qtyOf(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  if (!/^0x[0-9a-f]+$/.test(text) && !/^\d+$/.test(text)) return null;
+  try { return BigInt(text); } catch { return null; }
+}
+
+function receiptReady(receipt) {
+  if (!receipt || typeof receipt !== 'object') return false;
+  return receipt.status === '0x1' || receipt.status === '0x01' || receipt.status === 1;
+}
+
+function ownerMatches(row, caller) {
+  if (!row || !caller || caller.bookId !== row.bookId) return false;
+  if (typeof caller.token !== 'string' || typeof row.tokenHash !== 'string') return false;
+  if (!/^[0-9a-f]{64}$/.test(row.tokenHash)) return false;
+  const got = Buffer.from(tokenHashHex(caller.token), 'hex');
+  const want = Buffer.from(row.tokenHash, 'hex');
+  if (got.length !== want.length) return false;
+  return crypto.timingSafeEqual(got, want);
+}
+
+function paymentFromSettlement(rec) {
+  const settlement = rec && rec.settlement;
+  if (!settlement || typeof settlement !== 'object') return null;
+  const authorizer = fixedHex(settlement.authorizer, 20);
+  const nonce = fixedHex(settlement.authNonce, 32);
+  const token = fixedHex(settlement.token || rec.asset, 20);
+  const from = fixedHex(settlement.authorizer, 20);
+  const to = fixedHex(settlement.payTo || rec.payTo, 20);
+  const value = settlement.amount != null && settlement.amount !== ''
+    ? String(settlement.amount)
+    : (rec.amount != null ? String(rec.amount) : '');
+  if (!authorizer || !nonce || !token || !from || !to || value === '') return null;
+  const chainRaw = settlement.chainId != null ? settlement.chainId : rec.chainId;
+  if (chainRaw == null || Number(chainRaw) !== 8453) return null;
+  return {
+    chainId: 8453,
+    token,
+    authorizer,
+    nonce,
+    from,
+    to,
+    value,
+    method: 1,
+  };
+}
+
+function txMatches(txRef, want) {
+  return normTxHex(txRef) === want && want !== '';
+}
+
+function paymentForRow(store, row) {
+  const want = normTxHex(row && row.txHash);
+  if (!want || !store) return null;
+  if (typeof store.txFactsOf !== 'function' || typeof store.replayRecord !== 'function') return null;
+  const ref = normalizePaymentRef('eip155:8453', `0x${want}`);
+  if (!ref.ok) return null;
+  const facts = store.txFactsOf(ref.key);
+  const nonce = facts && facts.nonce;
+  if (!nonce) return null;
+  const rec = store.replayRecord(nonce);
+  if (!rec || !txMatches(rec.settlement && rec.settlement.txRef, want)) return null;
+  return paymentFromSettlement(rec);
+}
+
+function noteBackoff(ref, now, interval) {
+  const prev = baseBackoff.get(ref);
+  const delay = !prev ? interval : Math.min(prev.delay * 2, BASE_BACKOFF_CAP_MS);
+  baseBackoff.set(ref, { delay, until: now + delay });
+}
+
+async function blockStamp(url, fetchImpl, blockNumber, signal) {
+  let parsed;
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_getBlockByNumber',
+        params: [`0x${blockNumber.toString(16)}`, false],
+      }),
+      signal,
+    });
+    parsed = await res.json();
+  } catch {
+    return null;
+  }
+  const hash = String(parsed?.result?.hash || '').toLowerCase().replace(/^0x/, '');
+  const ts = parsed?.result?.timestamp;
+  let time = null;
+  try { time = ts == null ? null : Number(BigInt(ts)); } catch { time = null; }
+  if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isInteger(time)) return null;
+  return { hash, time };
+}
+
+async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let seen;
+  try {
+    seen = await readPaymentReceipts({
+      fetchImpl,
+      urls,
+      txHash: `0x${txHash}`,
+      timeoutMs,
+      signal,
+    });
+  } catch {
+    return { ok: false, retry: true, failed: true };
+  }
+  if (!seen || seen.ok !== true || !Array.isArray(seen.receipts)) {
+    return { ok: false, retry: true, failed: true };
+  }
+  const left = seen.receipts[0];
+  const right = seen.receipts[1];
+  if (!left || !right) return { ok: false, retry: true };
+  if (!receiptReady(left) || !receiptReady(right)) return { ok: false, retry: true };
+  const leftBlock = qtyOf(left.blockNumber);
+  const rightBlock = qtyOf(right.blockNumber);
+  const leftHash = String(left.blockHash || '').toLowerCase().replace(/^0x/, '');
+  const rightHash = String(right.blockHash || '').toLowerCase().replace(/^0x/, '');
+  const leftIndex = qtyOf(left.transactionIndex);
+  const rightIndex = qtyOf(right.transactionIndex);
+  if (leftBlock == null || rightBlock == null || leftBlock !== rightBlock) return { ok: false, retry: true };
+  if (!leftHash || leftHash !== rightHash) return { ok: false, retry: true };
+  if (leftIndex == null || rightIndex == null || leftIndex !== rightIndex) return { ok: false, retry: true };
+  const want = { token: payment.token, from: payment.from, to: payment.to, value: payment.value };
+  const logLeft = localTransferIndex(left.logs, want);
+  const logRight = localTransferIndex(right.logs, want);
+  if (!Number.isInteger(logLeft) || logLeft !== logRight) return { ok: false, retry: true };
+  const blockNumber = Number(leftBlock);
+  const txIndex = Number(leftIndex);
+  if (!Number.isSafeInteger(blockNumber) || !Number.isInteger(txIndex)) return { ok: false, retry: true };
+  const leftStamp = await blockStamp(urls[0], fetchImpl, blockNumber, signal);
+  const rightStamp = await blockStamp(urls[1], fetchImpl, blockNumber, signal);
+  if (!leftStamp || !rightStamp) return { ok: false, retry: true };
+  if (leftStamp.hash !== leftHash || rightStamp.hash !== rightHash) return { ok: false, retry: true };
+  if (leftStamp.time !== rightStamp.time) return { ok: false, retry: true };
+  const blockTime = leftStamp.time;
+  return {
+    ok: true,
+    observation: {
+      blockNumber,
+      blockHash: leftHash,
+      blockTime,
+      txIndex,
+      localLogIndex: logLeft,
+      txHash,
+      hourStart: blockTime - (blockTime % 3600),
+      finalizedNumber: null,
+    },
+  };
+}
+
+async function promoteParkedRow(row, opts) {
+  try {
+    return await promoteParkedBody(row, opts);
+  } catch {
+    return 'retry';
+  }
+}
+
+async function promoteParkedBody(row, opts) {
+  const runtime = readV13Runtime();
+  if (!runtime || !runtime.caller || !ownerMatches(row, runtime.caller)) return 'skip';
+  const store = opts.store || getActiveChallengeStore();
+  const payment = paymentForRow(store, row);
+  const bound = houseAuthorizationKey(payment);
+  if (!payment || !bound.ok || bound.hex !== row.paymentRef) return 'skip';
+  const txHash = normTxHex(row.txHash);
+  if (!txHash) return 'skip';
+  const agreed = await agreeParkedReceipt(opts.urls, opts.fetchImpl, txHash, payment, opts.timeoutMs);
+  if (!agreed.ok) {
+    if (agreed.failed) return 'retry'; // rpc failure leaves the row parked
+    if (agreed.retry) return 'retry';
+    return 'skip';
+  }
+  const caller = runtime.caller;
+  const resumed = await resumeAwaitingHouse({
+    row,
+    observation: agreed.observation,
+    payment,
+    caller,
+    baseUrl: opts.baseUrl || '',
+    beforeBook: opts.beforeBook,
+    intakeIo: opts.intakeIo,
+    env: opts.env,
+  });
+  if (!resumed || (resumed.status !== 202 && resumed.status !== 200)) return 'retry';
+  return 'promoted';
+}
+
+function sweepRetireLookup(opts) {
+  if (opts && opts.legacyLookup === null) return null;
+  if (opts && typeof opts.legacyLookup === 'function') return opts.legacyLookup;
+  if (legacyLookupBound()) return (tx, extra) => lookupLegacyPayment(tx, extra);
+  if (testSwitchesOn(opts && opts.env)) {
+    return async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
+  }
+  return null;
+}
+
+async function retireBeforePromote(dir, io, lookup) {
+  if (typeof lookup !== 'function') return { retired: 0, unresolved: 1 };
+  try {
+    return await retireLegacyRows({ dir, io, lookup });
+  } catch {
+    return { retired: 0, unresolved: 1 };
+  }
+}
+
+async function rowBlocksSweep(row, lookup) {
+  if (typeof lookup !== 'function' || !row || !row.txHash) return true;
+  try {
+    const found = await lookup(row.txHash);
+    return legacyReason(found) === 'unresolved';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * One pass over durable awaiting_block rows. Promotion goes through
+ * resumeAwaitingHouse. A miss, a disagreement, or an RPC error writes nothing.
+ * Retire runs before any promotion. Retired and unresolved rows stay put.
+ */
+export async function sweepBaseAwaiting(opts = {}) {
+  const env = opts.env || process.env;
+  if (!sweepArmed(env)) return { ok: true, promoted: 0, armed: false };
+  const runtime = readV13Runtime();
+  const dir = runtime && runtime.store && typeof runtime.store.dir === 'string' ? runtime.store.dir : '';
+  if (!dir || !runtime || !runtime.caller) return { ok: true, promoted: 0, armed: true };
+  let urls = Array.isArray(opts.urls) ? opts.urls.filter((url) => typeof url === 'string' && url) : null;
+  if (!urls || urls.length === 0) {
+    try {
+      const { assertSealerRpcPair } = await import('../../chit-sealer/rpc-base.js');
+      urls = assertSealerRpcPair(env.CHIT_SEALER_RPC_URL, env.CHIT_SEALER_RPC_URL_2, env);
+    } catch {
+      return { ok: false, promoted: 0, reason: 'anchor_rpc_unavailable' };
+    }
+  }
+  if (!Array.isArray(urls) || urls.length < 2) return { ok: false, promoted: 0, reason: 'anchor_rpc_unavailable' };
+  const lookup = sweepRetireLookup(opts);
+  await retireBeforePromote(dir, runtime.store.io, lookup);
+  const loaded = readIntakeLeaves(dir, runtime.store.io);
+  if (!loaded.ok || !Array.isArray(loaded.leaves)) return { ok: false, promoted: 0, reason: 'intake_unreadable' };
+  const now = typeof opts.now === 'function' ? Number(opts.now()) : Date.now();
+  const interval = baseSweepIntervalMs(opts.intervalMs);
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : BASE_RPC_TIMEOUT_MS;
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
+  const parked = [];
+  let retiredCount = 0;
+  for (let i = 0; i < loaded.leaves.length; i += 1) {
+    const row = loaded.leaves[i];
+    if (!row || row.line != null) continue;
+    if (houseRowRetired(row)) retiredCount += 1;
+    if (houseRowRetired(row) || row.state !== 'awaiting_block') continue;
+    parked.push(row);
+  }
+  const eligible = [];
+  for (let i = 0; i < parked.length; i += 1) {
+    const row = parked[i];
+    const mark = baseBackoff.get(row.paymentRef);
+    if (mark && Number.isFinite(now) && now < mark.until) continue;
+    if (await rowBlocksSweep(row, lookup)) continue;
+    const payment = paymentForRow(opts.store || getActiveChallengeStore(), row);
+    if (!payment) continue;
+    const admitted = bookAdmits(runtime.store, row.bookId, payment.from);
+    if (!admitted.ok) continue;
+    eligible.push(row);
+  }
+  const cap = retiredCount < 0 ? 0 : BASE_ROW_CAP;
+  const batch = eligible.slice(0, cap);
+  let promoted = 0;
+  let retried = 0;
+  for (let i = 0; i < batch.length; i += 1) {
+    const row = batch[i];
+    const outcome = await promoteParkedRow(row, {
+      ...opts,
+      urls,
+      timeoutMs,
+      fetchImpl,
+      env,
+    });
+    if (outcome === 'promoted') {
+      baseBackoff.delete(row.paymentRef);
+      promoted += 1;
+    } else if (outcome === 'retry') {
+      noteBackoff(row.paymentRef, Number.isFinite(now) ? now : Date.now(), interval);
+      retried += 1;
+    }
+  }
+  return { ok: true, promoted, retried, seen: parked.length, attempted: batch.length, armed: true };
+}
+
+export function startBaseAwaitingSweep(store, cfg = {}) {
+  const env = cfg.env || process.env;
+  if (!sweepArmed(env)) return { started: false };
+  if (baseSweepTimer) return { started: true, already: true };
+  const interval = baseSweepIntervalMs(cfg.intervalMs);
+  const opts = { ...cfg, env, store: store || cfg.store || getActiveChallengeStore() };
+  const tick = () => {
+    if (baseSweepInflight) return baseSweepInflight;
+    baseSweepInflight = sweepBaseAwaiting(opts).catch(() => ({ ok: false, promoted: 0 })).finally(() => {
+      baseSweepInflight = null;
+    });
+    return baseSweepInflight;
+  };
+  const first = tick();
+  baseSweepTimer = setInterval(tick, interval);
+  if (typeof baseSweepTimer.unref === 'function') baseSweepTimer.unref();
+  return { started: true, first, intervalMs: interval };
+}
+
+export function stopBaseAwaitingSweep() {
+  if (baseSweepTimer) clearInterval(baseSweepTimer);
+  baseSweepTimer = null;
+  baseSweepInflight = null;
+  baseBackoff.clear();
 }
 
 async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) {
