@@ -34,7 +34,7 @@ import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
-import { readV13Runtime, rebuildHouseLine } from './v13-issue.js';
+import { houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -134,6 +134,7 @@ const PARKED_STALL_FILE = 'parked-stall-seen.json';
 const PARKED_STALL_DEFAULT = 900;
 const PARKED_STALL_MIN = 600;
 const PARKED_STALL_MAX = 1800;
+const PARKED_SEEN_CAP = 512;
 const stallSeenMem = new Map();
 const parkedStallMem = new Map();
 
@@ -1252,7 +1253,8 @@ function readParkedSeen(dir, now) {
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { rows: Object.create(null), missing: true };
+    const kept = parkedStallMem.get(dir);
+    return { rows: kept ? { ...kept } : Object.create(null), corrupt: true };
   }
   const rows = Object.create(null);
   const source = parsed && parsed.v === 1 && parsed.rows && typeof parsed.rows === 'object' ? parsed.rows : null;
@@ -1279,6 +1281,35 @@ function writeParkedSeen(dir, rows) {
     clean[key] = at;
   }
   atomicReplace(dir, parkedSeenFile(dir), `${JSON.stringify({ v: 1, rows: clean })}\n`);
+}
+
+function legacyParkedRow(row) {
+  if (!row || houseRowRetired(row)) return false;
+  if (row.state !== 'awaiting_block' || row.line != null) return false;
+  if (Number.isSafeInteger(row.parkedAt) && row.parkedAt >= 0) return false;
+  return typeof row.paymentRef === 'string' && /^[0-9a-f]{160}$/.test(row.paymentRef);
+}
+
+function pruneParkedRows(rows, leaves) {
+  const live = new Set();
+  const list = Array.isArray(leaves) ? leaves : [];
+  for (let i = 0; i < list.length; i += 1) {
+    if (legacyParkedRow(list[i])) live.add(list[i].paymentRef);
+  }
+  const kept = [];
+  const keys = Object.keys(rows || {});
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (!live.has(key)) continue;
+    const at = rows[key];
+    if (!Number.isSafeInteger(at) || at < 0) continue;
+    kept.push([key, at]);
+  }
+  kept.sort((a, b) => (a[1] - b[1]) || (a[0] < b[0] ? -1 : 1));
+  const capped = kept.slice(0, PARKED_SEEN_CAP);
+  const out = Object.create(null);
+  for (let i = 0; i < capped.length; i += 1) out[capped[i][0]] = capped[i][1];
+  return out;
 }
 
 function legacyParkedAt(dir, rows, paymentRef, now, unreadable) {
@@ -1348,7 +1379,7 @@ export function intakeStall(session) {
     if (heldLeaves.ok && Array.isArray(heldLeaves.leaves)) {
       for (let i = 0; i < heldLeaves.leaves.length; i += 1) {
         const row = heldLeaves.leaves[i];
-        if (!row || row.state !== 'awaiting_block' || row.line != null) continue;
+        if (!row || houseRowRetired(row) || row.state !== 'awaiting_block' || row.line != null) continue;
         let originAt = null;
         if (Number.isSafeInteger(row.parkedAt) && row.parkedAt >= 0) {
           if (row.parkedAt <= now) originAt = row.parkedAt;
@@ -1360,9 +1391,13 @@ export function intakeStall(session) {
         if (originAt != null && now - originAt > threshold) parkedLate = true;
       }
     }
-    if (parkedDirty && seen.unreadable !== true) {
+    const leaves = heldLeaves.ok ? heldLeaves.leaves : [];
+    const pruned = pruneParkedRows(seen.rows, leaves);
+    const prunedCount = Object.keys(pruned).length;
+    const priorCount = Object.keys(seen.rows).length;
+    if ((parkedDirty || prunedCount !== priorCount || seen.corrupt === true) && seen.unreadable !== true) {
       parkedStallMem.delete(session.dir);
-      try { writeParkedSeen(session.dir, seen.rows); } catch { /* the next tick rewrites a missing file */ }
+      try { writeParkedSeen(session.dir, pruned); } catch { /* the next tick rewrites a missing file */ }
     }
   } catch {
     // A missing intake file is not a stall by itself.
