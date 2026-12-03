@@ -91,6 +91,19 @@ export const CORPUS_FLIP_LIST: readonly string[] = Object.freeze([]);
 const RECEIPT_KEYS = new Set(['v', 'schema', 'line', 'index', 'epoch', 'contract', 'proof', 'slotKey', 'slotValue', 'slotProof', 'keySlotProof', 'keySlotValue', 'admissionBlock', 'priorSlotProof', 'priorKeyProof', 'signedDomain', 'paymentProof', 'saltedBook']);
 const LEAF_KEYS = new Set(['leaf', 'leafHash', 'leaf_hash']);
 const SIZE_KEYS = new Set(['treeSize', 'tree_size', 'size']);
+/**
+ * Markers of the holder body. `size` is not one of them: on the verifier
+ * shape it stays `caller_supplied_tree_size`.
+ */
+const SERVED_MARKERS = ['id', 'bookId', 'hourStart', 'root', 'stateRoot', 'epochProof'] as const;
+export const SERVED_RECEIPT_KEYS: readonly string[] = Object.freeze([
+  'v', 'schema', 'id', 'bookId', 'epoch', 'hourStart', 'size', 'root', 'stateRoot',
+  'index', 'line', 'proof', 'epochProof', 'paymentProof', 'saltedBook', 'slotKey', 'slotValue', 'slotProof',
+]);
+const SERVED_KEY_SET = new Set<string>(SERVED_RECEIPT_KEYS);
+/** Hex length of a 32-byte bitmap plus 256 siblings of 32 bytes. Checked before any decode. */
+export const EPOCH_PROOF_MAX_CHARS = 16448;
+export const SERVED_UNCHECKED_NOTE = 'served id, bookId and epochProof are not checked';
 const PIN_KEYS = ['chainId', 'address', 'codeHash', 'predecessor', 'checkpoint', 'genesisHourStart', 'retireHourStart'];
 const NARROW_KEYS = new Set(['chainId', 'address', 'revokeAfterEpoch', 'retireHourStart']);
 
@@ -178,6 +191,18 @@ export interface ParsedReceipt {
   lineHex: string;
   paymentProof: Uint8Array;
   saltedBook: Uint8Array | null;
+  /** Null on the verifier shape. Never a proof input. */
+  served: ServedClaims | null;
+}
+
+export interface ServedClaims {
+  root: string;
+  stateRoot: string;
+  size: number;
+  hourStart: number;
+  epochProof: string;
+  id: string;
+  bookId: string;
 }
 
 export interface ChainLog {
@@ -281,6 +306,8 @@ export interface V13Hooks {
     proof: Uint8Array,
     stateRoot: string,
   ) => { ok: boolean; reason: string | null; exit: 0 | 1 | 2 };
+  /** Served epochProof structure. False is exit 1 bad_receipt. */
+  epochProof?: (proof: string) => boolean;
 }
 
 export interface V13Result {
@@ -294,6 +321,8 @@ export interface V13Result {
   hourStart: number | null;
   anchorBlock: number | null;
   paymentBlock: number | null;
+  /** Set only for a served-shape body. Omitted on the verifier shape. */
+  servedNote?: string;
 }
 
 const PASS: V13Checks = {
@@ -305,6 +334,17 @@ const PASS: V13Checks = {
   shape: 'pass',
 };
 
+const UNCHECKED: V13Checks = {
+  signature: 'could_not_check',
+  key_window: 'could_not_check',
+  payment_binding: 'could_not_check',
+  log_inclusion: 'could_not_check',
+  anchor: 'could_not_check',
+  shape: 'could_not_check',
+};
+
+// The all-pass spread. fail() does not use it: a check that did not run is could_not_check.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function checks(patch: Partial<V13Checks>): V13Checks {
   return { ...PASS, ...patch };
 }
@@ -363,6 +403,42 @@ export function isExactV13Receipt(value: unknown): boolean {
   return true;
 }
 
+/**
+ * Served holder body. A legacy envelope and the verifier shape stay out.
+ * `size` alone does not select this shape.
+ */
+export function isServedShape(value: unknown): boolean {
+  if (!isPlain(value)) return false;
+  if (hasOwn(value, 'issuer_signature')) return false;
+  if (!isExactV13Receipt(value)) return false;
+  return SERVED_MARKERS.some((key) => hasOwn(value, key));
+}
+
+/** The one ceremony pin for a chain. None, or more than one, is not a contract. */
+export function servedContract(pins: readonly ContractPin[], chainId: number): string | null {
+  const matches = pins.filter((item) => item.chainId === chainId);
+  if (matches.length !== 1) return null;
+  return matches[0].address;
+}
+
+function lowerHash64(value: unknown): string | null {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) return null;
+  return value;
+}
+
+function anchorHex(value: string): string {
+  const body = value.startsWith('0x') || value.startsWith('0X') ? value.slice(2) : value;
+  return body.toLowerCase();
+}
+
+function servedHeadAgrees(served: ServedClaims, head: AnchoredEvent): boolean {
+  if (served.root !== anchorHex(head.root)) return false;
+  if (served.stateRoot !== anchorHex(head.stateRoot)) return false;
+  if (BigInt(served.size) !== head.size) return false;
+  if (BigInt(served.hourStart) !== head.hourStart) return false;
+  return true;
+}
+
 function fail(exit: 0 | 1 | 2, reason: string, world: V13World, patch: Partial<V13Checks>, message: string): V13Result {
   return {
     exit,
@@ -370,7 +446,7 @@ function fail(exit: 0 | 1 | 2, reason: string, world: V13World, patch: Partial<V
     message,
     prints: [],
     liveExtension: world.liveExtension,
-    checks: checks(patch),
+    checks: { ...UNCHECKED, ...patch },
     history: world.history,
     hourStart: null,
     anchorBlock: null,
@@ -441,6 +517,7 @@ const MESSAGES: Record<string, string> = {
   state_unproven: 'The state inclusion could not be checked.',
   payment_after_anchor: 'The payment block is after the anchor that covers the line.',
   payment_unchecked: 'The payment header could not be checked.',
+  served_field_mismatch: 'A served field does not match the anchored epoch.',
 };
 
 export const PAYMENT_SLOT_MISSING = 'The payment slot proof is missing.';
@@ -464,6 +541,7 @@ function readProof(value: Record<string, unknown>, key: string): { ok: true; pro
 
 export function parseV13Receipt(value: unknown): { ok: true; receipt: ParsedReceipt } | { ok: false; exit: 1; reason: string } {
   if (!isPlain(value)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  if (isServedShape(value)) return parseServedReceipt(value);
   for (const key of Object.keys(value)) {
     if (LEAF_KEYS.has(key)) return { ok: false, exit: 1, reason: 'caller_supplied_leaf' };
     if (SIZE_KEYS.has(key)) return { ok: false, exit: 1, reason: 'caller_supplied_tree_size' };
@@ -572,6 +650,90 @@ export function parseV13Receipt(value: unknown): { ok: true; receipt: ParsedRece
       lineHex: lineBody,
       paymentProof: paymentRead.proof,
       saltedBook,
+      served: null,
+    },
+  };
+}
+
+function parseServedReceipt(value: Record<string, unknown>): { ok: true; receipt: ParsedReceipt } | { ok: false; exit: 1; reason: string } {
+  // Sole gate for a contract key. It is not part of the served key set.
+  if (hasOwn(value, 'contract')) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  for (const key of Object.keys(value)) {
+    if (key === 'contract') continue;
+    if (!SERVED_KEY_SET.has(key)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  }
+  for (const key of SERVED_KEY_SET) {
+    if (!hasOwn(value, key)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  }
+  let id = '';
+  if (hasOwn(value, 'id')) {
+    if (typeof value.id !== 'string' || !/^[0-9a-f]{32}$/.test(value.id)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    id = value.id;
+  }
+  let bookId = '';
+  if (hasOwn(value, 'bookId')) {
+    if (typeof value.bookId !== 'string' || !/^[0-9a-f]{64}$/.test(value.bookId)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    bookId = value.bookId;
+  }
+  const root = hasOwn(value, 'root') ? lowerHash64(value.root) : '';
+  const stateRoot = hasOwn(value, 'stateRoot') ? lowerHash64(value.stateRoot) : '';
+  if (hasOwn(value, 'root') && !root) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  if (hasOwn(value, 'stateRoot') && !stateRoot) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  let hourStart = 0;
+  if (hasOwn(value, 'hourStart')) {
+    if (!isJsonInteger(value.hourStart) || value.hourStart < 0 || !Number.isSafeInteger(value.hourStart) || value.hourStart % 3600 !== 0) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    hourStart = value.hourStart;
+  }
+  let size = 0;
+  if (hasOwn(value, 'size')) {
+    const sizeOk = isJsonInteger(value.size) && Number.isSafeInteger(value.size) && value.size >= 1;
+    if (!sizeOk) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    const sizeNum = value.size as number;
+    if (!isJsonInteger(value.index) || sizeNum <= value.index) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    size = sizeNum;
+  }
+  let epochProof = '';
+  if (hasOwn(value, 'epochProof')) {
+    if (typeof value.epochProof !== 'string' || value.epochProof.length > EPOCH_PROOF_MAX_CHARS) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    if (value.epochProof.length % 2 !== 0 || !/^[0-9a-f]+$/.test(value.epochProof)) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    epochProof = value.epochProof;
+  }
+  const shared: Record<string, unknown> = {
+    v: value.v,
+    schema: value.schema,
+    line: value.line,
+    index: value.index,
+    epoch: value.epoch,
+    contract: ZERO_ADDRESS,
+    proof: value.proof,
+    slotKey: value.slotKey,
+    slotValue: value.slotValue,
+    slotProof: value.slotProof,
+    paymentProof: value.paymentProof,
+    saltedBook: value.saltedBook,
+  };
+  const parsed = parseV13Receipt(shared);
+  if (!parsed.ok) return parsed;
+  return {
+    ok: true,
+    receipt: {
+      ...parsed.receipt,
+      contract: '',
+      served: {
+        root: root || '',
+        stateRoot: stateRoot || '',
+        size,
+        hourStart,
+        epochProof,
+        id,
+        bookId,
+      },
     },
   };
 }
@@ -914,51 +1076,75 @@ function anchorTiming(hourStart: number, anchorTime: number): string {
 }
 
 export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13Result {
+  const servedUnchecked = isServedShape(receipt);
+  const done: Partial<V13Checks> = {};
+  const finish = (result: V13Result): V13Result => {
+    if (servedUnchecked) result.servedNote = SERVED_UNCHECKED_NOTE;
+    return result;
+  };
+  const stop = (
+    exit: 0 | 1 | 2,
+    reason: string,
+    scope: V13World,
+    patch: Partial<V13Checks>,
+    message: string,
+  ): V13Result => finish(fail(exit, reason, scope, { ...done, ...patch }, message));
   const parsed = parseV13Receipt(receipt);
   if (!parsed.ok) {
-    const reason = parsed.reason;
-    const shape = reason === 'caller_supplied_leaf' || reason === 'caller_supplied_tree_size' || reason === 'bad_receipt';
-    return fail(1, reason, world, { shape: shape ? 'fail' : 'pass' }, messageOf(reason));
+    // The parser ran and refused the body. shape pass would be a false claim.
+    return stop(1, parsed.reason, world, { shape: 'fail' }, messageOf(parsed.reason));
+  }
+  done.shape = 'pass';
+  if (parsed.receipt.served && hooks.epochProof && !hooks.epochProof(parsed.receipt.served.epochProof)) {
+    return stop(1, 'bad_receipt', world, { shape: 'fail' }, messageOf('bad_receipt'));
   }
   if (!world.snapshotSigned) {
-    return fail(1, 'snapshot_signature_invalid', world, { key_window: 'fail' }, messageOf('snapshot_signature_invalid'));
+    return stop(1, 'snapshot_signature_invalid', world, { key_window: 'fail' }, messageOf('snapshot_signature_invalid'));
   }
   if (!world.history.ok) {
     const reason = world.history.reason || 'issuer_history_invalid';
-    return fail(1, reason, world, { key_window: 'fail' }, messageOf(reason));
+    return stop(1, reason, world, { key_window: 'fail' }, messageOf(reason));
   }
   const listed = contractsFromPayload(world.bundledPayload);
-  if (!listed.ok) return fail(1, listed.reason, world, { key_window: 'fail' }, messageOf(listed.reason));
+  if (!listed.ok) return stop(1, listed.reason, world, { key_window: 'fail' }, messageOf(listed.reason));
   const narrowing = readNarrowing(world.narrowing);
-  if (!narrowing.ok) return fail(1, narrowing.reason, world, { key_window: 'fail' }, messageOf(narrowing.reason));
+  if (!narrowing.ok) return stop(1, narrowing.reason, world, { key_window: 'fail' }, messageOf(narrowing.reason));
   const applied = applyNarrowing(listed.pins, narrowing.rows);
-  if (!applied.ok) return fail(1, applied.reason, world, { key_window: 'fail' }, messageOf(applied.reason));
+  if (!applied.ok) return stop(1, applied.reason, world, { key_window: 'fail' }, messageOf(applied.reason));
   if (!world.line) {
     if (world.lineReason === 'verifier_runtime_missing') {
-      return fail(2, 'verifier_runtime_missing', world, { anchor: 'could_not_check' }, messageOf('verifier_runtime_missing'));
+      return stop(2, 'verifier_runtime_missing', world, { anchor: 'could_not_check' }, messageOf('verifier_runtime_missing'));
     }
     if (world.lineReason === 'sigma_not_core') {
-      return fail(1, 'sigma_not_core', world, { shape: 'fail' }, messageOf('sigma_not_core'));
+      return stop(1, 'sigma_not_core', world, { shape: 'fail' }, messageOf('sigma_not_core'));
     }
-    return fail(1, 'bad_line', world, { shape: 'fail' }, world.lineReason || messageOf('bad_line'));
+    return stop(1, 'bad_line', world, { shape: 'fail' }, world.lineReason || messageOf('bad_line'));
   }
-  const pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;
-  if (!pin) return fail(2, 'contract_not_pinned', world, { anchor: 'could_not_check' }, messageOf('contract_not_pinned'));
-  if (!world.rpcConfigured) return fail(2, 'rpc_unconfigured', world, { anchor: 'could_not_check' }, messageOf('rpc_unconfigured'));
-  if (world.rpcReason === 'rpc_disagreement') return fail(2, 'rpc_disagreement', world, { anchor: 'could_not_check' }, messageOf('rpc_disagreement'));
-  if (world.getterReason === 'rpc_disagreement') return fail(2, world.getterReason, world, { anchor: 'could_not_check' }, messageOf(world.getterReason));
-  if (world.getterReason) return fail(2, 'rpc_unreachable', world, { anchor: 'could_not_check' }, messageOf('rpc_unreachable'));
-  if (world.canonical === 'unreachable') return fail(2, 'rpc_unreachable', world, { anchor: 'could_not_check' }, messageOf('rpc_unreachable'));
-  if (world.finalizedNumber == null) return fail(2, 'finality_unavailable', world, { anchor: 'could_not_check' }, messageOf('finality_unavailable'));
-  if (parsed.receipt.epoch === 0) return fail(1, 'bad_epoch', world, { anchor: 'fail' }, messageOf('bad_epoch'));
-  if (world.headAbsent) return fail(2, 'not_anchored', world, { anchor: 'could_not_check' }, messageOf('not_anchored'));
+  let pin: ContractPin | null = null;
+  if (parsed.receipt.served) {
+    const address = servedContract(applied.pins, world.line.chainId);
+    pin = address == null ? null : applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === address) ?? null;
+    if (pin) parsed.receipt.contract = pin.address;
+  } else {
+    pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;
+  }
+  if (!pin) return stop(2, 'contract_not_pinned', world, { anchor: 'could_not_check' }, messageOf('contract_not_pinned'));
+  done.key_window = 'pass';
+  if (!world.rpcConfigured) return stop(2, 'rpc_unconfigured', world, { anchor: 'could_not_check' }, messageOf('rpc_unconfigured'));
+  if (world.rpcReason === 'rpc_disagreement') return stop(2, 'rpc_disagreement', world, { anchor: 'could_not_check' }, messageOf('rpc_disagreement'));
+  if (world.getterReason === 'rpc_disagreement') return stop(2, world.getterReason, world, { anchor: 'could_not_check' }, messageOf(world.getterReason));
+  if (world.getterReason) return stop(2, 'rpc_unreachable', world, { anchor: 'could_not_check' }, messageOf('rpc_unreachable'));
+  if (world.canonical === 'unreachable') return stop(2, 'rpc_unreachable', world, { anchor: 'could_not_check' }, messageOf('rpc_unreachable'));
+  if (world.finalizedNumber == null) return stop(2, 'finality_unavailable', world, { anchor: 'could_not_check' }, messageOf('finality_unavailable'));
+  if (parsed.receipt.epoch === 0) return stop(1, 'bad_epoch', world, { anchor: 'fail' }, messageOf('bad_epoch'));
+  if (world.headAbsent) return stop(2, 'not_anchored', world, { anchor: 'could_not_check' }, messageOf('not_anchored'));
   const mine = world.events.filter((event) => event.address.toLowerCase() === parsed.receipt.contract);
   const stored = mine.filter((event) => event.epoch === BigInt(parsed.receipt.epoch) && event.blockNumber <= (world.finalizedNumber as number));
   stored.sort((a, b) => a.logIndex - b.logIndex);
   // An anchored head whose tree does not contain the index is invalid.
   // The epoch was written once; a later leaf is a later epoch, not this one.
   if (stored[0] && BigInt(parsed.receipt.index) >= stored[0].size) {
-    return fail(1, 'not_first_anchor', world, { anchor: 'fail', log_inclusion: 'fail' }, messageOf('not_first_anchor'));
+    return stop(1, 'not_first_anchor', world, { anchor: 'fail', log_inclusion: 'fail' }, messageOf('not_first_anchor'));
   }
   const earliest = firstCovering(mine, parsed.receipt.index, world.finalizedNumber);
   const claimed = firstCovering(
@@ -967,72 +1153,80 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     world.finalizedNumber,
   );
   const head = claimed ?? earliest;
-  if (!head) return fail(2, 'pre_anchor', world, { anchor: 'could_not_check', log_inclusion: 'could_not_check' }, messageOf('pre_anchor'));
+  if (!head) return stop(2, 'pre_anchor', world, { anchor: 'could_not_check', log_inclusion: 'could_not_check' }, messageOf('pre_anchor'));
   const sized = treeSizeFromHead(head.size);
-  if (!sized.ok) return fail(1, 'tree_size_above_cap', world, { log_inclusion: 'fail' }, messageOf('tree_size_above_cap'));
+  if (!sized.ok) return stop(1, 'tree_size_above_cap', world, { log_inclusion: 'fail' }, messageOf('tree_size_above_cap'));
   if (head.kind !== 0 && head.kind !== 1) {
-    return fail(1, 'unknown_anchor_kind', world, { anchor: 'fail' }, messageOf('unknown_anchor_kind'));
+    return stop(1, 'unknown_anchor_kind', world, { anchor: 'fail' }, messageOf('unknown_anchor_kind'));
   }
   if (head.epoch !== BigInt(parsed.receipt.epoch)) {
-    return fail(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
+    return stop(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
+  }
+  // Claimed-epoch head only. firstHourly below still feeds proof math.
+  // On a body that can exit 0 the two state roots are the same: the RPC
+  // world marks every head kind 0, and a prior epoch that covers the index
+  // is not_first_anchor before this comparison can succeed.
+  if (parsed.receipt.served && !servedHeadAgrees(parsed.receipt.served, head)) {
+    return stop(1, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));
   }
   if (head.epoch > 0n && world.priorStatus === 'unreadable') {
-    return fail(2, 'prior_epoch_missing', world, { anchor: 'could_not_check' }, messageOf('prior_epoch_missing'));
+    return stop(2, 'prior_epoch_missing', world, { anchor: 'could_not_check' }, messageOf('prior_epoch_missing'));
   }
   const priors = mine.filter((event) => event.epoch === head.epoch - 1n && event.blockNumber <= (world.finalizedNumber as number));
   priors.sort((a, b) => b.logIndex - a.logIndex);
   const prior = priors[0];
   if (head.epoch > 1n && !prior) {
-    return fail(2, 'prior_epoch_missing', world, { anchor: 'could_not_check' }, messageOf('prior_epoch_missing'));
+    return stop(2, 'prior_epoch_missing', world, { anchor: 'could_not_check' }, messageOf('prior_epoch_missing'));
   }
   if (earliest && head.epoch > earliest.epoch + 1n) {
-    return fail(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
+    return stop(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
   }
   if (head.epoch > 0n && prior && prior.size > BigInt(parsed.receipt.index)) {
-    return fail(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
+    return stop(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
   }
   const allowedVersions = pin.checkpointVersions ?? [1];
   if (world.checkpointVersion == null || !allowedVersions.includes(world.checkpointVersion)) {
-    return fail(2, 'checkpoint_version', world, { anchor: 'could_not_check' }, messageOf('checkpoint_version'));
+    return stop(2, 'checkpoint_version', world, { anchor: 'could_not_check' }, messageOf('checkpoint_version'));
   }
   // Code hash before freeze or retirement. A spoofed revert must not pass
   // as "not frozen" and then reach a later pin check.
-  if (!world.codeHash) return fail(2, 'code_unreadable', world, { anchor: 'could_not_check' }, messageOf('code_unreadable'));
+  if (!world.codeHash) return stop(2, 'code_unreadable', world, { anchor: 'could_not_check' }, messageOf('code_unreadable'));
   if (world.codeHash.toLowerCase() !== pin.codeHash.toLowerCase()) {
-    return fail(2, 'code_hash_mismatch', world, { anchor: 'could_not_check' }, messageOf('code_hash_mismatch'));
+    return stop(2, 'code_hash_mismatch', world, { anchor: 'could_not_check' }, messageOf('code_hash_mismatch'));
   }
   if (runtimeClass(world.codeHash) !== 'pre' && !anchorStateDecoded(world)) {
-    return fail(2, 'anchor_state_unreadable', world, { anchor: 'could_not_check' }, messageOf('anchor_state_unreadable'));
+    return stop(2, 'anchor_state_unreadable', world, { anchor: 'could_not_check' }, messageOf('anchor_state_unreadable'));
   }
   const halted = anchorHalt(world, parsed.receipt.epoch);
   if (!halted.ok) {
-    return fail(halted.exit, halted.reason, world, {
+    return stop(halted.exit, halted.reason, world, {
       anchor: halted.exit === 1 ? 'fail' : 'could_not_check',
     }, messageOf(halted.reason));
   }
   // A genesisHourStart() revert is v0 (no getter). The pin's bounds stand.
   if (world.chainGenesis != null && world.chainGenesis !== pin.genesisHourStart) {
-    return fail(1, 'hour_outside_coverage', world, { anchor: 'fail' }, messageOf('hour_outside_coverage'));
+    return stop(1, 'hour_outside_coverage', world, { anchor: 'fail' }, messageOf('hour_outside_coverage'));
   }
   const hour = safeHour(head.hourStart);
   if (hour == null || !hourInCoverage(pin, hour)) {
-    return fail(1, 'hour_outside_coverage', world, { anchor: 'fail' }, messageOf('hour_outside_coverage'));
+    return stop(1, 'hour_outside_coverage', world, { anchor: 'fail' }, messageOf('hour_outside_coverage'));
   }
   const revoke = applied.revokeAfter.get(pinKey(pin.chainId, pin.address));
   if (revoke != null && parsed.receipt.epoch > revoke) {
-    return fail(1, 'revoked_after_epoch', world, { anchor: 'fail' }, messageOf('revoked_after_epoch'));
+    return stop(1, 'revoked_after_epoch', world, { anchor: 'fail' }, messageOf('revoked_after_epoch'));
   }
   if (pin.predecessor !== ZERO_ADDRESS) {
-    if (world.successor === 'unreadable') return fail(2, 'successor_unreadable', world, { anchor: 'could_not_check' }, messageOf('successor_unreadable'));
-    if (world.successor !== 'match') return fail(1, 'lineage_successor_mismatch', world, { anchor: 'fail' }, messageOf('lineage_successor_mismatch'));
+    if (world.successor === 'unreadable') return stop(2, 'successor_unreadable', world, { anchor: 'could_not_check' }, messageOf('successor_unreadable'));
+    if (world.successor !== 'match') return stop(1, 'lineage_successor_mismatch', world, { anchor: 'fail' }, messageOf('lineage_successor_mismatch'));
   }
   if (world.ownRetired === 'successor_unreadable') {
-    return fail(2, 'successor_unreadable', world, { anchor: 'could_not_check' }, messageOf('successor_unreadable'));
+    return stop(2, 'successor_unreadable', world, { anchor: 'could_not_check' }, messageOf('successor_unreadable'));
   }
+  done.anchor = 'pass';
   const leaf = hooks.leafHash(world.line.bytes);
-  if (!leaf.ok) return fail(1, 'bad_line', world, { shape: 'fail' }, messageOf('bad_line'));
+  if (!leaf.ok) return stop(1, 'bad_line', world, { shape: 'fail' }, messageOf('bad_line'));
   const included = hooks.verifyInclusion(bytesToHex(leaf.hash), parsed.receipt.index, sized.size, head.root, parsed.receipt.proof);
-  if (!included.ok) return fail(1, 'not_in_log', world, { log_inclusion: 'fail' }, messageOf('not_in_log'));
+  if (!included.ok) return stop(1, 'not_in_log', world, { log_inclusion: 'fail' }, messageOf('not_in_log'));
   const hourly = firstHourly(mine, parsed.receipt.index, world.finalizedNumber);
   const stateRoot = hourly ? hourly.stateRoot : head.stateRoot;
   const proved = hooks.stateOk(stateRoot);
@@ -1042,18 +1236,18 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
       ? { ok: false, reason: 'state_unproven', exit: 2 as 0 | 1 | 2 }
       : { ok: proved.ok, reason: proved.reason, exit: proved.exit ?? (proved.ok ? 0 : 2) };
   if (!proof.ok && !hourly && proof.exit === 1) {
-    return fail(2, 'pending_hourly_close', world, { log_inclusion: 'could_not_check' }, messageOf('pending_hourly_close'));
+    return stop(2, 'pending_hourly_close', world, { log_inclusion: 'could_not_check' }, messageOf('pending_hourly_close'));
   }
   if (!proof.ok && proof.exit === 1) {
-    return fail(1, proof.reason || 'not_in_state', world, { log_inclusion: 'fail' }, messageOf(proof.reason || 'not_in_state'));
+    return stop(1, proof.reason || 'not_in_state', world, { log_inclusion: 'fail' }, messageOf(proof.reason || 'not_in_state'));
   }
   if (!proof.ok) {
-    return fail(2, proof.reason || 'state_unproven', world, { log_inclusion: 'could_not_check' }, messageOf(proof.reason || 'state_unproven'));
+    return stop(2, proof.reason || 'state_unproven', world, { log_inclusion: 'could_not_check' }, messageOf(proof.reason || 'state_unproven'));
   }
   // Both fields are required on a v13 receipt. Older shapes never reach this path.
   const requirePaymentSlot = true;
   if (requirePaymentSlot && (parsed.receipt.saltedBook == null || parsed.receipt.paymentProof.length < 32)) {
-    return fail(2, 'payment_unchecked', world, { payment_binding: 'could_not_check' }, PAYMENT_SLOT_MISSING);
+    return stop(2, 'payment_unchecked', world, { payment_binding: 'could_not_check' }, PAYMENT_SLOT_MISSING);
   }
   if (requirePaymentSlot) {
     const bound = hooks.paymentOk
@@ -1061,7 +1255,7 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
       : { ok: false, exit: 2 as const, reason: 'payment_unchecked' };
     if (!bound.ok) {
       const exit = bound.exit === 1 ? 1 : 2;
-      return fail(exit, bound.reason || 'payment_unchecked', world, {
+      return stop(exit, bound.reason || 'payment_unchecked', world, {
         payment_binding: exit === 1 ? 'fail' : 'could_not_check',
       }, messageOf(bound.reason || 'payment_unchecked'));
     }
@@ -1070,23 +1264,24 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
   if (hooks.slotShape) {
     const shape = hooks.slotShape(stateRoot);
     if (!shape.ok) {
-      return fail(2, shape.reason || 'newer_rules', world, { log_inclusion: 'could_not_check' }, messageOf(shape.reason || 'newer_rules'));
+      return stop(2, shape.reason || 'newer_rules', world, { log_inclusion: 'could_not_check' }, messageOf(shape.reason || 'newer_rules'));
     }
   }
+  done.log_inclusion = 'pass';
   if (world.line.blockNumber > head.blockNumber) {
-    return fail(1, 'payment_after_anchor', world, { payment_binding: 'fail' }, messageOf('payment_after_anchor'));
+    return stop(1, 'payment_after_anchor', world, { payment_binding: 'fail' }, messageOf('payment_after_anchor'));
   }
-  if (world.canonical === 'unknown_block') return fail(2, 'unknown_block', world, { payment_binding: 'could_not_check' }, messageOf('unknown_block'));
-  if (world.canonical === 'not_final') return fail(2, 'block_not_final', world, { payment_binding: 'could_not_check' }, messageOf('block_not_final'));
-  if (world.canonical === 'finality_unavailable') return fail(2, 'finality_unavailable', world, { payment_binding: 'could_not_check' }, messageOf('finality_unavailable'));
-  if (world.canonical === 'reorged') return fail(1, 'reorged', world, { payment_binding: 'fail' }, messageOf('reorged'));
-  if (!world.payment) return fail(2, 'rpc_unreachable', world, { payment_binding: 'could_not_check' }, messageOf('rpc_unreachable'));
+  if (world.canonical === 'unknown_block') return stop(2, 'unknown_block', world, { payment_binding: 'could_not_check' }, messageOf('unknown_block'));
+  if (world.canonical === 'not_final') return stop(2, 'block_not_final', world, { payment_binding: 'could_not_check' }, messageOf('block_not_final'));
+  if (world.canonical === 'finality_unavailable') return stop(2, 'finality_unavailable', world, { payment_binding: 'could_not_check' }, messageOf('finality_unavailable'));
+  if (world.canonical === 'reorged') return stop(1, 'reorged', world, { payment_binding: 'fail' }, messageOf('reorged'));
+  if (!world.payment) return stop(2, 'rpc_unreachable', world, { payment_binding: 'could_not_check' }, messageOf('rpc_unreachable'));
   const paid = paymentStatus(world.line, world.payment);
-  if (paid === 'wrong_block_hash') return fail(1, 'wrong_block_hash', world, { payment_binding: 'fail' }, messageOf('wrong_block_hash'));
-  if (paid === 'header_unchecked') return fail(2, 'payment_unchecked', world, { payment_binding: 'could_not_check' }, messageOf('payment_unchecked'));
-  if (paid === 'payment_unchecked') return fail(2, 'rpc_unreachable', world, { payment_binding: 'could_not_check' }, messageOf('rpc_unreachable'));
-  if (paid !== 'ok') return fail(1, 'payment_mismatch', world, { payment_binding: 'fail' }, messageOf('payment_mismatch'));
-  return {
+  if (paid === 'wrong_block_hash') return stop(1, 'wrong_block_hash', world, { payment_binding: 'fail' }, messageOf('wrong_block_hash'));
+  if (paid === 'header_unchecked') return stop(2, 'payment_unchecked', world, { payment_binding: 'could_not_check' }, messageOf('payment_unchecked'));
+  if (paid === 'payment_unchecked') return stop(2, 'rpc_unreachable', world, { payment_binding: 'could_not_check' }, messageOf('rpc_unreachable'));
+  if (paid !== 'ok') return stop(1, 'payment_mismatch', world, { payment_binding: 'fail' }, messageOf('payment_mismatch'));
+  return finish({
     exit: 0,
     reason: null,
     message: 'PAYMENT PROVEN',
@@ -1114,7 +1309,7 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     hourStart: hour,
     anchorBlock: head.blockNumber,
     paymentBlock: world.line.blockNumber,
-  };
+  });
 }
 
 export { padAddress, padWord };

@@ -1,0 +1,216 @@
+{
+  "suite": {
+    "argv": ["npx", "tsc", "--pretty", "false", "--incremental", "false"]
+  },
+  "test": [
+    "node",
+    "--test",
+    "--test-concurrency=1",
+    "--test-skip-pattern=frozen|snapshot|digest|pin|hash|scan",
+    "test/v13-served-shape.test.mjs",
+    "test/v13-path.test.mjs",
+    "test/unknown-slot-type-guard.test.mjs"
+  ],
+  "equivalents": [
+    {
+      "id": "RM9",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "if (body.length % 2 !== 0 || !/^[0-9a-f]*$/.test(body)) return null;",
+      "note": "hexToBytes already rejects uppercase. A second uppercase refusal on the same decode is not a new check; the structure check still refuses the proof."
+    },
+    {
+      "id": "RM13",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "function checks(patch: Partial<V13Checks>): V13Checks {\n  return { ...PASS, ...patch };\n}",
+      "note": "fail() starts from the unchecked record. The unused all-pass helper cannot create a false pass on the live path."
+    },
+    {
+      "id": "RM18",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "function anchorHex(value: string): string {\n  const body = value.startsWith('0x') || value.startsWith('0X') ? value.slice(2) : value;\n  return body.toLowerCase();\n}",
+      "note": "The head decoder already returns lowercase hex with no 0x prefix. Dropping this normalisation does not change a comparison against that head."
+    }
+  ],
+  "mutants": [
+    {
+      "id": "SM1",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (!SERVED_KEY_SET.has(key)) return { ok: false, exit: 1, reason: 'bad_receipt' };",
+      "replace": "    if (false) return { ok: false, exit: 1, reason: 'bad_receipt' };"
+    },
+    {
+      "id": "SM2",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  for (const key of SERVED_KEY_SET) {\n    if (!hasOwn(value, key)) return { ok: false, exit: 1, reason: 'bad_receipt' };\n  }\n",
+      "replace": "\n"
+    },
+    {
+      "id": "SM3",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (hasOwn(value, 'contract')) return { ok: false, exit: 1, reason: 'bad_receipt' };\n",
+      "replace": "\n"
+    },
+    {
+      "id": "SM4",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (matches.length !== 1) return null;\n  return matches[0].address;",
+      "replace": "  if (matches.length === 0) return null;\n  return matches[0].address;"
+    },
+    {
+      "id": "SM5",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (matches.length !== 1) return null;\n  return matches[0].address;",
+      "replace": "  if (matches.length !== 1) return ZERO_ADDRESS;\n  return matches[0].address;"
+    },
+    {
+      "id": "SM6",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (served.root !== anchorHex(head.root)) return false;",
+      "replace": "  if (false) return false;"
+    },
+    {
+      "id": "SM7",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (served.stateRoot !== anchorHex(head.stateRoot)) return false;",
+      "replace": "  if (false) return false;"
+    },
+    {
+      "id": "SM8",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (BigInt(served.size) !== head.size) return false;",
+      "replace": "  if (false) return false;"
+    },
+    {
+      "id": "SM9",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (BigInt(served.hourStart) !== head.hourStart) return false;",
+      "replace": "  if (false) return false;"
+    },
+    {
+      "id": "SM10",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "servedHeadAgrees(parsed.receipt.served, head)",
+      "replace": "servedHeadAgrees(parsed.receipt.served, earliest ?? head)"
+    },
+    {
+      "id": "SM11",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "function lowerHash64(value: unknown): string | null {\n  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) return null;\n  return value;\n}",
+      "replace": "function lowerHash64(value: unknown): string | null {\n  if (typeof value !== 'string') return null;\n  const body = value.startsWith('0x') || value.startsWith('0X') ? value.slice(2) : value;\n  if (!/^[0-9a-fA-F]{64}$/.test(body)) return null;\n  return body.toLowerCase();\n}"
+    },
+    {
+      "id": "SM12",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    const sizeOk = isJsonInteger(value.size) && Number.isSafeInteger(value.size) && value.size >= 1;\n    if (!sizeOk) return { ok: false, exit: 1, reason: 'bad_receipt' };\n    const sizeNum = value.size as number;",
+      "replace": "    const sizeOk = (typeof value.size === 'string' && /^[0-9]+$/.test(value.size)) || (isJsonInteger(value.size) && Number.isSafeInteger(value.size) && (value.size as number) >= 1);\n    if (!sizeOk) return { ok: false, exit: 1, reason: 'bad_receipt' };\n    const sizeNum = Number(value.size);"
+    },
+    {
+      "id": "SM13",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (typeof value.epochProof !== 'string' || value.epochProof.length > EPOCH_PROOF_MAX_CHARS) {",
+      "replace": "    if (typeof value.epochProof !== 'string') {"
+    },
+    {
+      "id": "SM14",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "  if (count !== listed || listed > 256) return false;",
+      "replace": "  if (false) return false;"
+    },
+    {
+      "id": "SM15",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (servedUnchecked) result.servedNote = SERVED_UNCHECKED_NOTE;",
+      "replace": "    if (servedUnchecked) result.servedNote = SERVED_UNCHECKED_NOTE + (isPlain(receipt) && typeof (receipt as { bookId?: unknown }).bookId === 'string' ? String((receipt as { bookId?: unknown }).bookId) : '');"
+    },
+    {
+      "id": "SM16",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (servedUnchecked) result.servedNote = SERVED_UNCHECKED_NOTE;",
+      "replace": "    if (false) result.servedNote = SERVED_UNCHECKED_NOTE;"
+    },
+    {
+      "id": "SM17",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "  if (typeof options.rawText === 'string' && jsonHasDuplicateKeys(options.rawText)) {",
+      "replace": "  if (false) {"
+    },
+    {
+      "id": "SM18",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    checks: { ...UNCHECKED, ...patch },",
+      "replace": "    checks: checks(patch),"
+    },
+    {
+      "id": "SM19",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (hooks.slotShape) {",
+      "replace": "  if (hooks.slotShape && !parsed.receipt.served) {"
+    },
+    {
+      "id": "SM20",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  if (hasOwn(value, 'issuer_signature')) return false;\n  if (!isExactV13Receipt(value)) return false;\n  return SERVED_MARKERS.some((key) => hasOwn(value, key));",
+      "replace": "  return true;"
+    },
+    {
+      "id": "SM21",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "const SIZE_KEYS = new Set(['treeSize', 'tree_size', 'size']);",
+      "replace": "const SIZE_KEYS = new Set(['treeSize', 'tree_size']);"
+    },
+    {
+      "id": "SM22",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "    if (!line || !address) {\n      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);\n    }",
+      "replace": "    if (false) {\n      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);\n    }"
+    },
+    {
+      "id": "SM23",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    return stop(1, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));",
+      "replace": "    return stop(2, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));"
+    },
+    {
+      "id": "RM1",
+      "file": "packages/verify/src/v13/json-keys.ts",
+      "find": "        key = JSON.parse(text.slice(start, i)) as string;",
+      "replace": "        key = text.slice(start, i);"
+    },
+    {
+      "id": "RM3",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "    const text = readFileSync(0, 'utf8');\n    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };",
+      "replace": "    const text = readFileSync(0, 'utf8');\n    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text: null };"
+    },
+    {
+      "id": "RM6",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (!isJsonInteger(value.index) || sizeNum <= value.index) return { ok: false, exit: 1, reason: 'bad_receipt' };",
+      "replace": "    if (!isJsonInteger(value.index)) return { ok: false, exit: 1, reason: 'bad_receipt' };"
+    },
+    {
+      "id": "RM12",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  done.key_window = 'pass';",
+      "replace": "  done.key_window = 'pass';\n  done.anchor = 'pass';"
+    },
+    {
+      "id": "RM14b",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  } else {\n    pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;\n  }",
+      "replace": "  } else {\n    const address = servedContract(applied.pins, world.line.chainId);\n    pin = address == null ? null : applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === address) ?? null;\n    if (pin) parsed.receipt.contract = pin.address;\n  }"
+    },
+    {
+      "id": "RM19",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    return stop(1, parsed.reason, world, { shape: 'fail' }, messageOf(parsed.reason));",
+      "replace": "    return stop(1, parsed.reason, world, { shape: parsed.reason === 'above_safe_integer' ? 'pass' : 'fail' }, messageOf(parsed.reason));"
+    },
+    {
+      "id": "RM20",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "    if (isServedShape(receipt)) result.servedNote = SERVED_UNCHECKED_NOTE;",
+      "replace": "    if (false) result.servedNote = SERVED_UNCHECKED_NOTE;"
+    }
+  ]
+}

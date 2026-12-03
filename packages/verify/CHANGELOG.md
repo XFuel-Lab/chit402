@@ -3,6 +3,17 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added: served v13 holder receipt
+- A holder body with the exact 18 served keys is checked on the same path as the verifier shape. The contract is the one ceremony pin for the line's chain. `root`, `stateRoot`, `size`, and `hourStart` must match that epoch's anchored head (`served_field_mismatch`, exit 1). `id`, `bookId`, and `epochProof` are parsed and the verdict says they are not checked.
+- A duplicate JSON key in a file, on stdin, or in a JSON string is `bad_receipt` for either v13 shape. A library caller that passes an already-parsed object has already lost the earlier value, so that duplicate cannot be seen.
+- A v13 verdict that does not exit 0 shows `pass` only for a check that ran and passed. A check that did not run is `could_not_check`. A parse refusal, including an index or epoch above the safe integer, marks `shape` as `fail`.
+- A duplicate-key scan that nests deeper than 64, or that throws, is `bad_receipt`. The verdict is JSON and the process does not print a stack trace.
+- An epoch proof longer than the character cap is not structurally valid.
+
+No version bump. The package stays `0.5.0-pre.0`.
+
 ## 0.5.0-pre.0: Version validity windows (pre-release)
 
 Not published. The bundled `version-windows.json` is test-signed in this build; `prepublishOnly` and `scripts/check-verify-publish.mjs` refuse to publish until the signing ceremony replaces it with the production signature. The version moved off 0.4.11 so no build of this code can be published under that number.

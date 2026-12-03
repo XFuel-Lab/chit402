@@ -272,6 +272,8 @@ An outer `v` or `issuer_signature.payload_version` that differs in value or type
 
 Use `chit402-verify` 0.4.9 or later. Older versions may print VERIFIED for formats or documents they should refuse. `--help` and `--version` print this list.
 
+A v13 body is read from a file, from stdin, or from a JSON string. A duplicate key at any depth in that text is `bad_receipt`. `JSON.parse` keeps the last value, so a library caller that passes an already-parsed object cannot be checked for duplicates.
+
 ## API Reference
 
 ### `verifyBinding(receipt)`
