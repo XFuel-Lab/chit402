@@ -158,8 +158,9 @@ function safeAnchorCount(value) {
 }
 
 /**
- * Latest v13 epoch this process has walked. Null until one valid epoch
- * has been seen. The object is the five public fields only.
+ * Latest v13 epoch this process has walked. Null until a tick publishes
+ * one, and null again when a tick cannot. The object is the five public
+ * fields only.
  */
 export function v13AnchorHealth() {
   if (!v13AnchorSeen) return null;
@@ -173,8 +174,11 @@ export function v13AnchorHealth() {
 }
 
 function rememberV13Anchor(epochs, pendingLeaves) {
-  if (!epochs || typeof epochs.values !== 'function') return;
-  if (!safeAnchorCount(pendingLeaves)) return;
+  const clear = () => {
+    v13AnchorSeen = null;
+  };
+  if (!epochs || typeof epochs.values !== 'function') return clear();
+  if (!safeAnchorCount(pendingLeaves)) return clear();
   let bestEpoch = null;
   let bestRow = null;
   let bestOk = false;
@@ -185,7 +189,7 @@ function rememberV13Anchor(epochs, pendingLeaves) {
     bestOk = safeAnchorCount(row.hourStart) && safeAnchorCount(row.size);
     bestRow = bestOk ? row : null;
   }
-  if (!bestOk || !bestRow) return;
+  if (!bestOk || !bestRow) return clear();
   v13AnchorSeen = {
     epoch: bestRow.epoch,
     hour_start: bestRow.hourStart,
