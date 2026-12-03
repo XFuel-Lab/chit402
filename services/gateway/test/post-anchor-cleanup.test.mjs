@@ -21,6 +21,9 @@ import {
 import { PersistentTaskStore } from '../src/task-store.js';
 import { houseAuthorizationKey, setV13Runtime } from '../src/v13-issue.js';
 import { receiptGetAction } from '../src/legacy-for-payment.js';
+import { renderHoldPage } from '../src/receipt-shell.js';
+import { ChallengeStore } from '../src/x402-adapter.js';
+import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
 import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 
@@ -924,5 +927,109 @@ test('L-8 existing single-process behaviour is unchanged', () => {
     assert.equal(row.epoch, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const HOLD_REFRESH = '<meta http-equiv="refresh" content="30">';
+
+test('D-1 pending hold page has a 30 s meta refresh', async () => {
+  const rendered = renderHoldPage('pending');
+  assert.equal(rendered.includes(HOLD_REFRESH), true);
+  const httpd = await httpApp();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const pending = store.ensureHoldHandle({ key: 'settle:base:page-pending', holdClass: 'resolvable' });
+  try {
+    const res = await fetch(`${httpd.base}/receipt/late-${pending.pending_id}`, {
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(res.status, 200);
+    const page = await res.text();
+    assert.equal(page.includes(HOLD_REFRESH), true);
+    assert.equal(page.includes('pending'), true);
+  } finally {
+    await httpd.close();
+  }
+});
+
+test('D-2 refund_owed hold page has none', async () => {
+  const rendered = renderHoldPage('refund_owed');
+  assert.equal(rendered.includes('http-equiv="refresh"'), false);
+  const httpd = await httpApp();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const owed = store.ensureHoldHandle({ key: 'stamp:page-owed', holdClass: 'terminal' });
+  try {
+    const res = await fetch(`${httpd.base}/receipt/late-${owed.pending_id}`, {
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.text()).includes('http-equiv="refresh"'), false);
+  } finally {
+    await httpd.close();
+  }
+});
+
+test('D-3 JSON bodies and headers are unchanged', async () => {
+  const httpd = await httpApp();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const pending = store.ensureHoldHandle({ key: 'settle:base:page-json', holdClass: 'resolvable' });
+  const owed = store.ensureHoldHandle({ key: 'stamp:page-json', holdClass: 'terminal' });
+  try {
+    const pendingJson = await fetch(`${httpd.base}/receipt/late-${pending.pending_id}?format=json`);
+    const owedJson = await fetch(`${httpd.base}/receipt/late-${owed.pending_id}?format=json`);
+    assert.deepEqual(await pendingJson.json(), { status: 'pending' });
+    assert.deepEqual(await owedJson.json(), { status: 'refund_owed', message: 'refund owed, do not pay again' });
+    assert.equal(pendingJson.headers.get('cache-control'), 'private, no-store');
+    assert.equal(owedJson.headers.get('cache-control'), 'private, no-store');
+    assert.match(pendingJson.headers.get('content-type'), /application\/json/);
+  } finally {
+    await httpd.close();
+  }
+});
+
+test('D-4 the v13 pending page keeps its refresh', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const task = await parkV13(box, 'task-d-4', httpd.base);
+    const res = await fetch(`${httpd.base}/receipt/${task.meta.pendingId}`, {
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(res.status, 202);
+    const page = await res.text();
+    assert.equal(page.includes(HOLD_REFRESH), true);
+    assert.equal(page.includes('state pending_anchor'), true);
+  } finally {
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D-5 no id, address or payment fact appears in the page', async () => {
+  const wallet = `0x${'22'.repeat(20)}`;
+  const tx = 'cd'.repeat(32);
+  const rendered = renderHoldPage('pending') + renderHoldPage('refund_owed');
+  assert.equal(rendered.includes(wallet), false);
+  assert.equal(rendered.includes(tx), false);
+  const httpd = await httpApp();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const pending = store.ensureHoldHandle({
+    key: `settle:base:${wallet}:${tx}`,
+    holdClass: 'resolvable',
+  });
+  try {
+    const res = await fetch(`${httpd.base}/receipt/late-${pending.pending_id}`, {
+      headers: { Accept: 'text/html' },
+    });
+    const page = await res.text();
+    assert.equal(page.includes(pending.pending_id), false);
+    assert.equal(page.includes(wallet), false);
+    assert.equal(page.includes(tx), false);
+    assert.equal(page.includes('settle:base'), false);
+  } finally {
+    await httpd.close();
   }
 });
