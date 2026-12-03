@@ -1,0 +1,236 @@
+{
+  "suite": {
+    "cwd": ".",
+    "argv": [
+      "node",
+      "--test",
+      "--test-force-exit",
+      "--test-concurrency=1",
+      "services/gateway/test/post-anchor-cleanup.test.mjs",
+      "services/gateway/test/v13-retire.test.mjs",
+      "services/gateway/test/v13-anchor-scheduler.test.mjs",
+      "services/gateway/test/house-wallet-gate.test.mjs",
+      "services/gateway/test/epoch-intake-crash.test.mjs",
+      "services/gateway/test/close-path-sealer.test.mjs"
+    ]
+  },
+  "mutants": [
+    {
+      "id": "H1-M1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "note": "refusal does not reset the marker"
+    },
+    {
+      "id": "H1-M2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        task.meta.receiptTrack = 'v13';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "note": "refusal sets v13 instead of legacy"
+    },
+    {
+      "id": "H1-M3",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        task.meta.receiptTrack = 'legacy';",
+      "note": "refusal reset is not persisted"
+    },
+    {
+      "id": "H2-M1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  task.meta.pendingId = pendingId;\n",
+      "replace": "",
+      "note": "pendingId is not stored"
+    },
+    {
+      "id": "H2-M2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  task.meta.v13VerifyUrl = verifyUrl;\n",
+      "replace": "",
+      "note": "verify url is not stored"
+    },
+    {
+      "id": "H2-M3",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "    if (!target || locationPath(target) === requestReceiptPath(task)) return { kind: 'orphan' };\n",
+      "replace": "",
+      "note": "orphan and self-target are not refused"
+    },
+    {
+      "id": "H2-M4",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (task && task.meta && task.meta.receiptTrack === 'v13') {\n    return v13ReceiptTarget(task, baseUrl);\n  }\n",
+      "replace": "",
+      "note": "by-tx ignores the v13 target"
+    },
+    {
+      "id": "H2-M5",
+      "file": "services/gateway/src/server.js",
+      "find": "  function receiptLocation(req, location) {\n    void req;\n    return location;\n  }",
+      "replace": "  function receiptLocation(req, location) {\n    const host = req.get('x-forwarded-host') || req.get('host');\n    return `http://${host}${new URL(location).pathname}`;\n  }",
+      "note": "Location is built from the request host"
+    },
+    {
+      "id": "H2-M6",
+      "file": "services/gateway/src/task-store.js",
+      "find": "      const pendingId = task?.meta?.pendingId;\n      if (typeof pendingId === 'string' && /^[0-9a-f]{32}$/.test(pendingId)) {\n        disk.meta = disk.meta || {};\n        disk.meta.pendingId = pendingId;\n      }\n      const verifyUrl = task?.meta?.v13VerifyUrl;\n      if (\n        typeof pendingId === 'string'\n        && typeof verifyUrl === 'string'\n        && verifyUrl.endsWith(`/receipt/${pendingId}`)\n      ) {\n        disk.meta = disk.meta || {};\n        disk.meta.v13VerifyUrl = verifyUrl;\n      }\n",
+      "replace": "",
+      "note": "pendingId and v13VerifyUrl are not persisted"
+    },
+    {
+      "id": "H2-M7",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  return `${baseUrl}/receipt/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;",
+      "replace": "  return `${baseUrl}/receipt/moved/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;",
+      "note": "legacy redirect target changed"
+    },
+    {
+      "id": "R-M1",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!row || row.state === 'retired') continue;\n    const sealed = row.receiptId != null;\n    if (!sealed && !OPEN.has(row.state)) continue;",
+      "replace": "    if (!row || row.state === 'retired' || row.receiptId != null || !OPEN.has(row.state)) continue;",
+      "note": "sealed rows are skipped before a double can be recorded"
+    },
+    {
+      "id": "R-M2",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "        if (target.receiptId != null) {\n          if (recordDouble) target.doubled = 'legacy_receipt_exists';\n          return;\n        }\n",
+      "replace": "",
+      "note": "a sealed row is retired"
+    },
+    {
+      "id": "R-M3",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "          if (recordDouble) target.doubled = 'legacy_receipt_exists';",
+      "replace": "          if (recordDouble) { target.doubled = 'legacy_receipt_exists'; target.state = 'retired'; }",
+      "note": "recording a double also changes state"
+    },
+    {
+      "id": "R-M4",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!isSealed) unresolved += 1;",
+      "replace": "    unresolved += 1;",
+      "note": "sealed unresolved rows count as unresolved"
+    },
+    {
+      "id": "R-M5",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';",
+      "replace": "",
+      "note": "an open row with a legacy receipt is not retired"
+    },
+    {
+      "id": "R-M6",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';",
+      "replace": "    const recordDouble = sealed && row.doubled !== 'legacy_receipt_exists';",
+      "note": "a sealed row with no legacy receipt is marked doubled"
+    },
+    {
+      "id": "N17-M1",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!commit) legacy += 1;",
+      "replace": "      legacy += 1;",
+      "note": "an epoch with a journal commit still counts"
+    },
+    {
+      "id": "N17-M2",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!row || row.released === true || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "replace": "      if (!row || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "note": "a released epoch still counts"
+    },
+    {
+      "id": "N17-M3",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!row || row.released === true || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "replace": "      if (!row || row.released === true) continue;",
+      "note": "a house-shaped epoch still counts"
+    },
+    {
+      "id": "L-M1",
+      "file": "services/chit-store/intake.js",
+      "find": "  const lockFile = `${file}.lock`;",
+      "replace": "  return () => {}; const lockFile = `${file}.lock`;",
+      "note": "lock acquire is a no-op"
+    },
+    {
+      "id": "L-M2",
+      "file": "services/chit-store/intake.js",
+      "find": "  const tmp = `${file}.${process.pid}.${tmpNonce()}.tmp`;",
+      "replace": "  const tmp = `${file}.tmp`;",
+      "note": "every write uses the same temp name"
+    },
+    {
+      "id": "L-M3",
+      "file": "services/chit-store/intake.js",
+      "find": "    const fresh = openIntake(intake.dir, { io: intake.io });\n    intake.leaves = fresh.leaves;\n    indexPending(intake);\n",
+      "replace": "",
+      "note": "the lock does not re-read"
+    },
+    {
+      "id": "L-M4",
+      "file": "services/chit-store/intake.js",
+      "find": "    releaseLock();\n",
+      "replace": "",
+      "note": "the lock is not released after a write"
+    },
+    {
+      "id": "L-M5",
+      "file": "services/chit-store/intake.js",
+      "find": "    process.kill(pid, 0);\n    return true;",
+      "replace": "    process.kill(pid, 0);\n    return false;",
+      "note": "a live pid is treated as dead"
+    },
+    {
+      "id": "L-M6",
+      "file": "services/chit-store/intake.js",
+      "find": "      if (Date.now() >= deadline) throw refuseBooked();",
+      "replace": "      return () => {};",
+      "note": "a lock timeout is treated as success"
+    },
+    {
+      "id": "D-M1",
+      "file": "services/gateway/src/receipt-shell.js",
+      "find": "'<meta http-equiv=\"refresh\" content=\"30\">'",
+      "replace": "''",
+      "note": "the pending hold page has no refresh"
+    },
+    {
+      "id": "D-M2",
+      "file": "services/gateway/src/receipt-shell.js",
+      "find": "page === 'pending' ? '<meta http-equiv=\"refresh\" content=\"30\">' : ''",
+      "replace": "page === 'refund_owed' ? '<meta http-equiv=\"refresh\" content=\"30\">' : ''",
+      "note": "the refund page refreshes"
+    },
+    {
+      "id": "D-M3",
+      "file": "services/gateway/src/server.js",
+      "find": "<meta http-equiv=\"refresh\" content=\"30\">",
+      "replace": "",
+      "note": "the v13 pending page has no refresh"
+    },
+    {
+      "id": "B-M1",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  return raw;",
+      "replace": "  return raw.toLowerCase();",
+      "note": "a non-hex id is lowercased"
+    },
+    {
+      "id": "B-M2",
+      "file": "services/gateway/src/server.js",
+      "find": "  if (!hexPaymentId(stored) || !hexPaymentId(query)) return false;",
+      "replace": "  if (false) return false;",
+      "note": "case is folded without the hex guard"
+    },
+    {
+      "id": "B-M3",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;\n",
+      "replace": "",
+      "note": "bare hex is not given 0x"
+    }
+  ]
+}
