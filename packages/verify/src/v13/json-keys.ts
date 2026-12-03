@@ -3,10 +3,24 @@
  * verifiers can disagree. A library caller that passes an already-parsed
  * object has already lost the earlier values; this scan only runs when the
  * verifier still has the text (file, stdin, or a JSON string).
+ *
+ * Nesting deeper than the cap is refused. A v13 body is at most a few
+ * objects deep. A throw, including a stack overflow, is the same refusal.
  */
+const JSON_DEPTH_CAP = 64;
+
 export function jsonHasDuplicateKeys(text: string): boolean {
+  try {
+    return scanJsonKeys(text);
+  } catch {
+    return true;
+  }
+}
+
+function scanJsonKeys(text: string): boolean {
   let i = 0;
   let duplicate = false;
+  let depth = 0;
   const n = text.length;
 
   function skip(): void {
@@ -62,64 +76,76 @@ export function jsonHasDuplicateKeys(text: string): boolean {
   }
 
   function parseObject(): boolean {
-    i += 1;
-    const seen = new Set<string>();
-    skip();
-    if (text[i] === '}') {
+    depth += 1;
+    try {
+      if (depth > JSON_DEPTH_CAP) return false;
       i += 1;
-      return true;
-    }
-    while (i < n) {
+      const seen = new Set<string>();
       skip();
-      const start = i;
-      if (!parseString()) return false;
-      let key: string;
-      try {
-        key = JSON.parse(text.slice(start, i)) as string;
-      } catch {
-        return false;
-      }
-      if (seen.has(key)) duplicate = true;
-      seen.add(key);
-      skip();
-      if (text[i] !== ':') return false;
-      i += 1;
-      if (!parseValue()) return false;
-      skip();
-      if (text[i] === ',') {
-        i += 1;
-        continue;
-      }
       if (text[i] === '}') {
         i += 1;
         return true;
       }
+      while (i < n) {
+        skip();
+        const start = i;
+        if (!parseString()) return false;
+        let key: string;
+        try {
+          key = JSON.parse(text.slice(start, i)) as string;
+        } catch {
+          return false;
+        }
+        if (seen.has(key)) duplicate = true;
+        seen.add(key);
+        skip();
+        if (text[i] !== ':') return false;
+        i += 1;
+        if (!parseValue()) return false;
+        skip();
+        if (text[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (text[i] === '}') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
       return false;
+    } finally {
+      depth -= 1;
     }
-    return false;
   }
 
   function parseArray(): boolean {
-    i += 1;
-    skip();
-    if (text[i] === ']') {
+    depth += 1;
+    try {
+      if (depth > JSON_DEPTH_CAP) return false;
       i += 1;
-      return true;
-    }
-    while (i < n) {
-      if (!parseValue()) return false;
       skip();
-      if (text[i] === ',') {
-        i += 1;
-        continue;
-      }
       if (text[i] === ']') {
         i += 1;
         return true;
       }
+      while (i < n) {
+        if (!parseValue()) return false;
+        skip();
+        if (text[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (text[i] === ']') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
       return false;
+    } finally {
+      depth -= 1;
     }
-    return false;
   }
 
   if (!parseValue()) return true;
