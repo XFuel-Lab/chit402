@@ -65,7 +65,7 @@ import {
   type PayerRail,
 } from './payer.js';
 import { verifyV11Receipt, verifyReceiptUpToV10 as verifyReceiptUpToV10Impl, rejectReceiptVersion } from './v11-receipt.js';
-import { isExactV13Receipt, verifyV13Document } from './v13/verify.js';
+import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import { classifyReceiptDocument, classifySignedClaims, legacyIdentityErrors, unversionedOuterVersion } from './receipt-version.js';
 import {
   resolvePinnedIssuerJwk,
@@ -1921,7 +1921,7 @@ export async function verifyReceipt(
   receipt: XFuelReceipt,
   options: VerifyReceiptOptions = {},
 ): Promise<ReceiptVerification> {
-  if (isExactV13Receipt(receipt)) {
+  if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
     const verdict = await verifyV13Document(receipt, options);
     return libraryFromV13(verdict);
   }

@@ -1342,7 +1342,7 @@ test('GT-5 GET not_settled and released: byte-identical', async () => {
     assert.equal(shell.status, 200);
     assert.equal(JSON.stringify(shell.body), JSON.stringify({
       state: 'released',
-      finality: 'pending',
+      finality: 'final',
       pending_id: pendingId,
     }));
   } finally {

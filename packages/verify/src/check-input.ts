@@ -53,7 +53,7 @@ import { verifyTreeHeadTrust } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
-import { isExactV13Receipt, verifyV13Document } from './v13/verify.js';
+import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
   parsePublicAttestation,
   sameReceiptId,
@@ -143,6 +143,7 @@ function receiptJsonUrl(raw: string): string {
 type LoadedReceipt = {
   receipt: XFuelReceipt;
   origin: string | null;
+  text: string | null;
 };
 
 function missedLog(reason = 'log_unreachable'): FreshLog {
@@ -742,7 +743,8 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'UNREADABLE';
       throw err;
     }
-    return { receipt: JSON.parse(readFileSync(0, 'utf8')) as XFuelReceipt, origin: null };
+    const text = readFileSync(0, 'utf8');
+    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
   }
   let url: string | null = null;
   if (/^https?:\/\//i.test(target)) url = receiptJsonUrl(target);
@@ -773,7 +775,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     }
     const text = await res.text();
     try {
-      return { receipt: JSON.parse(text) as XFuelReceipt, origin: new URL(url).origin };
+      return { receipt: JSON.parse(text) as XFuelReceipt, origin: new URL(url).origin, text };
     } catch {
       const err = new Error('receipt response was not JSON');
       (err as { code?: string }).code = 'REMOTE';
@@ -785,7 +787,8 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     (err as { code?: string }).code = 'UNREADABLE';
     throw err;
   }
-  return { receipt: JSON.parse(readFileSync(target, 'utf8')) as XFuelReceipt, origin: null };
+  const text = readFileSync(target, 'utf8');
+  return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
 }
 
 function inputFailure(err: unknown, target: string): { status: 1 | 2; message: string; reason: string } {
@@ -912,6 +915,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   const target = publicInput ? String(raw ?? '').trim() : String(raw ?? '');
   let receipt: XFuelReceipt;
   let receiptOrigin: string | null = null;
+  let rawText: string | null = null;
 
   try {
     if (publicInput && classifyReceiptInput(target) === 'json') {
@@ -940,10 +944,12 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       }
       receipt = parsed as XFuelReceipt;
       receiptOrigin = null;
+      rawText = target;
     } else {
       const loaded = await loadReceiptTarget(target, publicInput);
       receipt = loaded.receipt;
       receiptOrigin = loaded.origin;
+      rawText = loaded.text;
     }
   } catch (err) {
     const failure = inputFailure(err, target);
@@ -964,13 +970,14 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   }
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
-  if (isExactV13Receipt(receipt)) {
+  if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
     const verdict = await verifyV13Document(receipt, carryTestSnapshot(options, {
       issuerHistoryBytes: options.issuerHistoryBytes ?? null,
       trustedKids,
       fetchImpl: options.fetchImpl,
       rpcUrl: options.rpcUrl,
       rpcUrls: options.rpcUrls,
+      rawText,
     }));
     return linesOutcome(verdict);
   }

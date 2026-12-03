@@ -38,6 +38,23 @@ function publicCount(value) {
   return Math.floor(n);
 }
 
+function safeAnchorCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function v13AnchorFields(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (!safeAnchorCount(value.epoch) || !safeAnchorCount(value.hour_start) || !safeAnchorCount(value.size)) return null;
+  if (!safeAnchorCount(value.pending_leaves) || typeof value.released !== 'boolean') return null;
+  return {
+    epoch: value.epoch,
+    hour_start: value.hour_start,
+    size: value.size,
+    released: value.released,
+    pending_leaves: value.pending_leaves,
+  };
+}
+
 export function publicHealthBody({
   degraded = false,
   lastAnchoredRoot = null,
@@ -49,6 +66,7 @@ export function publicHealthBody({
   issuanceCap = null,
   anchorStall = null,
   legacyUnreleased = 0,
+  v13Anchor = null,
 } = {}) {
   const body = {
     status: degraded ? 'degraded' : 'ok',
@@ -89,6 +107,8 @@ export function publicHealthBody({
       })),
     };
   }
+  const anchor = v13AnchorFields(v13Anchor);
+  if (anchor) body.v13_anchor = anchor;
   return body;
 }
 

@@ -6,7 +6,7 @@ import { Link } from 'react-router-dom';
  */
 const REASONS: { id: string; text: string }[] = [
   { id: 'not_in_log', text: 'This receipt is not a leaf of the public log. The payment row in the book is unchanged. Exit 1.' },
-  { id: 'signed_receipt_unavailable', text: 'The document is the public shell. The signed receipt is on the owner view. Exit 2. This is not a missing issuer-history file.' },
+  { id: 'signed_receipt_unavailable', text: 'The document is the public shell. The signed receipt is on the owner view. Exit 2. This is not a missing issuer-history file. chit402-verify 0.4.x does not read v13 (cs2) receipts. On one it exits 2 with signed_receipt_unavailable. That is not a failed receipt.' },
   { id: 'unsupported_version', text: 'This verifier does not accept the receipt version. Exit 2. Upgrade the verifier.' },
   { id: 'kid_not_in_history', text: 'No loaded issuer history covers this key. Exit 2. Pass --issuer-history with a snapshot that includes the kid and prefix-extends the bundled snapshot.' },
   { id: 'kid_ambiguous', text: 'The history rows for this kid do not name one key. Exit 1.' },

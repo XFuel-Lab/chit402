@@ -26,21 +26,30 @@ import { readTestSnapshot } from '../internal/test-seam.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS } from '../jws.js';
 import { activeVersionWindows, checkSignedTime, type VersionWindows } from '../version-windows.js';
 import type { VerifyVerdict } from '../verdict.js';
+import { jsonHasDuplicateKeys } from './json-keys.js';
 import { keySlotKey, parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
+  EPOCH_PROOF_MAX_CHARS,
+  SERVED_UNCHECKED_NOTE,
   UNAUDITED_NOTE,
   ZERO_ADDRESS,
   bytesToHex,
   classifyCanonical,
+  contractsFromPayload,
+  applyNarrowing,
   hexToBytes,
   isExactV13Receipt,
+  isServedShape,
   parseV13Receipt,
+  readNarrowing,
   runV13,
   runtimeClass,
+  servedContract,
   type AnchoredEvent,
   type LineView,
   type PaymentView,
+  type ParsedReceipt,
   type V13History,
   type V13Result,
   type V13World,
@@ -55,6 +64,12 @@ export interface V13Options {
   rpcUrl?: string | null;
   rpcUrls?: readonly string[] | null;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Raw JSON the caller still has (file, stdin, or a string). Duplicate keys
+   * are invisible once the value is a parsed object, which is what a library
+   * caller passes to verifyReceipt.
+   */
+  rawText?: string | null;
 }
 
 type MerkleModule = {
@@ -87,6 +102,7 @@ type SmtModule = {
     proof: Uint8Array,
     root: Uint8Array,
   ) => { ok: boolean; reason?: string };
+  blankHash: (height: number) => { ok: true; bytes: Uint8Array } | { ok: false; reason: string };
 };
 
 type EipModule = {
@@ -379,6 +395,63 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) return false;
   return true;
+}
+
+function proofBit(bitmap: Uint8Array, depth: number): boolean {
+  const byteIndex = Math.floor(depth / 8);
+  const bitInByte = depth % 8;
+  const mask = Math.floor(128 / (2 ** bitInByte));
+  return Math.floor(bitmap[byteIndex] / mask) % 2 === 1;
+}
+
+/**
+ * Structural rules of the vendored SMT verifyProof: bitmap popcount equals
+ * the sibling count, at most 256 siblings, and no sibling is blankHash at
+ * that depth. A string longer than the parser cap fails closed here too.
+ */
+function epochProofStructure(hex: string, smt: SmtModule): boolean {
+  if (hex.length > EPOCH_PROOF_MAX_CHARS) return false;
+  if (hex.length % 2 !== 0) return false;
+  const proof = hexToBytes(hex);
+  if (!proof || proof.length < 32) return false;
+  const rest = proof.length - 32;
+  if (rest % 32 !== 0) return false;
+  const listed = rest / 32;
+  const bitmap = proof.subarray(0, 32);
+  let count = 0;
+  for (let depth = 0; depth < 256; depth += 1) {
+    if (proofBit(bitmap, depth)) count += 1;
+  }
+  if (count !== listed || listed > 256) return false;
+  let cursor = 0;
+  for (let depth = 0; depth < 256; depth += 1) {
+    if (!proofBit(bitmap, depth)) continue;
+    const blank = smt.blankHash(255 - depth);
+    if (!blank.ok) return false;
+    const start = 32 + cursor * 32;
+    const sibling = proof.subarray(start, start + 32);
+    cursor += 1;
+    if (sibling.length !== 32 || bytesEqual(sibling, blank.bytes)) return false;
+  }
+  return true;
+}
+
+function pinnedAddress(
+  receipt: ParsedReceipt,
+  line: LineView | null,
+  payload: unknown,
+  narrowing: unknown,
+): string | null {
+  if (!line) return null;
+  const listed = contractsFromPayload(payload);
+  if (!listed.ok) return null;
+  const rows = readNarrowing(narrowing);
+  if (!rows.ok) return null;
+  const applied = applyNarrowing(listed.pins, rows.rows);
+  if (!applied.ok) return null;
+  if (receipt.served) return servedContract(applied.pins, line.chainId);
+  const pin = applied.pins.find((item) => item.chainId === line.chainId && item.address === receipt.contract);
+  return pin ? pin.address : null;
 }
 
 function addressBytes(hex: string): Uint8Array {
@@ -763,7 +836,7 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
       as_of: result.history.asOf,
     },
     log: null,
-    notes: [UNAUDITED_NOTE],
+    notes: result.servedNote ? [UNAUDITED_NOTE, result.servedNote] : [UNAUDITED_NOTE],
     prints: result.prints,
     live_extension: result.liveExtension,
     verifier: { name: 'chit402-verify', version },
@@ -811,6 +884,17 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     }
   }
   void sourceDoc;
+
+  if (typeof options.rawText === 'string' && jsonHasDuplicateKeys(options.rawText)) {
+    const result = runV13(null, blankWorld(history, {
+      snapshotSigned: true,
+      bundledPayload: payload,
+      narrowing,
+      liveExtension,
+    }), idleHooks());
+    if (isServedShape(receipt)) result.servedNote = SERVED_UNCHECKED_NOTE;
+    return verdictOf(result, version);
+  }
 
   const parsed = parseV13Receipt(receipt);
   let loaded: Awaited<ReturnType<typeof loadCores>> | null = null;
@@ -860,8 +944,34 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     rpcHosts: slots.map((slot) => hostOnly(slot.url)),
   };
 
+  const servedHooks = () => {
+    if (!loaded || !parsed.ok || !parsed.receipt.served) return idleHooks();
+    const smt = loaded.smt;
+    return {
+      ...idleHooks(),
+      epochProof: (proof: string) => epochProofStructure(proof, smt),
+    };
+  };
+  if (parsed.ok && parsed.receipt.served && loaded) {
+    if (!epochProofStructure(parsed.receipt.served.epochProof, loaded.smt)) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+    }
+    const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
+    if (!line || !address) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+    }
+    // The return above is the only path that leaves the contract unknown.
+    parsed.receipt.contract = address ?? '';
+  } else if (parsed.ok && line && loaded) {
+    const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
+    if (!address) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), idleHooks()), version);
+    }
+    parsed.receipt.contract = address;
+  }
+
   if (!parsed.ok || !line || !loaded || plan.publicUrls.length < 2) {
-    return verdictOf(runV13(receipt, blankWorld(history, base), idleHooks()), version);
+    return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
   }
 
   let finalizedNumber: number | null = null;
@@ -1040,6 +1150,9 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       parsed.receipt.keySlotProof,
     ),
     paymentOk: paymentSlotOk(loaded.line, loaded.smt, line),
+    epochProof: parsed.receipt.served
+      ? (proof: string) => epochProofStructure(proof, loaded.smt)
+      : undefined,
   };
   const pv13Windows = activeVersionWindows(readTestSnapshot(options)?.versionWindows);
   return verdictOf(applyPv13Window(runV13(receipt, blankWorld(history, {
@@ -1215,4 +1328,4 @@ async function callWord(
   return got;
 }
 
-export { isExactV13Receipt };
+export { isExactV13Receipt, isServedShape };
