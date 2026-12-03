@@ -21,6 +21,7 @@ import {
   findLeafByPendingId,
   houseIntakeDir,
   openIntake,
+  publicFinality,
   readOwnedPending,
   setHouseIntakeDir,
   writeRefund,
@@ -440,7 +441,7 @@ function bindHold(dir, keyHex, caller, held) {
 function liveHold(input, keyHex, row) {
   if (houseRowRetired(row)) return retiredAnswer(row);
   const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
-  const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
+  const held = holdResponse(kind, keyHex, input.baseUrl, publicFinality(row), row.pendingId);
   if (row.state === 'reorged') {
     held.body.state = 'reorged';
     held.body.code = 'pending_anchor';
@@ -498,7 +499,7 @@ function refundOwed(input, keyHex) {
   return held;
 }
 
-function releasedReceipt(store, row) {
+export function releasedReceipt(store, row) {
   if (!store || !row || !row.receiptId || row.epoch == null) return null;
   if (!store.epochs || typeof store.epochs.get !== 'function' || !store.receipts) return null;
   const epoch = store.epochs.get(String(row.epoch));
@@ -551,7 +552,7 @@ function answerRow(input, row, keyHex) {
       state: 'not_settled',
       retryable: false,
       pending_id: row.pendingId,
-      finality: row.finality === 'final' ? 'final' : 'pending',
+      finality: publicFinality(row),
     }, row);
     return { status: 409, paid: true, body, bytes: Buffer.from(JSON.stringify(body)) };
   }
@@ -569,7 +570,7 @@ function answerRow(input, row, keyHex) {
     return { ...stamped, replay: true };
   }
   const kind = row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor';
-  const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);
+  const held = holdResponse(kind, keyHex, input.baseUrl, publicFinality(row), row.pendingId);
   return { ...stampHeld(held, row), replay: true };
 }
 
@@ -724,7 +725,7 @@ async function issueV13(input) {
         ? 'refund_owed'
         : (booked.row && booked.row.state === 'not_settled' ? 'not_settled' : 'pending_anchor');
       const held = stampHeld(
-        holdResponse(kind, key.hex, input.baseUrl, booked.row && booked.row.finality, booked.row && booked.row.pendingId),
+        holdResponse(kind, key.hex, input.baseUrl, publicFinality(booked.row), booked.row && booked.row.pendingId),
         booked.row,
       );
       try {
@@ -806,7 +807,7 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   const row = findLeafByPendingId(dir, receiptId);
   if (!row) return null;
   if (houseRowRetired(row)) return retiredAnswer(row);
-  const finality = row.finality === 'final' ? 'final' : 'pending';
+  const finality = publicFinality(row);
   if (row.state === 'not_settled') {
     return {
       status: 409,
