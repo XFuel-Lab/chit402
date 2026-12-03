@@ -828,7 +828,7 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
       as_of: result.history.asOf,
     },
     log: null,
-    notes: [UNAUDITED_NOTE],
+    notes: result.servedNote ? [UNAUDITED_NOTE, result.servedNote] : [UNAUDITED_NOTE],
     prints: result.prints,
     live_extension: result.liveExtension,
     verifier: { name: 'chit402-verify', version },
