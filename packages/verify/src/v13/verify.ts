@@ -26,10 +26,12 @@ import { readTestSnapshot } from '../internal/test-seam.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS } from '../jws.js';
 import { activeVersionWindows, checkSignedTime, type VersionWindows } from '../version-windows.js';
 import type { VerifyVerdict } from '../verdict.js';
+import { jsonHasDuplicateKeys } from './json-keys.js';
 import { keySlotKey, parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
   EPOCH_PROOF_MAX_CHARS,
+  SERVED_UNCHECKED_NOTE,
   UNAUDITED_NOTE,
   ZERO_ADDRESS,
   bytesToHex,
@@ -62,6 +64,12 @@ export interface V13Options {
   rpcUrl?: string | null;
   rpcUrls?: readonly string[] | null;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Raw JSON the caller still has (file, stdin, or a string). Duplicate keys
+   * are invisible once the value is a parsed object, which is what a library
+   * caller passes to verifyReceipt.
+   */
+  rawText?: string | null;
 }
 
 type MerkleModule = {
@@ -876,6 +884,17 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     }
   }
   void sourceDoc;
+
+  if (typeof options.rawText === 'string' && jsonHasDuplicateKeys(options.rawText)) {
+    const result = runV13(null, blankWorld(history, {
+      snapshotSigned: true,
+      bundledPayload: payload,
+      narrowing,
+      liveExtension,
+    }), idleHooks());
+    if (isServedShape(receipt)) result.servedNote = SERVED_UNCHECKED_NOTE;
+    return verdictOf(result, version);
+  }
 
   const parsed = parseV13Receipt(receipt);
   let loaded: Awaited<ReturnType<typeof loadCores>> | null = null;
