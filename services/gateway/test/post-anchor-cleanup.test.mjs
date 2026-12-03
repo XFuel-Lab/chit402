@@ -4,14 +4,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
@@ -19,7 +19,7 @@ import {
   openPaidHouseTask,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { houseAuthorizationKey, setV13Runtime } from '../src/v13-issue.js';
+import { houseAuthorizationKey, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
 import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
 import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
@@ -30,6 +30,22 @@ import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anch
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
+
+// The mutant runner reads a pipe. Block until the first lock and retire
+// assertions have been written, then the slow tests turn this off.
+for (const stream of [process.stdout, process.stderr]) {
+  if (stream.isTTY !== true && stream._handle && typeof stream._handle.setBlocking === 'function') {
+    stream._handle.setBlocking(true);
+  }
+}
+
+function unblockTestOutput() {
+  for (const stream of [process.stdout, process.stderr]) {
+    if (stream._handle && typeof stream._handle.setBlocking === 'function') {
+      stream._handle.setBlocking(false);
+    }
+  }
+}
 
 const PAYER = `0x${'11'.repeat(20)}`;
 const TOKEN = MAINNET_USDC.replace(/^0x/i, '');
@@ -130,6 +146,34 @@ async function listen(handler) {
   });
 }
 
+test('R-5 sealed row with an unresolved lookup does not count as unresolved', async () => {
+  const box = raceDir();
+  try {
+    const row = {
+      paymentRef: 'aa'.repeat(80),
+      pendingId: 'bb'.repeat(16),
+      bookId: 'cc'.repeat(32),
+      tokenHash: 'dd'.repeat(32),
+      line: 'ab'.repeat(32),
+      hourStart: 0,
+      state: 'pending_anchor',
+      finality: 'pending',
+      receiptId: 'rcpt-sealed',
+      epoch: 7,
+      txHash: 'ee'.repeat(32),
+    };
+    writeFileSync(join(box, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [row] })}\n`);
+    const pass = await retireLegacyRows({
+      dir: box,
+      lookup: async () => { throw new Error('lookup down'); },
+    });
+    assert.equal(pass.unresolved, 0);
+    assert.equal(readIntakeLeaves(box).leaves[0].state, 'pending_anchor');
+  } finally {
+    rmSync(box, { recursive: true, force: true });
+  }
+});
+
 test('L-5 a stale lock from a dead pid is recovered; a lock held by a live process is not stolen', async () => {
   const staleDir = raceDir();
   try {
@@ -175,7 +219,275 @@ test('L-5 a stale lock from a dead pid is recovered; a lock held by a live proce
   }
 });
 
+function procStart(pid) {
+  const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const end = text.lastIndexOf(')');
+  const start = text.slice(end + 1).trim().split(/\s+/)[19];
+  if (!/^[0-9]+$/.test(start || '')) throw new Error('no start time');
+  return start;
+}
+
+function bookInput(prefix, n) {
+  return {
+    paymentRef: raceRef(prefix, n),
+    line: RACE_LINE,
+    caller: RACE_CALLER,
+    hourStart: 0,
+  };
+}
+
+test('L-9 a pid-1 restart leftover is recovered and a live pid-1 hold is not stolen', () => {
+  const real = procStart(1);
+  const wrong = real === '1' ? '2' : '1';
+  const token = 'ab'.repeat(8);
+  const freshMismatch = raceDir();
+  try {
+    writeFileSync(join(freshMismatch, 'pending-intake.json.lock'), `1:${wrong}:${token}`, { mode: 0o600 });
+    const booked = bookLeaf(openIntake(freshMismatch), bookInput('a', 1));
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(join(freshMismatch, 'pending-intake.json.lock')), false);
+    assert.equal(readIntakeLeaves(freshMismatch).leaves.length, 1);
+  } finally {
+    rmSync(freshMismatch, { recursive: true, force: true });
+  }
+
+  const live = raceDir();
+  try {
+    const body = `1:${real}:${token}`;
+    writeFileSync(join(live, 'pending-intake.json.lock'), body, { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(live), bookInput('a', 2)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(join(live, 'pending-intake.json.lock'), 'utf8'), body);
+    assert.equal(existsSync(join(live, 'pending-intake.json')), false);
+  } finally {
+    rmSync(live, { recursive: true, force: true });
+  }
+
+  const oldBare = raceDir();
+  try {
+    const lockFile = join(oldBare, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '1', { mode: 0o600 });
+    const old = new Date(Date.now() - 60000);
+    utimesSync(lockFile, old, old);
+    const booked = bookLeaf(openIntake(oldBare), bookInput('a', 3));
+    assert.equal(booked.ok, true);
+    assert.equal(readIntakeLeaves(oldBare).leaves.length, 1);
+  } finally {
+    rmSync(oldBare, { recursive: true, force: true });
+  }
+});
+
+test('L-10 an empty lock is recovered only after the grace period', () => {
+  const fresh = raceDir();
+  try {
+    const lockFile = join(fresh, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '', { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(fresh), bookInput('b', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), '');
+    assert.equal(existsSync(join(fresh, 'pending-intake.json')), false);
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
+  }
+
+  const aged = raceDir();
+  try {
+    const lockFile = join(aged, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '', { mode: 0o600 });
+    const old = new Date(Date.now() - 60000);
+    utimesSync(lockFile, old, old);
+    const booked = bookLeaf(openIntake(aged), bookInput('b', 2));
+    assert.equal(booked.ok, true);
+    assert.equal(readIntakeLeaves(aged).leaves.length, 1);
+    assert.equal(existsSync(lockFile), false);
+  } finally {
+    rmSync(aged, { recursive: true, force: true });
+  }
+});
+
+test('L-11 leftover temp names from a same-pid crash do not block the next write', () => {
+  const dir = raceDir();
+  try {
+    const file = join(dir, 'pending-intake.json');
+    const leftovers = [];
+    for (let i = 1; i <= 8; i += 1) {
+      const name = `${file}.${process.pid}.${i.toString(16).padStart(16, '0')}.tmp`;
+      writeFileSync(name, 'partial', { mode: 0o600 });
+      leftovers.push(name);
+    }
+    const booked = bookLeaf(openIntake(dir), bookInput('c', 1));
+    assert.equal(booked.ok, true);
+    for (const name of leftovers) assert.equal(readFileSync(name, 'utf8'), 'partial');
+    assert.equal(readIntakeLeaves(dir).leaves.length, 1);
+    assert.equal(existsSync(join(dir, 'pending-intake.json.lock')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-12 stale recovery restores a live holder that replaced the stale lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const live = `${process.pid}:${procStart(process.pid)}:${'cd'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      readFileSync(file, enc) {
+        if (String(file) === lockFile) return '99999';
+        return fs.readFileSync(file, enc);
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, live);
+        return fs.renameSync(from, to);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('r', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), live);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-13 a failed stale unlink returns instead of spinning', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile || String(from).includes('.stale.')) {
+          const err = new Error('denied');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.renameSync(from, to);
+      },
+      unlinkSync(file) {
+        const name = String(file);
+        if (name === lockFile || name.includes('.stale.')) {
+          const err = new Error('denied');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.unlinkSync(file);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('s', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), '99999');
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-14 release unlinks the lock only when the token is ours', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const foreign = `${process.pid}:${procStart(process.pid)}:${'ef'.repeat(8)}`;
+    let writes = 0;
+    const io = {
+      ...fs,
+      writeSync(...args) {
+        writes += 1;
+        if (writes === 2) fs.writeFileSync(lockFile, foreign);
+        return fs.writeSync(...args);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 1));
+    assert.equal(booked.ok, true);
+    assert.equal(readFileSync(lockFile, 'utf8'), foreign);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S4 an older random pending id is the redirect and still resolves', () => {
+  const dir = raceDir();
+  try {
+    const ref = raceRef('o', 1);
+    const stored = 'cd'.repeat(16);
+    const hinted = pendingIdFor(ref);
+    assert.notEqual(stored, hinted);
+    const row = {
+      paymentRef: ref,
+      pendingId: stored,
+      bookId: 'aa'.repeat(32),
+      tokenHash: 'bb'.repeat(32),
+      line: null,
+      hourStart: 0,
+      state: 'pending_anchor',
+      finality: 'pending',
+      receiptId: null,
+      epoch: null,
+      txHash: 'ee'.repeat(32),
+    };
+    writeFileSync(join(dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [row] })}\n`);
+    setHouseIntakeDir(dir);
+    const task = {
+      taskId: 'task-old-row',
+      meta: {
+        receiptTrack: 'v13',
+        pendingId: hinted,
+        v13VerifyUrl: `https://evil.example/receipt/${hinted}`,
+      },
+    };
+    const action = receiptGetAction(task, 'http://127.0.0.1:9');
+    assert.equal(action.kind, 'redirect');
+    assert.equal(action.location, `http://127.0.0.1:9/receipt/${stored}`);
+    assert.equal(new URL(action.location).host, '127.0.0.1:9');
+    const hit = serveHousePending({ receiptId: stored });
+    assert.equal(hit && hit.status, 202);
+    assert.equal(hit.body.pending_id, stored);
+    assert.equal(serveHousePending({ receiptId: hinted }), null);
+  } finally {
+    setHouseIntakeDir('');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S5 a stored verify url cannot choose the redirect origin', () => {
+  setHouseIntakeDir('');
+  const pending = 'ab'.repeat(16);
+  const task = {
+    taskId: 'task-hostile',
+    meta: {
+      receiptTrack: 'v13',
+      pendingId: pending,
+      v13VerifyUrl: `https://evil.example/receipt/${pending}`,
+    },
+  };
+  const action = receiptGetAction(task, 'http://127.0.0.1:9');
+  assert.equal(action.kind, 'redirect');
+  assert.equal(action.location, `http://127.0.0.1:9/receipt/${pending}`);
+  assert.equal(action.location.includes('evil.example'), false);
+  const orphan = receiptGetAction(task, '');
+  assert.equal(orphan.kind, 'orphan');
+});
+
 test('H1-1 refused wallet after marking gets exactly one signed legacy receipt', async () => {
+  unblockTestOutput();
   const box = world([PAYER]);
   try {
     const task = await markedTask(box, 'task-h1-1');
@@ -755,18 +1067,18 @@ test('L-7 lock and tmp are released on write, fsync and rename failure', () => {
   }
 });
 
-test('L-6 lock timeout refuses the write and writes nothing', () => {
+test('L-6 a live lock refuses the write immediately and writes nothing', () => {
   const dir = raceDir();
   try {
     const io = {
       ...fs,
-      openSync(file, flags, mode) {
-        if (String(file).endsWith('.lock')) {
+      linkSync(from, to) {
+        if (String(to).endsWith('.lock')) {
           const err = new Error('lock held');
           err.code = 'EEXIST';
           throw err;
         }
-        return fs.openSync(file, flags, mode);
+        return fs.linkSync(from, to);
       },
       readFileSync(file, enc) {
         if (String(file).endsWith('.lock')) return String(process.pid);
@@ -779,7 +1091,7 @@ test('L-6 lock timeout refuses the write and writes nothing', () => {
       () => bookLeaf(intake, { paymentRef: raceRef('e', 2), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 }),
       (err) => err && err.code === 'intake_not_booked',
     );
-    assert.ok(Date.now() - started >= 2000);
+    assert.ok(Date.now() - started < 500);
     assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });

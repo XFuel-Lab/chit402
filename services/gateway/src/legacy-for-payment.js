@@ -2,6 +2,7 @@
  * Shared by-tx lookup. The receipt route and the retire pass both use it.
  * A test may inject the lookup. Production uses the listener and the ledger.
  */
+import { houseIntakeDir, openIntake, pendingIdFor } from '../../chit-store/intake.js';
 
 let injected = null;
 let findTask = null;
@@ -74,15 +75,68 @@ function locationPath(target) {
   }
 }
 
-export function v13ReceiptTarget(task, baseUrl) {
-  if (!task || !task.meta || task.meta.receiptTrack !== 'v13') return null;
-  const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
-  const pending = typeof task.meta.pendingId === 'string' && /^[0-9a-f]{32}$/.test(task.meta.pendingId)
+const PENDING_HEX = /^[0-9a-f]{32}$/;
+
+function allowListedRoot(baseUrl) {
+  if (typeof baseUrl !== 'string' || baseUrl === '') return '';
+  let url;
+  try { url = new URL(baseUrl); } catch { return ''; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+  if (url.username || url.password) return '';
+  return `${url.protocol}//${url.host}`;
+}
+
+function pathPending(stored) {
+  if (typeof stored !== 'string' || stored === '') return '';
+  let pathname = '';
+  try {
+    pathname = new URL(stored).pathname;
+  } catch {
+    const query = stored.indexOf('?');
+    pathname = query === -1 ? stored : stored.slice(0, query);
+  }
+  const match = /^\/receipt\/([0-9a-f]{32})$/.exec(pathname);
+  return match ? match[1] : '';
+}
+
+function hintedPending(task) {
+  const fromField = typeof task.meta.pendingId === 'string' && PENDING_HEX.test(task.meta.pendingId)
     ? task.meta.pendingId
     : '';
-  const stored = typeof task.meta.v13VerifyUrl === 'string' ? task.meta.v13VerifyUrl : '';
-  const target = stored || (pending ? `${root}/receipt/${pending}` : '');
-  if (!target) return null;
+  return fromField || pathPending(task.meta.v13VerifyUrl);
+}
+
+function resolvedPending(task) {
+  const hinted = hintedPending(task);
+  if (!hinted) return '';
+  const dir = houseIntakeDir();
+  if (!dir) return hinted;
+  try {
+    const intake = openIntake(dir);
+    const leaves = intake && Array.isArray(intake.leaves) ? intake.leaves : [];
+    for (let i = 0; i < leaves.length; i += 1) {
+      const row = leaves[i];
+      if (row && row.pendingId === hinted) return hinted;
+    }
+    for (let i = 0; i < leaves.length; i += 1) {
+      const row = leaves[i];
+      if (!row || typeof row.pendingId !== 'string' || !PENDING_HEX.test(row.pendingId)) continue;
+      if (typeof row.paymentRef !== 'string') continue;
+      if (pendingIdFor(row.paymentRef) === hinted) return row.pendingId;
+    }
+  } catch {
+    return hinted;
+  }
+  return hinted;
+}
+
+export function v13ReceiptTarget(task, baseUrl) {
+  if (!task || !task.meta || task.meta.receiptTrack !== 'v13') return null;
+  const root = allowListedRoot(baseUrl);
+  if (!root) return null;
+  const pending = resolvedPending(task);
+  if (!pending) return null;
+  const target = `${root}/receipt/${pending}`;
   if (locationPath(target) === requestReceiptPath(task)) return null;
   return target;
 }

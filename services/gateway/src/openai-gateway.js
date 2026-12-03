@@ -1792,12 +1792,15 @@ function settleHouseObservation(payment) {
   };
 }
 
-function rememberV13Target(task, payment, baseUrl) {
+function rememberV13Target(task, payment, baseUrl, issued) {
   if (!task || typeof task !== 'object') return;
   const settled = settleHousePayment(payment);
   const key = houseAuthorizationKey(settled);
   if (!key || key.ok !== true || typeof key.hex !== 'string' || !/^[0-9a-f]{160}$/.test(key.hex)) return;
-  const pendingId = pendingIdFor(key.hex);
+  const fromRow = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
+    ? issued.body.pending_id
+    : '';
+  const pendingId = fromRow || pendingIdFor(key.hex);
   if (!/^[0-9a-f]{32}$/.test(pendingId)) return;
   const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
   const verifyUrl = `${root}/receipt/${pendingId}`;
@@ -1840,7 +1843,7 @@ export async function buildReceipt({
         if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
       }
     } else {
-    rememberV13Target(task, payment, baseUrl);
+    rememberV13Target(task, payment, baseUrl, issued);
     if (issued?.body?.v === 13) return issued.body;
     const err = new Error('v13 house receipt was not issued');
     err.code = issued?.body?.code || issued?.body?.state || 'verify_failed';

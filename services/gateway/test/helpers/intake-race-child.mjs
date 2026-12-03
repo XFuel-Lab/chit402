@@ -24,6 +24,23 @@ function refOf(prefix, n) {
   return `${prefix}${n.toString(16).padStart(2, '0')}`.padEnd(160, 'a');
 }
 
+function untilBooked(run, code) {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    try {
+      const out = run();
+      if (!out || out.ok !== false) return out;
+      if (out.reason !== 'intake_not_booked' || Date.now() > deadline) process.exit(code);
+    } catch (err) {
+      if (!err || err.code !== 'intake_not_booked' || Date.now() > deadline) {
+        if (err && err.code === 'intake_not_booked') process.exit(code);
+        throw err;
+      }
+    }
+    pause(1);
+  }
+}
+
 const line = 'ab'.repeat(1024);
 const caller = { bookId: 'aa'.repeat(32), token: 'book-token' };
 
@@ -44,13 +61,12 @@ waitFor(barrier, 10000);
 if (cmd === 'book') {
   const intake = openIntake(dir);
   for (let i = 0; i < count; i += 1) {
-    const booked = bookLeaf(intake, {
+    untilBooked(() => bookLeaf(intake, {
       paymentRef: refOf(worker, i),
       line,
       caller,
       hourStart: 0,
-    });
-    if (!booked.ok) process.exit(3);
+    }), 3);
   }
   process.exit(0);
 }
@@ -58,10 +74,8 @@ if (cmd === 'book') {
 if (cmd === 'mix-seal') {
   for (let i = 0; i < count; i += 1) {
     const paymentRef = refOf('b', i);
-    const updated = updateLeaf(dir, paymentRef, (row) => { row.mark = 1; });
-    if (!updated.ok) process.exit(4);
-    const sealed = sealIntakeLines(dir, [{ paymentRef, receiptId: `r${i}`, epoch: 1 }]);
-    if (!sealed.ok) process.exit(5);
+    untilBooked(() => updateLeaf(dir, paymentRef, (row) => { row.mark = 1; }), 4);
+    untilBooked(() => sealIntakeLines(dir, [{ paymentRef, receiptId: `r${i}`, epoch: 1 }]), 5);
   }
   process.exit(0);
 }

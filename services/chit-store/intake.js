@@ -7,7 +7,7 @@
  * closeHour is the only reader that turns a booked leaf into an epoch.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -16,13 +16,8 @@ export const INTAKE_FILE = 'pending-intake.json';
 const PAYMENT_REF = /^[0-9a-f]{160}$/;
 const LINE_HEX = /^[0-9a-f]{2048}$/;
 const PENDING_ID = /^[0-9a-f]{32}$/;
-
-let tmpSerial = 0;
-
-function tmpNonce() {
-  tmpSerial += 1;
-  return createHash('sha256').update(`${process.pid}:${tmpSerial}`).digest('hex').slice(0, 16);
-}
+const LOCK_BODY = /^([0-9]+):([0-9]+):([0-9a-f]{16})$/;
+const LOCK_GRACE_MS = 30000;
 
 function refuseBooked() {
   const err = new Error('intake not booked');
@@ -30,9 +25,17 @@ function refuseBooked() {
   return err;
 }
 
-function sleepMs(ms) {
-  const view = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(view, 0, 0, ms);
+function procStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = text.lastIndexOf(')');
+    if (end < 0) return null;
+    const start = text.slice(end + 1).trim().split(/\s+/)[19];
+    return /^[0-9]+$/.test(start || '') ? start : null;
+  } catch {
+    return null;
+  }
 }
 
 function lockHolderAlive(pid) {
@@ -45,54 +48,192 @@ function lockHolderAlive(pid) {
   }
 }
 
-function acquireIntakeLock(io, file) {
-  if (!io || typeof io.openSync !== 'function' || typeof file !== 'string' || file === '') throw refuseBooked();
-  const lockFile = `${file}.lock`;
-  const deadline = Date.now() + 2000;
+function startTimeReused(pid, start) {
+  const current = procStartTime(pid);
+  if (current == null) return false;
+  return current !== start;
+}
+
+function parseLockBody(text) {
+  const raw = String(text ?? '').trim();
+  if (raw === '') return { kind: 'empty' };
+  const full = LOCK_BODY.exec(raw);
+  if (full) {
+    const pid = Number(full[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { kind: 'unparsed' };
+    return { kind: 'full', pid, start: full[2], token: full[3] };
+  }
+  if (/^[0-9]+$/.test(raw)) {
+    const pid = Number(raw);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { kind: 'unparsed' };
+    return { kind: 'legacy', pid };
+  }
+  return { kind: 'unparsed' };
+}
+
+function lockMtime(io, file) {
+  try {
+    const st = typeof io.statSync === 'function' ? io.statSync(file) : null;
+    if (st && Number.isFinite(st.mtimeMs)) return st.mtimeMs;
+  } catch { /* missing or unreadable: treat as fresh */ }
+  return Date.now();
+}
+
+function holderIsStale(parsed, mtimeMs) {
+  if (!parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed') {
+    return Date.now() - mtimeMs >= LOCK_GRACE_MS;
+  }
+  if (!lockHolderAlive(parsed.pid)) return true;
+  if (parsed.kind === 'full' && startTimeReused(parsed.pid, parsed.start)) return true;
+  if (parsed.kind === 'legacy') return Date.now() - mtimeMs >= LOCK_GRACE_MS;
+  return false;
+}
+
+function readHolder(io, file) {
+  try {
+    return parseLockBody(String(io.readFileSync(file, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+function ourLockBody() {
+  const start = procStartTime(process.pid) || '0';
+  const token = randomBytes(8).toString('hex');
+  return { body: `${process.pid}:${start}:${token}`, token };
+}
+
+function publishLock(io, lockFile, body) {
+  if (typeof io.openSync !== 'function' || typeof io.linkSync !== 'function') throw refuseBooked();
   const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
-  for (;;) {
+  const buf = Buffer.from(body);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const tmp = `${lockFile}.${process.pid}.${randomBytes(8).toString('hex')}.lck`;
     let fd = null;
     try {
-      fd = io.openSync(lockFile, flags, 0o600);
-      const body = Buffer.from(String(process.pid));
-      if (typeof io.writeSync === 'function') io.writeSync(fd, body, 0, body.length);
+      fd = io.openSync(tmp, flags, 0o600);
+      if (typeof io.writeSync === 'function') io.writeSync(fd, buf, 0, buf.length);
       if (typeof io.fsyncSync === 'function') io.fsyncSync(fd);
       if (typeof io.closeSync === 'function') io.closeSync(fd);
       fd = null;
-      return () => {
-        try {
-          if (typeof io.unlinkSync === 'function') io.unlinkSync(lockFile);
-        } catch { /* already released */ }
-      };
     } catch (err) {
       if (fd != null && typeof io.closeSync === 'function') {
         try { io.closeSync(fd); } catch { /* already closed */ }
       }
-      if (fd != null && typeof io.unlinkSync === 'function') {
-        try { io.unlinkSync(lockFile); } catch { /* not ours */ }
-      }
-      if (!err || err.code !== 'EEXIST') throw refuseBooked();
-      let holder = Number.NaN;
-      try {
-        holder = Number.parseInt(String(io.readFileSync(lockFile, 'utf8')).trim(), 10);
-      } catch { holder = Number.NaN; }
-      if (Number.isInteger(holder) && !lockHolderAlive(holder)) {
-        try {
-          if (typeof io.unlinkSync === 'function') io.unlinkSync(lockFile);
-        } catch { /* another writer recovered it */ }
-        continue;
-      }
-      if (Date.now() >= deadline) throw refuseBooked();
-      sleepMs(20);
+      try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+      if (err && err.code === 'EEXIST' && attempt < 7) continue;
+      throw refuseBooked();
     }
+    try {
+      io.linkSync(tmp, lockFile);
+    } catch (err) {
+      try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+      if (err && err.code === 'EEXIST') return false;
+      throw refuseBooked();
+    }
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* lock is already linked */ }
+    return true;
   }
+  throw refuseBooked();
+}
+
+function claimStale(io, lockFile) {
+  if (typeof io.renameSync !== 'function' || typeof io.linkSync !== 'function') return false;
+  const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
+  try {
+    io.renameSync(lockFile, quarantine);
+  } catch {
+    return false;
+  }
+  let parsed = null;
+  try {
+    parsed = parseLockBody(String(io.readFileSync(quarantine, 'utf8')));
+  } catch {
+    parsed = null;
+  }
+  if (parsed && holderIsStale(parsed, lockMtime(io, quarantine))) {
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* path is already free */ }
+    return true;
+  }
+  try {
+    io.linkSync(quarantine, lockFile);
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* restored */ }
+  } catch { /* path taken: leave the quarantine and do not steal */ }
+  return false;
+}
+
+function readLockText(io, file) {
+  if (io && typeof io.readFileSync === 'function') {
+    try { return String(io.readFileSync(file, 'utf8')); } catch { /* the caller may be failing every later read */ }
+  }
+  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+function moveAside(io, from, to) {
+  if (io && typeof io.renameSync === 'function') {
+    try { io.renameSync(from, to); return true; } catch { /* not moved */ }
+  }
+  try { fs.renameSync(from, to); return true; } catch { return false; }
+}
+
+function dropOurLock(io, lockFile, token) {
+  if (!io || typeof io.linkSync !== 'function') return;
+  const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
+  const moved = moveAside(io, lockFile, quarantine);
+  const held = moved ? quarantine : lockFile;
+  const text = readLockText(io, held);
+  const parsed = text == null ? null : parseLockBody(text);
+  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);
+  if (!moved) {
+    if (!owned) return;
+    try {
+      if (typeof io.unlinkSync === 'function') io.unlinkSync(lockFile);
+      else fs.unlinkSync(lockFile);
+    } catch { /* already gone */ }
+    return;
+  }
+  if (owned) {
+    try {
+      if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine);
+      else fs.unlinkSync(quarantine);
+    } catch { /* already gone */ }
+    return;
+  }
+  try {
+    io.linkSync(quarantine, lockFile);
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* restored */ }
+  } catch { /* next holder already published */ }
+}
+
+function acquireIntakeLock(io, file) {
+  if (!io || typeof io.openSync !== 'function' || typeof file !== 'string' || file === '') throw refuseBooked();
+  const lockFile = `${file}.lock`;
+  const issued = ourLockBody();
+  const release = () => dropOurLock(io, lockFile, issued.token);
+  if (publishLock(io, lockFile, issued.body)) return release;
+  const held = readHolder(io, lockFile);
+  const stale = !!(held && holderIsStale(held, lockMtime(io, lockFile)));
+  if (stale !== true) throw refuseBooked();
+  if (!claimStale(io, lockFile)) throw refuseBooked();
+  if (publishLock(io, lockFile, issued.body)) return release;
+  throw refuseBooked();
 }
 
 function atomicWrite(io, dir, file, text) {
   io.mkdirSync(dir, { recursive: true });
-  const tmp = `${file}.${process.pid}.${tmpNonce()}.tmp`;
   const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
-  const fd = io.openSync(tmp, flags, 0o600);
+  let tmp = '';
+  let fd = null;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      fd = io.openSync(tmp, flags, 0o600);
+      break;
+    } catch (err) {
+      fd = null;
+      if (!err || err.code !== 'EEXIST' || attempt === 7) throw err;
+    }
+  }
   try {
     if (typeof io.fchmodSync === 'function') io.fchmodSync(fd, 0o600);
     const buf = Buffer.from(text);

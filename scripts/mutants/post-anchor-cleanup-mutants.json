@@ -158,9 +158,9 @@
     {
       "id": "L-M2",
       "file": "services/chit-store/intake.js",
-      "find": "  const tmp = `${file}.${process.pid}.${tmpNonce()}.tmp`;",
-      "replace": "  const tmp = `${file}.tmp`;",
-      "note": "every write uses the same temp name"
+      "find": "    tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;",
+      "replace": "    tmp = `${file}.tmp`;",
+      "note": "every write uses the same temp name. The find moved when the nonce became random bytes."
     },
     {
       "id": "L-M3",
@@ -186,9 +186,9 @@
     {
       "id": "L-M6",
       "file": "services/chit-store/intake.js",
-      "find": "      if (Date.now() >= deadline) throw refuseBooked();",
-      "replace": "      return () => {};",
-      "note": "a lock timeout is treated as success"
+      "find": "  if (stale !== true) throw refuseBooked();",
+      "replace": "  return () => {};",
+      "note": "a live lock is treated as success. The find moved when the wait loop became a fail-fast refusal."
     },
     {
       "id": "D-M1",
@@ -231,6 +231,48 @@
       "find": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;\n",
       "replace": "",
       "note": "bare hex is not given 0x"
+    },
+    {
+      "id": "LK-M1",
+      "file": "services/chit-store/intake.js",
+      "find": "  return current !== start;",
+      "replace": "  return false;",
+      "note": "a reused pid with a different start time is treated as the same holder"
+    },
+    {
+      "id": "LK-M2",
+      "file": "services/chit-store/intake.js",
+      "find": "const LOCK_GRACE_MS = 30000;",
+      "replace": "const LOCK_GRACE_MS = 0;",
+      "note": "an empty or legacy lock is recovered with no grace"
+    },
+    {
+      "id": "LK-M3",
+      "file": "services/chit-store/intake.js",
+      "find": "  try {\n    io.renameSync(lockFile, quarantine);\n  } catch {\n    return false;\n  }",
+      "replace": "  try {\n    io.unlinkSync(lockFile);\n    return true;\n  } catch {\n    return false;\n  }",
+      "note": "stale recovery unlinks the lock path instead of claiming it"
+    },
+    {
+      "id": "LK-M4",
+      "file": "services/chit-store/intake.js",
+      "find": "  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);",
+      "replace": "  const owned = true;",
+      "note": "release unlinks whatever is at the lock path"
+    },
+    {
+      "id": "LK-M5",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "      if (pendingIdFor(row.paymentRef) === hinted) return row.pendingId;",
+      "replace": "      if (false) return row.pendingId;",
+      "note": "an older random row id is not used when the task points at the hash"
+    },
+    {
+      "id": "LK-M6",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  const root = allowListedRoot(baseUrl);",
+      "replace": "  const root = allowListedRoot(typeof task.meta.v13VerifyUrl === 'string' ? task.meta.v13VerifyUrl : baseUrl);",
+      "note": "a stored verify url supplies the redirect origin"
     }
   ]
 }
