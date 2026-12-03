@@ -407,10 +407,10 @@ function proofBit(bitmap: Uint8Array, depth: number): boolean {
 /**
  * Structural rules of the vendored SMT verifyProof: bitmap popcount equals
  * the sibling count, at most 256 siblings, and no sibling is blankHash at
- * that depth. A string longer than the parser cap is not a second cap.
+ * that depth. A string longer than the parser cap fails closed here too.
  */
 function epochProofStructure(hex: string, smt: SmtModule): boolean {
-  if (hex.length > EPOCH_PROOF_MAX_CHARS) return true;
+  if (hex.length > EPOCH_PROOF_MAX_CHARS) return false;
   if (hex.length % 2 !== 0) return false;
   const proof = hexToBytes(hex);
   if (!proof || proof.length < 32) return false;
