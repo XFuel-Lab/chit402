@@ -198,6 +198,19 @@ export function rowFinality(row) {
   return 'pending';
 }
 
+const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled', 'retired']);
+
+/**
+ * Finality shown on a public body. A sealed row is final unless the state
+ * is excluded. The stored field is not rewritten.
+ */
+export function publicFinality(row) {
+  if (!row || typeof row !== 'object') return 'pending';
+  if (row.receiptId != null && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';
+  if (row.finality === 'final') return 'final';
+  return 'pending';
+}
+
 let houseDir = '';
 
 export function setHouseIntakeDir(dir) {

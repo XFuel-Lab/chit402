@@ -1,0 +1,220 @@
+{
+  "suite": {
+    "cwd": ".",
+    "argv": [
+      "node",
+      "--test",
+      "--test-force-exit",
+      "--test-concurrency=1",
+      "services/gateway/test/first-anchor-smoke.test.mjs",
+      "services/gateway/test/health-public-copy.test.mjs"
+    ]
+  },
+  "mutants": [
+    {
+      "id": "F-M1",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (row.receiptId != null && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';\n",
+      "replace": "",
+      "note": "public finality returns the stored value only"
+    },
+    {
+      "id": "F-M2",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (row.receiptId != null && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';",
+      "replace": "  if (row.receiptId == null || !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';",
+      "note": "public finality returns final for a row with no receiptId"
+    },
+    {
+      "id": "F-M3",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (row.receiptId != null && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';",
+      "replace": "  if (row.receiptId != null) return 'final';",
+      "note": "public finality drops the state exclusions"
+    },
+    {
+      "id": "F-M4",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  const finality = publicFinality(row);",
+      "replace": "  const finality = row.finality === 'final' ? 'final' : 'pending';",
+      "note": "serveHousePending reads the stored finality again"
+    },
+    {
+      "id": "F-M5",
+      "file": "services/chit-store/intake.js",
+      "find": "    row.receiptId = pair.receiptId;\n    row.epoch = pair.epoch;\n    sealed += 1;",
+      "replace": "    row.receiptId = pair.receiptId;\n    row.epoch = pair.epoch;\n    row.finality = 'final';\n    sealed += 1;",
+      "note": "sealIntakeLines also writes finality final"
+    },
+    {
+      "id": "F-M6",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    finality: finality === 'final' ? 'final' : 'pending',",
+      "replace": "    finality: 'final',",
+      "note": "a booking or hold response says final"
+    },
+    {
+      "id": "H-M1",
+      "file": "services/gateway/src/public-metrics.js",
+      "find": "  const anchor = v13AnchorFields(v13Anchor);\n  if (anchor) body.v13_anchor = anchor;",
+      "replace": "  const anchor = v13AnchorFields(v13Anchor) || { epoch: 0, hour_start: 0, size: 0, released: false, pending_leaves: 0 };\n  body.v13_anchor = anchor;",
+      "note": "v13_anchor is emitted when there is no epoch"
+    },
+    {
+      "id": "H-M2",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    released: bestRow.released === true,",
+      "replace": "    released: bestRow.hourStart === true,",
+      "note": "released is read from hourStart instead of the released field"
+    },
+    {
+      "id": "H-M2b",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    released: bestRow.released === true,",
+      "replace": "    released: true,",
+      "note": "released is a constant true"
+    },
+    {
+      "id": "H-M3",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "        if (row && row.state === 'pending_anchor' && row.receiptId == null) count += 1;",
+      "replace": "        if (row && row.state === 'pending_anchor') count += 1;",
+      "note": "pending_leaves counts sealed pending_anchor rows"
+    },
+    {
+      "id": "H-M4",
+      "file": "services/gateway/src/public-metrics.js",
+      "find": "  const anchor = v13AnchorFields(v13Anchor);\n  if (anchor) body.v13_anchor = anchor;",
+      "replace": "  const anchor = v13AnchorFields(v13Anchor);\n  if (anchor) body.v13_anchor = { ...anchor, root: anchor.epoch };",
+      "note": "an extra key is added to v13_anchor"
+    },
+    {
+      "id": "H-M5",
+      "file": "services/gateway/src/server.js",
+      "find": "      return res.json(publicHealthBody({",
+      "replace": "      readFileSync(fileURLToPath(new URL('./server.js', import.meta.url)));\n      return res.json(publicHealthBody({",
+      "note": "the /health route reads a file on each request. The find moved because the dead intakeDir branch was removed."
+    },
+    {
+      "id": "R-1",
+      "file": "services/gateway/src/server.js",
+      "find": "      return res.json(publicHealthBody({",
+      "replace": "      try { readFileSync('pending-intake.json'); } catch { /* swallowed */ }\n      return res.json(publicHealthBody({",
+      "note": "a per-request read swallows its error"
+    },
+    {
+      "id": "R-2",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';\n  const held = holdResponse(kind, keyHex, input.baseUrl, publicFinality(row), row.pendingId);",
+      "replace": "  const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';\n  const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);",
+      "note": "liveHold reads the stored finality"
+    },
+    {
+      "id": "R-3",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  const kind = row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor';\n  const held = holdResponse(kind, keyHex, input.baseUrl, publicFinality(row), row.pendingId);",
+      "replace": "  const kind = row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor';\n  const held = holdResponse(kind, keyHex, input.baseUrl, row.finality, row.pendingId);",
+      "note": "answerRow's remaining hold reads the stored finality"
+    },
+    {
+      "id": "R-4",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "      finality: publicFinality(row),",
+      "replace": "      finality: 'final',",
+      "note": "answerRow not_settled says final"
+    },
+    {
+      "id": "R-5",
+      "file": "services/chit-store/intake.js",
+      "find": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled', 'retired']);",
+      "replace": "const PUBLIC_FINALITY_EXCLUDED = new Set(['refund_owed', 'not_settled', 'retired']);",
+      "note": "public finality drops the reorged exclusion"
+    },
+    {
+      "id": "R-6",
+      "file": "services/chit-store/intake.js",
+      "find": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled', 'retired']);",
+      "replace": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'not_settled', 'retired']);",
+      "note": "public finality drops the refund_owed exclusion"
+    },
+    {
+      "id": "R-7",
+      "file": "services/chit-store/intake.js",
+      "find": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled', 'retired']);",
+      "replace": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'retired']);",
+      "note": "public finality drops the not_settled exclusion"
+    },
+    {
+      "id": "R-10",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    if (bestEpoch != null && row.epoch < bestEpoch) continue;",
+      "replace": "    if (bestEpoch != null && row.epoch > bestEpoch) continue;",
+      "note": "v13_anchor reports the lowest epoch"
+    },
+    {
+      "id": "R-12",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  if (!safeAnchorCount(pendingLeaves)) return clear();",
+      "replace": "  if (!safeAnchorCount(pendingLeaves)) pendingLeaves = 0;",
+      "note": "a failed intake read publishes pending_leaves zero"
+    },
+    {
+      "id": "R-12b",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  const clear = () => {\n    v13AnchorSeen = null;\n  };",
+      "replace": "  const clear = () => {};",
+      "note": "a failed tick keeps the previous v13_anchor snapshot"
+    },
+    {
+      "id": "R-13",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (row.receiptId != null && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';",
+      "replace": "  if ((row.receiptId != null || row.state === 'pending_anchor') && !PUBLIC_FINALITY_EXCLUDED.has(row.state)) return 'final';",
+      "note": "an unsealed pending_anchor row reads final"
+    },
+    {
+      "id": "H-M6",
+      "file": "services/gateway/src/public-metrics.js",
+      "find": "  const anchor = v13AnchorFields(v13Anchor);\n  if (anchor) body.v13_anchor = anchor;",
+      "replace": "  const anchor = v13AnchorFields(v13Anchor);\n  if (anchor) {\n    body.v13_anchor = anchor;\n    body.status = 'ok';\n    body.unanchored_leaves = anchor.pending_leaves;\n  }",
+      "note": "v13_anchor overrides status and a legacy field"
+    },
+    {
+      "id": "T-M1",
+      "file": "services/chit-sealer/close.js",
+      "find": "  const lastComplete = boundary - HOUR;",
+      "replace": "  const lastComplete = boundary;",
+      "note": "planHours default lastComplete becomes the current hour"
+    },
+    {
+      "id": "T-M2",
+      "file": "services/chit-sealer/close.js",
+      "find": "  const picked = sealCandidates(loaded.leaves, point);\n  const pendingLines = picked;",
+      "replace": "  const picked = sealCandidates(loaded.leaves, point).filter((item) => {\n    const stamp = item.payment && item.payment.blockTime;\n    if (typeof stamp !== 'bigint') return true;\n    return stamp < BigInt(planned.hourStart + 3600);\n  });\n  const pendingLines = picked;",
+      "note": "sealCandidates caller drops a leaf whose block time is at or after hourStart + 3600"
+    }
+  ],
+  "equivalent": [
+    {
+      "id": "R-8",
+      "file": "services/chit-store/intake.js",
+      "find": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled', 'retired']);",
+      "replace": "const PUBLIC_FINALITY_EXCLUDED = new Set(['reorged', 'refund_owed', 'not_settled']);",
+      "reason": "houseRowRetired returns before publicFinality on the public paths, and a booking row cannot be retired. The set entry stays as defence in depth."
+    },
+    {
+      "id": "R-9",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (row.finality === 'final') return 'final';\n",
+      "replace": "",
+      "reason": "No production writer stores finality final. On reachable rows the stored value is pending, so dropping the fallback does not change a public body."
+    },
+    {
+      "id": "R-11",
+      "file": "services/gateway/src/public-metrics.js",
+      "find": "  if (!safeAnchorCount(value.pending_leaves) || typeof value.released !== 'boolean') return null;",
+      "replace": "  if (!safeAnchorCount(value.pending_leaves)) return null;",
+      "reason": "The scheduler always sets released to a boolean. The guard refuses a non-boolean that this process does not produce."
+    }
+  ]
+}
