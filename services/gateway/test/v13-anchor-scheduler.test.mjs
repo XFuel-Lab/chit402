@@ -453,6 +453,110 @@ afterEach(() => {
 });
 
 describe('v13 anchor scheduler', { concurrency: false }, () => {
+  function unreleasedEpoch(epoch, released = false) {
+    return {
+      epoch,
+      hourStart: 0,
+      size: 1,
+      root: 'ab'.repeat(32),
+      stateRoot: 'cd'.repeat(32),
+      released,
+    };
+  }
+
+  async function countUnreleased(world) {
+    const signer = await injectedSigner(CAP);
+    const pair = await rpcPair(chainState(), { primary: { rateLimit: true }, secondary: { rateLimit: true } });
+    let handle = null;
+    try {
+      handle = await startV13AnchorScheduler({
+        env: schedulerEnv(world.sealerDir, { CHIT_SEALER_STALL_HOURS: '2' }),
+        clock: () => world.clock.now,
+        runtime: { store: world.store, client: signer.client },
+        deps: { testInjection: true, signer: signer.signer, fetch: pair.fetchImpl, timeoutMs: 1000 },
+      });
+      await handle.tick();
+      return legacyUnreleasedEpochs();
+    } finally {
+      if (handle) await handle.stop();
+      await pair.close();
+    }
+  }
+
+  test('N17-1 unreleased non-house epoch WITH a journal commit does not count toward legacy_unreleased_epochs', async () => {
+    const world = freshWorld();
+    try {
+      world.store.epochs.set('7', unreleasedEpoch(7));
+      const journal = openJournal(world.sealerDir, { chainId: 8453n, contract: MAINNET_ANCHOR.toLowerCase() });
+      journal.write({
+        ...journal.state,
+        commits: [{ epoch: 7, committedAt: 3600, broadcast: true }],
+      });
+      assert.equal(await countUnreleased(world), 0);
+    } finally {
+      rmSync(world.root, { recursive: true, force: true });
+    }
+  });
+
+  test('N17-2 the same fixture without a commit counts 1', async () => {
+    const world = freshWorld();
+    try {
+      world.store.epochs.set('7', unreleasedEpoch(7));
+      assert.equal(await countUnreleased(world), 1);
+    } finally {
+      rmSync(world.root, { recursive: true, force: true });
+    }
+  });
+
+  test('N17-3 a released epoch counts 0', async () => {
+    const world = freshWorld();
+    try {
+      world.store.epochs.set('8', unreleasedEpoch(8, true));
+      assert.equal(await countUnreleased(world), 0);
+    } finally {
+      rmSync(world.root, { recursive: true, force: true });
+    }
+  });
+
+  test('N17-4 a house-shaped epoch counts 0', async () => {
+    const world = freshWorld();
+    try {
+      world.store.epochs.set('50', {
+        epoch: 50,
+        hourStart: 0,
+        size: 1024,
+        root: 'ee'.repeat(32),
+        stateRoot: 'ff'.repeat(32),
+        released: false,
+      });
+      world.store.receipts.set('house-1', { id: 'house-1', epoch: 50, bookId: 'book', line: null });
+      assert.equal(await countUnreleased(world), 0);
+    } finally {
+      rmSync(world.root, { recursive: true, force: true });
+    }
+  });
+
+  test('N17-5 /health body shows the same number', async () => {
+    const world = freshWorld();
+    try {
+      world.store.epochs.set('7', unreleasedEpoch(7));
+      const journal = openJournal(world.sealerDir, { chainId: 8453n, contract: MAINNET_ANCHOR.toLowerCase() });
+      journal.write({
+        ...journal.state,
+        commits: [{ epoch: 7, committedAt: 3600, broadcast: true }],
+      });
+      const counted = await countUnreleased(world);
+      const { publicHealthBody } = await import('../src/public-metrics.js');
+      const health = publicHealthBody({ legacyUnreleased: counted });
+      assert.equal(counted, 0);
+      assert.equal(health.legacy_unreleased_epochs, undefined);
+      const shown = publicHealthBody({ legacyUnreleased: 1 });
+      assert.equal(shown.legacy_unreleased_epochs, 1);
+    } finally {
+      rmSync(world.root, { recursive: true, force: true });
+    }
+  });
+
   test('flags off start no timer and make no RPC call', async () => {
     const fetches = [];
     const before = new Set(process._getActiveHandles());
@@ -4269,110 +4373,6 @@ describe('v13 anchor scheduler', { concurrency: false }, () => {
     } finally {
       if (handle) await handle.stop();
       await pair.close();
-      rmSync(world.root, { recursive: true, force: true });
-    }
-  });
-
-  function unreleasedEpoch(epoch, released = false) {
-    return {
-      epoch,
-      hourStart: 0,
-      size: 1,
-      root: 'ab'.repeat(32),
-      stateRoot: 'cd'.repeat(32),
-      released,
-    };
-  }
-
-  async function countUnreleased(world) {
-    const signer = await injectedSigner(CAP);
-    const pair = await rpcPair(chainState(), { primary: { rateLimit: true }, secondary: { rateLimit: true } });
-    let handle = null;
-    try {
-      handle = await startV13AnchorScheduler({
-        env: schedulerEnv(world.sealerDir, { CHIT_SEALER_STALL_HOURS: '2' }),
-        clock: () => world.clock.now,
-        runtime: { store: world.store, client: signer.client },
-        deps: { testInjection: true, signer: signer.signer, fetch: pair.fetchImpl, timeoutMs: 1000 },
-      });
-      await handle.tick();
-      return legacyUnreleasedEpochs();
-    } finally {
-      if (handle) await handle.stop();
-      await pair.close();
-    }
-  }
-
-  test('N17-1 unreleased non-house epoch WITH a journal commit does not count toward legacy_unreleased_epochs', async () => {
-    const world = freshWorld();
-    try {
-      world.store.epochs.set('7', unreleasedEpoch(7));
-      const journal = openJournal(world.sealerDir, { chainId: 8453n, contract: MAINNET_ANCHOR.toLowerCase() });
-      journal.write({
-        ...journal.state,
-        commits: [{ epoch: 7, committedAt: 3600, broadcast: true }],
-      });
-      assert.equal(await countUnreleased(world), 0);
-    } finally {
-      rmSync(world.root, { recursive: true, force: true });
-    }
-  });
-
-  test('N17-2 the same fixture without a commit counts 1', async () => {
-    const world = freshWorld();
-    try {
-      world.store.epochs.set('7', unreleasedEpoch(7));
-      assert.equal(await countUnreleased(world), 1);
-    } finally {
-      rmSync(world.root, { recursive: true, force: true });
-    }
-  });
-
-  test('N17-3 a released epoch counts 0', async () => {
-    const world = freshWorld();
-    try {
-      world.store.epochs.set('8', unreleasedEpoch(8, true));
-      assert.equal(await countUnreleased(world), 0);
-    } finally {
-      rmSync(world.root, { recursive: true, force: true });
-    }
-  });
-
-  test('N17-4 a house-shaped epoch counts 0', async () => {
-    const world = freshWorld();
-    try {
-      world.store.epochs.set('50', {
-        epoch: 50,
-        hourStart: 0,
-        size: 1024,
-        root: 'ee'.repeat(32),
-        stateRoot: 'ff'.repeat(32),
-        released: false,
-      });
-      world.store.receipts.set('house-1', { id: 'house-1', epoch: 50, bookId: 'book', line: null });
-      assert.equal(await countUnreleased(world), 0);
-    } finally {
-      rmSync(world.root, { recursive: true, force: true });
-    }
-  });
-
-  test('N17-5 /health body shows the same number', async () => {
-    const world = freshWorld();
-    try {
-      world.store.epochs.set('7', unreleasedEpoch(7));
-      const journal = openJournal(world.sealerDir, { chainId: 8453n, contract: MAINNET_ANCHOR.toLowerCase() });
-      journal.write({
-        ...journal.state,
-        commits: [{ epoch: 7, committedAt: 3600, broadcast: true }],
-      });
-      const counted = await countUnreleased(world);
-      const { publicHealthBody } = await import('../src/public-metrics.js');
-      const health = publicHealthBody({ legacyUnreleased: counted });
-      assert.equal(counted, 0);
-      assert.equal(health.legacy_unreleased_epochs, undefined);
-      const shown = publicHealthBody({ legacyUnreleased: 1 });
-      assert.equal(shown.legacy_unreleased_epochs, 1);
-    } finally {
       rmSync(world.root, { recursive: true, force: true });
     }
   });

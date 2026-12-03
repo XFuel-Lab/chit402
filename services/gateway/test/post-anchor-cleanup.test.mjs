@@ -130,6 +130,51 @@ async function listen(handler) {
   });
 }
 
+test('L-5 a stale lock from a dead pid is recovered; a lock held by a live process is not stolen', async () => {
+  const staleDir = raceDir();
+  try {
+    writeFileSync(join(staleDir, 'pending-intake.json.lock'), '99999', { mode: 0o600 });
+    const booked = bookLeaf(openIntake(staleDir), {
+      paymentRef: raceRef('e', 3),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(join(staleDir, 'pending-intake.json.lock')), false);
+    assert.equal(readIntakeLeaves(staleDir).leaves.length, 1);
+  } finally {
+    rmSync(staleDir, { recursive: true, force: true });
+  }
+
+  const liveDir = raceDir();
+  const barrier = join(liveDir, 'barrier');
+  const child = spawn(process.execPath, [RACE_CHILD, 'hold', liveDir, 'h', barrier, '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    waitForFile(`${barrier}.held`);
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(liveDir), {
+        paymentRef: raceRef('e', 4),
+        line: RACE_LINE,
+        caller: RACE_CALLER,
+        hourStart: 0,
+      }),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 5000);
+    const held = readFileSync(join(liveDir, 'pending-intake.json.lock'), 'utf8').trim();
+    assert.equal(held, String(child.pid));
+    assert.equal(existsSync(join(liveDir, 'pending-intake.json')), false);
+    writeFileSync(join(liveDir, 'release-hold'), '1');
+    const closed = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(closed, 0);
+  } finally {
+    try { child.kill(); } catch { /* already exited */ }
+    rmSync(liveDir, { recursive: true, force: true });
+  }
+});
+
 test('H1-1 refused wallet after marking gets exactly one signed legacy receipt', async () => {
   const box = world([PAYER]);
   try {
@@ -738,51 +783,6 @@ test('L-6 lock timeout refuses the write and writes nothing', () => {
     assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('L-5 a stale lock from a dead pid is recovered; a lock held by a live process is not stolen', async () => {
-  const staleDir = raceDir();
-  try {
-    writeFileSync(join(staleDir, 'pending-intake.json.lock'), '99999', { mode: 0o600 });
-    const booked = bookLeaf(openIntake(staleDir), {
-      paymentRef: raceRef('e', 3),
-      line: RACE_LINE,
-      caller: RACE_CALLER,
-      hourStart: 0,
-    });
-    assert.equal(booked.ok, true);
-    assert.equal(existsSync(join(staleDir, 'pending-intake.json.lock')), false);
-    assert.equal(readIntakeLeaves(staleDir).leaves.length, 1);
-  } finally {
-    rmSync(staleDir, { recursive: true, force: true });
-  }
-
-  const liveDir = raceDir();
-  const barrier = join(liveDir, 'barrier');
-  const child = spawn(process.execPath, [RACE_CHILD, 'hold', liveDir, 'h', barrier, '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  try {
-    waitForFile(`${barrier}.held`);
-    const started = Date.now();
-    assert.throws(
-      () => bookLeaf(openIntake(liveDir), {
-        paymentRef: raceRef('e', 4),
-        line: RACE_LINE,
-        caller: RACE_CALLER,
-        hourStart: 0,
-      }),
-      (err) => err && err.code === 'intake_not_booked',
-    );
-    assert.ok(Date.now() - started < 5000);
-    const held = readFileSync(join(liveDir, 'pending-intake.json.lock'), 'utf8').trim();
-    assert.equal(held, String(child.pid));
-    assert.equal(existsSync(join(liveDir, 'pending-intake.json')), false);
-    writeFileSync(join(liveDir, 'release-hold'), '1');
-    const closed = await new Promise((resolve) => child.on('close', resolve));
-    assert.equal(closed, 0);
-  } finally {
-    try { child.kill(); } catch { /* already exited */ }
-    rmSync(liveDir, { recursive: true, force: true });
   }
 });
 

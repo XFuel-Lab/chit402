@@ -54,6 +54,149 @@ function sha(storeDir) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
+test('R-1 open row with a legacy JWS retires and keeps legacy', async () => {
+  const box = dir();
+  const row = plant(box.storeDir, baseRow({ line: 'cd'.repeat(32) }));
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => ({ task: LEGACY_TASK, ledgerRow: null }),
+  });
+  assert.equal(pass.retired, 1);
+  const saved = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(saved.state, 'retired');
+  assert.equal(saved.retiredReason, 'legacy_receipt_exists');
+  assert.equal(saved.line, row.line);
+  assert.equal(saved.receiptId, null);
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-2 sealed row with a legacy JWS is not retired and is recorded as doubled', async () => {
+  const box = dir();
+  const row = plant(box.storeDir, sealedRow());
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => ({ task: LEGACY_TASK, ledgerRow: null }),
+  });
+  assert.equal(pass.doubled, 1);
+  assert.equal(pass.retired, 0);
+  const saved = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(saved.state, row.state);
+  assert.equal(saved.receiptId, row.receiptId);
+  assert.equal(saved.epoch, row.epoch);
+  assert.equal(saved.line, row.line);
+  assert.equal(saved.paymentRef, row.paymentRef);
+  assert.equal(saved.doubled, 'legacy_receipt_exists');
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-3 sealed row without a legacy receipt is untouched', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const before = sha(box.storeDir);
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => ({ task: { taskId: 'v13', meta: { receiptTrack: 'v13' } }, ledgerRow: null }),
+  });
+  assert.equal(pass.doubled, 0);
+  assert.equal(pass.retired, 0);
+  const saved = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(Object.hasOwn(saved, 'doubled'), false);
+  assert.equal(sha(box.storeDir), before);
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-4 doubled recording is idempotent across passes and a restart', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const lookup = async () => ({ task: LEGACY_TASK, ledgerRow: null });
+  const first = await retireLegacyRows({ dir: box.storeDir, lookup });
+  assert.equal(first.doubled, 1);
+  const file = sha(box.storeDir);
+  const second = await retireLegacyRows({ dir: box.storeDir, lookup });
+  assert.equal(second.doubled, 0);
+  assert.equal(sha(box.storeDir), file);
+  const reopened = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(reopened.doubled, 'legacy_receipt_exists');
+  assert.equal(reopened.state, 'pending_anchor');
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-5 sealed row with an unresolved lookup does not count as unresolved', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const healthBefore = publicHealthBody({ anchorStall: null });
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => { throw new Error('lookup down'); },
+  });
+  assert.equal(pass.unresolved, 0);
+  assert.equal(pass.doubled, 0);
+  assert.equal(pass.retired, 0);
+  assert.deepEqual(publicHealthBody({ anchorStall: null }), healthBefore);
+  assert.equal(Object.hasOwn(healthBefore, 'anchor_stall'), false);
+  assert.equal(readIntakeLeaves(box.storeDir).leaves[0].state, 'pending_anchor');
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-6 sealed rows are never retired even when the lookup says legacy_track', async () => {
+  const box = dir();
+  const row = plant(box.storeDir, sealedRow());
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => ({ task: null, ledgerRow: { task_id: 'leg-track' } }),
+  });
+  assert.equal(pass.retired, 0);
+  assert.equal(pass.doubled, 0);
+  const saved = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(saved.state, row.state);
+  assert.equal(saved.receiptId, row.receiptId);
+  assert.equal(Object.hasOwn(saved, 'doubled'), false);
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-7 retire pass log carries bounded integers only', async () => {
+  const box = dir();
+  const wallet = `0x${'11'.repeat(20)}`;
+  const tx = 'ee'.repeat(32);
+  plant(box.storeDir, sealedRow({ txHash: tx }));
+  const logs = [];
+  await retireLegacyRows({
+    dir: box.storeDir,
+    lookup: async () => ({
+      task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: { payer: wallet } },
+      ledgerRow: null,
+    }),
+    log: (fields, msg) => logs.push({ fields, msg }),
+  });
+  const text = JSON.stringify(logs);
+  assert.equal(logs[0].msg, 'v13 retire pass');
+  assert.equal(typeof logs[0].fields.retired, 'number');
+  assert.equal(typeof logs[0].fields.unresolved, 'number');
+  assert.equal(typeof logs[0].fields.doubled, 'number');
+  assert.deepEqual(Object.keys(logs[0].fields).sort(), ['doubled', 'retired', 'unresolved']);
+  assert.equal(text.includes(wallet), false);
+  assert.equal(text.includes(tx), false);
+  assert.equal(text.includes('aa'.repeat(40)), false);
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('R-8 R-RB paper test', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const lookup = async () => ({ task: LEGACY_TASK, ledgerRow: null });
+  const first = await retireLegacyRows({ dir: box.storeDir, lookup });
+  assert.equal(first.doubled, 1);
+  const saved = readIntakeLeaves(box.storeDir).leaves[0];
+  assert.equal(saved.doubled, 'legacy_receipt_exists');
+  const file = sha(box.storeDir);
+  const boot = await retireLegacyRows({ dir: box.storeDir, lookup });
+  assert.equal(boot.doubled, 0);
+  assert.equal(boot.retired, 0);
+  assert.equal(sha(box.storeDir), file);
+  assert.equal(readIntakeLeaves(box.storeDir).leaves[0].state, 'pending_anchor');
+  rmSync(box.root, { recursive: true, force: true });
+});
+
 test('RT-1 a pending row with a legacy JWS is retired in place', async () => {
   const box = dir();
   const row = plant(box.storeDir, baseRow({ line: 'ab'.repeat(1024) }));
@@ -265,145 +408,3 @@ function sealedRow(over) {
 
 const LEGACY_TASK = { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: {} };
 
-test('R-1 open row with a legacy JWS retires and keeps legacy', async () => {
-  const box = dir();
-  const row = plant(box.storeDir, baseRow({ line: 'cd'.repeat(32) }));
-  const pass = await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => ({ task: LEGACY_TASK, ledgerRow: null }),
-  });
-  assert.equal(pass.retired, 1);
-  const saved = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(saved.state, 'retired');
-  assert.equal(saved.retiredReason, 'legacy_receipt_exists');
-  assert.equal(saved.line, row.line);
-  assert.equal(saved.receiptId, null);
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-2 sealed row with a legacy JWS is not retired and is recorded as doubled', async () => {
-  const box = dir();
-  const row = plant(box.storeDir, sealedRow());
-  const pass = await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => ({ task: LEGACY_TASK, ledgerRow: null }),
-  });
-  assert.equal(pass.doubled, 1);
-  assert.equal(pass.retired, 0);
-  const saved = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(saved.state, row.state);
-  assert.equal(saved.receiptId, row.receiptId);
-  assert.equal(saved.epoch, row.epoch);
-  assert.equal(saved.line, row.line);
-  assert.equal(saved.paymentRef, row.paymentRef);
-  assert.equal(saved.doubled, 'legacy_receipt_exists');
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-3 sealed row without a legacy receipt is untouched', async () => {
-  const box = dir();
-  plant(box.storeDir, sealedRow());
-  const before = sha(box.storeDir);
-  const pass = await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => ({ task: { taskId: 'v13', meta: { receiptTrack: 'v13' } }, ledgerRow: null }),
-  });
-  assert.equal(pass.doubled, 0);
-  assert.equal(pass.retired, 0);
-  const saved = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(Object.hasOwn(saved, 'doubled'), false);
-  assert.equal(sha(box.storeDir), before);
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-4 doubled recording is idempotent across passes and a restart', async () => {
-  const box = dir();
-  plant(box.storeDir, sealedRow());
-  const lookup = async () => ({ task: LEGACY_TASK, ledgerRow: null });
-  const first = await retireLegacyRows({ dir: box.storeDir, lookup });
-  assert.equal(first.doubled, 1);
-  const file = sha(box.storeDir);
-  const second = await retireLegacyRows({ dir: box.storeDir, lookup });
-  assert.equal(second.doubled, 0);
-  assert.equal(sha(box.storeDir), file);
-  const reopened = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(reopened.doubled, 'legacy_receipt_exists');
-  assert.equal(reopened.state, 'pending_anchor');
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-5 sealed row with an unresolved lookup does not count as unresolved', async () => {
-  const box = dir();
-  plant(box.storeDir, sealedRow());
-  const healthBefore = publicHealthBody({ anchorStall: null });
-  const pass = await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => { throw new Error('lookup down'); },
-  });
-  assert.equal(pass.unresolved, 0);
-  assert.equal(pass.doubled, 0);
-  assert.equal(pass.retired, 0);
-  assert.deepEqual(publicHealthBody({ anchorStall: null }), healthBefore);
-  assert.equal(Object.hasOwn(healthBefore, 'anchor_stall'), false);
-  assert.equal(readIntakeLeaves(box.storeDir).leaves[0].state, 'pending_anchor');
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-6 sealed rows are never retired even when the lookup says legacy_track', async () => {
-  const box = dir();
-  const row = plant(box.storeDir, sealedRow());
-  const pass = await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => ({ task: null, ledgerRow: { task_id: 'leg-track' } }),
-  });
-  assert.equal(pass.retired, 0);
-  assert.equal(pass.doubled, 0);
-  const saved = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(saved.state, row.state);
-  assert.equal(saved.receiptId, row.receiptId);
-  assert.equal(Object.hasOwn(saved, 'doubled'), false);
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-7 retire pass log carries bounded integers only', async () => {
-  const box = dir();
-  const wallet = `0x${'11'.repeat(20)}`;
-  const tx = 'ee'.repeat(32);
-  plant(box.storeDir, sealedRow({ txHash: tx }));
-  const logs = [];
-  await retireLegacyRows({
-    dir: box.storeDir,
-    lookup: async () => ({
-      task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: { payer: wallet } },
-      ledgerRow: null,
-    }),
-    log: (fields, msg) => logs.push({ fields, msg }),
-  });
-  const text = JSON.stringify(logs);
-  assert.equal(logs[0].msg, 'v13 retire pass');
-  assert.equal(typeof logs[0].fields.retired, 'number');
-  assert.equal(typeof logs[0].fields.unresolved, 'number');
-  assert.equal(typeof logs[0].fields.doubled, 'number');
-  assert.deepEqual(Object.keys(logs[0].fields).sort(), ['doubled', 'retired', 'unresolved']);
-  assert.equal(text.includes(wallet), false);
-  assert.equal(text.includes(tx), false);
-  assert.equal(text.includes('aa'.repeat(40)), false);
-  rmSync(box.root, { recursive: true, force: true });
-});
-
-test('R-8 R-RB paper test', async () => {
-  const box = dir();
-  plant(box.storeDir, sealedRow());
-  const lookup = async () => ({ task: LEGACY_TASK, ledgerRow: null });
-  const first = await retireLegacyRows({ dir: box.storeDir, lookup });
-  assert.equal(first.doubled, 1);
-  const saved = readIntakeLeaves(box.storeDir).leaves[0];
-  assert.equal(saved.doubled, 'legacy_receipt_exists');
-  const file = sha(box.storeDir);
-  const boot = await retireLegacyRows({ dir: box.storeDir, lookup });
-  assert.equal(boot.doubled, 0);
-  assert.equal(boot.retired, 0);
-  assert.equal(sha(box.storeDir), file);
-  assert.equal(readIntakeLeaves(box.storeDir).leaves[0].state, 'pending_anchor');
-  rmSync(box.root, { recursive: true, force: true });
-});
