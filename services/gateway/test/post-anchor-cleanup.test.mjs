@@ -30,14 +30,6 @@ import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anch
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
-// The mutant runner reads this process through a pipe. A block-buffered
-// failure can sit unseen until the 180 s cap. Blocking writes let that
-// runner stop on the assertion.
-for (const stream of [process.stdout, process.stderr]) {
-  if (stream.isTTY !== true && stream._handle && typeof stream._handle.setBlocking === 'function') {
-    stream._handle.setBlocking(true);
-  }
-}
 
 const PAYER = `0x${'11'.repeat(20)}`;
 const TOKEN = MAINNET_USDC.replace(/^0x/i, '');

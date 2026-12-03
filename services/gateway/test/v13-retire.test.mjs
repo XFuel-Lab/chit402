@@ -17,6 +17,15 @@ import { serveHousePending, setV13Runtime } from '../src/v13-issue.js';
 import { setHouseIntakeDir } from '../../chit-store/intake.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 
+// This file's failures are quiet. The mutant runner reads a pipe, and a
+// block-buffered assertion can miss the 180 s cap. The scheduler file turns
+// this back off so the rest of the suite keeps its pace.
+for (const stream of [process.stdout, process.stderr]) {
+  if (stream.isTTY !== true && stream._handle && typeof stream._handle.setBlocking === 'function') {
+    stream._handle.setBlocking(true);
+  }
+}
+
 function dir() {
   const root = mkdtempSync(join(tmpdir(), 'retire-'));
   const storeDir = join(root, 'store');
