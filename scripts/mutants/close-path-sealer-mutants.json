@@ -6,9 +6,9 @@
       "--test",
       "--test-force-exit",
       "--test-concurrency=1",
+      "services/gateway/test/close-path-sealer.test.mjs",
       "services/gateway/test/house-wallet-gate.test.mjs",
       "services/gateway/test/v13-retire.test.mjs",
-      "services/gateway/test/close-path-sealer.test.mjs",
       "services/gateway/test/v13-anchor-scheduler.test.mjs",
       "services/gateway/test/v13-wiring.test.mjs"
     ]
