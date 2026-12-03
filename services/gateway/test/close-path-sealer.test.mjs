@@ -1492,6 +1492,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     const ctx = await openTick({ lookup: legacy, patch: stampTx });
     try {
       const row = readIntakeLeaves(ctx.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
       assert.equal(row.state, 'retired');
       const signsBefore = ctx.injected.calls.filter((name) => name === 'Sign').length;
       const closed = await ctx.handle.tick();
@@ -1500,7 +1501,9 @@ describe('close-path sealer', { concurrency: false }, () => {
       assert.notEqual(closed.reason, 'sealer_unavailable');
       assert.equal(ctx.state.sends.length, 0);
       assert.equal(ctx.injected.calls.filter((name) => name === 'Sign').length, signsBefore);
-      assert.equal(readIntakeLeaves(ctx.world.store.dir).leaves[0].receiptId, null);
+      const kept = readIntakeLeaves(ctx.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.receiptId, null);
       const sealed = sealCandidates([{
         state: 'retired',
         receiptId: null,
@@ -1518,11 +1521,15 @@ describe('close-path sealer', { concurrency: false }, () => {
     const legacy = async () => ({ task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' } }, ledgerRow: null });
     const before = await openTick({ lookup: legacy, patch: stampTx });
     try {
-      assert.equal(readIntakeLeaves(before.world.store.dir).leaves[0].state, 'retired');
+      const row = readIntakeLeaves(before.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
+      assert.equal(row.state, 'retired');
       const closed = await before.handle.tick();
       assert.equal(closed.ok, true, closed.reason);
       assert.equal(before.state.sends.length, 0);
-      assert.equal(readIntakeLeaves(before.world.store.dir).leaves[0].state, 'retired');
+      const kept = readIntakeLeaves(before.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.state, 'retired');
     } finally {
       await before.close();
     }
@@ -1534,12 +1541,16 @@ describe('close-path sealer', { concurrency: false }, () => {
       },
     });
     try {
-      assert.equal(readIntakeLeaves(after.world.store.dir).leaves[0].state, 'retired');
+      const row = readIntakeLeaves(after.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
+      assert.equal(row.state, 'retired');
       after.world.store.bookRecord(after.world.book.id).wallets.add(PAYER.toLowerCase());
       const closed = await after.handle.tick();
       assert.equal(closed.ok, true, closed.reason);
       assert.equal(after.state.sends.length, 0);
-      assert.equal(readIntakeLeaves(after.world.store.dir).leaves[0].state, 'retired');
+      const kept = readIntakeLeaves(after.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.state, 'retired');
       assert.equal(after.injected.calls.includes('Sign'), false);
     } finally {
       await after.close();

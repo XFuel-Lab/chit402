@@ -430,15 +430,15 @@
     {
       "id": "D2m",
       "file": "services/gateway/src/legacy-for-payment.js",
-      "find": "  if (target) return { kind: 'redirect', location: target, persistSignature: false };",
-      "replace": "  if (false) return { kind: 'redirect', location: target, persistSignature: false };",
+      "find": "    return { kind: 'redirect', location: target, persistSignature: false };",
+      "replace": "    if (false) return { kind: 'redirect', location: target, persistSignature: false };",
       "note": "lazy sign not gated"
     },
     {
       "id": "D3m",
       "file": "services/gateway/src/legacy-for-payment.js",
-      "find": "  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
-      "replace": "  const v13Url = null;\n  if (v13Url) return v13Url;",
+      "find": "    return v13ReceiptTarget(task, baseUrl);",
+      "replace": "    return null;",
       "note": "by-tx ignores the marker"
     },
     {
@@ -507,8 +507,8 @@
     {
       "id": "RM8",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target || target.receiptId != null) return;\n        if (target.state === 'retired' || !OPEN.has(target.state)) return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;\n    });\n  }",
-      "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });\n  }",
+      "find": "    await withLock(row.paymentRef, async () => {\n      const wrote = updateLeaf(dir, row.paymentRef, (target) => {\n        if (!target) return;\n        if (target.receiptId != null) {\n          if (recordDouble) target.doubled = 'legacy_receipt_exists';\n          return;\n        }\n        if (!reason || target.state === 'retired' || !OPEN.has(target.state)) return;\n        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';\n      }, io);\n      if (wrote && wrote.ok && wrote.row && wrote.row.doubled === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists') {\n        doubled += 1;\n      }\n      if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;\n    });\n",
+      "replace": "    await withLock(row.paymentRef, async () => {\n      const loadedNow = readIntakeLeaves(dir, io);\n      const kept = (loadedNow.leaves || []).filter((item) => !item || item.paymentRef !== row.paymentRef);\n      const file = `${dir}/pending-intake.json`;\n      const text = JSON.stringify({ v: 1, leaves: kept });\n      if (io && typeof io.writeFileSync === 'function') io.writeFileSync(file, text);\n      retired += 1;\n    });",
       "note": "retire deletes the row"
     },
     {
@@ -521,8 +521,8 @@
     {
       "id": "RM10",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "    if (!row || row.state === 'retired' || row.receiptId != null || !OPEN.has(row.state)) continue;",
-      "replace": "    if (!row || row.receiptId != null || (!OPEN.has(row.state) && row.state !== 'retired')) continue;",
+      "find": "    if (!row || row.state === 'retired') continue;",
+      "replace": "    if (!row) continue;",
       "note": "rewrites retired rows"
     },
     {
@@ -563,8 +563,8 @@
     {
       "id": "RM16",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "    if (!row.txHash || typeof lookup !== 'function') {\n      unresolved += 1;\n      continue;\n    }",
-      "replace": "    if (typeof lookup !== 'function') {\n      unresolved += 1;\n      continue;\n    }\n    if (!row.txHash) {\n      await withLock(row.paymentRef, async () => {\n        updateLeaf(dir, row.paymentRef, (target) => {\n          if (!target) return;\n          target.retiredFrom = target.state;\n          target.retiredReason = 'legacy_track';\n          target.state = 'retired';\n        }, io);\n      });\n      retired += 1;\n      continue;\n    }",
+      "find": "    if (!row.txHash || typeof lookup !== 'function') {\n      countUnresolved(sealed);\n      continue;\n    }",
+      "replace": "    if (typeof lookup !== 'function') {\n      countUnresolved(sealed);\n      continue;\n    }\n    if (!row.txHash) {\n      await withLock(row.paymentRef, async () => {\n        updateLeaf(dir, row.paymentRef, (target) => {\n          if (!target) return;\n          target.retiredFrom = target.state;\n          target.retiredReason = 'legacy_track';\n          target.state = 'retired';\n        }, io);\n      });\n      retired += 1;\n      continue;\n    }",
       "note": "unresolved rows are retired"
     },
     {
@@ -577,8 +577,8 @@
     {
       "id": "RM18",
       "file": "services/gateway/src/legacy-for-payment.js",
-      "find": "  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
-      "replace": "  if (task && task.meta && task.meta.pendingId) return `${baseUrl}/receipt/${encodeURIComponent(task.meta.pendingId)}`;\n  const v13Url = v13ReceiptTarget(task, baseUrl);\n  if (v13Url) return v13Url;",
+      "find": "    return v13ReceiptTarget(task, baseUrl);",
+      "replace": "    if (task && task.meta && task.meta.pendingId) return `${baseUrl}/receipt/${encodeURIComponent(task.meta.pendingId)}`;\n    return v13ReceiptTarget(task, baseUrl);",
       "note": "by-tx prefers the pending url"
     },
     {
@@ -591,8 +591,8 @@
     {
       "id": "RM20",
       "file": "services/gateway/src/task-store.js",
-      "find": "      if (task?.meta?.receiptTrack === 'v13') {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = 'v13';\n      }",
-      "replace": "      if (false && task?.meta?.receiptTrack === 'v13') {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = 'v13';\n      }",
+      "find": "      if (track === 'v13' || track === 'legacy') {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = track;\n      }",
+      "replace": "      if (false && (track === 'v13' || track === 'legacy')) {\n        disk.meta = disk.meta || {};\n        disk.meta.receiptTrack = track;\n      }",
       "note": "marker not persisted"
     },
     {
@@ -605,15 +605,15 @@
     {
       "id": "RM22",
       "file": "services/gateway/src/legacy-for-payment.js",
-      "find": "  if (target) return { kind: 'redirect', location: target, persistSignature: false };",
-      "replace": "  if (target) return { kind: 'legacy', location: target, persistSignature: true };",
+      "find": "    return { kind: 'redirect', location: target, persistSignature: false };",
+      "replace": "    return { kind: 'legacy', location: target, persistSignature: true };",
       "note": "GET lazy-sign stays on"
     },
     {
       "id": "RM23",
       "file": "services/gateway/src/v13-retire.js",
-      "find": "  const fields = { retired, unresolved };",
-      "replace": "  const fields = { retired, unresolved, txHash: leaves[0] && leaves[0].txHash };",
+      "find": "  const fields = { retired, unresolved, doubled };",
+      "replace": "  const fields = { retired, unresolved, doubled, txHash: leaves[0] && leaves[0].txHash };",
       "note": "retire log includes txHash"
     },
     {
