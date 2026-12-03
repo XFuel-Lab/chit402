@@ -157,9 +157,10 @@ export class PersistentTaskStore extends Map {
       if (disk.meta && Object.prototype.hasOwnProperty.call(disk.meta, 'receiptTrack')) {
         delete disk.meta.receiptTrack;
       }
-      if (task?.meta?.receiptTrack === 'v13') {
+      const track = task?.meta?.receiptTrack;
+      if (track === 'v13' || track === 'legacy') {
         disk.meta = disk.meta || {};
-        disk.meta.receiptTrack = 'v13';
+        disk.meta.receiptTrack = track;
       }
       fs.writeFileSync(tmp, safeStringify(disk));
       fs.renameSync(tmp, target); // atomic replace

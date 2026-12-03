@@ -1817,7 +1817,12 @@ export async function buildReceipt({
       send: runtime?.send,
     });
     if (issued?.body?.code === 'house_wallet_refused') {
-      // The allowlist refused the payer. The legacy receipt below is the answer.
+      // The allowlist refused the payer. One signed legacy receipt is the answer.
+      if (task && typeof task === 'object') {
+        task.meta = task.meta || {};
+        task.meta.receiptTrack = 'legacy';
+        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
+      }
     } else {
     if (issued?.body?.v === 13) return issued.body;
     const err = new Error('v13 house receipt was not issued');
