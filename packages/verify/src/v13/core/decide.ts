@@ -91,6 +91,19 @@ export const CORPUS_FLIP_LIST: readonly string[] = Object.freeze([]);
 const RECEIPT_KEYS = new Set(['v', 'schema', 'line', 'index', 'epoch', 'contract', 'proof', 'slotKey', 'slotValue', 'slotProof', 'keySlotProof', 'keySlotValue', 'admissionBlock', 'priorSlotProof', 'priorKeyProof', 'signedDomain', 'paymentProof', 'saltedBook']);
 const LEAF_KEYS = new Set(['leaf', 'leafHash', 'leaf_hash']);
 const SIZE_KEYS = new Set(['treeSize', 'tree_size', 'size']);
+/**
+ * Markers of the holder body. `size` is not one of them: on the verifier
+ * shape it stays `caller_supplied_tree_size`.
+ */
+const SERVED_MARKERS = ['id', 'bookId', 'hourStart', 'root', 'stateRoot', 'epochProof'] as const;
+export const SERVED_RECEIPT_KEYS: readonly string[] = Object.freeze([
+  'v', 'schema', 'id', 'bookId', 'epoch', 'hourStart', 'size', 'root', 'stateRoot',
+  'index', 'line', 'proof', 'epochProof', 'paymentProof', 'saltedBook', 'slotKey', 'slotValue', 'slotProof',
+]);
+const SERVED_KEY_SET = new Set<string>(SERVED_RECEIPT_KEYS);
+/** Hex length of a 32-byte bitmap plus 256 siblings of 32 bytes. Checked before any decode. */
+export const EPOCH_PROOF_MAX_CHARS = 16448;
+export const SERVED_UNCHECKED_NOTE = 'served id, bookId and epochProof are not checked';
 const PIN_KEYS = ['chainId', 'address', 'codeHash', 'predecessor', 'checkpoint', 'genesisHourStart', 'retireHourStart'];
 const NARROW_KEYS = new Set(['chainId', 'address', 'revokeAfterEpoch', 'retireHourStart']);
 
@@ -178,6 +191,18 @@ export interface ParsedReceipt {
   lineHex: string;
   paymentProof: Uint8Array;
   saltedBook: Uint8Array | null;
+  /** Null on the verifier shape. Never a proof input. */
+  served: ServedClaims | null;
+}
+
+export interface ServedClaims {
+  root: string;
+  stateRoot: string;
+  size: number;
+  hourStart: number;
+  epochProof: string;
+  id: string;
+  bookId: string;
 }
 
 export interface ChainLog {
@@ -281,6 +306,8 @@ export interface V13Hooks {
     proof: Uint8Array,
     stateRoot: string,
   ) => { ok: boolean; reason: string | null; exit: 0 | 1 | 2 };
+  /** Served epochProof structure. False is exit 1 bad_receipt. */
+  epochProof?: (proof: string) => boolean;
 }
 
 export interface V13Result {
@@ -294,6 +321,8 @@ export interface V13Result {
   hourStart: number | null;
   anchorBlock: number | null;
   paymentBlock: number | null;
+  /** Set only for a served-shape body. Omitted on the verifier shape. */
+  servedNote?: string;
 }
 
 const PASS: V13Checks = {
@@ -305,6 +334,17 @@ const PASS: V13Checks = {
   shape: 'pass',
 };
 
+const UNCHECKED: V13Checks = {
+  signature: 'could_not_check',
+  key_window: 'could_not_check',
+  payment_binding: 'could_not_check',
+  log_inclusion: 'could_not_check',
+  anchor: 'could_not_check',
+  shape: 'could_not_check',
+};
+
+// The all-pass spread. fail() does not use it: a check that did not run is could_not_check.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function checks(patch: Partial<V13Checks>): V13Checks {
   return { ...PASS, ...patch };
 }
@@ -363,6 +403,42 @@ export function isExactV13Receipt(value: unknown): boolean {
   return true;
 }
 
+/**
+ * Served holder body. A legacy envelope and the verifier shape stay out.
+ * `size` alone does not select this shape.
+ */
+export function isServedShape(value: unknown): boolean {
+  if (!isPlain(value)) return false;
+  if (hasOwn(value, 'issuer_signature')) return false;
+  if (!isExactV13Receipt(value)) return false;
+  return SERVED_MARKERS.some((key) => hasOwn(value, key));
+}
+
+/** The one ceremony pin for a chain. None, or more than one, is not a contract. */
+export function servedContract(pins: readonly ContractPin[], chainId: number): string | null {
+  const matches = pins.filter((item) => item.chainId === chainId);
+  if (matches.length !== 1) return null;
+  return matches[0].address;
+}
+
+function lowerHash64(value: unknown): string | null {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) return null;
+  return value;
+}
+
+function anchorHex(value: string): string {
+  const body = value.startsWith('0x') || value.startsWith('0X') ? value.slice(2) : value;
+  return body.toLowerCase();
+}
+
+function servedHeadAgrees(served: ServedClaims, head: AnchoredEvent): boolean {
+  if (served.root !== anchorHex(head.root)) return false;
+  if (served.stateRoot !== anchorHex(head.stateRoot)) return false;
+  if (BigInt(served.size) !== head.size) return false;
+  if (BigInt(served.hourStart) !== head.hourStart) return false;
+  return true;
+}
+
 function fail(exit: 0 | 1 | 2, reason: string, world: V13World, patch: Partial<V13Checks>, message: string): V13Result {
   return {
     exit,
@@ -370,7 +446,7 @@ function fail(exit: 0 | 1 | 2, reason: string, world: V13World, patch: Partial<V
     message,
     prints: [],
     liveExtension: world.liveExtension,
-    checks: checks(patch),
+    checks: { ...PASS, ...patch },
     history: world.history,
     hourStart: null,
     anchorBlock: null,
@@ -441,6 +517,7 @@ const MESSAGES: Record<string, string> = {
   state_unproven: 'The state inclusion could not be checked.',
   payment_after_anchor: 'The payment block is after the anchor that covers the line.',
   payment_unchecked: 'The payment header could not be checked.',
+  served_field_mismatch: 'A served field does not match the anchored epoch.',
 };
 
 export const PAYMENT_SLOT_MISSING = 'The payment slot proof is missing.';
@@ -464,6 +541,7 @@ function readProof(value: Record<string, unknown>, key: string): { ok: true; pro
 
 export function parseV13Receipt(value: unknown): { ok: true; receipt: ParsedReceipt } | { ok: false; exit: 1; reason: string } {
   if (!isPlain(value)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  if (isServedShape(value)) return parseServedReceipt(value);
   for (const key of Object.keys(value)) {
     if (LEAF_KEYS.has(key)) return { ok: false, exit: 1, reason: 'caller_supplied_leaf' };
     if (SIZE_KEYS.has(key)) return { ok: false, exit: 1, reason: 'caller_supplied_tree_size' };
@@ -572,6 +650,90 @@ export function parseV13Receipt(value: unknown): { ok: true; receipt: ParsedRece
       lineHex: lineBody,
       paymentProof: paymentRead.proof,
       saltedBook,
+      served: null,
+    },
+  };
+}
+
+function parseServedReceipt(value: Record<string, unknown>): { ok: true; receipt: ParsedReceipt } | { ok: false; exit: 1; reason: string } {
+  // Sole gate for a contract key. It is not part of the served key set.
+  if (hasOwn(value, 'contract')) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  for (const key of Object.keys(value)) {
+    if (key === 'contract') continue;
+    if (!SERVED_KEY_SET.has(key)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  }
+  for (const key of SERVED_KEY_SET) {
+    if (!hasOwn(value, key)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  }
+  let id = '';
+  if (hasOwn(value, 'id')) {
+    if (typeof value.id !== 'string' || !/^[0-9a-f]{32}$/.test(value.id)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    id = value.id;
+  }
+  let bookId = '';
+  if (hasOwn(value, 'bookId')) {
+    if (typeof value.bookId !== 'string' || !/^[0-9a-f]{64}$/.test(value.bookId)) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    bookId = value.bookId;
+  }
+  const root = hasOwn(value, 'root') ? lowerHash64(value.root) : '';
+  const stateRoot = hasOwn(value, 'stateRoot') ? lowerHash64(value.stateRoot) : '';
+  if (hasOwn(value, 'root') && !root) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  if (hasOwn(value, 'stateRoot') && !stateRoot) return { ok: false, exit: 1, reason: 'bad_receipt' };
+  let hourStart = 0;
+  if (hasOwn(value, 'hourStart')) {
+    if (!isJsonInteger(value.hourStart) || value.hourStart < 0 || !Number.isSafeInteger(value.hourStart) || value.hourStart % 3600 !== 0) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    hourStart = value.hourStart;
+  }
+  let size = 0;
+  if (hasOwn(value, 'size')) {
+    const sizeOk = isJsonInteger(value.size) && Number.isSafeInteger(value.size) && value.size >= 1;
+    if (!sizeOk) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    const sizeNum = value.size as number;
+    if (!isJsonInteger(value.index) || sizeNum <= value.index) return { ok: false, exit: 1, reason: 'bad_receipt' };
+    size = sizeNum;
+  }
+  let epochProof = '';
+  if (hasOwn(value, 'epochProof')) {
+    if (typeof value.epochProof !== 'string' || value.epochProof.length > EPOCH_PROOF_MAX_CHARS) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    if (value.epochProof.length % 2 !== 0 || !/^[0-9a-f]+$/.test(value.epochProof)) {
+      return { ok: false, exit: 1, reason: 'bad_receipt' };
+    }
+    epochProof = value.epochProof;
+  }
+  const shared: Record<string, unknown> = {
+    v: value.v,
+    schema: value.schema,
+    line: value.line,
+    index: value.index,
+    epoch: value.epoch,
+    contract: ZERO_ADDRESS,
+    proof: value.proof,
+    slotKey: value.slotKey,
+    slotValue: value.slotValue,
+    slotProof: value.slotProof,
+    paymentProof: value.paymentProof,
+    saltedBook: value.saltedBook,
+  };
+  const parsed = parseV13Receipt(shared);
+  if (!parsed.ok) return parsed;
+  return {
+    ok: true,
+    receipt: {
+      ...parsed.receipt,
+      contract: '',
+      served: {
+        root: root || '',
+        stateRoot: stateRoot || '',
+        size,
+        hourStart,
+        epochProof,
+        id,
+        bookId,
+      },
     },
   };
 }
@@ -919,6 +1081,9 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     const reason = parsed.reason;
     const shape = reason === 'caller_supplied_leaf' || reason === 'caller_supplied_tree_size' || reason === 'bad_receipt';
     return fail(1, reason, world, { shape: shape ? 'fail' : 'pass' }, messageOf(reason));
+  }
+  if (parsed.receipt.served && hooks.epochProof && !hooks.epochProof(parsed.receipt.served.epochProof)) {
+    return fail(1, 'bad_receipt', world, { shape: 'fail' }, messageOf('bad_receipt'));
   }
   if (!world.snapshotSigned) {
     return fail(1, 'snapshot_signature_invalid', world, { key_window: 'fail' }, messageOf('snapshot_signature_invalid'));

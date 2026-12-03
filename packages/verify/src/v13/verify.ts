@@ -29,12 +29,14 @@ import type { VerifyVerdict } from '../verdict.js';
 import { keySlotKey, parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
+  EPOCH_PROOF_MAX_CHARS,
   UNAUDITED_NOTE,
   ZERO_ADDRESS,
   bytesToHex,
   classifyCanonical,
   hexToBytes,
   isExactV13Receipt,
+  isServedShape,
   parseV13Receipt,
   runV13,
   runtimeClass,
@@ -87,6 +89,7 @@ type SmtModule = {
     proof: Uint8Array,
     root: Uint8Array,
   ) => { ok: boolean; reason?: string };
+  blankHash: (height: number) => { ok: true; bytes: Uint8Array } | { ok: false; reason: string };
 };
 
 type EipModule = {
@@ -378,6 +381,45 @@ function patchedSigma(line: LineModule, bytes: Uint8Array): Uint8Array {
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+function proofBit(bitmap: Uint8Array, depth: number): boolean {
+  const byteIndex = Math.floor(depth / 8);
+  const bitInByte = depth % 8;
+  const mask = Math.floor(128 / (2 ** bitInByte));
+  return Math.floor(bitmap[byteIndex] / mask) % 2 === 1;
+}
+
+/**
+ * Structural rules of the vendored SMT verifyProof: bitmap popcount equals
+ * the sibling count, at most 256 siblings, and no sibling is blankHash at
+ * that depth. A string longer than the parser cap is not a second cap.
+ */
+function epochProofStructure(hex: string, smt: SmtModule): boolean {
+  if (hex.length > EPOCH_PROOF_MAX_CHARS) return true;
+  if (hex.length % 2 !== 0) return false;
+  const proof = hexToBytes(hex);
+  if (!proof || proof.length < 32) return false;
+  const rest = proof.length - 32;
+  if (rest % 32 !== 0) return false;
+  const listed = rest / 32;
+  const bitmap = proof.subarray(0, 32);
+  let count = 0;
+  for (let depth = 0; depth < 256; depth += 1) {
+    if (proofBit(bitmap, depth)) count += 1;
+  }
+  if (count !== listed || listed > 256) return false;
+  let cursor = 0;
+  for (let depth = 0; depth < 256; depth += 1) {
+    if (!proofBit(bitmap, depth)) continue;
+    const blank = smt.blankHash(255 - depth);
+    if (!blank.ok) return false;
+    const start = 32 + cursor * 32;
+    const sibling = proof.subarray(start, start + 32);
+    cursor += 1;
+    if (sibling.length !== 32 || bytesEqual(sibling, blank.bytes)) return false;
+  }
   return true;
 }
 
@@ -860,8 +902,20 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     rpcHosts: slots.map((slot) => hostOnly(slot.url)),
   };
 
+  const servedHooks = () => {
+    if (!loaded || !parsed.ok || !parsed.receipt.served) return idleHooks();
+    const smt = loaded.smt;
+    return {
+      ...idleHooks(),
+      epochProof: (proof: string) => epochProofStructure(proof, smt),
+    };
+  };
+  if (parsed.ok && parsed.receipt.served && loaded && !epochProofStructure(parsed.receipt.served.epochProof, loaded.smt)) {
+    return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+  }
+
   if (!parsed.ok || !line || !loaded || plan.publicUrls.length < 2) {
-    return verdictOf(runV13(receipt, blankWorld(history, base), idleHooks()), version);
+    return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
   }
 
   let finalizedNumber: number | null = null;
@@ -1040,6 +1094,9 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       parsed.receipt.keySlotProof,
     ),
     paymentOk: paymentSlotOk(loaded.line, loaded.smt, line),
+    epochProof: parsed.receipt.served
+      ? (proof: string) => epochProofStructure(proof, loaded.smt)
+      : undefined,
   };
   const pv13Windows = activeVersionWindows(readTestSnapshot(options)?.versionWindows);
   return verdictOf(applyPv13Window(runV13(receipt, blankWorld(history, {
@@ -1215,4 +1272,4 @@ async function callWord(
   return got;
 }
 
-export { isExactV13Receipt };
+export { isExactV13Receipt, isServedShape };

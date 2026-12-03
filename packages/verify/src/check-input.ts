@@ -53,7 +53,7 @@ import { verifyTreeHeadTrust } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
-import { isExactV13Receipt, verifyV13Document } from './v13/verify.js';
+import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
   parsePublicAttestation,
   sameReceiptId,
@@ -964,7 +964,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   }
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
-  if (isExactV13Receipt(receipt)) {
+  if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
     const verdict = await verifyV13Document(receipt, carryTestSnapshot(options, {
       issuerHistoryBytes: options.issuerHistoryBytes ?? null,
       trustedKids,
