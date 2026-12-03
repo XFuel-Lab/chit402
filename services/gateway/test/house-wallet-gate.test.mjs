@@ -223,7 +223,8 @@ test('LK-1 the refusal body has no 40-hex or 64-hex value', async () => {
 });
 
 test('DI-1 a v13-marked task redirects and does not describe a lazy signature', () => {
-  const task = { taskId: 'task-v13', meta: { receiptTrack: 'v13', v13VerifyUrl: 'https://example.test/receipt/task-v13' } };
+  const pending = 'ab'.repeat(16);
+  const task = { taskId: 'task-v13', meta: { receiptTrack: 'v13', v13VerifyUrl: `https://example.test/receipt/${pending}` } };
   assert.equal(v13ReceiptTarget(task, 'https://example.test'), task.meta.v13VerifyUrl);
   assert.equal(task.issuerSignature, undefined);
 });

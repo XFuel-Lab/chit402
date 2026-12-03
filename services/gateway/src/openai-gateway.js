@@ -12,7 +12,8 @@ import {
 } from './receipt.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
-import { issueHouseReceipt, readV13Runtime } from './v13-issue.js';
+import { houseAuthorizationKey, issueHouseReceipt, readV13Runtime } from './v13-issue.js';
+import { pendingIdFor } from '../../chit-store/intake.js';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import {
   resolvePrivateSpendContext,
@@ -1791,6 +1792,21 @@ function settleHouseObservation(payment) {
   };
 }
 
+function rememberV13Target(task, payment, baseUrl) {
+  if (!task || typeof task !== 'object') return;
+  const settled = settleHousePayment(payment);
+  const key = houseAuthorizationKey(settled);
+  if (!key || key.ok !== true || typeof key.hex !== 'string' || !/^[0-9a-f]{160}$/.test(key.hex)) return;
+  const pendingId = pendingIdFor(key.hex);
+  if (!/^[0-9a-f]{32}$/.test(pendingId)) return;
+  const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
+  const verifyUrl = `${root}/receipt/${pendingId}`;
+  task.meta = task.meta || {};
+  task.meta.pendingId = pendingId;
+  task.meta.v13VerifyUrl = verifyUrl;
+  if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
+}
+
 export async function buildReceipt({
   task, taskId, provider, mock, proverConfigured, proveAllowed = true, mockReason,
   baseUrl = '', privateSpend = false, payment = null, requestedModel = null, resolvedModel = null,
@@ -1824,6 +1840,7 @@ export async function buildReceipt({
         if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
       }
     } else {
+    rememberV13Target(task, payment, baseUrl);
     if (issued?.body?.v === 13) return issued.body;
     const err = new Error('v13 house receipt was not issued');
     err.code = issued?.body?.code || issued?.body?.state || 'verify_failed';

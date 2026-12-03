@@ -103,7 +103,14 @@ import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
 import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
-import { bindLegacyFinders, byTxLocation, lookupLegacyPayment, receiptGetAction } from './legacy-for-payment.js';
+import {
+  TRACK_ORPHAN_HTML,
+  TRACK_ORPHAN_JSON,
+  bindLegacyFinders,
+  byTxLocation,
+  lookupLegacyPayment,
+  receiptGetAction,
+} from './legacy-for-payment.js';
 import { withRefusal, presentRefusal, renderRefusalHtml, renderRefusalNotFound } from './refusal-receipt.js';
 import {
   getReceiptMerkleTree,
@@ -3227,6 +3234,19 @@ export async function createApp() {
     return res.status(200).type('html').send(payload.html);
   }
 
+  function sendTrackOrphan(res, wantsJson) {
+    res.vary('Accept');
+    res.set('Cache-Control', 'private, no-store');
+    if (wantsJson) return res.status(409).type('application/json').send(TRACK_ORPHAN_JSON);
+    res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+    return res.status(409).type('html').send(TRACK_ORPHAN_HTML);
+  }
+
+  function receiptLocation(req, location) {
+    void req;
+    return location;
+  }
+
   function sendX402Failure(res, decision) {
     const view = paymentFailureStatus(decision);
     setHoldRetryAfter(res, view.retryAfter);
@@ -3354,6 +3374,10 @@ export async function createApp() {
       // Redirect to canonical verify_url so the URL shape is consistent.
       // GET /receipt/:id rebuilds a foreign row from its snapshot, including the issuer JWS.
       const canonicalUrl = byTxLocation(task, ledgerRow, baseUrl, fmt);
+      if (task && task.meta && task.meta.receiptTrack === 'v13') {
+        if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);
+        return res.redirect(302, receiptLocation(req, canonicalUrl));
+      }
       return res.redirect(302, canonicalUrl);
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'GET /receipt/by-tx error');
@@ -3683,8 +3707,9 @@ export async function createApp() {
       const task = _findTask(aiListener, lookupId);
 
       const getAction = receiptGetAction(task, baseUrl);
+      if (getAction.kind === 'orphan') return sendTrackOrphan(res, wantsJson);
       if (getAction.kind === 'redirect') {
-        return res.redirect(302, getAction.location);
+        return res.redirect(302, receiptLocation(req, getAction.location));
       }
 
       if (!task) {

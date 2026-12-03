@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { readIntakeLeaves } from '../../chit-store/intake.js';
+import { pendingIdFor, readIntakeLeaves } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
@@ -16,7 +16,8 @@ import {
   openPaidHouseTask,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { setV13Runtime } from '../src/v13-issue.js';
+import { houseAuthorizationKey, setV13Runtime } from '../src/v13-issue.js';
+import { receiptGetAction } from '../src/legacy-for-payment.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
 import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 
@@ -340,6 +341,289 @@ test('H1-5 a refused payment is never both', async () => {
     else stopV13AnchorScheduler();
     await primary.close();
     await secondary.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+function settledKey(payment) {
+  const hex = (value, width) => {
+    const raw = String(value).trim().toLowerCase().replace(/^0x/, '');
+    if (raw.length !== width * 2) return null;
+    return raw;
+  };
+  return houseAuthorizationKey({
+    chainId: payment.chainId,
+    token: hex(payment.token, 20),
+    authorizer: hex(payment.authorizer, 20),
+    nonce: hex(payment.nonce, 32),
+  });
+}
+
+async function parkV13(box, taskId, baseUrl) {
+  const task = await markedTask(box, taskId);
+  let thrown = null;
+  try {
+    await buildReceipt({
+      task,
+      taskId: task.taskId,
+      provider: 'mock',
+      mock: true,
+      proverConfigured: false,
+      baseUrl,
+      payment: housePayment(),
+    });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown);
+  assert.equal(task.meta.receiptTrack, 'v13');
+  return task;
+}
+
+async function httpApp() {
+  const { createApp } = await import('../src/server.js');
+  const { getAIListener, initAIListener } = await import('../src/ai-listener.js');
+  try { getAIListener(); } catch { await initAIListener(); }
+  const app = await createApp();
+  const listener = getAIListener();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return {
+    listener,
+    base,
+    close: () => new Promise((done) => {
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      server.close(done);
+    }),
+  };
+}
+
+async function hopsOf(url, init = {}) {
+  const hops = [];
+  let current = url;
+  for (let i = 0; i < 3; i += 1) {
+    const res = await fetch(current, { redirect: 'manual', ...init });
+    const location = res.headers.get('location');
+    hops.push({ status: res.status, location, res });
+    if (!location || res.status < 300 || res.status >= 400) break;
+    current = new URL(location, current).toString();
+  }
+  return hops;
+}
+
+test('H2-1 v13 task resolves in at most one redirect from /receipt/<taskId>', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const root = httpd.base;
+    const task = await parkV13(box, 'task-h2-1', root);
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const hops = await hopsOf(`${httpd.base}/receipt/${task.taskId}?format=json`);
+    assert.equal(hops.length, 2);
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${root}/receipt/${task.meta.pendingId}`);
+    assert.equal(new URL(hops[0].location).pathname === `/receipt/${task.taskId}`, false);
+    assert.equal(hops[1].status < 300 || hops[1].status >= 400, true);
+    assert.equal(hops[1].location, null);
+    const bare = receiptGetAction({ taskId: task.taskId, meta: { receiptTrack: 'v13' } }, root);
+    assert.equal(bare.kind, 'orphan');
+    const selfUrl = `${root}/receipt/${task.taskId}`;
+    const self = receiptGetAction({
+      taskId: task.taskId,
+      meta: { receiptTrack: 'v13', v13VerifyUrl: selfUrl },
+    }, root);
+    assert.equal(self.kind, 'orphan');
+  } finally {
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('H2-2 v13 task resolves in at most one redirect from by-tx', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const root = httpd.base;
+    const task = await parkV13(box, 'task-h2-2', root);
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const mixed = `0x${'AB'.repeat(32)}`;
+    const bare = 'ab'.repeat(32).toUpperCase();
+    for (const tx of [mixed, bare]) {
+      const hops = await hopsOf(`${httpd.base}/receipt/by-tx?tx=${tx}&format=json`);
+      assert.equal(hops.length, 2, tx);
+      assert.equal(hops[0].status, 302);
+      assert.equal(hops[0].location, `${root}/receipt/${task.meta.pendingId}`);
+      assert.equal(hops[0].location.includes('/receipt/by-tx'), false);
+      assert.equal(new URL(hops[0].location).pathname === `/receipt/${task.taskId}`, false);
+      assert.equal(hops[1].location, null);
+    }
+  } finally {
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('H2-3 pendingId and v13VerifyUrl are set by production code', async () => {
+  const box = world([PAYER]);
+  try {
+    const root = 'https://allow.example.test';
+    const payment = housePayment();
+    const task = await parkV13(box, 'task-h2-3', root);
+    const key = settledKey(payment);
+    assert.equal(key.ok, true);
+    assert.equal(task.meta.pendingId, pendingIdFor(key.hex));
+    assert.equal(typeof task.meta.v13VerifyUrl, 'string');
+    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${task.meta.pendingId}`);
+    assert.equal(task.meta.v13VerifyUrl.endsWith(`/receipt/${pendingIdFor(key.hex)}`), true);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('H2-4 both fields survive a task-store reload', async () => {
+  const box = world([PAYER]);
+  const storeDir = mkdtempSync(join(tmpdir(), 'post-anchor-tasks-'));
+  try {
+    const root = 'https://allow.example.test';
+    const tasks = new PersistentTaskStore({ dir: storeDir, persist: true });
+    const task = await markedTask(box, 'task-h2-4');
+    tasks.set(task.taskId, task);
+    let thrown = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment: housePayment(),
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.ok(thrown);
+    const again = new PersistentTaskStore({ dir: storeDir, persist: true });
+    const loaded = again.get(task.taskId);
+    assert.equal(loaded.meta.pendingId, task.meta.pendingId);
+    assert.equal(loaded.meta.v13VerifyUrl, task.meta.v13VerifyUrl);
+    assert.equal(loaded.meta.receiptTrack, 'v13');
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('H2-5 spoofed Host never changes Location', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const root = httpd.base;
+    const task = await parkV13(box, 'task-h2-5', root);
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const res = await fetch(`${httpd.base}/receipt/${task.taskId}?format=json`, {
+      redirect: 'manual',
+      headers: {
+        Host: 'evil.example',
+        'X-Forwarded-Host': 'also.evil.example',
+      },
+    });
+    assert.equal(res.status, 302);
+    const location = res.headers.get('location');
+    assert.equal(location, `${root}/receipt/${task.meta.pendingId}`);
+    assert.equal(location.includes('evil.example'), false);
+  } finally {
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('H2-6 a different caller following the redirect gets nothing', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const task = await parkV13(box, 'task-h2-6', 'https://allow.example.test');
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const first = await fetch(`${httpd.base}/receipt/${task.meta.pendingId}?format=json`, { redirect: 'manual' });
+    const second = await fetch(`${httpd.base}/receipt/${task.meta.pendingId}?format=json`, {
+      redirect: 'manual',
+      headers: { 'payment-signature': 'different-caller' },
+    });
+    assert.equal(first.status, 202);
+    assert.equal(second.status, 202);
+    const a = await first.json();
+    const b = await second.json();
+    assert.deepEqual(a, b);
+    assert.notEqual(a.v, 13);
+    assert.equal(Object.hasOwn(a, 'proof'), false);
+    assert.equal(Object.hasOwn(a, 'line'), false);
+  } finally {
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('H2-7 orphan marked task never redirects to itself', async () => {
+  const httpd = await httpApp();
+  try {
+    const taskId = 'task-h2-7';
+    const task = {
+      taskId,
+      status: 'completed',
+      meta: { receiptTrack: 'v13', source: 'openai-gateway' },
+    };
+    httpd.listener.activeTasks.set(taskId, task);
+    const json = await fetch(`${httpd.base}/receipt/${taskId}?format=json`, { redirect: 'manual' });
+    assert.equal(json.status, 409);
+    assert.equal(json.headers.get('location'), null);
+    assert.equal(json.headers.get('cache-control'), 'private, no-store');
+    assert.equal(await json.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    const html = await fetch(`${httpd.base}/receipt/${taskId}`, {
+      redirect: 'manual',
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(html.status, 409);
+    assert.equal(html.headers.get('cache-control'), 'private, no-store');
+    const page = await html.text();
+    assert.equal(page, '<!doctype html><title>Chit402</title><p>This receipt is not ready.</p>');
+    assert.equal(page.includes(taskId), false);
+  } finally {
+    await httpd.close();
+  }
+});
+
+test('H2-8 legacy-track tasks are unchanged', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  try {
+    const task = await markedTask(box, 'task-h2-8');
+    dropWallet(box);
+    const receipt = await buildReceipt({
+      task,
+      taskId: task.taskId,
+      provider: 'mock',
+      mock: true,
+      proverConfigured: false,
+      baseUrl: httpd.base,
+      payment: housePayment(),
+    });
+    assert.equal(typeof receipt.issuer_signature.jws, 'string');
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const tx = `0x${'AB'.repeat(32)}`;
+    const byTx = await fetch(`${httpd.base}/receipt/by-tx?tx=${tx}&format=json`, { redirect: 'manual' });
+    assert.equal(byTx.status, 302);
+    const location = byTx.headers.get('location');
+    assert.equal(location, `${httpd.base}/receipt/${encodeURIComponent(task.taskId)}?format=json`);
+    assert.equal(await byTx.text(), `Found. Redirecting to ${location}`);
+    const direct = await fetch(location, { redirect: 'manual' });
+    assert.equal(direct.status, 200);
+    assert.equal(direct.headers.get('location'), null);
+    const body = await direct.json();
+    assert.equal(body.schema, 'chit402.receipt_shell.v1');
+    assert.equal(body.receipt_id, task.taskId);
+  } finally {
+    await httpd.close();
     rmSync(box.root, { recursive: true, force: true });
   }
 });

@@ -57,25 +57,52 @@ export function legacyForPayment(tx, deps = {}) {
   unresolvedLookup();
 }
 
+export const TRACK_ORPHAN_JSON = '{"code":"track_orphan","state":"track_orphan"}';
+export const TRACK_ORPHAN_HTML = '<!doctype html><title>Chit402</title><p>This receipt is not ready.</p>';
+
+function requestReceiptPath(task) {
+  return `/receipt/${encodeURIComponent(String(task && task.taskId ? task.taskId : ''))}`;
+}
+
+function locationPath(target) {
+  if (typeof target !== 'string' || target === '') return '';
+  try {
+    return new URL(target).pathname;
+  } catch {
+    const query = target.indexOf('?');
+    return query === -1 ? target : target.slice(0, query);
+  }
+}
+
 export function v13ReceiptTarget(task, baseUrl) {
   if (!task || !task.meta || task.meta.receiptTrack !== 'v13') return null;
-  if (task.meta.v13VerifyUrl) return task.meta.v13VerifyUrl;
-  const id = task.meta.pendingId || task.taskId;
-  return `${baseUrl}/receipt/${encodeURIComponent(id)}`;
+  const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
+  const pending = typeof task.meta.pendingId === 'string' && /^[0-9a-f]{32}$/.test(task.meta.pendingId)
+    ? task.meta.pendingId
+    : '';
+  const stored = typeof task.meta.v13VerifyUrl === 'string' ? task.meta.v13VerifyUrl : '';
+  const target = stored || (pending ? `${root}/receipt/${pending}` : '');
+  if (!target) return null;
+  if (locationPath(target) === requestReceiptPath(task)) return null;
+  return target;
 }
 
 /** v13-marked tasks redirect and never lazy-sign. Everyone else keeps the legacy GET. */
 export function receiptGetAction(task, baseUrl) {
-  const target = v13ReceiptTarget(task, baseUrl);
-  if (target) return { kind: 'redirect', location: target, persistSignature: false };
+  if (task && task.meta && task.meta.receiptTrack === 'v13') {
+    const target = v13ReceiptTarget(task, baseUrl);
+    if (!target || locationPath(target) === requestReceiptPath(task)) return { kind: 'orphan' };
+    return { kind: 'redirect', location: target, persistSignature: false };
+  }
   return { kind: 'legacy', persistSignature: true };
 }
 
 export function byTxLocation(task, ledgerRow, baseUrl, fmt) {
   const taskId = (task && task.taskId) || (ledgerRow && ledgerRow.task_id) || null;
   if (!taskId) return null;
-  const v13Url = v13ReceiptTarget(task, baseUrl);
-  if (v13Url) return v13Url;
+  if (task && task.meta && task.meta.receiptTrack === 'v13') {
+    return v13ReceiptTarget(task, baseUrl);
+  }
   return `${baseUrl}/receipt/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;
 }
 

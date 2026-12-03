@@ -7,7 +7,7 @@
  * closeHour is the only reader that turns a booked leaf into an epoch.
  */
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -172,7 +172,7 @@ function leafRow(input, lineHex) {
     paymentRef: input.paymentRef,
     pendingId: /^[0-9a-f]{32}$/.test(String(input.pendingId || ''))
       ? input.pendingId
-      : randomBytes(16).toString('hex'),
+      : pendingIdFor(input.paymentRef),
     bookId: input.bookId,
     tokenHash: input.tokenHash,
     line: lineHex,
@@ -228,7 +228,7 @@ export function bookAwaiting(intake, input) {
   if (existing) return { ok: true, row: existing };
   const row = {
     paymentRef,
-    pendingId: randomBytes(16).toString('hex'),
+    pendingId: pendingIdFor(paymentRef),
     bookId,
     tokenHash: tokenHashHex(token),
     line: null,
@@ -401,7 +401,7 @@ export function writeRefund(intake, input) {
     paymentRef,
     pendingId: /^[0-9a-f]{32}$/.test(String(input.pendingId || ''))
       ? input.pendingId
-      : randomBytes(16).toString('hex'),
+      : pendingIdFor(input.paymentRef),
     bookId,
     tokenHash: tokenHashHex(token),
     line: null,
