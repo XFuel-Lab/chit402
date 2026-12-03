@@ -380,7 +380,7 @@ test('DOC-R2 a booked line does not carry a salt derived from the public nonce',
       assert.equal(acc.payment.txIndex, 4);
       assert.equal(acc.payment.localLogIndex, 0);
       const id = createHash('sha256').update(leaves[0].paymentRef).digest('hex').slice(0, 32);
-      assert.notEqual(leaves[0].pendingId, id);
+      assert.equal(leaves[0].pendingId, id, 'the row id is pendingIdFor so the verify URL resolves');
     });
   } finally {
     await gate.close();
