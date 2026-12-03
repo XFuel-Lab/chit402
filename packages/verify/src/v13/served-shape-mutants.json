@@ -13,10 +13,22 @@
   ],
   "equivalents": [
     {
-      "id": "EQ1",
-      "file": "packages/verify/src/v13/verify.ts",
-      "find": "if (hex.length > EPOCH_PROOF_MAX_CHARS) return true;",
-      "note": "The parser already rejects an epochProof longer than the cap, so this branch is not a second cap. Returning false here would still leave SS-10 on the parser. The branch exists so deleting the parser cap is observable."
+      "id": "RM9",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "if (body.length % 2 !== 0 || !/^[0-9a-f]*$/.test(body)) return null;",
+      "note": "hexToBytes already rejects uppercase. A second uppercase refusal on the same decode is not a new check; the structure check still refuses the proof."
+    },
+    {
+      "id": "RM13",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "function checks(patch: Partial<V13Checks>): V13Checks {\n  return { ...PASS, ...patch };\n}",
+      "note": "fail() starts from the unchecked record. The unused all-pass helper cannot create a false pass on the live path."
+    },
+    {
+      "id": "RM18",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "function anchorHex(value: string): string {\n  const body = value.startsWith('0x') || value.startsWith('0X') ? value.slice(2) : value;\n  return body.toLowerCase();\n}",
+      "note": "The head decoder already returns lowercase hex with no 0x prefix. Dropping this normalisation does not change a comparison against that head."
     }
   ],
   "mutants": [
@@ -157,6 +169,48 @@
       "file": "packages/verify/src/v13/core/decide.ts",
       "find": "    return stop(1, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));",
       "replace": "    return stop(2, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));"
+    },
+    {
+      "id": "RM1",
+      "file": "packages/verify/src/v13/json-keys.ts",
+      "find": "        key = JSON.parse(text.slice(start, i)) as string;",
+      "replace": "        key = text.slice(start, i);"
+    },
+    {
+      "id": "RM3",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "    const text = readFileSync(0, 'utf8');\n    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };",
+      "replace": "    const text = readFileSync(0, 'utf8');\n    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text: null };"
+    },
+    {
+      "id": "RM6",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    if (!isJsonInteger(value.index) || sizeNum <= value.index) return { ok: false, exit: 1, reason: 'bad_receipt' };",
+      "replace": "    if (!isJsonInteger(value.index)) return { ok: false, exit: 1, reason: 'bad_receipt' };"
+    },
+    {
+      "id": "RM12",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  done.key_window = 'pass';",
+      "replace": "  done.key_window = 'pass';\n  done.anchor = 'pass';"
+    },
+    {
+      "id": "RM14b",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "  } else {\n    pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;\n  }",
+      "replace": "  } else {\n    const address = servedContract(applied.pins, world.line.chainId);\n    pin = address == null ? null : applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === address) ?? null;\n    if (pin) parsed.receipt.contract = pin.address;\n  }"
+    },
+    {
+      "id": "RM19",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "    return stop(1, parsed.reason, world, { shape: 'fail' }, messageOf(parsed.reason));",
+      "replace": "    return stop(1, parsed.reason, world, { shape: parsed.reason === 'above_safe_integer' ? 'pass' : 'fail' }, messageOf(parsed.reason));"
+    },
+    {
+      "id": "RM20",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "    if (isServedShape(receipt)) result.servedNote = SERVED_UNCHECKED_NOTE;",
+      "replace": "    if (false) result.servedNote = SERVED_UNCHECKED_NOTE;"
     }
   ]
 }
