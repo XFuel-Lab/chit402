@@ -43,14 +43,20 @@ const BOOK = {
 };
 
 // Store-io calls after the commit's directory fsync and before the intake rename.
+// The cross-process lock adds its open, write, fsync and close before the
+// intake re-read. The fixed `.tmp` exists/chmod pair is gone: a leftover
+// temp file is never reused or chmod'd.
 const WINDOW = [
   ['closeSync', 'store dir close after commit fsync'],
+  ['openSync', 'intake lock open'],
+  ['writeSync', 'intake lock write'],
+  ['fsyncSync', 'intake lock fsync'],
+  ['closeSync', 'intake lock close'],
   ['existsSync', 'intake exists'],
   ['openSync', 'intake open'],
   ['readFileSync', 'intake read'],
   ['closeSync', 'intake close'],
   ['mkdirSync', 'intake mkdir'],
-  ['existsSync', 'intake tmp exists'],
   ['openSync', 'intake tmp open'],
   ['fchmodSync', 'intake tmp mode'],
   ['writeSync', 'intake tmp write'],

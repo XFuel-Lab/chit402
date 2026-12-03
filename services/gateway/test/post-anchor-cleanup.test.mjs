@@ -2,13 +2,16 @@
  * Post-anchor cleanup. Offline. Loopback and local files only. Dummy keys.
  */
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { pendingIdFor, readIntakeLeaves } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
@@ -625,5 +628,301 @@ test('H2-8 legacy-track tasks are unchanged', async () => {
   } finally {
     await httpd.close();
     rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+const RACE_CHILD = fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url));
+const RACE_LINE = 'ab'.repeat(1024);
+const RACE_CALLER = { bookId: 'aa'.repeat(32), token: 'book-token' };
+
+function raceRef(prefix, n) {
+  return `${prefix}${n.toString(16).padStart(2, '0')}`.padEnd(160, 'a');
+}
+
+function raceDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'intake-race-'));
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+function runChild(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [RACE_CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, err }));
+  });
+}
+
+function waitForFile(file) {
+  const deadline = Date.now() + 10000;
+  while (!existsSync(file)) {
+    if (Date.now() > deadline) throw new Error('barrier wait expired');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
+function namesIn(dir) {
+  return readdirSync(dir);
+}
+
+test('L-7 lock and tmp are released on write, fsync and rename failure', () => {
+  for (const kind of ['write', 'fsync', 'rename']) {
+    const dir = raceDir();
+    try {
+      let writes = 0;
+      let syncs = 0;
+      const io = {
+        ...fs,
+        writeSync(...args) {
+          writes += 1;
+          if (kind === 'write' && writes === 2) throw Object.assign(new Error('write failed'), { code: 'EIO' });
+          return fs.writeSync(...args);
+        },
+        fsyncSync(fd) {
+          syncs += 1;
+          if (kind === 'fsync' && syncs === 2) throw Object.assign(new Error('fsync failed'), { code: 'EIO' });
+          return fs.fsyncSync(fd);
+        },
+        renameSync(from, to) {
+          if (kind === 'rename' && String(to).endsWith('pending-intake.json')) {
+            throw Object.assign(new Error('rename failed'), { code: 'EIO' });
+          }
+          return fs.renameSync(from, to);
+        },
+      };
+      const intake = openIntake(dir, { io });
+      assert.throws(
+        () => bookLeaf(intake, { paymentRef: raceRef('e', 1), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 }),
+        (err) => err && err.code === 'intake_not_booked',
+      );
+      const left = namesIn(dir);
+      assert.equal(left.some((name) => name.endsWith('.lock')), false, kind);
+      assert.equal(left.some((name) => name.endsWith('.tmp')), false, kind);
+      assert.equal(existsSync(join(dir, 'pending-intake.json')), false, kind);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('L-6 lock timeout refuses the write and writes nothing', () => {
+  const dir = raceDir();
+  try {
+    const io = {
+      ...fs,
+      openSync(file, flags, mode) {
+        if (String(file).endsWith('.lock')) {
+          const err = new Error('lock held');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.openSync(file, flags, mode);
+      },
+      readFileSync(file, enc) {
+        if (String(file).endsWith('.lock')) return String(process.pid);
+        return fs.readFileSync(file, enc);
+      },
+    };
+    const intake = openIntake(dir, { io });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(intake, { paymentRef: raceRef('e', 2), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 }),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started >= 2000);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-5 a stale lock from a dead pid is recovered; a lock held by a live process is not stolen', async () => {
+  const staleDir = raceDir();
+  try {
+    writeFileSync(join(staleDir, 'pending-intake.json.lock'), '99999', { mode: 0o600 });
+    const booked = bookLeaf(openIntake(staleDir), {
+      paymentRef: raceRef('e', 3),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(join(staleDir, 'pending-intake.json.lock')), false);
+    assert.equal(readIntakeLeaves(staleDir).leaves.length, 1);
+  } finally {
+    rmSync(staleDir, { recursive: true, force: true });
+  }
+
+  const liveDir = raceDir();
+  const barrier = join(liveDir, 'barrier');
+  const child = spawn(process.execPath, [RACE_CHILD, 'hold', liveDir, 'h', barrier, '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    waitForFile(`${barrier}.held`);
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(liveDir), {
+        paymentRef: raceRef('e', 4),
+        line: RACE_LINE,
+        caller: RACE_CALLER,
+        hourStart: 0,
+      }),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 5000);
+    const held = readFileSync(join(liveDir, 'pending-intake.json.lock'), 'utf8').trim();
+    assert.equal(held, String(child.pid));
+    assert.equal(existsSync(join(liveDir, 'pending-intake.json')), false);
+    writeFileSync(join(liveDir, 'release-hold'), '1');
+    const closed = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(closed, 0);
+  } finally {
+    try { child.kill(); } catch { /* already exited */ }
+    rmSync(liveDir, { recursive: true, force: true });
+  }
+});
+
+test('L-3 two writers never share a tmp name', () => {
+  const dir = raceDir();
+  try {
+    const opened = [];
+    const io = {
+      ...fs,
+      openSync(file, flags, mode) {
+        opened.push(String(file));
+        return fs.openSync(file, flags, mode);
+      },
+    };
+    const intake = openIntake(dir, { io });
+    const first = bookLeaf(intake, { paymentRef: raceRef('e', 5), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 });
+    const second = bookLeaf(intake, { paymentRef: raceRef('e', 6), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 });
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    const temps = opened.filter((name) => name.endsWith('.tmp'));
+    assert.equal(temps.length, 2);
+    assert.notEqual(temps[0], temps[1]);
+    assert.equal(temps.every((name) => name.includes(`.${process.pid}.`)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-4 a crash leftover tmp file does not break the next write and is not reused', () => {
+  const dir = raceDir();
+  try {
+    const file = join(dir, 'pending-intake.json');
+    const leftover = `${file}.tmp`;
+    writeFileSync(leftover, 'leftover', { mode: 0o600 });
+    writeFileSync(`${file}.99999.dead.tmp`, 'dead', { mode: 0o600 });
+    const booked = bookLeaf(openIntake(dir), {
+      paymentRef: raceRef('e', 7),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(readFileSync(leftover, 'utf8'), 'leftover');
+    assert.equal(readFileSync(`${file}.99999.dead.tmp`, 'utf8'), 'dead');
+    assert.equal(readIntakeLeaves(dir).leaves.length, 1);
+    assert.equal(existsSync(join(dir, 'pending-intake.json.lock')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-1 two processes booking different leaves keep every leaf', async () => {
+  const dir = raceDir();
+  const barrier = join(dir, 'barrier');
+  try {
+    const count = 40;
+    const first = runChild(['book', dir, 'c', barrier, String(count)]);
+    const second = runChild(['book', dir, 'd', barrier, String(count)]);
+    waitForFile(`${barrier}.ready.c`);
+    waitForFile(`${barrier}.ready.d`);
+    writeFileSync(barrier, '1');
+    const done = await Promise.all([first, second]);
+    assert.deepEqual(done.map((row) => row.code), [0, 0], done.map((row) => row.err).join('\n'));
+    const leaves = readIntakeLeaves(dir).leaves;
+    const refs = leaves.map((row) => row.paymentRef);
+    assert.equal(refs.length, count * 2);
+    for (let i = 0; i < count; i += 1) {
+      assert.equal(refs.filter((ref) => ref === raceRef('c', i)).length, 1);
+      assert.equal(refs.filter((ref) => ref === raceRef('d', i)).length, 1);
+    }
+    const left = namesIn(dir);
+    assert.equal(left.some((name) => name.endsWith('.lock')), false);
+    assert.equal(left.some((name) => name.endsWith('.tmp')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-2 mixed bookLeaf, updateLeaf and sealIntakeLines across two processes lose nothing', async () => {
+  const dir = raceDir();
+  const barrier = join(dir, 'barrier');
+  try {
+    const count = 20;
+    const intake = openIntake(dir);
+    for (let i = 0; i < count; i += 1) {
+      const booked = bookLeaf(intake, {
+        paymentRef: raceRef('b', i),
+        line: RACE_LINE,
+        caller: RACE_CALLER,
+        hourStart: 0,
+      });
+      assert.equal(booked.ok, true);
+    }
+    const booking = runChild(['book', dir, 'a', barrier, String(count)]);
+    const sealing = runChild(['mix-seal', dir, 's', barrier, String(count)]);
+    waitForFile(`${barrier}.ready.a`);
+    waitForFile(`${barrier}.ready.s`);
+    writeFileSync(barrier, '1');
+    const done = await Promise.all([booking, sealing]);
+    assert.deepEqual(done.map((row) => row.code), [0, 0], done.map((row) => row.err).join('\n'));
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, count * 2);
+    for (let i = 0; i < count; i += 1) {
+      const seeded = leaves.find((row) => row.paymentRef === raceRef('b', i));
+      const added = leaves.find((row) => row.paymentRef === raceRef('a', i));
+      assert.ok(seeded);
+      assert.equal(seeded.mark, 1);
+      assert.equal(seeded.receiptId, `r${i}`);
+      assert.equal(seeded.epoch, 1);
+      assert.ok(added);
+      assert.equal(added.state, 'pending_anchor');
+    }
+    const left = namesIn(dir);
+    assert.equal(left.some((name) => name.endsWith('.lock')), false);
+    assert.equal(left.some((name) => name.endsWith('.tmp')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-8 existing single-process behaviour is unchanged', () => {
+  const source = readFileSync(fileURLToPath(new URL('./epoch-intake-crash.test.mjs', import.meta.url)), 'utf8');
+  assert.equal(source.includes("['existsSync', 'intake tmp exists']"), false);
+  assert.equal(source.includes("['openSync', 'intake lock open']"), true);
+  const dir = raceDir();
+  try {
+    const intake = openIntake(dir);
+    const booked = bookLeaf(intake, {
+      paymentRef: raceRef('e', 8),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    const updated = updateLeaf(dir, raceRef('e', 8), (row) => { row.mark = 2; });
+    assert.equal(updated.ok, true);
+    const sealed = sealIntakeLines(dir, [{ paymentRef: raceRef('e', 8), receiptId: 'r8', epoch: 2 }]);
+    assert.equal(sealed.ok, true);
+    const row = readIntakeLeaves(dir).leaves[0];
+    assert.equal(row.mark, 2);
+    assert.equal(row.receiptId, 'r8');
+    assert.equal(row.epoch, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
