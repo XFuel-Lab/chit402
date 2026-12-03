@@ -1,0 +1,128 @@
+{
+  "about": "chit402-verify 0.5.0 unknown carried-slot encoding. A proved payTo value that is not a parsePayToSlot shape, a parseSlotValue shape, or the issuer sha256(cs2-payto-slot || payTo) exits 2 newer_rules after payment. A proved key slot that parseSlotValue rejects does the same. Kills are ERR_ASSERTION failures in test/unknown-slot-type-guard.test.mjs. Pin, hash, scan, and snapshot tests are not the killer.",
+  "timeoutSec": 180,
+  "equivalents": [],
+  "suites": {
+    "guard": {
+      "cwd": "packages/verify",
+      "argv": [
+        "sh",
+        "-c",
+        "./node_modules/.bin/tsc -p . --pretty false && node --test --test-concurrency=1 --test-reporter spec test/unknown-slot-type-guard.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "G1_drop_guard",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "if \\(!knownPayToEncoding\\(slotValue, payTo\\)\\)",
+      "replace": "if (slotValue.length < 0)",
+      "nth": 1,
+      "suite": "guard",
+      "note": "PayTo shape gate is a no-op. The find moved because the guard now takes the payTo address. length < 0 typechecks; false && does not."
+    },
+    {
+      "id": "G2_exit_0",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "return fail\\(2, shape\\.reason \\|\\| 'newer_rules'",
+      "replace": "return fail(shape.reason === 'newer_rules' ? 0 : 2, shape.reason || 'newer_rules'",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Maps newer_rules to exit 0. The find moved because the guard now returns after the payment check, not through the stateOk fail."
+    },
+    {
+      "id": "G3_exit_1",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "return fail\\(2, shape\\.reason \\|\\| 'newer_rules'",
+      "replace": "return fail(shape.reason === 'newer_rules' ? 1 : 2, shape.reason || 'newer_rules'",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Maps newer_rules to exit 1. Same moved find as G2."
+    },
+    {
+      "id": "G4_fixture_known",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "parsePayToSlot\\(bytes\\)\\.ok \\|\\| parseSlotValue\\(bytes\\)\\.ok",
+      "replace": "bytes.length === 40 || parsePayToSlot(bytes).ok || parseSlotValue(bytes).ok",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Treats the 40-byte unknown payTo fixture as a known shape."
+    },
+    {
+      "id": "G5_skip_file_history",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "slotShape: slotShape\\(",
+      "replace": "slotShape: options.issuerHistoryBytes != null ? () => ({ ok: true, reason: null }) : slotShape(",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Skips the slot gate when --issuer-history supplied a file. The find moved off stateOk because skipping inclusion is not the guard."
+    },
+    {
+      "id": "G6_drop_key_slot",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "keySlotValue != null && keySlotValue\\.length > 0 && root && root\\.length === 32 && keySlotProved\\(smt, chainId, slotValue, keySlotValue, keySlotProof, root\\) && !knownKeySlotEncoding\\(keySlotValue\\)",
+      "replace": "keySlotValue != null && keySlotValue.length < 0 && root && root.length === 32 && keySlotProved(smt, chainId, slotValue, keySlotValue, keySlotProof, root) && !knownKeySlotEncoding(keySlotValue)",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Drops the proved key-slot shape gate. length < 0 keeps the null narrowing."
+    },
+    {
+      "id": "G8_drop_message",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "newer_rules: 'needs a newer verifier'",
+      "replace": "unmapped_newer_rules: 'needs a newer verifier'",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Leaves newer_rules out of MESSAGES, so the sentence is not printed."
+    },
+    {
+      "id": "M1_before_inclusion",
+      "file": "packages/verify/src/v13/core/decide.ts",
+      "find": "const proved = hooks\\.stateOk\\(stateRoot\\);",
+      "replace": "if (hooks.slotShape) { const early = hooks.slotShape(stateRoot); if (!early.ok) return fail(2, early.reason || 'newer_rules', world, { log_inclusion: 'could_not_check' }, messageOf(early.reason || 'newer_rules')); } const proved = hooks.stateOk(stateRoot);",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Runs the shape gate before the inclusion proof."
+    },
+    {
+      "id": "M2_key_accepts_payto",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "return parseSlotValue\\(bytes\\)\\.ok;",
+      "replace": "return parseSlotValue(bytes).ok || bytes.length === 32;",
+      "nth": 1,
+      "suite": "guard",
+      "note": "The key slot accepts the 32-byte issuer payTo hash."
+    },
+    {
+      "id": "M3_len_off_by_one",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "const ISSUER_PAYTO_LEN = 32;",
+      "replace": "const ISSUER_PAYTO_LEN = 33;",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Off-by-one on the issuer payTo hash length."
+    },
+    {
+      "id": "M4_long_payto_known",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "if \\(parsePayToSlot\\(bytes\\)\\.ok \\|\\| parseSlotValue\\(bytes\\)\\.ok\\) return true;",
+      "replace": "if (bytes.length >= 41 || parsePayToSlot(bytes).ok || parseSlotValue(bytes).ok) return true;",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Any payTo of 41 or more bytes is treated as known."
+    },
+    {
+      "id": "M5_any_len32_known",
+      "file": "packages/verify/src/v13/verify.ts",
+      "find": "return bytesEqual\\(bytes, issuerPayToValue\\(payTo\\)\\);",
+      "replace": "return true;",
+      "nth": 1,
+      "suite": "guard",
+      "note": "Any length-32 payTo is known, with no hash match. The length check above already returned on other lengths."
+    }
+  ]
+}
