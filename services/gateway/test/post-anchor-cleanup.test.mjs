@@ -20,7 +20,7 @@ import {
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
 import { houseAuthorizationKey, setV13Runtime } from '../src/v13-issue.js';
-import { receiptGetAction } from '../src/legacy-for-payment.js';
+import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
 import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
@@ -1031,5 +1031,169 @@ test('D-5 no id, address or payment fact appears in the page', async () => {
     assert.equal(page.includes('settle:base'), false);
   } finally {
     await httpd.close();
+  }
+});
+
+const BASE58 = 'ZooBase58MixCaseSigAaBbCc';
+
+test('B-1 txLookupKey leaves mixed-case base58 unchanged', () => {
+  assert.equal(txLookupKey(BASE58), BASE58);
+  assert.equal(txLookupKey(`solana:${BASE58}`), `solana:${BASE58}`);
+  assert.equal(txLookupKey(`  ${BASE58}  `), BASE58);
+});
+
+test('B-2 hex folds to lowercase with 0x added', () => {
+  const lower = 'ab'.repeat(32);
+  const upper = 'AB'.repeat(32);
+  assert.equal(txLookupKey(`0x${upper}`), `0x${lower}`);
+  assert.equal(txLookupKey(upper), `0x${lower}`);
+  assert.equal(txLookupKey(`base:0x${upper}`), `base:0x${lower}`);
+  assert.equal(txLookupKey(`base:${upper}`), `base:0x${lower}`);
+});
+
+test('B-3 a base58 id that looks like hex-only letters but is not 64 or 0x stays unchanged', () => {
+  const shortHexLetters = 'ab'.repeat(20);
+  const almost = 'abcdef'.repeat(10) + 'a';
+  assert.equal(shortHexLetters.length === 64, false);
+  assert.equal(txLookupKey(shortHexLetters), shortHexLetters);
+  assert.equal(txLookupKey(`solana:${almost}`), `solana:${almost}`);
+  assert.equal(txLookupKey(BASE58), BASE58);
+});
+
+test('B-4 every caller', async () => {
+  setLegacyLookup(null);
+  const httpd = await httpApp();
+  const wrong = BASE58.toLowerCase();
+  httpd.listener.activeTasks.set('task-b58', {
+    taskId: 'task-b58',
+    status: 'completed',
+    intent: { paymentRef: `solana:${BASE58}`, paymentRail: 'solana' },
+    issuerSignature: { jws: 'eyJ' },
+    meta: { source: 'openai-gateway' },
+  });
+  try {
+    const found = lookupLegacyPayment(BASE58);
+    assert.equal(found.task && found.task.taskId, 'task-b58');
+    const viaLegacy = legacyForPayment(BASE58);
+    assert.equal(viaLegacy.task && viaLegacy.task.taskId, 'task-b58');
+    const missed = lookupLegacyPayment(wrong);
+    assert.equal(missed.task, null);
+    assert.equal(missed.ledgerRow, null);
+    const saved = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(BASE58)}`, { redirect: 'manual' });
+    assert.equal(saved.status, 302);
+    assert.equal(saved.headers.get('location').endsWith('/receipt/task-b58'), true);
+    const missedHttp = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(wrong)}`, { redirect: 'manual' });
+    assert.equal(missedHttp.headers.get('location'), null);
+
+    const { lateIssueLedger } = await import('../src/usage-settled.js');
+    const ledgerSig = 'YakLedger58MixCaseSigQq';
+    const recorded = await lateIssueLedger().append({
+      task_id: 'task-b58-ledger',
+      payment: { rail: 'solana', collected: true, ref: ledgerSig, amount: '1' },
+    }, { agentId: 1 });
+    assert.equal(recorded.ok === true || recorded.code === 'duplicate_ref', true);
+    const ledgerHit = lookupLegacyPayment(ledgerSig);
+    assert.equal(ledgerHit.task, null);
+    assert.equal(ledgerHit.ledgerRow && ledgerHit.ledgerRow.task_id, 'task-b58-ledger');
+    const ledgerMiss = lookupLegacyPayment(ledgerSig.toLowerCase());
+    assert.equal(ledgerMiss.ledgerRow, null);
+    const booked = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(ledgerSig)}`, { redirect: 'manual' });
+    assert.equal(booked.status, 302);
+    assert.equal(booked.headers.get('location').endsWith('/receipt/task-b58-ledger'), true);
+  } finally {
+    await httpd.close();
+  }
+});
+
+test('B-5 the parked-row retire trace still works', async () => {
+  setLegacyLookup(null);
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  const bare = 'cd'.repeat(32);
+  const primary = await listen(() => '0x2105');
+  const secondary = await listen(() => '0x2105');
+  let handle = null;
+  try {
+    httpd.listener.activeTasks.set('task-b5', {
+      taskId: 'task-b5',
+      status: 'completed',
+      intent: { paymentRef: `base:0x${bare}` },
+      issuerSignature: { jws: 'eyJ' },
+      meta: { source: 'openai-gateway' },
+    });
+    httpd.listener.activeTasks.set('task-b5-sol', {
+      taskId: 'task-b5-sol',
+      status: 'completed',
+      intent: { paymentRef: `solana:${BASE58}` },
+      issuerSignature: { jws: 'eyJ' },
+      meta: { source: 'openai-gateway' },
+    });
+    const intake = openIntake(box.dir);
+    const booked = bookLeaf(intake, {
+      paymentRef: raceRef('f', 1),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    const bookedSol = bookLeaf(intake, {
+      paymentRef: raceRef('f', 2),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(bookedSol.ok, true);
+    assert.equal(updateLeaf(box.dir, raceRef('f', 1), (row) => { row.txHash = bare; }).ok, true);
+    assert.equal(updateLeaf(box.dir, raceRef('f', 2), (row) => { row.txHash = BASE58; }).ok, true);
+    const ports = { 'primary.example.test': primary.port, 'secondary.example.org': secondary.port };
+    handle = await startV13AnchorScheduler({
+      env: {
+        NODE_ENV: 'test',
+        ISSUER_TEST_KEY: '1',
+        CHIT_V13_STORE: 'true',
+        CHIT_V13_MAINNET_SEALER: 'true',
+        CHIT_V13_ANCHOR_SCHEDULER: 'true',
+        CHIT_V13_SEALER_DIR: box.sealerDir,
+        CHIT_CHECKPOINT_MAX_FEE_PER_GAS: (10n ** 9n).toString(),
+        CHIT_SEALER_RPC_URL: 'http://primary.example.test/rpc',
+        CHIT_SEALER_RPC_URL_2: 'http://secondary.example.org/rpc',
+        CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/test-checkpoint',
+        CHIT_CHECKPOINT_KMS_REGION: 'us-east-1',
+        CHIT_CHECKPOINT_ADDRESS: MAINNET_CHECKPOINT,
+        CHIT_SEALER_CLOSE_MARGIN_SEC: '0',
+      },
+      clock: () => 3600,
+      runtime: { store: box.store, client: { async send() { return {}; } } },
+      deps: {
+        testInjection: true,
+        signer: { feeCeiling: (10n ** 9n).toString(), async signEip1559() { return { raw: '0x', hash: '0x1' }; } },
+        timeoutMs: 1000,
+        fetch(url, opts) {
+          const parsed = new URL(url);
+          const port = ports[parsed.hostname];
+          if (!port) return Promise.reject(new Error('unrouted'));
+          const next = new URL(url);
+          next.protocol = 'http:';
+          next.hostname = '127.0.0.1';
+          next.port = String(port);
+          return fetch(next, opts);
+        },
+      },
+    });
+    assert.equal(handle.started, true);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    const hexRow = leaves.find((row) => row.txHash === bare);
+    const solRow = leaves.find((row) => row.txHash === BASE58);
+    assert.equal(hexRow.state, 'retired');
+    assert.equal(hexRow.retiredReason, 'legacy_receipt_exists');
+    assert.equal(solRow.state, 'retired');
+    assert.equal(solRow.retiredReason, 'legacy_receipt_exists');
+  } finally {
+    if (handle) await handle.stop();
+    else stopV13AnchorScheduler();
+    await primary.close();
+    await secondary.close();
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
   }
 });
