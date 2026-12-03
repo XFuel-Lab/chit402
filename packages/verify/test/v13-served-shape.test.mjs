@@ -18,6 +18,7 @@ import { TEST_SNAPSHOT } from '../dist/internal/test-seam.js';
 import {
   ANCHORED_TOPIC0,
   PRE_HARDENING_RUNTIME_HASHES,
+  parseV13Receipt,
   SERVED_RECEIPT_KEYS,
   SERVED_UNCHECKED_NOTE,
   topicUint,
@@ -628,6 +629,23 @@ async function run(key, doc, scene, receipt, { file = false, text = null } = {})
   }
 }
 
+function cliStdin(raw) {
+  const proc = spawnSync(process.execPath, [
+    '--import', loopbackGuardImport,
+    CLI,
+    '-',
+    '--json',
+  ], {
+    encoding: 'utf8',
+    input: raw,
+    timeout: 30000,
+    env: { ...process.env, CHIT402_HERMETIC: '1' },
+  });
+  let verdict = null;
+  try { verdict = JSON.parse(proc.stdout); } catch { /* a crash has no JSON */ }
+  return { status: proc.status, stderr: proc.stderr, verdict };
+}
+
 const signer = makeKey();
 const doc = bundleFor(signer);
 const built = signedLine();
@@ -731,6 +749,14 @@ test('SS-3c ceremony contract only on another chain id', async () => {
   assert.equal(out.verdict.exit_code, 2, out.verdict.reason);
   assert.equal(out.verdict.reason, 'contract_not_pinned');
   assert.equal(out.seen, 0);
+});
+
+test('SS-3 verifier contract differs from the ceremony address', async () => {
+  const out = await run(signer, doc, sceneA, verifierFrom(built, headA, { contract: OTHER }));
+  assert.equal(out.verdict.exit_code, 2, out.verdict.reason);
+  assert.equal(out.verdict.reason, 'contract_not_pinned');
+  assert.equal(out.seen, 0);
+  assert.deepEqual(out.verdict.checks, { ...UNCHECKED, shape: 'pass' });
 });
 
 test('SS-4 root', async () => {
@@ -941,6 +967,7 @@ test('SS-6 type confusion', async () => {
     ['epochProof odd length', { epochProof: `${headA.epochProof}a` }],
     ['bookId 63', { bookId: 'a'.repeat(63) }],
     ['bookId 65', { bookId: 'a'.repeat(65) }],
+    ['size equal to index', { size: 1, index: 1 }],
   ];
   for (const [name, patch] of cases) {
     const out = await run(signer, doc, sceneA, servedFrom(built, headA, patch));
@@ -991,15 +1018,26 @@ test('SS-9 duplicate JSON keys', async () => {
   const text = JSON.stringify(good);
   const goodThenBad = text.replace(`"root":"${good.root}"`, `"root":"${good.root}","root":"${badRoot}"`);
   const badThenGood = text.replace(`"root":"${good.root}"`, `"root":"${badRoot}","root":"${good.root}"`);
-  for (const raw of [goodThenBad, badThenGood]) {
+  const escaped = text.replace(
+    `"root":"${good.root}"`,
+    `"root":"${good.root}","r\\u006fot":"${good.root}"`,
+  );
+  assert.notEqual(escaped, text);
+  for (const raw of [goodThenBad, badThenGood, escaped]) {
     const fromString = await run(signer, doc, sceneA, null, { text: raw });
     assert.equal(fromString.verdict.exit_code, 1, fromString.verdict.reason);
     assert.equal(fromString.verdict.reason, 'bad_receipt');
     assert.equal(fromString.seen, 0);
+    assert.equal(fromString.verdict.notes.includes(SERVED_UNCHECKED_NOTE), true);
     const fromFile = await run(signer, doc, sceneA, null, { file: true, text: raw });
     assert.equal(fromFile.verdict.exit_code, 1, fromFile.verdict.reason);
     assert.equal(fromFile.verdict.reason, 'bad_receipt');
     assert.equal(fromFile.seen, 0);
+    const fromStdin = cliStdin(raw);
+    assert.equal(fromStdin.status, 1, fromStdin.stderr);
+    assert.equal(fromStdin.stderr, '');
+    assert.equal(fromStdin.verdict.reason, 'bad_receipt');
+    assert.equal(fromStdin.verdict.notes.includes(SERVED_UNCHECKED_NOTE), true);
   }
   const verifier = verifierFrom(built, headA);
   const nested = JSON.stringify(verifier).replace(
@@ -1013,6 +1051,23 @@ test('SS-9 duplicate JSON keys', async () => {
   assert.equal(out.seen, 0);
 });
 
+test('SS-9b deeply nested JSON', async () => {
+  const nest = `${'['.repeat(200000)}0${']'.repeat(200000)}`;
+  const raw = JSON.stringify(servedFrom(built, headA)).replace(/}$/, `,"nest":${nest}}`);
+  const fromString = await run(signer, doc, sceneA, null, { text: raw });
+  assert.equal(fromString.verdict.exit_code, 1, fromString.verdict.reason);
+  assert.equal(fromString.verdict.reason, 'bad_receipt');
+  assert.equal(fromString.seen, 0);
+  const fromFile = await run(signer, doc, sceneA, null, { file: true, text: raw });
+  assert.equal(fromFile.verdict.exit_code, 1, fromFile.verdict.reason);
+  assert.equal(fromFile.verdict.reason, 'bad_receipt');
+  assert.equal(fromFile.seen, 0);
+  const fromStdin = cliStdin(raw);
+  assert.equal(fromStdin.status, 1, fromStdin.stderr);
+  assert.equal(fromStdin.stderr, '');
+  assert.equal(fromStdin.verdict && fromStdin.verdict.reason, 'bad_receipt');
+});
+
 test('SS-10 oversized epochProof', async () => {
   const siblings = Buffer.concat([Buffer.alloc(32), Buffer.alloc(257 * 32, 0x11)]).toString('hex');
   assert.ok(siblings.length > 16448);
@@ -1020,7 +1075,11 @@ test('SS-10 oversized epochProof', async () => {
   assert.equal(cases[1].length, 16450);
   assert.equal(cases[2].length, 4 * 1024 * 1024);
   for (const epochProof of cases) {
-    const out = await run(signer, doc, sceneA, servedFrom(built, headA, { epochProof }));
+    const body = servedFrom(built, headA, { epochProof });
+    const parsed = parseV13Receipt(body);
+    assert.equal(parsed.ok, false, String(epochProof.length));
+    assert.equal(parsed.reason, 'bad_receipt');
+    const out = await run(signer, doc, sceneA, body);
     assert.equal(out.verdict.exit_code, 1, String(epochProof.length));
     assert.equal(out.verdict.reason, 'bad_receipt');
     assert.equal(out.seen, 0);
@@ -1205,6 +1264,33 @@ test('SS-16 check presentation', async () => {
     anchor: 'pass',
     shape: 'pass',
   });
+});
+
+test('SS-16 head size above the cap', async () => {
+  const huge = 2 ** 53;
+  const scene = sceneOf(built, { ...headA, size: huge });
+  const out = await run(signer, doc, scene, servedFrom(built, headA));
+  assert.equal(out.verdict.exit_code, 1, out.verdict.reason);
+  assert.equal(out.verdict.reason, 'tree_size_above_cap');
+  assert.equal(out.verdict.checks.anchor, 'could_not_check');
+});
+
+test('SS-16b index and epoch above the safe integer', async () => {
+  const above = 2 ** 53;
+  const cases = [
+    ['served epoch', servedFrom(built, headA, { epoch: above }), 'above_safe_integer'],
+    ['verifier epoch', { ...verifierFrom(built, headA), epoch: above }, 'above_safe_integer'],
+    ['verifier index', { ...verifierFrom(built, headA), index: above }, 'above_safe_integer'],
+    // A served index above the cap is also above every safe size, so the size rule refuses first.
+    ['served index', servedFrom(built, headA, { index: above }), 'bad_receipt'],
+  ];
+  for (const [label, body, reason] of cases) {
+    const out = await run(signer, doc, sceneA, body);
+    assert.equal(out.verdict.exit_code, 1, `${label} ${out.verdict.reason}`);
+    assert.equal(out.verdict.reason, reason, label);
+    assert.equal(out.seen, 0, label);
+    assert.deepEqual(out.verdict.checks, { ...UNCHECKED, shape: 'fail' }, label);
+  }
 });
 
 test('SS-17-scan served key set matches the producer', () => {
