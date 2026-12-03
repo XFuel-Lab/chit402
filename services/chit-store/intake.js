@@ -446,7 +446,9 @@ export function updateLeaf(dir, paymentRef, mutate, io = fs) {
   }
   const row = findRef(intake, paymentRef);
   if (!row) return { ok: false, reason: 'intake_unreadable' };
+  const before = JSON.stringify(row);
   mutate(row);
+  if (JSON.stringify(row) === before) return { ok: true, row };
   try {
     persist(intake);
   } catch (err) {

@@ -30,43 +30,58 @@ export async function retireLegacyRows(input = {}) {
   const log = input.log;
   let retired = 0;
   let unresolved = 0;
+  let doubled = 0;
+  const countUnresolved = (isSealed) => {
+    if (!isSealed) unresolved += 1;
+  };
   const loaded = readIntakeLeaves(dir, io);
   const leaves = loaded.ok && Array.isArray(loaded.leaves) ? loaded.leaves : [];
   for (let i = 0; i < leaves.length; i += 1) {
     const row = leaves[i];
-    if (!row || row.state === 'retired' || row.receiptId != null || !OPEN.has(row.state)) continue;
+    if (!row || row.state === 'retired') continue;
+    const sealed = row.receiptId != null;
+    if (!sealed && !OPEN.has(row.state)) continue;
     if (!row.txHash || typeof lookup !== 'function') {
-      unresolved += 1;
+      countUnresolved(sealed);
       continue;
     }
     let found;
     try {
       found = await lookup(row.txHash);
     } catch {
-      unresolved += 1;
+      countUnresolved(sealed);
       continue;
     }
     const reason = legacyReason(found);
     if (reason === 'unresolved') {
-      unresolved += 1;
+      countUnresolved(sealed);
       continue;
     }
-    if (!reason) continue;
+    const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';
+    if (!recordDouble && !reason) continue;
+    if (!recordDouble && sealed && reason !== 'legacy_track') continue;
     const prior = row.state;
     await withLock(row.paymentRef, async () => {
       const wrote = updateLeaf(dir, row.paymentRef, (target) => {
-        if (!target || target.receiptId != null) return;
-        if (target.state === 'retired' || !OPEN.has(target.state)) return;
+        if (!target) return;
+        if (target.receiptId != null) {
+          if (recordDouble) target.doubled = 'legacy_receipt_exists';
+          return;
+        }
+        if (!reason || target.state === 'retired' || !OPEN.has(target.state)) return;
         target.retiredFrom = target.state;
         target.retiredReason = reason;
         target.state = 'retired';
       }, io);
+      if (wrote && wrote.ok && wrote.row && wrote.row.doubled === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists') {
+        doubled += 1;
+      }
       if (wrote && wrote.ok && wrote.row && wrote.row.state === 'retired' && wrote.row.retiredFrom === prior) retired += 1;
     });
   }
-  const fields = { retired, unresolved };
+  const fields = { retired, unresolved, doubled };
   try {
     if (typeof log === 'function') log(fields, 'v13 retire pass');
   } catch { /* the counts are already decided */ }
-  return { retired, unresolved, threw: false };
+  return { retired, unresolved, doubled, threw: false };
 }
