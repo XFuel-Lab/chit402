@@ -1091,9 +1091,8 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
   ): V13Result => finish(fail(exit, reason, scope, { ...done, ...patch }, message));
   const parsed = parseV13Receipt(receipt);
   if (!parsed.ok) {
-    const reason = parsed.reason;
-    const shape = reason === 'caller_supplied_leaf' || reason === 'caller_supplied_tree_size' || reason === 'bad_receipt';
-    return stop(1, reason, world, { shape: shape ? 'fail' : 'pass' }, messageOf(reason));
+    // The parser ran and refused the body. shape pass would be a false claim.
+    return stop(1, parsed.reason, world, { shape: 'fail' }, messageOf(parsed.reason));
   }
   done.shape = 'pass';
   if (parsed.receipt.served && hooks.epochProof && !hooks.epochProof(parsed.receipt.served.epochProof)) {
