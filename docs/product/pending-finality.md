@@ -8,7 +8,7 @@ A Solana payment, while v13 issuance is on, keeps the legacy receipt. The respon
 
 Code: `services/gateway/src/v13-issue.js` (book at status 1), `services/gateway/src/openai-gateway.js` (`v13PaidHookFailure`, `isBaseHousePayment`), `services/chit-sealer/close.js` (`sealCandidates`), `services/chit-sealer/rpc-base.js` (`agreeCloseFinality`).
 
-Finality on a public body is the finality of the payment block. A sealed row is final by construction, because a leaf is sealed only after the sealer RPCs agree a finalized block.
+Finality on a public body is the finality of the payment block. A sealed row is final by construction, because a leaf is sealed only after the sealer RPCs agree a finalized block. `state` carries the anchor (`pending_anchor` until the epoch is released); `finality` carries the payment block.
 
 ## What `hourStart` means
 
