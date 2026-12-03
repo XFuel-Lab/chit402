@@ -128,6 +128,7 @@ const HOLD_REASONS = new Set(['anchor_reverted', 'anchor_nonce_conflict', 'ancho
 let active = null;
 let anchorStall = null;
 let legacyUnreleased = 0;
+let v13AnchorSeen = null;
 
 const STALL_SEEN_FILE = 'anchor-stall-seen.json';
 const PARKED_STALL_FILE = 'parked-stall-seen.json';
@@ -150,6 +151,52 @@ export function anchorStallStatus() {
  */
 export function legacyUnreleasedEpochs() {
   return legacyUnreleased;
+}
+
+function safeAnchorCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Latest v13 epoch this process has walked. Null until a tick publishes
+ * one, and null again when a tick cannot. The object is the five public
+ * fields only.
+ */
+export function v13AnchorHealth() {
+  if (!v13AnchorSeen) return null;
+  return {
+    epoch: v13AnchorSeen.epoch,
+    hour_start: v13AnchorSeen.hour_start,
+    size: v13AnchorSeen.size,
+    released: v13AnchorSeen.released,
+    pending_leaves: v13AnchorSeen.pending_leaves,
+  };
+}
+
+function rememberV13Anchor(epochs, pendingLeaves) {
+  const clear = () => {
+    v13AnchorSeen = null;
+  };
+  if (!epochs || typeof epochs.values !== 'function') return clear();
+  if (!safeAnchorCount(pendingLeaves)) return clear();
+  let bestEpoch = null;
+  let bestRow = null;
+  let bestOk = false;
+  for (const row of epochs.values()) {
+    if (!row || !safeAnchorCount(row.epoch)) continue;
+    if (bestEpoch != null && row.epoch < bestEpoch) continue;
+    bestEpoch = row.epoch;
+    bestOk = safeAnchorCount(row.hourStart) && safeAnchorCount(row.size);
+    bestRow = bestOk ? row : null;
+  }
+  if (!bestOk || !bestRow) return clear();
+  v13AnchorSeen = {
+    epoch: bestRow.epoch,
+    hour_start: bestRow.hourStart,
+    size: bestRow.size,
+    released: bestRow.released === true,
+    pending_leaves: pendingLeaves,
+  };
 }
 
 function setAnchorStall(code) {
@@ -1345,6 +1392,7 @@ export function intakeStall(session) {
   let nullHour = false;
   let legacy = 0;
   let parkedLate = false;
+  let pendingLeaves = null;
   try {
     const pending = readPendingLines(session.sealer.store.dir, session.sealer.store.io);
     if (pending.ok && Array.isArray(pending.lines)) {
@@ -1361,6 +1409,14 @@ export function intakeStall(session) {
       }
     }
     const heldLeaves = readIntakeLeaves(session.sealer.store.dir, session.sealer.store.io);
+    if (heldLeaves.ok && Array.isArray(heldLeaves.leaves)) {
+      let count = 0;
+      for (let i = 0; i < heldLeaves.leaves.length; i += 1) {
+        const row = heldLeaves.leaves[i];
+        if (row && row.state === 'pending_anchor' && row.receiptId == null) count += 1;
+      }
+      pendingLeaves = count;
+    }
     if (heldLeaves.ok && Array.isArray(heldLeaves.leaves)) {
       for (let i = 0; i < heldLeaves.leaves.length; i += 1) {
         const row = heldLeaves.leaves[i];
@@ -1433,6 +1489,7 @@ export function intakeStall(session) {
     }
   }
   legacyUnreleased = legacy;
+  rememberV13Anchor(epochs, pendingLeaves);
   if (parkedLate) return 'anchor_stalled';
   if (origin == null) return '';
   const elapsed = now - origin;
