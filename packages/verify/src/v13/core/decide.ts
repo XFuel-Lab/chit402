@@ -446,7 +446,7 @@ function fail(exit: 0 | 1 | 2, reason: string, world: V13World, patch: Partial<V
     message,
     prints: [],
     liveExtension: world.liveExtension,
-    checks: { ...PASS, ...patch },
+    checks: { ...UNCHECKED, ...patch },
     history: world.history,
     hourStart: null,
     anchorBlock: null,
@@ -1077,6 +1077,7 @@ function anchorTiming(hourStart: number, anchorTime: number): string {
 
 export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13Result {
   const servedUnchecked = isServedShape(receipt);
+  const done: Partial<V13Checks> = {};
   const finish = (result: V13Result): V13Result => {
     if (servedUnchecked) result.servedNote = SERVED_UNCHECKED_NOTE;
     return result;
@@ -1087,13 +1088,14 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     scope: V13World,
     patch: Partial<V13Checks>,
     message: string,
-  ): V13Result => finish(fail(exit, reason, scope, patch, message));
+  ): V13Result => finish(fail(exit, reason, scope, { ...done, ...patch }, message));
   const parsed = parseV13Receipt(receipt);
   if (!parsed.ok) {
     const reason = parsed.reason;
     const shape = reason === 'caller_supplied_leaf' || reason === 'caller_supplied_tree_size' || reason === 'bad_receipt';
     return stop(1, reason, world, { shape: shape ? 'fail' : 'pass' }, messageOf(reason));
   }
+  done.shape = 'pass';
   if (parsed.receipt.served && hooks.epochProof && !hooks.epochProof(parsed.receipt.served.epochProof)) {
     return stop(1, 'bad_receipt', world, { shape: 'fail' }, messageOf('bad_receipt'));
   }
@@ -1128,6 +1130,7 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;
   }
   if (!pin) return stop(2, 'contract_not_pinned', world, { anchor: 'could_not_check' }, messageOf('contract_not_pinned'));
+  done.key_window = 'pass';
   if (!world.rpcConfigured) return stop(2, 'rpc_unconfigured', world, { anchor: 'could_not_check' }, messageOf('rpc_unconfigured'));
   if (world.rpcReason === 'rpc_disagreement') return stop(2, 'rpc_disagreement', world, { anchor: 'could_not_check' }, messageOf('rpc_disagreement'));
   if (world.getterReason === 'rpc_disagreement') return stop(2, world.getterReason, world, { anchor: 'could_not_check' }, messageOf(world.getterReason));
@@ -1220,6 +1223,7 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
   if (world.ownRetired === 'successor_unreadable') {
     return stop(2, 'successor_unreadable', world, { anchor: 'could_not_check' }, messageOf('successor_unreadable'));
   }
+  done.anchor = 'pass';
   const leaf = hooks.leafHash(world.line.bytes);
   if (!leaf.ok) return stop(1, 'bad_line', world, { shape: 'fail' }, messageOf('bad_line'));
   const included = hooks.verifyInclusion(bytesToHex(leaf.hash), parsed.receipt.index, sized.size, head.root, parsed.receipt.proof);
@@ -1264,6 +1268,7 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
       return stop(2, shape.reason || 'newer_rules', world, { log_inclusion: 'could_not_check' }, messageOf(shape.reason || 'newer_rules'));
     }
   }
+  done.log_inclusion = 'pass';
   if (world.line.blockNumber > head.blockNumber) {
     return stop(1, 'payment_after_anchor', world, { payment_binding: 'fail' }, messageOf('payment_after_anchor'));
   }
