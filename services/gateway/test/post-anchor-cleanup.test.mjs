@@ -243,8 +243,15 @@ test('L-9 a pid-1 restart leftover is recovered and a live pid-1 hold is not sto
   const freshMismatch = raceDir();
   try {
     writeFileSync(join(freshMismatch, 'pending-intake.json.lock'), `1:${wrong}:${token}`, { mode: 0o600 });
-    const booked = bookLeaf(openIntake(freshMismatch), bookInput('a', 1));
-    assert.equal(booked.ok, true);
+    let thrown = null;
+    let booked = null;
+    try {
+      booked = bookLeaf(openIntake(freshMismatch), bookInput('a', 1));
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown, null);
+    assert.equal(booked && booked.ok, true);
     assert.equal(existsSync(join(freshMismatch, 'pending-intake.json.lock')), false);
     assert.equal(readIntakeLeaves(freshMismatch).leaves.length, 1);
   } finally {
@@ -416,8 +423,12 @@ test('L-14 release unlinks the lock only when the token is ours', () => {
       },
     };
     const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 1));
-    assert.equal(booked.ok, true);
-    assert.equal(readFileSync(lockFile, 'utf8'), foreign);
+    assert.equal(booked && booked.ok, true);
+    let text = null;
+    let readErr = null;
+    try { text = readFileSync(lockFile, 'utf8'); } catch (err) { readErr = err; }
+    assert.equal(readErr, null);
+    assert.equal(text, foreign);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
