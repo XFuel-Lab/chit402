@@ -26,7 +26,8 @@ import { setX402PaymentResponseHeaders } from './x402-adapter.js';
 import { isBindingRefusal, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter, stampFailureBody, decisionHoldResult, assertX402Boot, bindingEnforced, samePayee, tfuelBuyerRailAllowed } from './x402-flags.js';
 import { assertV13Boot } from './v13-flags.js';
 import { wireV13Runtime } from './v13-boot.js';
-import { anchorStallStatus, legacyUnreleasedEpochs, stopV13AnchorScheduler } from './v13-anchor-scheduler.js';
+import { anchorStallStatus, legacyUnreleasedEpochs, stopV13AnchorScheduler, v13AnchorHealth } from './v13-anchor-scheduler.js';
+import { houseIntakeDir } from '../../chit-store/intake.js';
 import { serveHousePending } from './v13-issue.js';
 import { serveSolanaHold, stopBaseAwaitingSweep } from './x402-settle.js';
 import { bootChallengeSweeps } from './x402-boot.js';
@@ -4685,6 +4686,10 @@ export async function createApp() {
     try {
       const log = getReceiptMerkleTree().bundleStatus();
       const quarantinedCount = Number(log?.quarantined_heads?.count) || 0;
+      const intakeDir = houseIntakeDir();
+      if (typeof intakeDir !== 'string') {
+        return res.status(503).json({ error: 'internal', code: 'health_failed' });
+      }
       return res.json(publicHealthBody({
         degraded: healthIsDegraded(log),
         lastAnchoredRoot: log?.last_anchored_root ?? null,
@@ -4696,6 +4701,7 @@ export async function createApp() {
         issuanceCap: issuanceCapHealth(),
         anchorStall: anchorStallStatus(),
         legacyUnreleased: legacyUnreleasedEpochs(),
+        v13Anchor: v13AnchorHealth(),
       }));
     } catch (err) {
       logger.error({ err }, 'GET /health error');
