@@ -962,7 +962,7 @@ describe('close-path sealer', { concurrency: false }, () => {
   test('SR-5 close_timeout: the guard timer and a stale close map to close_timeout', async () => {
     let release = null;
     const ctx = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     try {
@@ -1202,7 +1202,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     }
     let release = null;
     const timed = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     try {
@@ -1320,7 +1320,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     let releaseBump = null;
     let bumps = 0;
     const bump = await openTick({
-      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '10000' },
+      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '1500' },
       sign: (tx, opts, real) => {
         bumps += 1;
         if (bumps > 1) return new Promise((resolve) => { releaseBump = resolve; });
@@ -1349,7 +1349,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     paths.push(thrown);
     let release = null;
     const timer = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     paths.push(timer);
