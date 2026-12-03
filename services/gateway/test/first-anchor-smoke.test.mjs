@@ -4,7 +4,8 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -15,7 +16,7 @@ import { LAYOUT, encodeLine } from '../../../packages/cs2-core/line/index.mjs';
 import { SAMPLE } from '../../../packages/cs2-core/line/sample.mjs';
 import { closeHour, openSealer } from '../../chit-sealer/close.js';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { bookLeaf, openIntake, readIntakeLeaves, sealIntakeLines, setHouseIntakeDir } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, readIntakeLeaves, sealIntakeLines, setHouseIntakeDir, updateLeaf } from '../../chit-store/intake.js';
 import { commitEpoch, noteAnchored, openStore } from '../../chit-store/store.js';
 import { issuanceCapHealth } from '../src/issuance-cap.js';
 import { healthIsDegraded, publicHealthBody } from '../src/public-metrics.js';
@@ -272,14 +273,30 @@ test('H-2 no epoch or v13 off: the body has exactly today\'s keys', async () => 
   assert.equal(Object.hasOwn(res.body, 'v13_anchor'), false);
 });
 
+const FS_READS = ['readFileSync', 'openSync', 'existsSync', 'statSync', 'readdirSync'];
+
+function watchFs() {
+  const saved = {};
+  const reads = { n: 0 };
+  for (const name of FS_READS) {
+    saved[name] = fs[name];
+    fs[name] = (...args) => {
+      reads.n += 1;
+      return saved[name](...args);
+    };
+  }
+  syncBuiltinESMExports();
+  return {
+    reads,
+    restore() {
+      for (const name of FS_READS) fs[name] = saved[name];
+      syncBuiltinESMExports();
+    },
+  };
+}
+
 test('H-5 a /health request does no intake read, no store read and no RPC', async () => {
   const world = fresh();
-  const reads = { n: 0 };
-  const baseIo = world.store.io;
-  const wrap = (name) => (...args) => {
-    reads.n += 1;
-    return baseIo[name](...args);
-  };
   try {
     commit(world.store, epochRecord(1, 0, 128, null));
     writeLeaves(world.storeDir, [leafRow({ pendingId: 'a5'.repeat(16) })]);
@@ -287,15 +304,9 @@ test('H-5 a /health request does no intake read, no store read and no RPC', asyn
     await tick(world);
     const seen = v13AnchorHealth();
     assert.equal(seen.epoch, 1);
+    assert.equal(fs.existsSync(join(world.storeDir, 'pending-intake.json')), true);
     world.store.epochs.get('1').size = 999;
-    world.store.io = {
-      ...baseIo,
-      readFileSync: wrap('readFileSync'),
-      openSync: wrap('openSync'),
-      existsSync: wrap('existsSync'),
-    };
-    setHouseIntakeDir(join(world.storeDir, 'absent'));
-    reads.n = 0;
+    const watched = watchFs();
     const origFetch = globalThis.fetch;
     let rpc = 0;
     globalThis.fetch = async (input, init) => {
@@ -310,10 +321,11 @@ test('H-5 a /health request does no intake read, no store read and no RPC', asyn
       assert.equal(second.status, 200);
       assert.equal(first.body.v13_anchor.size, seen.size);
       assert.equal(second.body.v13_anchor.size, seen.size);
-      assert.equal(reads.n, 0);
+      assert.equal(watched.reads.n, 0);
       assert.equal(rpc, 0);
     } finally {
       globalThis.fetch = origFetch;
+      watched.restore();
     }
   } finally {
     setHouseIntakeDir('');
@@ -666,6 +678,133 @@ test('F-9 end to end: book, seal, noteAnchored, then holder and non-holder GET',
   }
 });
 
+function houseInput(world, nonce, extra = {}) {
+  return {
+    env: flagsOn(),
+    dir: world.sealerDir,
+    store: world.store,
+    caller: { bookId: BOOK.id, token: BOOK.token },
+    client: { async send() { return {}; } },
+    send: async () => '0x1',
+    baseUrl: 'http://127.0.0.1',
+    payment: {
+      chainId: 8453,
+      token: USDC,
+      from: '11'.repeat(20),
+      to: '22'.repeat(20),
+      authorizer: '11'.repeat(20),
+      value: '2000',
+      method: 1,
+      nonce,
+      saltP: '55'.repeat(32),
+    },
+    observation: {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: at(13, 26),
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: at(12, 0),
+    },
+    ...extra,
+  };
+}
+
+function throwingIntakeIo() {
+  const gate = { tripped: false };
+  return {
+    ...fs,
+    existsSync(file) {
+      if (!gate.tripped) {
+        gate.tripped = true;
+        const err = new Error('offline');
+        err.code = 'EIO';
+        throw err;
+      }
+      return fs.existsSync(file);
+    },
+  };
+}
+
+test('F-10 a paid replay of a sealed unreleased row says finality final', async () => {
+  const world = fresh();
+  try {
+    const nonce = '46'.repeat(32);
+    const booked = await issueHouseReceipt(houseInput(world, nonce));
+    assert.equal(booked.status, 202, JSON.stringify(booked.body));
+    const row = readIntakeLeaves(world.storeDir).leaves[0];
+    commit(world.store, epochRecord(1, at(12, 0), 128, null));
+    const sealed = sealIntakeLines(world.storeDir, [{
+      paymentRef: row.paymentRef,
+      receiptId: 'f0'.repeat(16),
+      epoch: 1,
+    }]);
+    assert.equal(sealed.sealed, 1);
+    const replay = await issueHouseReceipt(houseInput(world, nonce));
+    assert.equal(replay.status, 202, JSON.stringify(replay.body));
+    assert.equal(replay.body.state, 'pending_anchor');
+    assert.equal(replay.body.finality, 'final');
+    assert.equal(replay.body.pending_id, booked.body.pending_id);
+    assert.deepEqual(Object.keys(replay.body).sort(), ['code', 'error', 'finality', 'pending_id', 'state', 'verify_url']);
+  } finally {
+    drop(world);
+  }
+});
+
+test('F-11 a paid replay of a not_settled row stays finality pending', async () => {
+  const world = fresh();
+  try {
+    const nonce = '47'.repeat(32);
+    const booked = await issueHouseReceipt(houseInput(world, nonce));
+    assert.equal(booked.status, 202, JSON.stringify(booked.body));
+    const row = readIntakeLeaves(world.storeDir).leaves[0];
+    const updated = updateLeaf(world.storeDir, row.paymentRef, (target) => {
+      target.state = 'not_settled';
+    });
+    assert.equal(updated.ok, true, updated.reason);
+    const replay = await issueHouseReceipt(houseInput(world, nonce));
+    assert.equal(replay.status, 409, JSON.stringify(replay.body));
+    assert.equal(replay.body.state, 'not_settled');
+    assert.equal(replay.body.code, 'not_settled');
+    assert.equal(replay.body.retryable, false);
+    assert.equal(replay.body.finality, 'pending');
+    assert.equal(replay.body.pending_id, booked.body.pending_id);
+    assert.deepEqual(Object.keys(replay.body).sort(), ['code', 'error', 'finality', 'pending_id', 'retryable', 'state']);
+  } finally {
+    drop(world);
+  }
+});
+
+test('F-12 liveHold reads final on a sealed row and pending on an unsealed row', async () => {
+  const world = fresh();
+  try {
+    const nonce = '48'.repeat(32);
+    const booked = await issueHouseReceipt(houseInput(world, nonce));
+    assert.equal(booked.status, 202, JSON.stringify(booked.body));
+    const unsealed = await issueHouseReceipt(houseInput(world, nonce, { intakeIo: throwingIntakeIo() }));
+    assert.equal(unsealed.status, 202, JSON.stringify(unsealed.body));
+    assert.equal(unsealed.body.state, 'pending_anchor');
+    assert.equal(unsealed.body.finality, 'pending');
+    const row = readIntakeLeaves(world.storeDir).leaves[0];
+    commit(world.store, epochRecord(1, at(12, 0), 128, null));
+    const sealed = sealIntakeLines(world.storeDir, [{
+      paymentRef: row.paymentRef,
+      receiptId: 'f2'.repeat(16),
+      epoch: 1,
+    }]);
+    assert.equal(sealed.sealed, 1);
+    const held = await issueHouseReceipt(houseInput(world, nonce, { intakeIo: throwingIntakeIo() }));
+    assert.equal(held.status, 202, JSON.stringify(held.body));
+    assert.equal(held.body.state, 'pending_anchor');
+    assert.equal(held.body.finality, 'final');
+    assert.deepEqual(Object.keys(held.body).sort(), ['code', 'error', 'finality', 'pending_id', 'state', 'verify_url']);
+  } finally {
+    drop(world);
+  }
+});
+
 test('H-1 v13_anchor reports the latest epoch', async () => {
   const world = fresh();
   try {
@@ -812,6 +951,49 @@ test('H-3 legacy fields pass through unchanged when v13_anchor is present', asyn
     assert.equal(res.body.unanchored_leaves === res.body.v13_anchor.pending_leaves, false);
   } finally {
     drop(world);
+  }
+});
+
+test('H-9 a failed intake read or a bad top epoch drops v13_anchor', async () => {
+  const world = fresh();
+  try {
+    commit(world.store, epochRecord(1, 0, 128, null));
+    writeLeaves(world.storeDir, [leafRow({ pendingId: 'a9'.repeat(16) })]);
+    setV13Runtime({ store: world.store });
+    await tick(world);
+    const good = await getJson('/health');
+    assert.deepEqual(good.body.v13_anchor, {
+      epoch: 1,
+      hour_start: 0,
+      size: 128,
+      released: false,
+      pending_leaves: 1,
+    });
+    writeFileSync(join(world.storeDir, 'pending-intake.json'), '{');
+    commit(world.store, epochRecord(2, HOUR, 256, null));
+    await tick(world);
+    const hidden = await getJson('/health');
+    assert.equal(hidden.status, 200);
+    assert.equal(Object.hasOwn(hidden.body, 'v13_anchor'), false);
+    assert.deepEqual(hidden.body, liveHealth());
+  } finally {
+    drop(world);
+  }
+  const bad = fresh();
+  try {
+    commit(bad.store, epochRecord(1, 0, 128, null));
+    writeLeaves(bad.storeDir, [leafRow({ pendingId: 'b9'.repeat(16) })]);
+    setV13Runtime({ store: bad.store });
+    await tick(bad);
+    assert.equal((await getJson('/health')).body.v13_anchor.epoch, 1);
+    bad.store.epochs.get('1').hourStart = -1;
+    await tick(bad);
+    const hidden = await getJson('/health');
+    assert.equal(hidden.status, 200);
+    assert.equal(Object.hasOwn(hidden.body, 'v13_anchor'), false);
+    assert.deepEqual(hidden.body, liveHealth());
+  } finally {
+    drop(bad);
   }
 });
 
