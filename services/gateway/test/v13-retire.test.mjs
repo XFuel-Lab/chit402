@@ -148,12 +148,11 @@ test('RT-7 retire does not delete the row', async () => {
 
 test('RT-11 a replay of a retired row does not revive it', () => {
   const box = dir();
-  const intake = openIntake(box.storeDir);
-  intake.leaves.push(baseRow({ state: 'retired', retiredReason: 'legacy_track', retiredFrom: 'pending_anchor', line: 'ab'.repeat(1024) }));
-  const replay = bookLeaf(intake, {
-    paymentRef: intake.leaves[0].paymentRef,
+  const row = plant(box.storeDir, baseRow({ state: 'retired', retiredReason: 'legacy_track', retiredFrom: 'pending_anchor', line: 'ab'.repeat(1024) }));
+  const replay = bookLeaf(openIntake(box.storeDir), {
+    paymentRef: row.paymentRef,
     line: 'ab'.repeat(1024),
-    caller: { bookId: intake.leaves[0].bookId, token: 'book-token' },
+    caller: { bookId: row.bookId, token: 'book-token' },
   });
   assert.equal(replay.replay, true);
   assert.equal(replay.row.state, 'retired');
