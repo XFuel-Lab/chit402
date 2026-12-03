@@ -1107,7 +1107,14 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
     }
     return fail(1, 'bad_line', world, { shape: 'fail' }, world.lineReason || messageOf('bad_line'));
   }
-  const pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;
+  let pin: ContractPin | null = null;
+  if (parsed.receipt.served) {
+    const address = servedContract(applied.pins, world.line.chainId);
+    pin = address == null ? null : applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === address) ?? null;
+    if (pin) parsed.receipt.contract = pin.address;
+  } else {
+    pin = applied.pins.find((item) => item.chainId === world.line?.chainId && item.address === parsed.receipt.contract) ?? null;
+  }
   if (!pin) return fail(2, 'contract_not_pinned', world, { anchor: 'could_not_check' }, messageOf('contract_not_pinned'));
   if (!world.rpcConfigured) return fail(2, 'rpc_unconfigured', world, { anchor: 'could_not_check' }, messageOf('rpc_unconfigured'));
   if (world.rpcReason === 'rpc_disagreement') return fail(2, 'rpc_disagreement', world, { anchor: 'could_not_check' }, messageOf('rpc_disagreement'));

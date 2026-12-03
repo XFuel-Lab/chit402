@@ -34,15 +34,20 @@ import {
   ZERO_ADDRESS,
   bytesToHex,
   classifyCanonical,
+  contractsFromPayload,
+  applyNarrowing,
   hexToBytes,
   isExactV13Receipt,
   isServedShape,
   parseV13Receipt,
+  readNarrowing,
   runV13,
   runtimeClass,
+  servedContract,
   type AnchoredEvent,
   type LineView,
   type PaymentView,
+  type ParsedReceipt,
   type V13History,
   type V13Result,
   type V13World,
@@ -421,6 +426,24 @@ function epochProofStructure(hex: string, smt: SmtModule): boolean {
     if (sibling.length !== 32 || bytesEqual(sibling, blank.bytes)) return false;
   }
   return true;
+}
+
+function pinnedAddress(
+  receipt: ParsedReceipt,
+  line: LineView | null,
+  payload: unknown,
+  narrowing: unknown,
+): string | null {
+  if (!line) return null;
+  const listed = contractsFromPayload(payload);
+  if (!listed.ok) return null;
+  const rows = readNarrowing(narrowing);
+  if (!rows.ok) return null;
+  const applied = applyNarrowing(listed.pins, rows.rows);
+  if (!applied.ok) return null;
+  if (receipt.served) return servedContract(applied.pins, line.chainId);
+  const pin = applied.pins.find((item) => item.chainId === line.chainId && item.address === receipt.contract);
+  return pin ? pin.address : null;
 }
 
 function addressBytes(hex: string): Uint8Array {
@@ -910,8 +933,22 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       epochProof: (proof: string) => epochProofStructure(proof, smt),
     };
   };
-  if (parsed.ok && parsed.receipt.served && loaded && !epochProofStructure(parsed.receipt.served.epochProof, loaded.smt)) {
-    return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+  if (parsed.ok && parsed.receipt.served && loaded) {
+    if (!epochProofStructure(parsed.receipt.served.epochProof, loaded.smt)) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+    }
+    const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
+    if (!line || !address) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+    }
+    // The return above is the only path that leaves the contract unknown.
+    parsed.receipt.contract = address ?? '';
+  } else if (parsed.ok && line && loaded) {
+    const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
+    if (!address) {
+      return verdictOf(runV13(receipt, blankWorld(history, base), idleHooks()), version);
+    }
+    parsed.receipt.contract = address;
   }
 
   if (!parsed.ok || !line || !loaded || plan.publicUrls.length < 2) {
