@@ -1148,6 +1148,13 @@ export function runV13(receipt: unknown, world: V13World, hooks: V13Hooks): V13R
   if (head.epoch !== BigInt(parsed.receipt.epoch)) {
     return fail(1, 'not_first_anchor', world, { anchor: 'fail' }, messageOf('not_first_anchor'));
   }
+  // Claimed-epoch head only. firstHourly below still feeds proof math.
+  // On a body that can exit 0 the two state roots are the same: the RPC
+  // world marks every head kind 0, and a prior epoch that covers the index
+  // is not_first_anchor before this comparison can succeed.
+  if (parsed.receipt.served && !servedHeadAgrees(parsed.receipt.served, head)) {
+    return fail(1, 'served_field_mismatch', world, { anchor: 'fail' }, messageOf('served_field_mismatch'));
+  }
   if (head.epoch > 0n && world.priorStatus === 'unreadable') {
     return fail(2, 'prior_epoch_missing', world, { anchor: 'could_not_check' }, messageOf('prior_epoch_missing'));
   }
