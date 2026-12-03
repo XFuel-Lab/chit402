@@ -49,12 +49,12 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, resolve } from 'node:path';
 
 /**
- * Hard cap on the whole node --test process. The loaded full suite takes about
- * 300 s, so this is about 2x. The gateway job's timeout-minutes in
+ * Hard cap on the whole node --test process. The loaded full suite has grown
+ * past 600 s on CI, so this is 900 s. The gateway job's timeout-minutes in
  * .github/workflows/test.yml sits above it, so this cap fires first and names
  * the file that was running.
  */
-export const SUITE_TIMEOUT_MS = 10 * 60 * 1000;
+export const SUITE_TIMEOUT_MS = 15 * 60 * 1000;
 
 const gatewayDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const COUNTS_PATH = join(gatewayDir, 'test', 'test-counts.json');

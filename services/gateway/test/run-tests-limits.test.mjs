@@ -371,15 +371,15 @@ test('M-2: the whole-suite cap fails the run and names the file still running', 
 
 test('M-2: the suite cap is about 2x the loaded runtime and the gateway CI job has a timeout above it', () => {
   const runner = readFileSync(join(gatewayDir, 'scripts/run-tests.mjs'), 'utf8');
-  assert.ok(/export const SUITE_TIMEOUT_MS = 10 \* 60 \* 1000;/.test(runner), 'suite cap is 600 s');
+  assert.ok(/export const SUITE_TIMEOUT_MS = 15 \* 60 \* 1000;/.test(runner), 'suite cap is 900 s');
   assert.ok(/timeout: suiteTimeoutMs,/.test(runner), 'spawnSync uses the suite cap');
   const yml = readFileSync(join(gatewayDir, '../../.github/workflows/test.yml'), 'utf8');
   const job = yml.slice(yml.indexOf('\n  gateway:'), yml.indexOf('\n  cdp-spend-store:'));
   const m = /\n    timeout-minutes: (\d+)\n/.exec(job);
   assert.ok(m, 'gateway job sets timeout-minutes');
-  assert.ok(Number(m[1]) > 10 && Number(m[1]) <= 25, `gateway job timeout-minutes ${m && m[1]}`);
+  assert.ok(Number(m[1]) > 15 && Number(m[1]) <= 30, `gateway job timeout-minutes ${m && m[1]}`);
   const step = /- name: Gateway tests[^\n]*\n(?:        [^\n]*\n)*?        timeout-minutes: (\d+)\n/.exec(job);
-  assert.ok(step && Number(step[1]) > 10, 'the npm test step has a timeout above the 10 min suite cap');
+  assert.ok(step && Number(step[1]) > 15, 'the npm test step has a timeout above the 15 min suite cap');
 });
 
 // #652 survivors: behaviour, not source text.
