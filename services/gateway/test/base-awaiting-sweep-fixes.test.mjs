@@ -1459,7 +1459,7 @@ test('RX-4 sweep promotion of a healthy v13 row does not create a legacy signatu
     assert.equal(row.issuerSignature, undefined);
     assert.equal(String(row.line).includes('.'), false);
     const task = {
-      taskId: parked.body.pending_id,
+      taskId: 'task-rx4',
       meta: {
         receiptTrack: 'v13',
         pendingId: parked.body.pending_id,
