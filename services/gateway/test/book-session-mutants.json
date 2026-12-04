@@ -42,6 +42,13 @@
       "note": "put the possession session inside usage_settled",
       "find": "      usage_settled: {\n        agent_id: recorded.agent_id,\n        hub: recorded.entry.hub,\n",
       "replace": "      usage_settled: {\n        agent_id: recorded.agent_id,\n        session: recorded.session,\n        hub: recorded.entry.hub,\n"
+    },
+    {
+      "id": "R2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "make the book-session stash symbol enumerable",
+      "find": "    value: session,\n    enumerable: false,\n",
+      "replace": "    value: session,\n    enumerable: true,\n"
     }
   ]
 }

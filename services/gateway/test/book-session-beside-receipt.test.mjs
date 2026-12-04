@@ -48,7 +48,7 @@ process.env.ZAN_X402_GATEWAY_URL = facUrl;
 
 const { createApp } = await import('../src/server.js');
 const { initAIListener } = await import('../src/ai-listener.js');
-const { BOOK_SESSION_HEADER, setChatInferenceForTests } = await import('../src/openai-gateway.js');
+const { BOOK_SESSION_HEADER, setChatInferenceForTests, stashBookSessionForTests } = await import('../src/openai-gateway.js');
 const { paidFulfillmentRuns, resetPaidFulfillmentRuns } = await import('../src/paid-response-replay.js');
 const {
   buildReceipt,
@@ -333,12 +333,16 @@ function diffBaseRef() {
     });
   } catch (err) {
     const detail = Buffer.concat([err.stderr || Buffer.alloc(0), err.stdout || Buffer.alloc(0)]).toString('utf8').trim();
-    console.log(`A-T10: git fetch origin main failed (${detail || err.message}); comparing the working tree to HEAD`);
+    const message = `A-T10: git fetch origin main failed (${detail || err.message})`;
+    if (process.env.CI) throw new Error(message);
+    console.log(`${message}; comparing the working tree to HEAD`);
     return 'HEAD';
   }
   if (gitRefExists('origin/main')) return 'origin/main';
   if (gitRefExists('FETCH_HEAD')) return 'FETCH_HEAD';
-  console.log('A-T10: origin/main is still missing after fetch; comparing the working tree to HEAD');
+  const missing = 'A-T10: origin/main is still missing after fetch';
+  if (process.env.CI) throw new Error(missing);
+  console.log(`${missing}; comparing the working tree to HEAD`);
   return 'HEAD';
 }
 
@@ -351,7 +355,9 @@ test('A-T10 v13 issuance files are unchanged', () => {
       encoding: 'utf8',
     }).split('\n').filter(Boolean);
   } catch (err) {
-    console.log(`A-T10: git diff ${base} failed (${err.message}); skipping the name check`);
+    const message = `A-T10: git diff ${base} failed (${err.message})`;
+    if (process.env.CI) throw new Error(message);
+    console.log(`${message}; skipping the name check`);
     return;
   }
   const v13 = names.filter((name) => /v13/i.test(name));
@@ -366,20 +372,17 @@ test('A-T10 v13 issuance files are unchanged', () => {
 
 test('JSON.stringify drops the book-session stash symbol', () => {
   const secret = 'ef'.repeat(32);
-  const receipt = { task_id: 'xfuel-symbol-pin' };
-  const stash = Symbol('chit402.bookSession');
-  Object.defineProperty(receipt, stash, {
-    value: secret,
-    enumerable: true,
-    configurable: false,
-    writable: false,
-  });
+  const receipt = stashBookSessionForTests({ task_id: 'xfuel-symbol-pin' }, secret);
+  const symbols = Object.getOwnPropertySymbols(receipt);
+  assert.equal(symbols.length, 1);
+  const stash = symbols[0];
+  assert.equal(receipt.propertyIsEnumerable(stash), false);
+  assert.deepEqual(symbols.filter((sym) => receipt.propertyIsEnumerable(sym)), []);
   const serialized = JSON.stringify(receipt);
   assert.equal(serialized.includes(secret), false);
   assert.equal(serialized.includes('chit402.bookSession'), false);
   assert.equal(JSON.stringify({ ...receipt }).includes(secret), false);
   assert.equal(Object.keys(receipt).includes('session'), false);
-  assert.equal(Object.getOwnPropertySymbols(receipt).length, 1);
   assert.equal(receipt[stash], secret);
 });
 
@@ -419,12 +422,16 @@ function ensureVerify0411() {
       err.stderr || Buffer.alloc(0),
       err.stdout || Buffer.alloc(0),
     ]).toString('utf8').trim().split('\n').slice(-3).join(' ');
+    const message = `A-T8: chit402-verify@0.4.11 install failed: ${detail || err.message}`;
+    if (process.env.CI) throw new Error(message);
     console.log(`A-T8: skipped chit402-verify@0.4.11 because install failed: ${detail || err.message}`);
     return null;
   }
   const installed = verify0411Dist();
   if (!installed) {
-    console.log('A-T8: skipped chit402-verify@0.4.11 because dist/index.js was not in the published package');
+    const message = 'A-T8: chit402-verify@0.4.11 dist/index.js was not in the published package';
+    if (process.env.CI) throw new Error(message);
+    console.log(`A-T8: skipped ${message}`);
   }
   return installed;
 }

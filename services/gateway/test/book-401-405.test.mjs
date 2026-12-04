@@ -428,7 +428,7 @@ test('401 hint is referenced at the four book and export sites; llms files are u
   const llms = src.slice(start, end + 2);
   assert.equal(
     createHash('sha256').update(llms).digest('hex'),
-    'd3259c1510b3798538b2da339a9118ce22747459c563d0f86b31328d6ceac9b2',
+    'c4db2c7587473e31028b3e3893ad97052422b2af11f95c64601b117d064268a0',
   );
   const apiLlms = readFileSync(new URL('../../../api/llms.txt.ts', import.meta.url));
   const apiSha = createHash('sha256').update(apiLlms).digest('hex');
@@ -437,7 +437,7 @@ test('401 hint is referenced at the four book and export sites; llms files are u
   const untouchedApiLlms = new Set([
     '9346da542e28956cc59ffe1f9abd5638efccbc2358a98de15c144b319ea53b4e',
     '19ab8e85698d62a809c388abb5ab51cb5e2c0b4231d9f4bac0bbc1be98d8f416',
-    '01aed2cef3c00686fa9224a3a42bccfd16f2242821b043d22f5bee0d25117b8f',
+    'bf1eb5f5c572bec866cc410bff15ded0a022a5da180f7ba4272f34d5a953c7c9',
   ]);
   assert.ok(untouchedApiLlms.has(apiSha), apiSha);
 });

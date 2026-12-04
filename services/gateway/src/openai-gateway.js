@@ -2015,6 +2015,15 @@ function bookSessionOf(receipt) {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+/** Test-only. Stashes the possession secret the way a paid response does. */
+export function stashBookSessionForTests(receipt, session) {
+  if (!testSwitchesOn()) {
+    throw new Error('book session stash inspection is test-only');
+  }
+  stashBookSession(receipt, session);
+  return receipt;
+}
+
 /** SSE `event: xfuel.receipt` data. The receipt object only. */
 function xfuelReceiptEventData(receipt) {
   return JSON.stringify(receipt);
