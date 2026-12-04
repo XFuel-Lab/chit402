@@ -293,6 +293,47 @@ function callerMatches(row, caller) {
   return timingSafeEqual(got, want);
 }
 
+const INTAKE_BOOK_ATTEMPTS = 5;
+const INTAKE_BOOK_WAIT_MS = 40;
+
+function delayMs(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function intakeBusy(input) {
+  note(input, 'intake_not_booked');
+  const body = {
+    error: { code: 'intake_not_booked', type: 'server_error' },
+    code: 'intake_not_booked',
+    retryable: true,
+  };
+  return {
+    status: 503,
+    retryAfter: 1,
+    paid: true,
+    body,
+    bytes: Buffer.from(JSON.stringify(body)),
+  };
+}
+
+async function bookPaid(run) {
+  let last = null;
+  for (let attempt = 0; attempt < INTAKE_BOOK_ATTEMPTS; attempt += 1) {
+    try {
+      last = run();
+    } catch (err) {
+      if (!err || err.code !== 'intake_not_booked') throw err;
+      last = { ok: false, reason: 'intake_not_booked' };
+    }
+    if (last && last.ok === true) return last;
+    if (!last || last.reason !== 'intake_not_booked') return last;
+    if (attempt + 1 < INTAKE_BOOK_ATTEMPTS) await delayMs(INTAKE_BOOK_WAIT_MS);
+  }
+  return last;
+}
+
 export async function withLock(key, fn) {
   const prev = tails.get(key) || Promise.resolve();
   let release;
@@ -638,18 +679,14 @@ async function issueV13(input) {
         } catch {
           return refundOwed(input, key.hex);
         }
-        let parked;
-        try {
-          parked = bookAwaiting(intake, {
-            paymentRef: key.hex,
-            caller: input.caller,
-            paymentHash: input.paymentHash,
-            txHash: observation.txHash || null,
-          });
-        } catch {
-          parked = { ok: false };
-        }
+        const parked = await bookPaid(() => bookAwaiting(intake, {
+          paymentRef: key.hex,
+          caller: input.caller,
+          paymentHash: input.paymentHash,
+          txHash: observation.txHash || null,
+        }));
         if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
+          if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);
           return refundOwed(input, key.hex);
         }
         return stampHeld(
@@ -696,23 +733,17 @@ async function issueV13(input) {
         void err;
         return refundOwed(input, key.hex);
       }
-      let booked;
-      try {
-        booked = bookLeaf(intake, {
-          paymentRef: key.hex,
-          line,
-          caller: input.caller,
-          hourStart: observation.hourStart,
-          finality: 'pending',
-          paymentHash: input.paymentHash,
-          txHash,
-        });
-      } catch (err) {
-        note(input, 'intake_not_booked');
-        void err;
-        return refundOwed(input, key.hex);
-      }
+      const booked = await bookPaid(() => bookLeaf(intake, {
+        paymentRef: key.hex,
+        line,
+        caller: input.caller,
+        hourStart: observation.hourStart,
+        finality: 'pending',
+        paymentHash: input.paymentHash,
+        txHash,
+      }));
       if (!booked || booked.ok !== true) {
+        if (booked && booked.reason === 'intake_not_booked') return intakeBusy(input);
         note(input, booked && booked.reason === 'not_owner' ? 'not_owner' : 'intake_not_booked');
         if (booked && booked.reason === 'not_owner') return notFound();
         return refundOwed(input, key.hex);

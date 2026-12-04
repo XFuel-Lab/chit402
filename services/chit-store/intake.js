@@ -16,8 +16,9 @@ export const INTAKE_FILE = 'pending-intake.json';
 const PAYMENT_REF = /^[0-9a-f]{160}$/;
 const LINE_HEX = /^[0-9a-f]{2048}$/;
 const PENDING_ID = /^[0-9a-f]{32}$/;
-const LOCK_BODY = /^([0-9]+):([0-9]+):([0-9a-f]{16})$/;
+const LOCK_BODY = /^([0-9]+):([0-9]+|-):([0-9a-f]{16})$/;
 const LOCK_GRACE_MS = 30000;
+const START_UNKNOWN = '-';
 
 function refuseBooked() {
   const err = new Error('intake not booked');
@@ -49,8 +50,11 @@ function lockHolderAlive(pid) {
 }
 
 function startTimeReused(pid, start) {
+  // '0' and '-' mean the writer could not read a start time. A reader that
+  // can read /proc must not treat that live holder as a pid reuse.
+  if (start == null || start === START_UNKNOWN || start === '0') return false;
   const current = procStartTime(pid);
-  if (current == null) return false;
+  if (current == null || current === '0') return false;
   return current !== start;
 }
 
@@ -98,9 +102,17 @@ function readHolder(io, file) {
 }
 
 function ourLockBody() {
-  const start = procStartTime(process.pid) || '0';
+  const read = procStartTime(process.pid);
+  const start = read && read !== '0' ? read : START_UNKNOWN;
   const token = randomBytes(8).toString('hex');
   return { body: `${process.pid}:${start}:${token}`, token };
+}
+
+function sameParsed(left, right) {
+  if (!left || !right || left.kind !== right.kind) return false;
+  if (left.kind === 'full') return left.pid === right.pid && left.start === right.start && left.token === right.token;
+  if (left.kind === 'legacy') return left.pid === right.pid;
+  return left.kind === 'empty';
 }
 
 function publishLock(io, lockFile, body) {
@@ -139,19 +151,19 @@ function publishLock(io, lockFile, body) {
 
 function claimStale(io, lockFile) {
   if (typeof io.renameSync !== 'function' || typeof io.linkSync !== 'function') return false;
+  const observed = readLockText(io, lockFile);
+  const seen = observed == null ? null : parseLockBody(observed);
+  if (!seen || !holderIsStale(seen, lockMtime(io, lockFile))) return false;
   const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
   try {
     io.renameSync(lockFile, quarantine);
   } catch {
     return false;
   }
-  let parsed = null;
-  try {
-    parsed = parseLockBody(String(io.readFileSync(quarantine, 'utf8')));
-  } catch {
-    parsed = null;
-  }
-  if (parsed && holderIsStale(parsed, lockMtime(io, quarantine))) {
+  const movedText = readLockText(io, quarantine);
+  const moved = movedText == null ? null : parseLockBody(movedText);
+  const same = observed != null && movedText != null && String(observed).trim() === String(movedText).trim();
+  if (same && moved && holderIsStale(moved, lockMtime(io, quarantine))) {
     try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* path is already free */ }
     return true;
   }
@@ -176,8 +188,14 @@ function moveAside(io, from, to) {
   try { fs.renameSync(from, to); return true; } catch { return false; }
 }
 
-function dropOurLock(io, lockFile, token) {
-  if (!io || typeof io.linkSync !== 'function') return;
+function unlinkPath(io, file) {
+  try {
+    if (io && typeof io.unlinkSync === 'function') io.unlinkSync(file);
+    else fs.unlinkSync(file);
+  } catch { /* already gone */ }
+}
+
+function releaseHeld(io, lockFile, token) {
   const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
   const moved = moveAside(io, lockFile, quarantine);
   const held = moved ? quarantine : lockFile;
@@ -186,23 +204,51 @@ function dropOurLock(io, lockFile, token) {
   const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);
   if (!moved) {
     if (!owned) return;
-    try {
-      if (typeof io.unlinkSync === 'function') io.unlinkSync(lockFile);
-      else fs.unlinkSync(lockFile);
-    } catch { /* already gone */ }
+    unlinkPath(io, lockFile);
     return;
   }
   if (owned) {
-    try {
-      if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine);
-      else fs.unlinkSync(quarantine);
-    } catch { /* already gone */ }
+    unlinkPath(io, quarantine);
     return;
   }
   try {
-    io.linkSync(quarantine, lockFile);
-    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* restored */ }
-  } catch { /* next holder already published */ }
+    if (io && typeof io.linkSync === 'function') io.linkSync(quarantine, lockFile);
+    else fs.linkSync(quarantine, lockFile);
+    unlinkPath(io, quarantine);
+  } catch { /* next holder already published: leave the quarantine */ }
+}
+
+function tryPublish(io, file, body) {
+  try { return publishLock(io, file, body); } catch { return false; }
+}
+
+function acquireGate(io, gateFile) {
+  if (!io || typeof io.linkSync !== 'function') return null;
+  const issued = ourLockBody();
+  let published = tryPublish(io, gateFile, issued.body);
+  if (!published) {
+    const held = readHolder(io, gateFile);
+    if (!held || !holderIsStale(held, lockMtime(io, gateFile))) return null;
+    if (!claimStale(io, gateFile)) return null;
+    published = tryPublish(io, gateFile, issued.body);
+    if (!published) return null;
+  }
+  return () => releaseHeld(io, gateFile, issued.token);
+}
+
+function dropOurLock(io, lockFile, token) {
+  if (!io) return;
+  const releaseGate = acquireGate(io, `${lockFile}.gate`);
+  try {
+    if (releaseGate) {
+      const text = readLockText(io, lockFile);
+      const parsed = text == null ? null : parseLockBody(text);
+      if (!(parsed && parsed.kind === 'full' && parsed.token === token)) return;
+    }
+    releaseHeld(io, lockFile, token);
+  } finally {
+    if (releaseGate) releaseGate();
+  }
 }
 
 function acquireIntakeLock(io, file) {
@@ -214,9 +260,19 @@ function acquireIntakeLock(io, file) {
   const held = readHolder(io, lockFile);
   const stale = !!(held && holderIsStale(held, lockMtime(io, lockFile)));
   if (stale !== true) throw refuseBooked();
-  if (!claimStale(io, lockFile)) throw refuseBooked();
-  if (publishLock(io, lockFile, issued.body)) return release;
-  throw refuseBooked();
+  const releaseGate = acquireGate(io, `${lockFile}.gate`);
+  if (!releaseGate) throw refuseBooked();
+  try {
+    const again = readHolder(io, lockFile);
+    if (!again || !sameParsed(held, again) || !holderIsStale(again, lockMtime(io, lockFile))) {
+      throw refuseBooked();
+    }
+    if (!claimStale(io, lockFile)) throw refuseBooked();
+    if (publishLock(io, lockFile, issued.body)) return release;
+    throw refuseBooked();
+  } finally {
+    releaseGate();
+  }
 }
 
 function atomicWrite(io, dir, file, text) {
