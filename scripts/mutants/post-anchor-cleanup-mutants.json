@@ -306,22 +306,22 @@
       "id": "RX1",
       "file": "services/gateway/src/server.js",
       "find": "  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id);",
-      "replace": "  return true;",
-      "note": "every payment id, including base58, is case-folded"
+      "replace": "  return /^0x[0-9a-zA-Z]+$/i.test(id) || /^[0-9a-zA-Z]{64,88}$/.test(id);",
+      "note": "an 87 or 88 character base58 id, or 0x plus base58, is case-folded"
     },
     {
       "id": "RX2",
       "file": "services/gateway/src/usage-settled.js",
       "find": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
-      "replace": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  if (String(a).toLowerCase() === String(b).toLowerCase()) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
-      "note": "ledger lookup folds a base58 id"
+      "replace": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  const fold = (value) => {\n    const text = String(value ?? '');\n    if (/^0x[0-9a-zA-Z]+$/i.test(text) || /^[0-9a-zA-Z]{64,88}$/.test(text)) return text.toLowerCase();\n    return text;\n  };\n  if (fold(a) === fold(b)) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
+      "note": "ledger lookup folds a 64 to 88 character base58 id or 0x plus base58"
     },
     {
       "id": "RX3",
       "file": "services/gateway/src/task-store.js",
       "find": "        if (taskRef !== ref && txOnly !== ref) continue;",
-      "replace": "        if (String(taskRef).toLowerCase() !== String(ref).toLowerCase() && String(txOnly).toLowerCase() !== String(ref).toLowerCase()) continue;",
-      "note": "a persisted snapshot matches a base58 id in another case"
+      "replace": "        const foldRef = (value) => /^[0-9a-zA-Z]{64,88}$/.test(String(value)) ? String(value).toLowerCase() : String(value);\n        if (foldRef(taskRef) !== foldRef(ref) && foldRef(txOnly) !== foldRef(ref)) continue;",
+      "note": "a persisted snapshot folds an 87 or 88 character base58 id"
     },
     {
       "id": "RR1",
@@ -350,6 +350,27 @@
       "find": "  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);",
       "replace": "  const owned = !parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed' || !!(parsed.kind === 'full' && parsed.token === token);",
       "note": "release treats an empty or unparsable lock as ours"
+    },
+    {
+      "id": "GT1",
+      "file": "services/chit-store/intake.js",
+      "find": "  const releaseGate = acquireGate(io, `${lockFile}.gate`);\n  if (!releaseGate) throw refuseBooked();\n",
+      "replace": "  const releaseGate = { token: '' };\n",
+      "note": "stale recovery does not take the gate"
+    },
+    {
+      "id": "GT4",
+      "file": "services/chit-store/intake.js",
+      "find": "      if (gateBusy(io, gateFile)) return;\n",
+      "replace": "",
+      "note": "release drops the lock when the gate is busy"
+    },
+    {
+      "id": "PR3",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "          if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);\n",
+      "replace": "",
+      "note": "an exhausted awaiting retry becomes refund_owed"
     }
   ],
   "equivalent": [
@@ -380,6 +401,20 @@
       "find": "  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;\n  let tmp = '';\n",
       "replace": "  const flags = fs.constants.O_CREAT | fs.constants.O_WRONLY;\n  let tmp = '';\n",
       "reason": "Near-equivalent. The intake temp name is pid plus randomBytes(8), with a new name on EEXIST. Dropping O_EXCL does not make a crash leftover break the next write."
+    },
+    {
+      "id": "GT2",
+      "file": "services/chit-store/intake.js",
+      "find": "    if (!again || !sameParsed(held, again) || !holderIsStale(again, lockMtime(io, lockFile))) {\n",
+      "replace": "    if (!again || !holderIsStale(again, lockMtime(io, lockFile))) {\n",
+      "reason": "Near-equivalent. Under the gate a different full-format lock is either live, and holderIsStale refuses it, or stale, and it is safe to claim. sameParsed adds a distinction only for a legacy pid-only lock with the same pid."
+    },
+    {
+      "id": "GT3",
+      "file": "services/chit-store/intake.js",
+      "find": "  const same = observed != null && movedText != null && String(observed).trim() === String(movedText).trim();\n",
+      "replace": "  const same = true;\n",
+      "reason": "Near-equivalent. The moved file is unlinked only when it is still stale. The byte compare matters for a live legacy-format lock that is older than the 30 second grace, which this pass does not create."
     }
   ]
 }

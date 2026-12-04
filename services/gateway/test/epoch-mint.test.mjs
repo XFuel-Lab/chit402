@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -367,8 +368,9 @@ test('T5 a paid house call ends pending, released, or refund_owed', async () => 
   broken.store.dir = file;
   const owed = await book(broken, 6);
   assert.equal(owed.status, 503);
-  assert.equal(owed.body.code, 'intake_not_booked');
-  assert.equal(owed.body.retryable, true);
+  assert.equal(owed.body.code, 'intake_unavailable');
+  assert.equal(owed.body.retryable, false);
+  assert.equal(owed.body.paid, true);
   assert.notEqual(owed.body.state, 'refund_owed');
   assert.equal(owed.paid, true);
   assert.equal(leafCount(broken.store.dir), 0);
@@ -576,7 +578,7 @@ test('T11 a different caller does not receive the pending body', async () => {
   rmSync(box.root, { recursive: true, force: true });
 });
 
-test('T12 a store outage after payment is retryable and writes no refund leaf', async () => {
+test('T12 a store outage after payment is not retryable and writes no refund leaf', async () => {
   resetHouseState();
   const box = fresh();
   const file = join(box.root, 'blocked');
@@ -585,8 +587,9 @@ test('T12 a store outage after payment is retryable and writes no refund leaf', 
   const log = [];
   const issued = await book(box, 12, { log });
   assert.equal(issued.status, 503);
-  assert.equal(issued.body.code, 'intake_not_booked');
-  assert.equal(issued.body.retryable, true);
+  assert.equal(issued.body.code, 'intake_unavailable');
+  assert.equal(issued.body.retryable, false);
+  assert.equal(issued.body.paid, true);
   assert.notEqual(issued.body.state, 'refund_owed');
   assert.notEqual(issued.status, 500);
   assert.equal(issued.paid, true);
@@ -621,8 +624,7 @@ test('T13 canaries stay out of logs and error bodies', async () => {
   const issued = await book(box, 13, {
     log,
     intakeIo: {
-      existsSync() { return false; },
-      mkdirSync() {},
+      ...fs,
       openSync() { throw new Error(`${arn} ${access} ${session}`); },
     },
   });
@@ -632,8 +634,10 @@ test('T13 canaries stay out of logs and error bodies', async () => {
   assert.equal(packed.includes(session), false);
   assert.equal(packed.includes(keyId), false);
   assert.equal(issued.status, 503);
-  assert.equal(issued.body.code, 'intake_not_booked');
-  assert.equal(issued.body.retryable, true);
+  assert.equal(issued.body.code, 'intake_unavailable');
+  assert.equal(issued.body.retryable, false);
+  assert.equal(issued.body.paid, true);
+  assert.equal(issued.retryAfter, null);
   assert.equal(leafCount(box.store.dir), 0);
   rmSync(box.root, { recursive: true, force: true });
 });

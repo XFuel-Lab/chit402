@@ -2,6 +2,7 @@
  * Post-anchor cleanup. Offline. Loopback and local files only. Dummy keys.
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -17,9 +18,11 @@ import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
   buildReceipt,
   openPaidHouseTask,
+  registerOpenAIRoutes,
+  v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { houseAuthorizationKey, issueHouseReceipt, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
 import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
 import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
@@ -455,6 +458,28 @@ test('L-14 release unlinks the lock only when the token is ours', () => {
   }
 });
 
+test('GT4 a busy gate keeps our lock through release', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const gate = `${lockFile}.gate`;
+    const live = `${process.pid}:${procStart(process.pid)}:${'ab'.repeat(8)}`;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(to).endsWith('pending-intake.json')) writeFileSync(gate, live);
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('4', 4));
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(lockFile), true);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('N1 an unknown start time is not treated as pid reuse', () => {
   for (const start of ['0', '-']) {
     const dir = raceDir();
@@ -536,6 +561,58 @@ test('L-15 a recoverer does not strand a live lock when a third writer takes the
     assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
     const stranded = readdirSync(dir).filter((name) => name.includes('.stale.') && readFileSync(join(dir, name), 'utf8') === liveC);
     assert.equal(stranded.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-16 a fresh publish during claimStale cannot pass a live gate', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let nested = null;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        const moved = fs.renameSync(from, to);
+        if (String(from) === lockFile) {
+          try {
+            nested = bookLeaf(openIntake(dir), bookInput('d', 6));
+          } catch (err) {
+            nested = err;
+          }
+        }
+        return moved;
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('c', 6));
+    assert.equal(booked.ok, true);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('c', 6));
+    assert.equal(readdirSync(dir).filter((name) => name.includes('.stale.')).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GT1 a live gate blocks recovery of a stale lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveGate = `${process.pid}:${procStart(process.pid)}:${'cd'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    writeFileSync(`${lockFile}.gate`, liveGate, { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir), bookInput('g', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), '99999');
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1593,6 +1670,72 @@ test('N3 a mixed-case base58 id with a non-hex letter is not folded', async () =
   assert.equal(ledger.findByPaymentQuery(lower), null);
 });
 
+const SIG88 = `zN${'2'.repeat(86)}`;
+
+test('N3-88 an 88-char base58 signature is not folded', async () => {
+  assert.equal(SIG88.length, 88);
+  assert.notEqual(SIG88.toLowerCase(), SIG88);
+  assert.equal(/[g-z]/i.test(SIG88), true);
+  assert.equal(txLookupKey(SIG88), SIG88);
+  assert.equal(txLookupKey(`0x${SIG88}`), `0x${SIG88}`);
+  assert.equal(txLookupKey(SIG88.toLowerCase()), SIG88.toLowerCase());
+
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-b88-'));
+  chmodSync(snap, 0o700);
+  try {
+    const tasks = new PersistentTaskStore({ dir: snap, persist: true, autoFlushMs: 0 });
+    tasks.set('task-n88', {
+      taskId: 'task-n88',
+      status: 'completed',
+      intent: { paymentRef: `solana:${SIG88}`, paymentRail: 'solana' },
+    });
+    tasks._refIndex.delete(SIG88);
+    tasks._refIndex.delete(`solana:${SIG88}`);
+    assert.equal(tasks.getByPaymentRef(SIG88).taskId, 'task-n88');
+    assert.equal(tasks.getByPaymentRef(`solana:${SIG88}`).taskId, 'task-n88');
+    assert.equal(tasks.getByPaymentRef(SIG88.toLowerCase()), undefined);
+    assert.equal(tasks.getByPaymentRef(`solana:${SIG88.toLowerCase()}`), undefined);
+  } finally {
+    rmSync(snap, { recursive: true, force: true });
+  }
+
+  const ledger = new UsageSettledLedger();
+  const recorded = await ledger.append({
+    task_id: 'task-n88-ledger',
+    payment: { rail: 'solana', collected: true, ref: SIG88, amount: '1' },
+  }, { agentId: 1 });
+  assert.equal(recorded.ok === true || recorded.code === 'duplicate_ref', true);
+  assert.equal(ledger.findByPaymentQuery(SIG88).task_id, 'task-n88-ledger');
+  assert.equal(ledger.findByPaymentQuery(SIG88.toLowerCase()), null);
+  const prefixed = await ledger.append({
+    task_id: 'task-n88-ox',
+    payment: { rail: 'solana', collected: true, ref: `0x${SIG88}`, amount: '1' },
+  }, { agentId: 1 });
+  assert.equal(prefixed.ok === true || prefixed.code === 'duplicate_ref', true);
+  assert.equal(ledger.findByPaymentQuery(`0x${SIG88}`).task_id, 'task-n88-ox');
+  assert.equal(ledger.findByPaymentQuery(`0x${SIG88.toLowerCase()}`), null);
+
+  const httpd = await httpApp();
+  httpd.listener.activeTasks.set('task-n88-http', {
+    taskId: 'task-n88-http',
+    status: 'completed',
+    intent: { paymentRef: `solana:${SIG88}`, paymentRail: 'solana' },
+    issuerSignature: { jws: 'eyJ' },
+    meta: { source: 'openai-gateway' },
+  });
+  try {
+    const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88)}`, { redirect: 'manual' });
+    assert.equal(hit.status, 302);
+    assert.equal(hit.headers.get('location').endsWith('/receipt/task-n88-http'), true);
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88.toLowerCase())}`, { redirect: 'manual' });
+    assert.equal(miss.headers.get('location'), null);
+    const oxMiss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(`0x${SIG88.toLowerCase()}`)}`, { redirect: 'manual' });
+    assert.equal(oxMiss.headers.get('location'), null);
+  } finally {
+    await httpd.close();
+  }
+});
+
 test('RR1 a doubled row is counted once', async () => {
   const dir = raceDir();
   try {
@@ -1767,6 +1910,29 @@ test('N1-await a brief hold still parks an awaiting row', async () => {
   }
 });
 
+test('PR3 a long hold on the awaiting path stays retryable and writes no refund leaf', async () => {
+  const box = world([PAYER]);
+  const hold = holdIntake(box.dir);
+  try {
+    await hold.ready;
+    const started = Date.now();
+    const issued = await issueHouseReceipt(paidIssue(box, '64'.repeat(32), false));
+    assert.ok(Date.now() - started < 1500);
+    assert.equal(issued.status, 503, JSON.stringify(issued.body));
+    assert.equal(issued.paid, true);
+    assert.equal(issued.retryAfter, 1);
+    assert.equal(issued.body.retryable, true);
+    assert.equal(issued.body.code, 'intake_not_booked');
+    assert.equal(issued.body.paid, true);
+    assert.notEqual(issued.body.state, 'refund_owed');
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 
 test('B-1 txLookupKey leaves mixed-case base58 unchanged', () => {
   assert.equal(txLookupKey(BASE58), BASE58);
@@ -1926,6 +2092,223 @@ test('B-5 the parked-row retire trace still works', async () => {
     await primary.close();
     await secondary.close();
     await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('R3-hook a paid intake miss stays intake_not_booked and a store error does not', () => {
+  const busy = v13PaidHookFailure(Object.assign(new Error('busy'), { code: 'intake_not_booked' }), { ref: 'base:local' });
+  assert.equal(busy.status, 503);
+  assert.equal(busy.retryAfter, 1);
+  assert.equal(busy.body.code, 'intake_not_booked');
+  assert.equal(busy.body.paid, true);
+  assert.equal(busy.body.retryable, true);
+  const down = v13PaidHookFailure(Object.assign(new Error('down'), { code: 'intake_unavailable' }), null);
+  assert.equal(down.status, 503);
+  assert.equal(down.retryAfter, null);
+  assert.equal(down.body.code, 'intake_unavailable');
+  assert.equal(down.body.paid, true);
+  assert.equal(down.body.retryable, false);
+});
+
+function listenLocal(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+test('R3 a paid chat 503 while the lock is held replays into one leaf and one settle', async () => {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  let settles = 0;
+  const fac = await listenLocal((req, res) => {
+    if (String(req.url || '').endsWith('/settle')) settles += 1;
+    const txRef = `0x${'ab'.repeat(32)}`;
+    const payload = String(req.url || '').endsWith('/verify')
+      ? { isValid: true, valid: true, payer: PAYER }
+      : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  const rpc = await listenLocal((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: parsed.id || 1,
+        result: { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` },
+      }));
+    });
+  });
+  const { default: config } = await import('../src/config.js');
+  const { installEchoChainReader, clearChainReaderForTests } = await import('../src/x402-chain.js');
+  const express = (await import('express')).default;
+  const prev = { ...config.x402 };
+  config.x402.enabled = true;
+  config.x402.network = 'base';
+  config.x402.payTo = payTo;
+  config.x402.gatewayUrl = fac.url;
+  config.x402.facilitatorProvider = 'zan';
+  config.x402.baseRpcUrl = rpc.url;
+  config.x402.apiKey = 'testkey';
+  installEchoChainReader();
+  flagsOn();
+  const box = world([PAYER]);
+  const hold = holdIntake(box.dir);
+  let server;
+  try {
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${'71'.repeat(32)}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    await hold.ready;
+    const paid = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-payment': header,
+        'x-payment-nonce': nonce,
+      },
+      body: JSON.stringify(chat),
+    });
+    const missedText = await paid.text();
+    let missed = {};
+    try { missed = JSON.parse(missedText); } catch { missed = { raw: missedText }; }
+    assert.equal(paid.status, 503, missedText);
+    assert.equal(missed.code, 'intake_not_booked');
+    assert.equal(missed.paid, true);
+    assert.equal(missed.retryable, true);
+    assert.equal(paid.headers.get('retry-after'), '1');
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    assert.equal(settles, 1);
+    hold.release();
+    await new Promise((resolve) => { hold.child.on('close', resolve); });
+    const replay = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-payment': header,
+        'x-payment-nonce': nonce,
+      },
+      body: JSON.stringify(chat),
+    });
+    const bookedText = await replay.text();
+    let booked = {};
+    try { booked = JSON.parse(bookedText); } catch { booked = { raw: bookedText }; }
+    assert.equal(replay.status, 202, bookedText);
+    assert.equal(settles, 1);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.notEqual(leaves[0].state, 'refund_owed');
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    Object.assign(config.x402, prev);
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await fac.close();
+    await rpc.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+function plantSpent(store, id, authNonce) {
+  store.put(id, { state: 'claimed', expiresAt: Date.now() + 60_000 });
+  store.markSpent(id, {
+    txRef: `0x${'ab'.repeat(32)}`,
+    amount: '2000',
+    payer: PAYER,
+    payTo: `0x${'22'.repeat(20)}`,
+    chainId: 8453,
+    authNonce,
+    token: TOKEN.toLowerCase(),
+    authorizer: '11'.repeat(20),
+    paymentHash: 'cd'.repeat(32),
+    observation: {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    },
+  });
+}
+
+test('R3-heal a settled payment with no leaf is booked once, and a race still writes one leaf', async () => {
+  flagsOn();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  try {
+    plantSpent(store, 'heal-1', '81'.repeat(32));
+    plantSpent(store, 'heal-rejected', '82'.repeat(32));
+    store.replayRecord('heal-rejected').settlement.rejected = 'payer_mismatch';
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+    const nonce = '83'.repeat(32);
+    plantSpent(store, 'heal-race', nonce);
+    const [healed, replay] = await Promise.all([
+      healUnbookedSettlements({ challenges: store, env: process.env }),
+      issueHouseReceipt(paidIssue(box, nonce, true)),
+    ]);
+    assert.equal(healed.booked === 1 || replay.status === 202, true);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    const key = houseAuthorizationKey(paidIssue(box, nonce, true).payment);
+    const raced = leaves.filter((row) => row.paymentRef === key.hex);
+    assert.equal(raced.length, 1);
+    assert.equal(leaves.length, 2);
+    assert.equal(leaves.filter((row) => row.state === 'refund_owed').length, 0);
+  } finally {
+    setActiveChallengeStore(null);
     rmSync(box.root, { recursive: true, force: true });
   }
 });
