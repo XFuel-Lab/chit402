@@ -12,7 +12,8 @@ import {
 } from './receipt.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
-import { issueHouseReceipt, readV13Runtime } from './v13-issue.js';
+import { houseAuthorizationKey, issueHouseReceipt, readV13Runtime } from './v13-issue.js';
+import { pendingIdFor } from '../../chit-store/intake.js';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import {
   resolvePrivateSpendContext,
@@ -1791,6 +1792,24 @@ function settleHouseObservation(payment) {
   };
 }
 
+function rememberV13Target(task, payment, baseUrl, issued) {
+  if (!task || typeof task !== 'object') return;
+  const settled = settleHousePayment(payment);
+  const key = houseAuthorizationKey(settled);
+  if (!key || key.ok !== true || typeof key.hex !== 'string' || !/^[0-9a-f]{160}$/.test(key.hex)) return;
+  const fromRow = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
+    ? issued.body.pending_id
+    : '';
+  const pendingId = fromRow || pendingIdFor(key.hex);
+  if (!/^[0-9a-f]{32}$/.test(pendingId)) return;
+  const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
+  const verifyUrl = `${root}/receipt/${pendingId}`;
+  task.meta = task.meta || {};
+  task.meta.pendingId = pendingId;
+  task.meta.v13VerifyUrl = verifyUrl;
+  if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
+}
+
 export async function buildReceipt({
   task, taskId, provider, mock, proverConfigured, proveAllowed = true, mockReason,
   baseUrl = '', privateSpend = false, payment = null, requestedModel = null, resolvedModel = null,
@@ -1817,8 +1836,14 @@ export async function buildReceipt({
       send: runtime?.send,
     });
     if (issued?.body?.code === 'house_wallet_refused') {
-      // The allowlist refused the payer. The legacy receipt below is the answer.
+      // The allowlist refused the payer. One signed legacy receipt is the answer.
+      if (task && typeof task === 'object') {
+        task.meta = task.meta || {};
+        task.meta.receiptTrack = 'legacy';
+        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();
+      }
     } else {
+    rememberV13Target(task, payment, baseUrl, issued);
     if (issued?.body?.v === 13) return issued.body;
     const err = new Error('v13 house receipt was not issued');
     err.code = issued?.body?.code || issued?.body?.state || 'verify_failed';
@@ -2577,6 +2602,8 @@ const V13_HOOK_CODES = new Set([
   'pending_anchor',
   'refund_owed',
   'house_wallet_refused',
+  'intake_not_booked',
+  'intake_unavailable',
 ]);
 
 /**
@@ -2631,6 +2658,26 @@ export function v13PaidHookFailure(err, payment) {
       body.verify_url = err.verify_url || null;
     }
     return { status: 202, body, retryAfter: 30 };
+  }
+  if (raw === 'intake_not_booked') {
+    const body = {
+      error: { code: 'intake_not_booked', type: 'server_error' },
+      code: 'intake_not_booked',
+      retryable: true,
+      paid: true,
+    };
+    if (payment?.ref) body.payment_ref = payment.ref;
+    return { status: 503, body, retryAfter: 1 };
+  }
+  if (raw === 'intake_unavailable') {
+    const body = {
+      error: { code: 'intake_unavailable', type: 'server_error' },
+      code: 'intake_unavailable',
+      retryable: false,
+      paid: true,
+    };
+    if (payment?.ref) body.payment_ref = payment.ref;
+    return { status: 503, body, retryAfter: null };
   }
   const code = V13_HOOK_CODES.has(raw) ? raw : 'verify_failed';
   const body = {
@@ -2728,7 +2775,15 @@ export function registerOpenAIRoutes(app, {
         }
       }
       const code = failure.body && failure.body.code;
-      if (code === 'pending_anchor' || code === 'not_settled' || code === 'refund_owed' || failure.status === 202 || failure.status === 409) {
+      if (
+        code === 'pending_anchor'
+        || code === 'not_settled'
+        || code === 'refund_owed'
+        || code === 'intake_not_booked'
+        || code === 'intake_unavailable'
+        || failure.status === 202
+        || failure.status === 409
+      ) {
         abortServedReceipt(extractPaymentNonce(req));
       }
       setPaidRetryAfter(res, failure);

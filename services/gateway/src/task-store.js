@@ -157,9 +157,30 @@ export class PersistentTaskStore extends Map {
       if (disk.meta && Object.prototype.hasOwnProperty.call(disk.meta, 'receiptTrack')) {
         delete disk.meta.receiptTrack;
       }
-      if (task?.meta?.receiptTrack === 'v13') {
+      const track = task?.meta?.receiptTrack;
+      if (track === 'v13' || track === 'legacy') {
         disk.meta = disk.meta || {};
-        disk.meta.receiptTrack = 'v13';
+        disk.meta.receiptTrack = track;
+      }
+      if (disk.meta && Object.prototype.hasOwnProperty.call(disk.meta, 'pendingId')) {
+        delete disk.meta.pendingId;
+      }
+      if (disk.meta && Object.prototype.hasOwnProperty.call(disk.meta, 'v13VerifyUrl')) {
+        delete disk.meta.v13VerifyUrl;
+      }
+      const pendingId = task?.meta?.pendingId;
+      if (typeof pendingId === 'string' && /^[0-9a-f]{32}$/.test(pendingId)) {
+        disk.meta = disk.meta || {};
+        disk.meta.pendingId = pendingId;
+      }
+      const verifyUrl = task?.meta?.v13VerifyUrl;
+      if (
+        typeof pendingId === 'string'
+        && typeof verifyUrl === 'string'
+        && verifyUrl.endsWith(`/receipt/${pendingId}`)
+      ) {
+        disk.meta = disk.meta || {};
+        disk.meta.v13VerifyUrl = verifyUrl;
       }
       fs.writeFileSync(tmp, safeStringify(disk));
       fs.renameSync(tmp, target); // atomic replace

@@ -4,6 +4,7 @@
 import { createHash, createPublicKey } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
+import fs from 'node:fs';
 import {
   chmodSync,
   closeSync,
@@ -525,16 +526,17 @@ test('T9 a store throw after the payment is final does not mint an unbound id', 
       hasCommitted() { return false; },
     },
     intakeIo: {
-      existsSync() { return false; },
-      mkdirSync() {},
+      ...fs,
       openSync() { throw new Error(`${secret} signature-deadbeef`); },
     },
     client: mockKms(),
     send: async () => { sends += 1; return '0x1'; },
   });
-  assert.equal(issued.status, 409);
-  assert.equal(issued.body.state, 'refund_owed');
-  assert.equal(issued.body.status, 'refund_owed');
+  assert.equal(issued.status, 503);
+  assert.equal(issued.body.code, 'intake_unavailable');
+  assert.equal(issued.body.retryable, false);
+  assert.equal(issued.body.paid, true);
+  assert.notEqual(issued.body.state, 'refund_owed');
   assert.equal(issued.retryAfter, null);
   assert.equal(issued.body.v, undefined);
   assert.equal(issued.body.pending_id, undefined);
