@@ -172,6 +172,30 @@ function publishLock(io, lockFile, body, ownGateToken) {
   throw refuseBooked();
 }
 
+function restoreQuarantine(io, quarantine, lockFile) {
+  try {
+    io.linkSync(quarantine, lockFile);
+    unlinkPath(io, quarantine);
+    return true;
+  } catch {
+    const bump = `${lockFile}.bump.${randomBytes(8).toString('hex')}`;
+    try {
+      io.renameSync(lockFile, bump);
+    } catch {
+      return false; /* path taken: leave the quarantine and do not steal */
+    }
+    try {
+      io.linkSync(quarantine, lockFile);
+      unlinkPath(io, quarantine);
+      unlinkPath(io, bump);
+      return true;
+    } catch {
+      try { io.linkSync(bump, lockFile); } catch { /* occupant stays aside */ }
+      return false; /* path taken: leave the quarantine and do not steal */
+    }
+  }
+}
+
 function claimStale(io, lockFile) {
   if (typeof io.renameSync !== 'function' || typeof io.linkSync !== 'function') return false;
   const observed = readLockText(io, lockFile);
@@ -190,10 +214,7 @@ function claimStale(io, lockFile) {
     try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* path is already free */ }
     return true;
   }
-  try {
-    io.linkSync(quarantine, lockFile);
-    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* restored */ }
-  } catch { /* path taken: leave the quarantine and do not steal */ }
+  restoreQuarantine(io, quarantine, lockFile);
   return false;
 }
 
@@ -261,34 +282,9 @@ function acquireGate(io, gateFile) {
   return release;
 }
 
-function gateBusy(io, gateFile) {
-  const held = readHolder(io, gateFile);
-  if (!held || held.kind === 'empty' || held.kind === 'unparsed') return false;
-  return !holderIsStale(held, lockMtime(io, gateFile));
-}
-
 function dropOurLock(io, lockFile, token) {
   if (!io) return;
-  const gateFile = `${lockFile}.gate`;
-  let releaseGate = null;
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    releaseGate = acquireGate(io, gateFile);
-    if (releaseGate) break;
-    if (!gateBusy(io, gateFile)) break;
-  }
-  try {
-    if (!releaseGate) {
-      if (gateBusy(io, gateFile)) return;
-      releaseHeld(io, lockFile, token);
-      return;
-    }
-    const text = readLockText(io, lockFile);
-    const parsed = text == null ? null : parseLockBody(text);
-    if (!(parsed && parsed.kind === 'full' && parsed.token === token)) return;
-    releaseHeld(io, lockFile, token);
-  } finally {
-    if (releaseGate) releaseGate();
-  }
+  releaseHeld(io, lockFile, token);
 }
 
 function acquireIntakeLock(io, file) {
@@ -595,6 +591,7 @@ export function bookAwaiting(intake, input) {
   }
   if (typeof input.txHash === 'string' && input.txHash) row.txHash = input.txHash;
   intake.leaves.push(row);
+  if (input.deferPersist === true) return { ok: true, row };
   try {
     persist(intake);
   } catch (err) {
@@ -635,6 +632,7 @@ export function bookLeaf(intake, input) {
       if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
         existing.paymentHash = input.paymentHash;
       }
+      if (input.deferPersist === true) return { ok: true, replay: false, row: existing };
       try {
         persist(intake);
       } catch (err) {
@@ -659,6 +657,7 @@ export function bookLeaf(intake, input) {
         existing.epoch = null;
         if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
         if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
+        if (input.deferPersist === true) return { ok: true, replay: false, rebooked: true, row: existing };
         try {
           persist(intake);
         } catch (err) {
@@ -683,6 +682,7 @@ export function bookLeaf(intake, input) {
     txHash: input.txHash,
   }, lineHex);
   intake.leaves.push(row);
+  if (input.deferPersist === true) return { ok: true, replay: false, row };
   try {
     persist(intake);
   } catch (err) {
@@ -694,6 +694,32 @@ export function bookLeaf(intake, input) {
     throw wrapped;
   }
   return { ok: true, replay: false, row };
+}
+
+/**
+ * Book many leaves under one lock and one intake rewrite.
+ * @param {object} intake
+ * @param {object[]} inputs
+ */
+export function bookHeldBatch(intake, inputs) {
+  if (!intake || !Array.isArray(intake.leaves)) {
+    const err = new Error('intake not booked');
+    err.code = 'intake_not_booked';
+    err.permanent = true;
+    throw err;
+  }
+  if (intake._intakeLockHeld !== true) return locked(intake, 'throw', () => bookHeldBatch(intake, inputs));
+  const out = [];
+  let dirty = false;
+  const list = Array.isArray(inputs) ? inputs : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const spec = { ...list[i], deferPersist: true };
+    const result = spec.awaiting === true ? bookAwaiting(intake, spec) : bookLeaf(intake, spec);
+    if (result && result.ok === true && result.replay !== true) dirty = true;
+    out.push(result);
+  }
+  if (dirty) persist(intake);
+  return out;
 }
 
 /**

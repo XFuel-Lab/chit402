@@ -12,10 +12,16 @@ import { LAYOUT, encodeLine, authorizationKey } from '../../../packages/cs2-core
 import { SAMPLE } from '../../../packages/cs2-core/line/sample.mjs';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import { MAINNET_USDC, assertLivePin, mainnetPin, normHex } from '../../chit-sealer/mainnet-pin.js';
-import { legacyVerifyUrl } from './legacy-for-payment.js';
+import {
+  legacyVerifyUrl,
+  lookupLegacyPayment,
+  taskHasLegacyJws,
+  trackOf,
+} from './legacy-for-payment.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import {
   bookAwaiting,
+  bookHeldBatch,
   bookLeaf,
   findByPaymentRef,
   findLeafByPendingId,
@@ -62,10 +68,14 @@ function note(input, code) {
   else if (Array.isArray(sink)) sink.push({ code });
 }
 
+const healSeen = new Set();
+const HEAL_BUDGET = 50;
+
 export function resetHouseState() {
   tails.clear();
   pendings.clear();
   houseIssueCalls = 0;
+  healSeen.clear();
 }
 
 export function houseIssueCallsForTest() {
@@ -475,10 +485,14 @@ function recallBooked(input, intake, existing, keyHex, observation, payment, txI
   return { ...answerRow(input, fresh, keyHex), replay: true };
 }
 
+function houseIssuanceOpen(env) {
+  return issuanceEnabled(env || {}) === true;
+}
+
 export async function issueHouseReceipt(input) {
   houseIssueCalls += 1;
   const env = input.env || {};
-  if (issuanceEnabled(env) !== true) {
+  if (houseIssuanceOpen(env) !== true) {
     if (mainnetSealerEnabled(env) === true || storeEnabled(env) === true) {
       assertV13Boot(env, input.pin || mainnetPin());
     }
@@ -512,6 +526,17 @@ function liveHold(input, keyHex, row) {
     held.bytes = Buffer.from(JSON.stringify(held.body));
   }
   return stampHeld(held, row);
+}
+
+function rereadPaidIntake(input, keyHex) {
+  try {
+    const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
+    const existing = findByPaymentRef(intake, keyHex);
+    if (existing) return liveHold(input, keyHex, existing);
+  } catch {
+    return intakeUnavailable(input);
+  }
+  return intakeUnavailable(input);
 }
 
 function refundWithoutId(input) {
@@ -700,7 +725,7 @@ async function issueV13(input) {
         try {
           intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
         } catch {
-          return refundOwed(input, key.hex);
+          return rereadPaidIntake(input, key.hex);
         }
         const parked = await bookPaid(() => bookAwaiting(intake, {
           paymentRef: key.hex,
@@ -727,9 +752,9 @@ async function issueV13(input) {
       try {
         intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
       } catch (err) {
-        note(input, 'intake_not_booked');
+        note(input, 'intake_unavailable');
         void err;
-        return refundOwed(input, key.hex);
+        return rereadPaidIntake(input, key.hex);
       }
       const existing = findByPaymentRef(intake, key.hex);
       if (existing && existing.state === 'pending_anchor' && typeof existing.line === 'string' && blockReady) {
@@ -988,7 +1013,7 @@ function spentPayment(rec) {
   const to = hex(settlement.payTo, 20);
   const value = settlement.amount != null && settlement.amount !== '' ? String(settlement.amount) : '';
   if (!authorizer || !nonce || !token || !to || value === '') return null;
-  if (settlement.chainId != null && Number(settlement.chainId) !== 8453) return null;
+  if (Number(settlement.chainId) !== 8453) return null;
   return {
     chainId: 8453,
     token,
@@ -1001,67 +1026,145 @@ function spentPayment(rec) {
   };
 }
 
+function spentLegacy(settlement) {
+  const tx = settlement && (settlement.txRef || settlement.txHash);
+  if (!tx) return false;
+  let found = null;
+  try { found = lookupLegacyPayment(tx); } catch { return false; }
+  if (!found || typeof found !== 'object') return false;
+  const task = found.task || null;
+  const ledger = found.ledgerRow || found.ledger || null;
+  if (taskHasLegacyJws(task)) return true;
+  if ((task || ledger) && trackOf(task, ledger) !== 'v13') return true;
+  return false;
+}
+
+function healLeafSpec(runtime, payment, observation, paymentHash) {
+  const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';
+  if (/^[0-9a-fA-F]{40}$/.test(fromHex) && runtime.store && typeof runtime.store.bookRecord === 'function') {
+    const admitted = bookAdmits(runtime.store, runtime.caller.bookId, payment.from);
+    if (!admitted.ok) return null;
+  }
+  const txIndex = observation.txIndex == null ? null : observation.txIndex;
+  const localLogIndex = observation.localLogIndex == null ? null : observation.localLogIndex;
+  const blockReady = observation.blockNumber != null
+    && observation.blockHash
+    && observation.blockTime != null
+    && txIndex != null
+    && localLogIndex != null;
+  const txHash = String(observation.txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
+  if (!blockReady) {
+    return {
+      awaiting: true,
+      paymentRef: houseAuthorizationKey(payment).hex,
+      caller: runtime.caller,
+      paymentHash,
+      txHash: txHash || null,
+    };
+  }
+  const blockHash = String(observation.blockHash || '').replace(/^0x/, '').toLowerCase();
+  const line = coreLine({
+    ...payment,
+    blockHash,
+    blockNumber: observation.blockNumber,
+    blockTime: observation.blockTime,
+    txIndex,
+    localLogIndex,
+    txHash,
+    saltP: randomBytes(32).toString('hex'),
+  });
+  return {
+    paymentRef: houseAuthorizationKey(payment).hex,
+    line,
+    caller: runtime.caller,
+    hourStart: observation.hourStart,
+    finality: 'pending',
+    paymentHash,
+    txHash,
+  };
+}
+
 /**
- * Book a settled payment that has no intake leaf.
- * Called at the start of runAnchorTick, before the broadcaster.
- * The dedupe key is the house authorization key: chain, token, authorizer, nonce.
- * This does not settle. A later pass sees the leaf. The intake lock allows one leaf.
+ * Book settled payments that have no intake leaf.
+ * At most HEAL_BUDGET bookings, in one intake rewrite.
+ * The dedupe key is the house authorization key. This does not settle.
+ * A payment that already has a signed legacy receipt, or a legacy-track task, is skipped.
  */
-export async function healUnbookedSettlements({ challenges, env, baseUrl } = {}) {
+export async function healUnbookedSettlements({ challenges, env, io } = {}) {
+  const none = { booked: 0, skipped: 0 };
+  const flags = env || process.env;
+  if (houseIssuanceOpen(flags) !== true) return none;
+  try { assertV13Boot(flags, mainnetPin()); } catch { return none; }
   const runtime = readV13Runtime();
-  if (!issuanceRuntimeReady(runtime)) return { booked: 0 };
-  if (!challenges || typeof challenges.listSpent !== 'function') return { booked: 0 };
-  let rows = [];
-  try { rows = challenges.listSpent() || []; } catch { return { booked: 0 }; }
+  if (!issuanceRuntimeReady(runtime)) return none;
+  if (!challenges || typeof challenges.listSpent !== 'function') return none;
+  const rows = challenges.listSpent() || [];
   const dir = runtime.store && typeof runtime.store.dir === 'string' && runtime.store.dir !== ''
     ? runtime.store.dir
     : runtime.dir;
-  const loaded = readIntakeLeaves(dir);
-  if (!loaded || loaded.ok !== true) return { booked: 0 };
+  const loaded = readIntakeLeaves(dir, io);
+  if (!loaded || loaded.ok !== true) return none;
   const have = new Set();
   for (const leaf of loaded.leaves || []) {
     if (leaf && typeof leaf.paymentRef === 'string') have.add(leaf.paymentRef);
   }
-  let booked = 0;
+  const specs = [];
+  const marks = [];
+  let skipped = 0;
   for (const rec of rows) {
+    const mark = rec && typeof rec.nonce === 'string' ? rec.nonce : '';
+    if (mark && healSeen.has(mark)) { skipped += 1; continue; }
     const payment = spentPayment(rec);
-    if (!payment) continue;
-    const key = houseAuthorizationKey(payment);
-    if (!key.ok || have.has(key.hex)) continue;
+    if (!payment) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
     const settlement = rec.settlement;
+    if (spentLegacy(settlement)) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    const key = houseAuthorizationKey(payment);
+    if (!key.ok || have.has(key.hex)) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
     const observation = settlement.observation && typeof settlement.observation === 'object'
       ? settlement.observation
       : { txHash: settlement.txRef || null };
-    let issued = null;
-    try {
-      issued = await issueHouseReceipt({
-        env: env || process.env,
-        payment,
-        observation,
-        paymentHash: typeof settlement.paymentHash === 'string' ? settlement.paymentHash : null,
-        baseUrl: baseUrl || '',
-        store: runtime.store,
-        dir: runtime.dir,
-        caller: runtime.caller,
-        client: runtime.client,
-        send: runtime.send,
-      });
-    } catch {
+    const paymentHash = typeof settlement.paymentHash === 'string' ? settlement.paymentHash : null;
+    let spec = null;
+    try { spec = healLeafSpec(runtime, payment, observation, paymentHash); } catch { spec = null; }
+    if (!spec) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
       continue;
     }
-    const state = issued && issued.body && issued.body.state;
-    const bookedNow = !!(issued && (
-      issued.status === 202
-      || (issued.body && issued.body.v === 13)
-      || state === 'pending_anchor'
-      || state === 'awaiting_block'
-    ));
-    if (bookedNow) {
+    specs.push(spec);
+    marks.push(mark);
+    have.add(key.hex);
+    if (specs.length >= HEAL_BUDGET) break;
+  }
+  if (specs.length === 0) return { booked: 0, skipped };
+  let results = [];
+  try {
+    const intake = openIntake(dir, { io: io || fs });
+    results = bookHeldBatch(intake, specs);
+  } catch {
+    return { booked: 0, skipped };
+  }
+  let booked = 0;
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i];
+    if (result && result.ok === true && result.replay !== true) {
       booked += 1;
-      have.add(key.hex);
+      if (marks[i]) healSeen.add(marks[i]);
     }
   }
-  return { booked };
+  return { booked, skipped };
 }
 
 /** Book an awaiting row once the block fields are known. Same pending id. */

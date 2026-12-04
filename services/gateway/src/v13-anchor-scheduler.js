@@ -226,7 +226,10 @@ function defaultReport(fields, msg) {
     logger.error(line, msg);
     return;
   }
-  logger.error({ code: fields && fields.code, reason: fields && fields.reason }, msg);
+  const line = { code: fields && fields.code, reason: fields && fields.reason };
+  if (fields && Number.isInteger(fields.booked)) line.booked = fields.booked;
+  if (fields && Number.isInteger(fields.skipped)) line.skipped = fields.skipped;
+  logger.error(line, msg);
 }
 
 function emitLine(log, fields, msg) {
@@ -1528,12 +1531,12 @@ function finish(session, body) {
  * @param {object} session
  */
 export async function runAnchorTick(session) {
+  let healed = { booked: 0, skipped: 0 };
   try {
-    await healUnbookedSettlements({
-      challenges: getActiveChallengeStore(),
-      env: session && session.env,
-    });
+    const result = await healUnbookedSettlements({ challenges: getActiveChallengeStore(), env: session && session.env });
+    if (result && typeof result.booked === 'number') healed = result;
   } catch { /* a missed heal does not stop the tick */ }
+  emitLine(session && session.log, { code: 'heal_booked', booked: healed.booked || 0, skipped: healed.skipped || 0 }, 'v13 heal');
   try {
     await session.broadcaster.prepare();
   } catch (err) {
