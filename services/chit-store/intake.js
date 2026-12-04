@@ -197,8 +197,16 @@ function claimStale(io, lockFile) {
   }
   const movedText = readLockText(io, quarantine);
   const moved = movedText == null ? null : parseLockBody(movedText);
-  const same = observed != null && movedText != null && String(observed).trim() === String(movedText).trim();
-  if (same && moved && holderIsStale(moved, lockMtime(io, quarantine))) {
+  // The renamed body has to be the stale one we observed. A different token
+  // is a live holder that published into the window. Put it back and refuse.
+  const identity = seen.kind === 'unparsed'
+    ? observed != null && movedText != null && String(observed).trim() === String(movedText).trim()
+    : sameParsed(seen, moved);
+  if (!identity) {
+    restoreQuarantine(io, quarantine, lockFile);
+    return false;
+  }
+  if (moved && holderIsStale(moved, lockMtime(io, quarantine))) {
     try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* path is already free */ }
     return true;
   }
@@ -272,7 +280,17 @@ function acquireGate(io, gateFile) {
 
 function dropOurLock(io, lockFile, token) {
   if (!io) return;
-  releaseHeld(io, lockFile, token);
+  // Hold the gate across the rename so a live holder is not uncovered while
+  // we check the moved body. A busy gate still releases; it must not pin our lock.
+  let releaseGate = null;
+  try { releaseGate = acquireGate(io, `${lockFile}.gate`); } catch { releaseGate = null; }
+  try {
+    releaseHeld(io, lockFile, token);
+  } finally {
+    if (releaseGate) {
+      try { releaseGate(); } catch { /* the lock release already ran */ }
+    }
+  }
 }
 
 function acquireIntakeLock(io, file) {

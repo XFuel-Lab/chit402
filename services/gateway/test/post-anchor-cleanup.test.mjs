@@ -454,6 +454,46 @@ test('L-14 release unlinks the lock only when the token is ours', () => {
   }
 });
 
+test('D5-1 D releases while C is live: C keeps the lock and E does not enter', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'c1'.repeat(8)}`;
+    let writes = 0;
+    let nested = null;
+    const io = {
+      ...fs,
+      writeSync(...args) {
+        writes += 1;
+        if (writes === 2) fs.writeFileSync(lockFile, liveC);
+        return fs.writeSync(...args);
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile && String(to).includes('.stale.')) {
+          fs.renameSync(from, to);
+          try {
+            nested = bookLeaf(openIntake(dir), bookInput('e', 1));
+          } catch (err) {
+            nested = err;
+          }
+          return;
+        }
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 1));
+    assert.equal(booked && booked.ok, true);
+    assert.equal(nested && nested.ok, undefined);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('d', 1));
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('GT4 release frees our lock while the gate is busy', () => {
   const dir = raceDir();
   try {
