@@ -1067,8 +1067,13 @@ describe('close-path sealer', { concurrency: false }, () => {
         assert.deepEqual(keysOf(row.fields), ['code', 'reason']);
         assert.equal(row.fields.reason, 'other');
       }
-      assert.equal(spy.lines.length, 1);
-      assert.deepEqual(keysOf(spy.lines[0].fields), ['code', 'reason']);
+      const heal = spy.lines.filter((row) => row.msg === 'v13 heal');
+      const rest = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(rest.length, 1);
+      assert.deepEqual(keysOf(rest[0].fields), ['code', 'reason']);
+      assert.equal(heal.length, 1);
+      assert.equal(typeof heal[0].fields.booked, 'number');
+      assert.equal(typeof heal[0].fields.skipped, 'number');
     } finally {
       spy.restore();
       await ctx.close();
@@ -1100,7 +1105,10 @@ describe('close-path sealer', { concurrency: false }, () => {
         reason: 'close_refused',
         closeReason: 'unknown_wallet',
       });
-      assert.deepEqual(keysOf(spy.lines[0].fields), ['closeReason', 'code', 'reason']);
+      const failure = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(failure.length, 1);
+      assert.deepEqual(keysOf(failure[0].fields), ['closeReason', 'code', 'reason']);
+      assert.equal(spy.lines.filter((row) => row.msg === 'v13 heal').length, 1);
     } finally {
       spy.restore();
       await ctx.close();
@@ -1393,9 +1401,10 @@ describe('close-path sealer', { concurrency: false }, () => {
       const result = await before.handle.tick();
       assert.equal(result.reason, 'sealer_unavailable');
       await new Promise((resolve) => setTimeout(resolve, 20));
-      assert.equal(spy.lines.length, 1);
-      assert.equal(spy.lines[0].msg, 'v13 anchor tick');
-      assert.equal(spy.lines[0].fields.reason, 'other');
+      const rest = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(rest.length, 1);
+      assert.equal(rest[0].msg, 'v13 anchor tick');
+      assert.equal(rest[0].fields.reason, 'other');
     } finally {
       spy.restore();
       await before.close();
