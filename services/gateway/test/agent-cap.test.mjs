@@ -259,7 +259,7 @@ test('Y=2000 spent: next paid call fails closed — no second payment, refusal i
   assert.ok(first.res.status < 500, `first settle status ${first.res.status}`);
   assert.equal(first.settles, 1);
   const agentId = first.body.xfuel?.agent_id ?? first.body.xfuel?.usage_settled?.agent_id;
-  const session = first.body.xfuel?.session;
+  const session = first.res.headers.get('x-xfuel-book-session');
   assert.ok(Number.isInteger(agentId) && agentId >= 1, 'first settle must allocate agent_id');
   assert.equal(typeof session, 'string');
 

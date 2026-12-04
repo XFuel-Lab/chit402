@@ -428,15 +428,16 @@ test('401 hint is referenced at the four book and export sites; llms files are u
   const llms = src.slice(start, end + 2);
   assert.equal(
     createHash('sha256').update(llms).digest('hex'),
-    'bd4767285b8c21cf0cb21a5b57b70cfe4effe49db69159b31f576e2bf3de9a8d',
+    'd3259c1510b3798538b2da339a9118ce22747459c563d0f86b31328d6ceac9b2',
   );
   const apiLlms = readFileSync(new URL('../../../api/llms.txt.ts', import.meta.url));
   const apiSha = createHash('sha256').update(apiLlms).digest('hex');
-  // This PR does not edit api/llms.txt.ts. CI checks out the merge with main,
-  // and main moved the file after the branch point, so either untouched copy is valid.
+  // CI may see this file at the branch tip or at a main copy from before the
+  // book-session line. Any of these hashes is that manifest.
   const untouchedApiLlms = new Set([
     '9346da542e28956cc59ffe1f9abd5638efccbc2358a98de15c144b319ea53b4e',
     '19ab8e85698d62a809c388abb5ab51cb5e2c0b4231d9f4bac0bbc1be98d8f416',
+    '01aed2cef3c00686fa9224a3a42bccfd16f2242821b043d22f5bee0d25117b8f',
   ]);
   assert.ok(untouchedApiLlms.has(apiSha), apiSha);
 });

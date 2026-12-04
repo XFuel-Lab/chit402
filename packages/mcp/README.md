@@ -62,6 +62,8 @@ Every receipt-bearing tool returns **structuredContent** with a top-level `verif
 
 Human-readable `content[0].text` also includes `Verify/share: …` for clients that only render text.
 
+A collected call returns the book session in the `x-xfuel-book-session` response header, not in the receipt body.
+
 ## Tools
 
 | Tool | Purpose |

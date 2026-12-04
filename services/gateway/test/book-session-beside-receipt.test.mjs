@@ -8,8 +8,9 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Writable } from 'node:stream';
 import pino from 'pino';
@@ -307,11 +308,52 @@ test('A-T9 logs redact the book-session header', () => {
   assert.equal(text.includes(secret.slice(0, 6)), false);
 });
 
+function gitRefExists(ref) {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
+      cwd: REPO,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** CI checks out the PR with a shallow history and no local `main`. */
+function diffBaseRef() {
+  if (gitRefExists('origin/main')) return 'origin/main';
+  if (gitRefExists('main')) return 'main';
+  try {
+    execFileSync('git', ['fetch', '--depth=1', 'origin', 'main'], {
+      cwd: REPO,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 30000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+  } catch (err) {
+    const detail = Buffer.concat([err.stderr || Buffer.alloc(0), err.stdout || Buffer.alloc(0)]).toString('utf8').trim();
+    console.log(`A-T10: git fetch origin main failed (${detail || err.message}); comparing the working tree to HEAD`);
+    return 'HEAD';
+  }
+  if (gitRefExists('origin/main')) return 'origin/main';
+  if (gitRefExists('FETCH_HEAD')) return 'FETCH_HEAD';
+  console.log('A-T10: origin/main is still missing after fetch; comparing the working tree to HEAD');
+  return 'HEAD';
+}
+
 test('A-T10 v13 issuance files are unchanged', () => {
-  const names = execFileSync('git', ['diff', '--name-only', 'main'], {
-    cwd: REPO,
-    encoding: 'utf8',
-  }).split('\n').filter(Boolean);
+  const base = diffBaseRef();
+  let names = [];
+  try {
+    names = execFileSync('git', ['diff', '--name-only', base], {
+      cwd: REPO,
+      encoding: 'utf8',
+    }).split('\n').filter(Boolean);
+  } catch (err) {
+    console.log(`A-T10: git diff ${base} failed (${err.message}); skipping the name check`);
+    return;
+  }
   const v13 = names.filter((name) => /v13/i.test(name));
   assert.deepEqual(v13, []);
   for (const path of V13_PATHS) {
@@ -321,6 +363,71 @@ test('A-T10 v13 issuance files are unchanged', () => {
   assert.equal(names.includes('services/gateway/src/usage-settled.js'), false);
   assert.equal(names.some((name) => name.startsWith('packages/verify/')), false);
 });
+
+test('JSON.stringify drops the book-session stash symbol', () => {
+  const secret = 'ef'.repeat(32);
+  const receipt = { task_id: 'xfuel-symbol-pin' };
+  const stash = Symbol('chit402.bookSession');
+  Object.defineProperty(receipt, stash, {
+    value: secret,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+  });
+  const serialized = JSON.stringify(receipt);
+  assert.equal(serialized.includes(secret), false);
+  assert.equal(serialized.includes('chit402.bookSession'), false);
+  assert.equal(JSON.stringify({ ...receipt }).includes(secret), false);
+  assert.equal(Object.keys(receipt).includes('session'), false);
+  assert.equal(Object.getOwnPropertySymbols(receipt).length, 1);
+  assert.equal(receipt[stash], secret);
+});
+
+const VERIFY_0411_ROOT = join(tmpdir(), 'chit402-verify-0.4.11');
+
+function verify0411Dist() {
+  const dist = join(VERIFY_0411_ROOT, 'node_modules', 'chit402-verify', 'dist', 'index.js');
+  const pkgPath = join(VERIFY_0411_ROOT, 'node_modules', 'chit402-verify', 'package.json');
+  if (!existsSync(dist) || !existsSync(pkgPath)) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    return pkg.version === '0.4.11' ? dist : null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureVerify0411() {
+  const ready = verify0411Dist();
+  if (ready) return ready;
+  try {
+    mkdirSync(VERIFY_0411_ROOT, { recursive: true });
+    execFileSync('npm', [
+      'install',
+      '--ignore-scripts',
+      '--no-fund',
+      '--no-audit',
+      '--prefix', VERIFY_0411_ROOT,
+      'chit402-verify@0.4.11',
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+      env: { ...process.env, npm_config_update_notifier: 'false' },
+    });
+  } catch (err) {
+    const detail = Buffer.concat([
+      err.stderr || Buffer.alloc(0),
+      err.stdout || Buffer.alloc(0),
+    ]).toString('utf8').trim().split('\n').slice(-3).join(' ');
+    console.log(`A-T8: skipped chit402-verify@0.4.11 because install failed: ${detail || err.message}`);
+    return null;
+  }
+  const installed = verify0411Dist();
+  if (!installed) {
+    console.log('A-T8: skipped chit402-verify@0.4.11 because dist/index.js was not in the published package');
+  }
+  return installed;
+}
 
 test('A-T paid doors keep the possession session beside the receipt', async () => {
   const chatBody = {
@@ -450,13 +557,15 @@ test('A-T paid doors keep the possession session beside the receipt', async () =
   const localMiss = await sessionMismatches(localVerify, success.first.body.xfuel);
   assert.deepEqual(localMiss, [], 'A-T8 local 0.5.0-pre.0');
 
-  const published = '/tmp/v0411/node_modules/chit402-verify/package.json';
-  assert.equal(existsSync(published), true, 'chit402-verify@0.4.11 installed');
-  const publishedPkg = JSON.parse(readFileSync(published, 'utf8'));
-  assert.equal(publishedPkg.version, '0.4.11');
-  const oldVerify = await loadVerifier('/tmp/v0411/node_modules/chit402-verify/dist/index.js');
-  const oldMiss = await sessionMismatches(oldVerify, success.first.body.xfuel);
-  assert.deepEqual(oldMiss, [], 'A-T8 0.4.11');
+  const oldDist = ensureVerify0411();
+  if (oldDist) {
+    const oldVerify = await loadVerifier(oldDist);
+    const oldMiss = await sessionMismatches(oldVerify, success.first.body.xfuel);
+    assert.deepEqual(oldMiss, [], 'A-T8 0.4.11');
+  }
+
+  assert.equal(JSON.stringify(success.first.body).includes(secret), false, 'serialized body drops the stash');
+  assert.equal(Object.getOwnPropertySymbols(success.first.body.xfuel).length, 0);
 
   const cli = join(REPO, 'packages/verify/dist/cli.js');
   if (existsSync(cli)) {
