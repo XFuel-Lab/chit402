@@ -12,16 +12,24 @@ import { LAYOUT, encodeLine, authorizationKey } from '../../../packages/cs2-core
 import { SAMPLE } from '../../../packages/cs2-core/line/sample.mjs';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import { MAINNET_USDC, assertLivePin, mainnetPin, normHex } from '../../chit-sealer/mainnet-pin.js';
-import { legacyVerifyUrl } from './legacy-for-payment.js';
+import {
+  legacyVerifyUrl,
+  lookupLegacyPayment,
+  taskHasLegacyJws,
+  trackOf,
+} from './legacy-for-payment.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import {
   bookAwaiting,
+  bookHeldBatch,
   bookLeaf,
   findByPaymentRef,
   findLeafByPendingId,
   houseIntakeDir,
+  intakeWriteIsPermanent,
   openIntake,
   publicFinality,
+  readIntakeLeaves,
   readOwnedPending,
   setHouseIntakeDir,
   writeRefund,
@@ -61,10 +69,14 @@ function note(input, code) {
   else if (Array.isArray(sink)) sink.push({ code });
 }
 
+const healSeen = new Set();
+const HEAL_BUDGET = 50;
+
 export function resetHouseState() {
   tails.clear();
   pendings.clear();
   houseIssueCalls = 0;
+  healSeen.clear();
 }
 
 export function houseIssueCallsForTest() {
@@ -341,7 +353,7 @@ function permanentStore(err) {
   if (err.permanent === true) return true;
   const cause = err.cause;
   if (!cause || typeof cause !== 'object') return false;
-  // A bare intake_not_booked is contention. Any other cause is a store outage.
+  if (intakeWriteIsPermanent(cause) !== true) return false;
   if (cause.code === 'intake_not_booked') return false;
   return true;
 }
@@ -508,10 +520,14 @@ function recallBooked(input, intake, existing, keyHex, observation, payment, txI
   return { ...answerRow(input, fresh, keyHex), replay: true };
 }
 
+function houseIssuanceOpen(env) {
+  return issuanceEnabled(env || {}) === true;
+}
+
 export async function issueHouseReceipt(input) {
   houseIssueCalls += 1;
   const env = input.env || {};
-  if (issuanceEnabled(env) !== true) {
+  if (houseIssuanceOpen(env) !== true) {
     if (mainnetSealerEnabled(env) === true || storeEnabled(env) === true) {
       assertV13Boot(env, input.pin || mainnetPin());
     }
@@ -1027,6 +1043,187 @@ function paymentFromHeader(paymentHeader, challenge) {
     value: auth.value || challenge?.amount,
     method: 1,
   };
+}
+
+function spentPayment(rec) {
+  const settlement = rec && rec.settlement;
+  if (!settlement || typeof settlement !== 'object' || settlement.rejected) return null;
+  const hex = (value, bytes) => {
+    const raw = String(value || '').trim().toLowerCase().replace(/^0x/, '');
+    if (!raw || raw.length > bytes * 2 || !/^[0-9a-f]+$/.test(raw)) return '';
+    return raw.padStart(bytes * 2, '0');
+  };
+  const authorizer = hex(settlement.authorizer, 20);
+  const nonce = hex(settlement.authNonce, 32);
+  const token = hex(settlement.token, 20);
+  const to = hex(settlement.payTo, 20);
+  const value = settlement.amount != null && settlement.amount !== '' ? String(settlement.amount) : '';
+  if (!authorizer || !nonce || !token || !to || value === '') return null;
+  if (normHex(token) !== normHex(MAINNET_USDC).replace(/^0x/, '')) return null;
+  if (Number(settlement.chainId) !== 8453) return null;
+  return {
+    chainId: 8453,
+    token,
+    authorizer,
+    nonce,
+    from: authorizer,
+    to,
+    value,
+    method: 1,
+  };
+}
+
+function spentLegacy(settlement) {
+  const tx = settlement && (settlement.txRef || settlement.txHash);
+  if (!tx) return 'skip';
+  let found = null;
+  try { found = lookupLegacyPayment(tx); } catch { return 'retry'; }
+  if (!found || typeof found !== 'object') return false;
+  const task = found.task || null;
+  const ledger = found.ledgerRow || found.ledger || null;
+  if (taskHasLegacyJws(task)) return 'skip';
+  if ((task || ledger) && trackOf(task, ledger) !== 'v13') return 'skip';
+  return false;
+}
+
+function healLeafSpec(runtime, payment, observation, paymentHash) {
+  const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';
+  if (/^[0-9a-fA-F]{40}$/.test(fromHex) && runtime.store && typeof runtime.store.bookRecord === 'function') {
+    const admitted = bookAdmits(runtime.store, runtime.caller.bookId, payment.from);
+    if (!admitted.ok) return { later: true };
+  }
+  const txIndex = observation.txIndex == null ? null : observation.txIndex;
+  const localLogIndex = observation.localLogIndex == null ? null : observation.localLogIndex;
+  const blockReady = observation.blockNumber != null
+    && observation.blockHash
+    && observation.blockTime != null
+    && txIndex != null
+    && localLogIndex != null;
+  const txHash = String(observation.txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
+  if (!blockReady) {
+    return {
+      awaiting: true,
+      paymentRef: houseAuthorizationKey(payment).hex,
+      caller: runtime.caller,
+      paymentHash,
+      txHash: txHash || null,
+    };
+  }
+  const blockHash = String(observation.blockHash || '').replace(/^0x/, '').toLowerCase();
+  const line = coreLine({
+    ...payment,
+    blockHash,
+    blockNumber: observation.blockNumber,
+    blockTime: observation.blockTime,
+    txIndex,
+    localLogIndex,
+    txHash,
+    saltP: randomBytes(32).toString('hex'),
+  });
+  return {
+    paymentRef: houseAuthorizationKey(payment).hex,
+    line,
+    caller: runtime.caller,
+    hourStart: observation.hourStart,
+    finality: 'pending',
+    paymentHash,
+    txHash,
+  };
+}
+
+/**
+ * Book settled payments that have no intake leaf.
+ * At most HEAL_BUDGET bookings, in one intake rewrite.
+ * The dedupe key is the house authorization key. This does not settle.
+ * A payment that already has a signed legacy receipt, or a legacy-track task, is skipped.
+ */
+export async function healUnbookedSettlements({ challenges, env, io } = {}) {
+  const none = { booked: 0, skipped: 0 };
+  const flags = env || process.env;
+  if (houseIssuanceOpen(flags) !== true) return none;
+  try { assertV13Boot(flags, mainnetPin()); } catch { return none; }
+  const runtime = readV13Runtime();
+  if (!issuanceRuntimeReady(runtime)) return none;
+  if (!challenges || typeof challenges.listSpent !== 'function') return none;
+  const rows = challenges.listSpent() || [];
+  const dir = runtime.store && typeof runtime.store.dir === 'string' && runtime.store.dir !== ''
+    ? runtime.store.dir
+    : runtime.dir;
+  const loaded = readIntakeLeaves(dir, io);
+  if (!loaded || loaded.ok !== true) return none;
+  const have = new Set();
+  for (const leaf of loaded.leaves || []) {
+    if (leaf && typeof leaf.paymentRef === 'string') have.add(leaf.paymentRef);
+  }
+  const specs = [];
+  const marks = [];
+  let skipped = 0;
+  for (const rec of rows) {
+    const mark = rec && typeof rec.nonce === 'string' ? rec.nonce : '';
+    if (mark && healSeen.has(mark)) { skipped += 1; continue; }
+    const payment = spentPayment(rec);
+    if (!payment) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    const settlement = rec.settlement;
+    const legacy = spentLegacy(settlement);
+    if (legacy === 'skip') {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    if (legacy === 'retry') {
+      // Not remembered. Stopping the scan here would hide a later row behind a retry prefix.
+      skipped += 1;
+      continue;
+    }
+    const key = houseAuthorizationKey(payment);
+    if (!key.ok || have.has(key.hex)) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    const observation = settlement.observation && typeof settlement.observation === 'object'
+      ? settlement.observation
+      : { txHash: settlement.txRef || null };
+    const paymentHash = typeof settlement.paymentHash === 'string' ? settlement.paymentHash : null;
+    let spec = null;
+    try { spec = healLeafSpec(runtime, payment, observation, paymentHash); } catch { spec = null; }
+    // Admission and a throwing lookup can succeed on a later tick. A line the
+    // encoder refuses cannot, so only that row is remembered.
+    if (spec && spec.later === true) {
+      skipped += 1;
+      continue;
+    }
+    if (!spec) {
+      if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    specs.push(spec);
+    marks.push(mark);
+    have.add(key.hex);
+    if (specs.length >= HEAL_BUDGET) break;
+  }
+  if (specs.length === 0) return { booked: 0, skipped };
+  let results = [];
+  try {
+    const intake = openIntake(dir, { io: io || fs });
+    results = bookHeldBatch(intake, specs);
+  } catch {
+    return { booked: 0, skipped };
+  }
+  let booked = 0;
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i];
+    if (result && result.ok === true && result.replay !== true) {
+      booked += 1;
+      if (marks[i]) healSeen.add(marks[i]);
+    }
+  }
+  return { booked, skipped };
 }
 
 /** Book an awaiting row once the block fields are known. Same pending id. */

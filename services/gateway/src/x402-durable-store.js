@@ -223,6 +223,7 @@ export class DurableChallengeStore {
   patch(nonce, fields) { return this._with((s) => s.patch(nonce, fields)); }
   isSpent(nonce) { return this._with((s) => s.isSpent(nonce)); }
   replayRecord(nonce) { return this._with((s) => s.replayRecord(nonce)); }
+  listSpent() { return this._read((s) => s.listSpent()); }
   markSpent(nonce, meta) { return this._with((s) => s.markSpent(nonce, meta)); }
   claim(nonce, owner, leaseMs, paymentHash) { return this._with((s) => s.claim(nonce, owner, leaseMs, paymentHash)); }
   noteVerifiedPayment(nonce, paymentHash) { return this._with((s) => s.noteVerifiedPayment(nonce, paymentHash)); }
