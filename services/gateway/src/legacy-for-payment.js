@@ -2,6 +2,7 @@
  * Shared by-tx lookup. The receipt route and the retire pass both use it.
  * A test may inject the lookup. Production uses the listener and the ledger.
  */
+import { houseIntakeDir, openIntake, pendingIdFor } from '../../chit-store/intake.js';
 
 let injected = null;
 let findTask = null;
@@ -57,25 +58,105 @@ export function legacyForPayment(tx, deps = {}) {
   unresolvedLookup();
 }
 
+export const TRACK_ORPHAN_JSON = '{"code":"track_orphan","state":"track_orphan"}';
+export const TRACK_ORPHAN_HTML = '<!doctype html><title>Chit402</title><p>This receipt is not ready.</p>';
+
+function requestReceiptPath(task) {
+  return `/receipt/${encodeURIComponent(String(task && task.taskId ? task.taskId : ''))}`;
+}
+
+function locationPath(target) {
+  if (typeof target !== 'string' || target === '') return '';
+  try {
+    return new URL(target).pathname;
+  } catch {
+    const query = target.indexOf('?');
+    return query === -1 ? target : target.slice(0, query);
+  }
+}
+
+const PENDING_HEX = /^[0-9a-f]{32}$/;
+
+function allowListedRoot(baseUrl) {
+  if (typeof baseUrl !== 'string' || baseUrl === '') return '';
+  let url;
+  try { url = new URL(baseUrl); } catch { return ''; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+  if (url.username || url.password) return '';
+  return `${url.protocol}//${url.host}`;
+}
+
+function pathPending(stored) {
+  if (typeof stored !== 'string' || stored === '') return '';
+  let pathname = '';
+  try {
+    pathname = new URL(stored).pathname;
+  } catch {
+    const query = stored.indexOf('?');
+    pathname = query === -1 ? stored : stored.slice(0, query);
+  }
+  const match = /^\/receipt\/([0-9a-f]{32})$/.exec(pathname);
+  return match ? match[1] : '';
+}
+
+function hintedPending(task) {
+  const fromField = typeof task.meta.pendingId === 'string' && PENDING_HEX.test(task.meta.pendingId)
+    ? task.meta.pendingId
+    : '';
+  return fromField || pathPending(task.meta.v13VerifyUrl);
+}
+
+function resolvedPending(task) {
+  const hinted = hintedPending(task);
+  if (!hinted) return '';
+  const dir = houseIntakeDir();
+  if (!dir) return hinted;
+  try {
+    const intake = openIntake(dir);
+    const leaves = intake && Array.isArray(intake.leaves) ? intake.leaves : [];
+    for (let i = 0; i < leaves.length; i += 1) {
+      const row = leaves[i];
+      if (row && row.pendingId === hinted) return hinted;
+    }
+    for (let i = 0; i < leaves.length; i += 1) {
+      const row = leaves[i];
+      if (!row || typeof row.pendingId !== 'string' || !PENDING_HEX.test(row.pendingId)) continue;
+      if (typeof row.paymentRef !== 'string') continue;
+      if (pendingIdFor(row.paymentRef) === hinted) return row.pendingId;
+    }
+  } catch {
+    return hinted;
+  }
+  return hinted;
+}
+
 export function v13ReceiptTarget(task, baseUrl) {
   if (!task || !task.meta || task.meta.receiptTrack !== 'v13') return null;
-  if (task.meta.v13VerifyUrl) return task.meta.v13VerifyUrl;
-  const id = task.meta.pendingId || task.taskId;
-  return `${baseUrl}/receipt/${encodeURIComponent(id)}`;
+  const root = allowListedRoot(baseUrl);
+  if (!root) return null;
+  const pending = resolvedPending(task);
+  if (!pending) return null;
+  const target = `${root}/receipt/${pending}`;
+  if (locationPath(target) === requestReceiptPath(task)) return null;
+  return target;
 }
 
 /** v13-marked tasks redirect and never lazy-sign. Everyone else keeps the legacy GET. */
 export function receiptGetAction(task, baseUrl) {
-  const target = v13ReceiptTarget(task, baseUrl);
-  if (target) return { kind: 'redirect', location: target, persistSignature: false };
+  if (task && task.meta && task.meta.receiptTrack === 'v13') {
+    const target = v13ReceiptTarget(task, baseUrl);
+    if (!target || locationPath(target) === requestReceiptPath(task)) return { kind: 'orphan' };
+    return { kind: 'redirect', location: target, persistSignature: false };
+  }
   return { kind: 'legacy', persistSignature: true };
 }
 
 export function byTxLocation(task, ledgerRow, baseUrl, fmt) {
   const taskId = (task && task.taskId) || (ledgerRow && ledgerRow.task_id) || null;
   if (!taskId) return null;
-  const v13Url = v13ReceiptTarget(task, baseUrl);
-  if (v13Url) return v13Url;
+  if (task && task.meta && task.meta.receiptTrack === 'v13') {
+    return v13ReceiptTarget(task, baseUrl);
+  }
   return `${baseUrl}/receipt/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;
 }
 

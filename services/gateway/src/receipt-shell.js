@@ -610,9 +610,10 @@ export function renderReceiptShellMissing() {
 /** Fixed sentences only. The page does not echo the id or any payment fact. */
 export function renderHoldPage(page) {
   const text = page === 'refund_owed' ? 'refund owed, do not pay again' : 'pending';
+  const refresh = page === 'pending' ? '<meta http-equiv="refresh" content="30">' : '';
   return `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>Chit402</title></head>
+<head><meta charset="utf-8" />${refresh}<title>Chit402</title></head>
 <body><h1>${text}</h1></body>
 </html>`;
 }

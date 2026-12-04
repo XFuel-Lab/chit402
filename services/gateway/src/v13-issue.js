@@ -293,6 +293,103 @@ function callerMatches(row, caller) {
   return timingSafeEqual(got, want);
 }
 
+const INTAKE_BOOK_ATTEMPTS = 10;
+const INTAKE_BOOK_WAIT_MS = 50;
+
+function delayMs(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function intakeBusy(input) {
+  note(input, 'intake_not_booked');
+  const body = {
+    error: { code: 'intake_not_booked', type: 'server_error' },
+    code: 'intake_not_booked',
+    retryable: true,
+    paid: true,
+  };
+  return {
+    status: 503,
+    retryAfter: 1,
+    paid: true,
+    body,
+    bytes: Buffer.from(JSON.stringify(body)),
+  };
+}
+
+function intakeUnavailable(input) {
+  note(input, 'intake_unavailable');
+  const body = {
+    error: { code: 'intake_unavailable', type: 'server_error' },
+    code: 'intake_unavailable',
+    retryable: false,
+    paid: true,
+  };
+  return {
+    status: 503,
+    retryAfter: null,
+    paid: true,
+    body,
+    bytes: Buffer.from(JSON.stringify(body)),
+  };
+}
+
+function permanentStore(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.permanent === true) return true;
+  const cause = err.cause;
+  if (!cause || typeof cause !== 'object') return false;
+  // A bare intake_not_booked is contention. Any other cause is a store outage.
+  if (cause.code === 'intake_not_booked') return false;
+  return true;
+}
+
+// bookAwaiting returns intake_not_booked and keeps the cause on a local error.
+// Watch the io so a real store error is still visible to bookPaid.
+function watchStoreIo(io) {
+  const seen = { err: null };
+  if (!io || typeof io !== 'object') return { io, seen };
+  const wrapped = Object.create(io);
+  for (const name of ['mkdirSync', 'chmodSync', 'openSync', 'fchmodSync', 'writeSync', 'fsyncSync', 'closeSync', 'renameSync']) {
+    if (typeof io[name] !== 'function') continue;
+    wrapped[name] = function watched(...args) {
+      try {
+        return io[name].apply(io, args);
+      } catch (err) {
+        seen.err = err;
+        throw err;
+      }
+    };
+  }
+  return { io: wrapped, seen };
+}
+
+function storeOutage(err) {
+  return !!(err && typeof err === 'object' && err.code !== 'intake_not_booked');
+}
+
+async function bookPaid(run) {
+  let last = null;
+  for (let attempt = 0; attempt < INTAKE_BOOK_ATTEMPTS; attempt += 1) {
+    try {
+      last = run();
+    } catch (err) {
+      if (permanentStore(err)) return { ok: false, reason: 'intake_unavailable' };
+      if (!err || err.code !== 'intake_not_booked') throw err;
+      last = { ok: false, reason: 'intake_not_booked' };
+    }
+    if (last && last.ok === true) return last;
+    if (last && (last.reason === 'intake_unavailable' || last.permanent === true)) {
+      return { ok: false, reason: 'intake_unavailable' };
+    }
+    if (!last || last.reason !== 'intake_not_booked') return last;
+    if (attempt + 1 < INTAKE_BOOK_ATTEMPTS) await delayMs(INTAKE_BOOK_WAIT_MS);
+  }
+  return last;
+}
+
 export async function withLock(key, fn) {
   const prev = tails.get(key) || Promise.resolve();
   let release;
@@ -436,6 +533,17 @@ function bindHold(dir, keyHex, caller, held) {
     pendingId: held.body.pending_id,
     state: held.body.state,
   });
+}
+
+function rereadPaidIntake(input, keyHex) {
+  try {
+    const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
+    const existing = findByPaymentRef(intake, keyHex);
+    if (existing) return liveHold(input, keyHex, existing);
+  } catch {
+    return intakeUnavailable(input);
+  }
+  return intakeUnavailable(input);
 }
 
 function liveHold(input, keyHex, row) {
@@ -636,20 +744,28 @@ async function issueV13(input) {
         try {
           intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
         } catch {
-          return refundOwed(input, key.hex);
+          return rereadPaidIntake(input, key.hex);
         }
-        let parked;
-        try {
-          parked = bookAwaiting(intake, {
+        const watch = watchStoreIo(intake.io);
+        const parked = await bookPaid(() => {
+          watch.seen.err = null;
+          const result = bookAwaiting({ ...intake, io: watch.io }, {
             paymentRef: key.hex,
             caller: input.caller,
             paymentHash: input.paymentHash,
             txHash: observation.txHash || null,
           });
-        } catch {
-          parked = { ok: false };
-        }
+          if (result && result.ok !== true && result.reason === 'intake_not_booked' && storeOutage(watch.seen.err)) {
+            const err = new Error('intake not booked');
+            err.code = 'intake_not_booked';
+            err.cause = watch.seen.err;
+            throw err;
+          }
+          return result;
+        });
         if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
+          if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);
+          if (parked && parked.reason === 'intake_unavailable') return intakeUnavailable(input);
           return refundOwed(input, key.hex);
         }
         return stampHeld(
@@ -666,9 +782,9 @@ async function issueV13(input) {
       try {
         intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
       } catch (err) {
-        note(input, 'intake_not_booked');
+        note(input, 'intake_unavailable');
         void err;
-        return refundOwed(input, key.hex);
+        return rereadPaidIntake(input, key.hex);
       }
       const existing = findByPaymentRef(intake, key.hex);
       if (existing && existing.state === 'pending_anchor' && typeof existing.line === 'string' && blockReady) {
@@ -696,23 +812,18 @@ async function issueV13(input) {
         void err;
         return refundOwed(input, key.hex);
       }
-      let booked;
-      try {
-        booked = bookLeaf(intake, {
-          paymentRef: key.hex,
-          line,
-          caller: input.caller,
-          hourStart: observation.hourStart,
-          finality: 'pending',
-          paymentHash: input.paymentHash,
-          txHash,
-        });
-      } catch (err) {
-        note(input, 'intake_not_booked');
-        void err;
-        return refundOwed(input, key.hex);
-      }
+      const booked = await bookPaid(() => bookLeaf(intake, {
+        paymentRef: key.hex,
+        line,
+        caller: input.caller,
+        hourStart: observation.hourStart,
+        finality: 'pending',
+        paymentHash: input.paymentHash,
+        txHash,
+      }));
       if (!booked || booked.ok !== true) {
+        if (booked && booked.reason === 'intake_not_booked') return intakeBusy(input);
+        if (booked && booked.reason === 'intake_unavailable') return intakeUnavailable(input);
         note(input, booked && booked.reason === 'not_owner' ? 'not_owner' : 'intake_not_booked');
         if (booked && booked.reason === 'not_owner') return notFound();
         return refundOwed(input, key.hex);
