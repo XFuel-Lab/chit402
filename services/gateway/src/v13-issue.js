@@ -26,6 +26,7 @@ import {
   findByPaymentRef,
   findLeafByPendingId,
   houseIntakeDir,
+  intakeWriteIsPermanent,
   openIntake,
   publicFinality,
   readIntakeLeaves,
@@ -352,7 +353,7 @@ function permanentStore(err) {
   if (err.permanent === true) return true;
   const cause = err.cause;
   if (!cause || typeof cause !== 'object') return false;
-  // A bare intake_not_booked is contention. Any other cause is a store outage.
+  if (intakeWriteIsPermanent(cause) !== true) return false;
   if (cause.code === 'intake_not_booked') return false;
   return true;
 }

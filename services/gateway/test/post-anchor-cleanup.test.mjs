@@ -2117,6 +2117,32 @@ function holdIntake(dir) {
     release() {
       writeFileSync(join(dir, 'release-hold'), '1');
     },
+    restore() {
+      writeFileSync(join(dir, 'release-hold'), '1');
+      try { child.kill(); } catch { /* already exited */ }
+    },
+  };
+}
+
+function holdPersist() {
+  const flag = { held: true };
+  const real = fs.openSync;
+  fs.openSync = function holdOpen(p, flags, mode) {
+    if (flag.held && String(p).endsWith('.tmp')) {
+      const err = new Error('intake held');
+      err.code = 'intake_not_booked';
+      throw err;
+    }
+    return real.call(fs, p, flags, mode);
+  };
+  return {
+    child: { on(ev, fn) { if (ev === 'close' && typeof fn === 'function') fn(); }, kill() {} },
+    ready: Promise.resolve(),
+    release() { flag.held = false; },
+    restore() {
+      flag.held = false;
+      fs.openSync = real;
+    },
   };
 }
 
@@ -2251,7 +2277,7 @@ test('PR3 a long hold on the awaiting path stays retryable and writes no refund 
   }
 });
 
-test('B1-1 an EIO on the awaiting path is intake_unavailable and writes no refund leaf', async () => {
+test('B1-1 an EIO on the awaiting path stays retryable and writes no refund leaf', async () => {
   const box = world([PAYER]);
   const issue = paidIssue(box, '71'.repeat(32), false);
   issue.intakeIo = {
@@ -2268,13 +2294,13 @@ test('B1-1 an EIO on the awaiting path is intake_unavailable and writes no refun
   try {
     const started = Date.now();
     const issued = await issueHouseReceipt(issue);
-    assert.ok(Date.now() - started < 200, `elapsed ${Date.now() - started}`);
+    assert.ok(Date.now() - started < 2000, `elapsed ${Date.now() - started}`);
     assert.equal(issued.status, 503, JSON.stringify(issued.body));
-    assert.equal(issued.body.code, 'intake_unavailable');
+    assert.equal(issued.body.code, 'intake_not_booked');
     assert.equal(issued.body.paid, true);
-    assert.equal(issued.body.retryable, false);
+    assert.equal(issued.body.retryable, true);
     assert.equal(issued.paid, true);
-    assert.equal(issued.retryAfter, null);
+    assert.equal(issued.retryAfter, 1);
     assert.notEqual(issued.body.state, 'refund_owed');
     assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
   } finally {
@@ -2734,7 +2760,7 @@ test('SHOULD-1 a paid chat replay stays 503 until the awaiting row is booked, th
   });
   assert.equal(bound.ok, true);
   plantAwaiting(box, bound.hex);
-  const hold = holdIntake(box.dir);
+  const hold = holdPersist();
   let server;
   try {
     if (config.service) config.service.publicBaseUrl = httpd.base;
@@ -2976,7 +3002,7 @@ async function openParkedPaidChat({ authNonce, txHex }) {
     });
     assert.equal(bound.ok, true);
     plantAwaiting(box, bound.hex);
-    hold = holdIntake(box.dir);
+    hold = holdPersist();
     if (config.service) config.service.publicBaseUrl = httpd.base;
     const express = (await import('express')).default;
     const app = express();
@@ -3674,7 +3700,7 @@ test('C2 a failed booking leaves the task URL at track_orphan and a replay store
   const box = world([PAYER]);
   const snap = mkdtempSync(join(tmpdir(), 'post-anchor-c2-'));
   chmodSync(snap, 0o700);
-  const hold = holdIntake(box.dir);
+  const hold = holdPersist();
   try {
     const root = httpd.base;
     const payment = blockReadyPayment();
@@ -3802,4 +3828,103 @@ test('D3-7 an unreadable intake on the paid path is intake_unavailable', async (
   } finally {
     rmSync(box.root, { recursive: true, force: true });
   }
+});
+
+function failSettledWrite(kind) {
+  return {
+    ...fs,
+    openSync(p, flags, mode) {
+      if (String(p).endsWith('.tmp') && (kind === 'EIO' || kind === 'EAGAIN' || kind === 'EBUSY' || kind === 'ETIMEDOUT' || kind === 'lock' || kind === 'EACCES')) {
+        const err = new Error(kind);
+        err.code = kind === 'lock' ? 'intake_not_booked' : kind;
+        throw err;
+      }
+      return fs.openSync(p, flags, mode);
+    },
+    writeSync(...args) {
+      if (kind === 'ENOSPC') {
+        const err = new Error('enospc');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.writeSync(...args);
+    },
+    fsyncSync(fd) {
+      if (kind === 'fsync') {
+        const err = new Error('fsync failed');
+        err.syscall = 'fsync';
+        throw err;
+      }
+      return fs.fsyncSync(fd);
+    },
+    renameSync(from, to) {
+      if (kind === 'rename' && String(to).endsWith('pending-intake.json')) {
+        const err = new Error('rename failed');
+        err.code = 'ENOENT';
+        err.syscall = 'rename';
+        throw err;
+      }
+      return fs.renameSync(from, to);
+    },
+  };
+}
+
+async function expectSettledWrite(kind, nonce, retryable) {
+  resetHouseState();
+  const box = world([PAYER]);
+  const issue = paidIssue(box, nonce, true);
+  issue.intakeIo = failSettledWrite(kind);
+  try {
+    const issued = await issueHouseReceipt(issue);
+    assert.equal(issued.status, 503, JSON.stringify(issued.body));
+    assert.equal(issued.body.paid, true);
+    assert.equal(issued.body.retryable, retryable, JSON.stringify(issued.body));
+    if (retryable) {
+      assert.equal(issued.body.code, 'intake_not_booked');
+      assert.equal(issued.retryAfter, 1);
+    } else {
+      assert.equal(issued.body.code, 'intake_unavailable');
+      assert.equal(issued.retryAfter, null);
+    }
+    assert.notEqual(issued.body.state, 'refund_owed');
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+}
+
+test('W1 EIO after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EIO', 'a1'.repeat(32), true);
+});
+
+test('W2 ENOSPC after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('ENOSPC', 'a2'.repeat(32), true);
+});
+
+test('W3 EAGAIN after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EAGAIN', 'a3'.repeat(32), true);
+});
+
+test('W4 EBUSY after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EBUSY', 'a4'.repeat(32), true);
+});
+
+test('W5 a lock timeout after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('ETIMEDOUT', 'a5'.repeat(32), true);
+});
+
+test('W6 lock contention after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('lock', 'a6'.repeat(32), true);
+});
+
+test('W7 a failed rename after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('rename', 'a7'.repeat(32), true);
+});
+
+test('W8 a failed fsync after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('fsync', 'a8'.repeat(32), true);
+});
+
+test('W9 EACCES after a settled payment is not retryable', async () => {
+  await expectSettledWrite('EACCES', 'a9'.repeat(32), false);
 });

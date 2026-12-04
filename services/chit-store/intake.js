@@ -26,9 +26,30 @@ function refuseBooked() {
   return err;
 }
 
+const TRANSIENT_WRITE_CODES = new Set([
+  'EIO',
+  'ENOSPC',
+  'EAGAIN',
+  'EWOULDBLOCK',
+  'EBUSY',
+  'ETIMEDOUT',
+  'EDEADLK',
+  'ENOLCK',
+]);
+
+// A settled payment retries a write that can succeed later. Permission and a
+// read-only filesystem cannot. Anything else stays non-retryable.
+export function intakeWriteIsPermanent(err) {
+  if (!err || typeof err !== 'object') return true;
+  if (err.code === 'intake_not_booked') return false;
+  if (TRANSIENT_WRITE_CODES.has(err.code)) return false;
+  if (err.syscall === 'rename' || err.syscall === 'fsync') return false;
+  return true;
+}
+
 function refusePermanent(cause) {
   const err = refuseBooked();
-  err.permanent = true;
+  err.permanent = intakeWriteIsPermanent(cause);
   if (cause) err.cause = cause;
   return err;
 }
@@ -403,6 +424,7 @@ function locked(intake, style, run) {
     if (style === 'throw') throw err;
     return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
   }
+  const previous = intake.leaves;
   try {
     intake._intakeLockHeld = true;
     const fresh = openIntake(intake.dir, { io: intake.io });
@@ -410,6 +432,8 @@ function locked(intake, style, run) {
     indexPending(intake);
     return run();
   } catch (err) {
+    intake.leaves = previous;
+    indexPending(intake);
     if (style === 'throw') throw err;
     return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
   } finally {
@@ -544,7 +568,7 @@ function leafRow(input, lineHex) {
     paymentRef: input.paymentRef,
     pendingId: /^[0-9a-f]{32}$/.test(String(input.pendingId || ''))
       ? input.pendingId
-      : pendingIdFor(input.paymentRef),
+      : randomBytes(16).toString('hex'),
     bookId: input.bookId,
     tokenHash: input.tokenHash,
     line: lineHex,
@@ -614,7 +638,7 @@ export function bookAwaiting(intake, input) {
   if (existing) return { ok: true, row: existing };
   const row = {
     paymentRef,
-    pendingId: pendingIdFor(paymentRef),
+    pendingId: randomBytes(16).toString('hex'),
     bookId,
     tokenHash: tokenHashHex(token),
     line: null,
@@ -636,11 +660,10 @@ export function bookAwaiting(intake, input) {
   } catch (err) {
     intake.leaves.pop();
     indexPending(intake);
-    const wrapped = new Error('intake not booked');
-    wrapped.code = 'intake_not_booked';
-    wrapped.cause = err;
-    wrapped.permanent = true;
-    return { ok: false, reason: 'intake_unavailable' };
+    if (intakeWriteIsPermanent(err)) {
+      return { ok: false, reason: 'intake_unavailable', permanent: true };
+    }
+    return { ok: false, reason: 'intake_not_booked' };
   }
   return { ok: true, row };
 }
@@ -679,7 +702,7 @@ export function bookLeaf(intake, input) {
         const wrapped = new Error('intake not booked');
         wrapped.code = 'intake_not_booked';
         wrapped.cause = err;
-        wrapped.permanent = true;
+        wrapped.permanent = intakeWriteIsPermanent(err);
         throw wrapped;
       }
       return { ok: true, replay: false, row: next };
@@ -704,7 +727,7 @@ export function bookLeaf(intake, input) {
           const wrapped = new Error('intake not booked');
           wrapped.code = 'intake_not_booked';
           wrapped.cause = err;
-          wrapped.permanent = true;
+          wrapped.permanent = intakeWriteIsPermanent(err);
           throw wrapped;
         }
         return { ok: true, replay: false, rebooked: true, row: existing };
@@ -730,7 +753,7 @@ export function bookLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
-    wrapped.permanent = true;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -798,7 +821,7 @@ export function bookBoundLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
-    wrapped.permanent = true;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -826,7 +849,7 @@ export function writeRefund(intake, input) {
     paymentRef,
     pendingId: /^[0-9a-f]{32}$/.test(String(input.pendingId || ''))
       ? input.pendingId
-      : pendingIdFor(input.paymentRef),
+      : randomBytes(16).toString('hex'),
     bookId,
     tokenHash: tokenHashHex(token),
     line: null,
@@ -846,7 +869,7 @@ export function writeRefund(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
-    wrapped.permanent = true;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
