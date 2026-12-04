@@ -96,7 +96,6 @@ function holderIsStale(parsed, mtimeMs) {
   }
   if (!lockHolderAlive(parsed.pid)) return true;
   if (parsed.kind === 'full' && startTimeReused(parsed.pid, parsed.start)) return true;
-  if (parsed.kind === 'legacy') return Date.now() - mtimeMs >= LOCK_GRACE_MS;
   return false;
 }
 

@@ -1089,7 +1089,7 @@ function healLeafSpec(runtime, payment, observation, paymentHash) {
   const fromHex = typeof payment.from === 'string' ? payment.from.trim().replace(/^0x/i, '') : '';
   if (/^[0-9a-fA-F]{40}$/.test(fromHex) && runtime.store && typeof runtime.store.bookRecord === 'function') {
     const admitted = bookAdmits(runtime.store, runtime.caller.bookId, payment.from);
-    if (!admitted.ok) return null;
+    if (!admitted.ok) return { later: true };
   }
   const txIndex = observation.txIndex == null ? null : observation.txIndex;
   const localLogIndex = observation.localLogIndex == null ? null : observation.localLogIndex;
@@ -1189,7 +1189,14 @@ export async function healUnbookedSettlements({ challenges, env, io } = {}) {
     const paymentHash = typeof settlement.paymentHash === 'string' ? settlement.paymentHash : null;
     let spec = null;
     try { spec = healLeafSpec(runtime, payment, observation, paymentHash); } catch { spec = null; }
+    // Admission and a throwing lookup can succeed on a later tick. A line the
+    // encoder refuses cannot, so only that row is remembered.
+    if (spec && spec.later === true) {
+      skipped += 1;
+      continue;
+    }
     if (!spec) {
+      if (mark) healSeen.add(mark);
       skipped += 1;
       continue;
     }

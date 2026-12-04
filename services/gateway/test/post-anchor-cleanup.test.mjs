@@ -256,7 +256,7 @@ function bookInput(prefix, n) {
   };
 }
 
-test('L-9 a pid-1 restart leftover is recovered and a live pid-1 hold is not stolen', () => {
+test('L-9 a pid-1 restart leftover is recovered and a live pid-only lock is not stolen', () => {
   const real = procStart(1);
   const wrong = real === '1' ? '2' : '1';
   const token = 'ab'.repeat(8);
@@ -297,12 +297,18 @@ test('L-9 a pid-1 restart leftover is recovered and a live pid-1 hold is not sto
   const oldBare = raceDir();
   try {
     const lockFile = join(oldBare, 'pending-intake.json.lock');
-    writeFileSync(lockFile, '1', { mode: 0o600 });
+    const livePid = String(process.pid);
+    writeFileSync(lockFile, livePid, { mode: 0o600 });
     const old = new Date(Date.now() - 60000);
     utimesSync(lockFile, old, old);
-    const booked = bookLeaf(openIntake(oldBare), bookInput('a', 3));
-    assert.equal(booked.ok, true);
-    assert.equal(readIntakeLeaves(oldBare).leaves.length, 1);
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(oldBare), bookInput('a', 3)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), livePid);
+    assert.equal(readIntakeLeaves(oldBare).leaves.length, 0);
   } finally {
     rmSync(oldBare, { recursive: true, force: true });
   }
@@ -715,6 +721,8 @@ test('GT1 a live gate blocks recovery of a stale lock', () => {
       (err) => err && err.code === 'intake_not_booked',
     );
     assert.ok(Date.now() - started < 500);
+    assert.equal(existsSync(lockFile), true);
+    assert.equal(readIntakeLeaves(dir).leaves.length, 0);
     assert.equal(readFileSync(lockFile, 'utf8'), '99999');
     assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
   } finally {
@@ -1886,8 +1894,14 @@ test('N3-64 a 64-char base58 signature is not folded', async () => {
     const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64)}`, { redirect: 'manual' });
     assert.equal(hit.status, 302);
     assert.equal(hit.headers.get('location').endsWith('/receipt/task-n64-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64.toLowerCase())}`, { redirect: 'manual' });
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64.toLowerCase())}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(miss.status, 404);
     assert.equal(miss.headers.get('location'), null);
+    const missBody = await miss.json();
+    assert.equal(missBody.error, 'not_found');
   } finally {
     await httpd.close();
   }
@@ -1939,19 +1953,29 @@ test('RX3 an 87-char and an 88-char base58 signature are not folded', async () =
   }
 
   const httpd = await httpApp();
-  httpd.listener.activeTasks.set('task-rx87-http', {
-    taskId: 'task-rx87-http',
-    status: 'completed',
-    intent: { paymentRef: `solana:${SIG87}`, paymentRail: 'solana' },
-    issuerSignature: { jws: 'eyJ' },
-    meta: { source: 'openai-gateway' },
-  });
+  for (const [id, sig] of [['task-rx87-http', SIG87], ['task-rx88-http', SIG88B]]) {
+    httpd.listener.activeTasks.set(id, {
+      taskId: id,
+      status: 'completed',
+      intent: { paymentRef: `solana:${sig}`, paymentRail: 'solana' },
+      issuerSignature: { jws: 'eyJ' },
+      meta: { source: 'openai-gateway' },
+    });
+  }
   try {
-    const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87)}`, { redirect: 'manual' });
-    assert.equal(hit.status, 302);
-    assert.equal(hit.headers.get('location').endsWith('/receipt/task-rx87-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87.toLowerCase())}`, { redirect: 'manual' });
-    assert.equal(miss.headers.get('location'), null);
+    for (const [id, sig] of [['task-rx87-http', SIG87], ['task-rx88-http', SIG88B]]) {
+      const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(sig)}`, { redirect: 'manual' });
+      assert.equal(hit.status, 302);
+      assert.equal(hit.headers.get('location').endsWith(`/receipt/${id}`), true);
+      const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(sig.toLowerCase())}&format=json`, {
+        redirect: 'manual',
+        headers: { accept: 'application/json' },
+      });
+      assert.equal(miss.status, 404);
+      assert.equal(miss.headers.get('location'), null);
+      const missBody = await miss.json();
+      assert.equal(missBody.error, 'not_found');
+    }
   } finally {
     await httpd.close();
   }
@@ -2866,6 +2890,48 @@ test('D4-3 an unbound or throwing legacy lookup is skipped and not remembered', 
   } finally {
     setLegacyLookup(null);
     bindLegacyFinders({});
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D5-2 a permanently bad line is remembered and a throwing lookup is not', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  let lookups = 0;
+  setLegacyLookup(() => {
+    lookups += 1;
+    return { task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null };
+  });
+  try {
+    plantSpent(store, 'bad-line', '9a'.repeat(32));
+    store.replayRecord('bad-line').settlement.observation.blockHash = '00'.repeat(32);
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 0);
+    assert.equal(lookups, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    assert.equal(lookups, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+
+    lookups = 0;
+    setLegacyLookup(() => {
+      lookups += 1;
+      throw new Error('lookup down');
+    });
+    plantSpent(store, 'lookup-down', '9b'.repeat(32));
+    const blocked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(blocked.booked, 0);
+    const again = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(again.booked, 0);
+    assert.equal(lookups, 2);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setLegacyLookup(null);
     setActiveChallengeStore(null);
     rmSync(box.root, { recursive: true, force: true });
   }
