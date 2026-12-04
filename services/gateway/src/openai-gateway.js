@@ -2602,6 +2602,8 @@ const V13_HOOK_CODES = new Set([
   'pending_anchor',
   'refund_owed',
   'house_wallet_refused',
+  'intake_not_booked',
+  'intake_unavailable',
 ]);
 
 /**
@@ -2656,6 +2658,26 @@ export function v13PaidHookFailure(err, payment) {
       body.verify_url = err.verify_url || null;
     }
     return { status: 202, body, retryAfter: 30 };
+  }
+  if (raw === 'intake_not_booked') {
+    const body = {
+      error: { code: 'intake_not_booked', type: 'server_error' },
+      code: 'intake_not_booked',
+      retryable: true,
+      paid: true,
+    };
+    if (payment?.ref) body.payment_ref = payment.ref;
+    return { status: 503, body, retryAfter: 1 };
+  }
+  if (raw === 'intake_unavailable') {
+    const body = {
+      error: { code: 'intake_unavailable', type: 'server_error' },
+      code: 'intake_unavailable',
+      retryable: false,
+      paid: true,
+    };
+    if (payment?.ref) body.payment_ref = payment.ref;
+    return { status: 503, body, retryAfter: null };
   }
   const code = V13_HOOK_CODES.has(raw) ? raw : 'verify_failed';
   const body = {
@@ -2753,7 +2775,15 @@ export function registerOpenAIRoutes(app, {
         }
       }
       const code = failure.body && failure.body.code;
-      if (code === 'pending_anchor' || code === 'not_settled' || code === 'refund_owed' || failure.status === 202 || failure.status === 409) {
+      if (
+        code === 'pending_anchor'
+        || code === 'not_settled'
+        || code === 'refund_owed'
+        || code === 'intake_not_booked'
+        || code === 'intake_unavailable'
+        || failure.status === 202
+        || failure.status === 409
+      ) {
         abortServedReceipt(extractPaymentNonce(req));
       }
       setPaidRetryAfter(res, failure);

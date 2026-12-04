@@ -426,6 +426,19 @@ export class ChallengeStore {
     return found.rec;
   }
 
+  /** Spent rows that carry a settlement. One record per challenge, not per nonce spelling. */
+  listSpent() {
+    const out = [];
+    const seen = new Set();
+    for (const rec of this.map.values()) {
+      if (!rec || seen.has(rec)) continue;
+      seen.add(rec);
+      if (rec.state !== 'spent' || !rec.settlement || typeof rec.settlement !== 'object') continue;
+      out.push(rec);
+    }
+    return out;
+  }
+
   markSpent(nonce, meta = null) {
     if (!nonce) return;
     this.spent.add(nonce);

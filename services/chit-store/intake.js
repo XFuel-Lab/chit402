@@ -26,6 +26,13 @@ function refuseBooked() {
   return err;
 }
 
+function refusePermanent(cause) {
+  const err = refuseBooked();
+  err.permanent = true;
+  if (cause) err.cause = cause;
+  return err;
+}
+
 function procStartTime(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
@@ -115,7 +122,17 @@ function sameParsed(left, right) {
   return left.kind === 'empty';
 }
 
-function publishLock(io, lockFile, body) {
+function foreignGate(lockFile, ownGateToken) {
+  let text = null;
+  try { text = fs.readFileSync(`${lockFile}.gate`, 'utf8'); } catch { return false; }
+  const parsed = parseLockBody(text);
+  if (!parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed') return false;
+  if (holderIsStale(parsed, lockMtime(fs, `${lockFile}.gate`))) return false;
+  if (ownGateToken && parsed.kind === 'full' && parsed.token === ownGateToken) return false;
+  return true;
+}
+
+function publishLock(io, lockFile, body, ownGateToken) {
   if (typeof io.openSync !== 'function' || typeof io.linkSync !== 'function') throw refuseBooked();
   const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
   const buf = Buffer.from(body);
@@ -134,14 +151,20 @@ function publishLock(io, lockFile, body) {
       }
       try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
       if (err && err.code === 'EEXIST' && attempt < 7) continue;
-      throw refuseBooked();
+      if (err && err.code === 'EEXIST') throw refuseBooked();
+      throw refusePermanent(err);
     }
     try {
+      if (foreignGate(lockFile, ownGateToken)) {
+        try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+        throw refuseBooked();
+      }
       io.linkSync(tmp, lockFile);
     } catch (err) {
       try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+      if (err && err.code === 'intake_not_booked') throw err;
       if (err && err.code === 'EEXIST') return false;
-      throw refuseBooked();
+      throw refusePermanent(err);
     }
     try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* lock is already linked */ }
     return true;
@@ -233,18 +256,35 @@ function acquireGate(io, gateFile) {
     published = tryPublish(io, gateFile, issued.body);
     if (!published) return null;
   }
-  return () => releaseHeld(io, gateFile, issued.token);
+  const release = () => releaseHeld(io, gateFile, issued.token);
+  release.token = issued.token;
+  return release;
+}
+
+function gateBusy(io, gateFile) {
+  const held = readHolder(io, gateFile);
+  if (!held || held.kind === 'empty' || held.kind === 'unparsed') return false;
+  return !holderIsStale(held, lockMtime(io, gateFile));
 }
 
 function dropOurLock(io, lockFile, token) {
   if (!io) return;
-  const releaseGate = acquireGate(io, `${lockFile}.gate`);
+  const gateFile = `${lockFile}.gate`;
+  let releaseGate = null;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    releaseGate = acquireGate(io, gateFile);
+    if (releaseGate) break;
+    if (!gateBusy(io, gateFile)) break;
+  }
   try {
-    if (releaseGate) {
-      const text = readLockText(io, lockFile);
-      const parsed = text == null ? null : parseLockBody(text);
-      if (!(parsed && parsed.kind === 'full' && parsed.token === token)) return;
+    if (!releaseGate) {
+      if (gateBusy(io, gateFile)) return;
+      releaseHeld(io, lockFile, token);
+      return;
     }
+    const text = readLockText(io, lockFile);
+    const parsed = text == null ? null : parseLockBody(text);
+    if (!(parsed && parsed.kind === 'full' && parsed.token === token)) return;
     releaseHeld(io, lockFile, token);
   } finally {
     if (releaseGate) releaseGate();
@@ -268,7 +308,7 @@ function acquireIntakeLock(io, file) {
       throw refuseBooked();
     }
     if (!claimStale(io, lockFile)) throw refuseBooked();
-    if (publishLock(io, lockFile, issued.body)) return release;
+    if (publishLock(io, lockFile, issued.body, releaseGate.token)) return release;
     throw refuseBooked();
   } finally {
     releaseGate();
@@ -326,7 +366,7 @@ function locked(intake, style, run) {
     releaseLock = acquireIntakeLock(intake && intake.io, intake && intake.file);
   } catch (err) {
     if (style === 'throw') throw err;
-    return { ok: false, reason: (err && err.code) || 'intake_not_booked' };
+    return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
   }
   try {
     intake._intakeLockHeld = true;
@@ -336,7 +376,7 @@ function locked(intake, style, run) {
     return run();
   } catch (err) {
     if (style === 'throw') throw err;
-    return { ok: false, reason: (err && err.code) || 'intake_not_booked' };
+    return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
   } finally {
     delete intake._intakeLockHeld;
     releaseLock();
@@ -563,7 +603,8 @@ export function bookAwaiting(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
-    return { ok: false, reason: wrapped.code };
+    wrapped.permanent = true;
+    return { ok: false, reason: 'intake_unavailable' };
   }
   return { ok: true, row };
 }
@@ -600,6 +641,7 @@ export function bookLeaf(intake, input) {
         const wrapped = new Error('intake not booked');
         wrapped.code = 'intake_not_booked';
         wrapped.cause = err;
+        wrapped.permanent = true;
         throw wrapped;
       }
       return { ok: true, replay: false, row: existing };
@@ -623,6 +665,7 @@ export function bookLeaf(intake, input) {
           const wrapped = new Error('intake not booked');
           wrapped.code = 'intake_not_booked';
           wrapped.cause = err;
+          wrapped.permanent = true;
           throw wrapped;
         }
         return { ok: true, replay: false, rebooked: true, row: existing };
@@ -647,6 +690,7 @@ export function bookLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = true;
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -688,6 +732,7 @@ export function bookBoundLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = true;
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -735,6 +780,7 @@ export function writeRefund(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = true;
     throw wrapped;
   }
   return { ok: true, replay: false, row };

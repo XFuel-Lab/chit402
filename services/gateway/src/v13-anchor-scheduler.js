@@ -34,7 +34,7 @@ import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
-import { houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
+import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -1528,6 +1528,12 @@ function finish(session, body) {
  * @param {object} session
  */
 export async function runAnchorTick(session) {
+  try {
+    await healUnbookedSettlements({
+      challenges: getActiveChallengeStore(),
+      env: session && session.env,
+    });
+  } catch { /* a missed heal does not stop the tick */ }
   try {
     await session.broadcaster.prepare();
   } catch (err) {

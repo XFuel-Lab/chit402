@@ -22,6 +22,7 @@ import {
   houseIntakeDir,
   openIntake,
   publicFinality,
+  readIntakeLeaves,
   readOwnedPending,
   setHouseIntakeDir,
   writeRefund,
@@ -293,8 +294,8 @@ function callerMatches(row, caller) {
   return timingSafeEqual(got, want);
 }
 
-const INTAKE_BOOK_ATTEMPTS = 5;
-const INTAKE_BOOK_WAIT_MS = 40;
+const INTAKE_BOOK_ATTEMPTS = 10;
+const INTAKE_BOOK_WAIT_MS = 50;
 
 function delayMs(ms) {
   return new Promise((resolve) => {
@@ -308,10 +309,28 @@ function intakeBusy(input) {
     error: { code: 'intake_not_booked', type: 'server_error' },
     code: 'intake_not_booked',
     retryable: true,
+    paid: true,
   };
   return {
     status: 503,
     retryAfter: 1,
+    paid: true,
+    body,
+    bytes: Buffer.from(JSON.stringify(body)),
+  };
+}
+
+function intakeUnavailable(input) {
+  note(input, 'intake_unavailable');
+  const body = {
+    error: { code: 'intake_unavailable', type: 'server_error' },
+    code: 'intake_unavailable',
+    retryable: false,
+    paid: true,
+  };
+  return {
+    status: 503,
+    retryAfter: null,
     paid: true,
     body,
     bytes: Buffer.from(JSON.stringify(body)),
@@ -324,10 +343,14 @@ async function bookPaid(run) {
     try {
       last = run();
     } catch (err) {
+      if (err && err.permanent === true) return { ok: false, reason: 'intake_unavailable' };
       if (!err || err.code !== 'intake_not_booked') throw err;
       last = { ok: false, reason: 'intake_not_booked' };
     }
     if (last && last.ok === true) return last;
+    if (last && (last.reason === 'intake_unavailable' || last.permanent === true)) {
+      return { ok: false, reason: 'intake_unavailable' };
+    }
     if (!last || last.reason !== 'intake_not_booked') return last;
     if (attempt + 1 < INTAKE_BOOK_ATTEMPTS) await delayMs(INTAKE_BOOK_WAIT_MS);
   }
@@ -687,6 +710,7 @@ async function issueV13(input) {
         }));
         if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
           if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);
+          if (parked && parked.reason === 'intake_unavailable') return intakeUnavailable(input);
           return refundOwed(input, key.hex);
         }
         return stampHeld(
@@ -744,6 +768,7 @@ async function issueV13(input) {
       }));
       if (!booked || booked.ok !== true) {
         if (booked && booked.reason === 'intake_not_booked') return intakeBusy(input);
+        if (booked && booked.reason === 'intake_unavailable') return intakeUnavailable(input);
         note(input, booked && booked.reason === 'not_owner' ? 'not_owner' : 'intake_not_booked');
         if (booked && booked.reason === 'not_owner') return notFound();
         return refundOwed(input, key.hex);
@@ -947,6 +972,96 @@ function paymentFromHeader(paymentHeader, challenge) {
     value: auth.value || challenge?.amount,
     method: 1,
   };
+}
+
+function spentPayment(rec) {
+  const settlement = rec && rec.settlement;
+  if (!settlement || typeof settlement !== 'object' || settlement.rejected) return null;
+  const hex = (value, bytes) => {
+    const raw = String(value || '').trim().toLowerCase().replace(/^0x/, '');
+    if (!raw || raw.length > bytes * 2 || !/^[0-9a-f]+$/.test(raw)) return '';
+    return raw.padStart(bytes * 2, '0');
+  };
+  const authorizer = hex(settlement.authorizer, 20);
+  const nonce = hex(settlement.authNonce, 32);
+  const token = hex(settlement.token, 20);
+  const to = hex(settlement.payTo, 20);
+  const value = settlement.amount != null && settlement.amount !== '' ? String(settlement.amount) : '';
+  if (!authorizer || !nonce || !token || !to || value === '') return null;
+  if (settlement.chainId != null && Number(settlement.chainId) !== 8453) return null;
+  return {
+    chainId: 8453,
+    token,
+    authorizer,
+    nonce,
+    from: authorizer,
+    to,
+    value,
+    method: 1,
+  };
+}
+
+/**
+ * Book a settled payment that has no intake leaf.
+ * Called at the start of runAnchorTick, before the broadcaster.
+ * The dedupe key is the house authorization key: chain, token, authorizer, nonce.
+ * This does not settle. A later pass sees the leaf. The intake lock allows one leaf.
+ */
+export async function healUnbookedSettlements({ challenges, env, baseUrl } = {}) {
+  const runtime = readV13Runtime();
+  if (!issuanceRuntimeReady(runtime)) return { booked: 0 };
+  if (!challenges || typeof challenges.listSpent !== 'function') return { booked: 0 };
+  let rows = [];
+  try { rows = challenges.listSpent() || []; } catch { return { booked: 0 }; }
+  const dir = runtime.store && typeof runtime.store.dir === 'string' && runtime.store.dir !== ''
+    ? runtime.store.dir
+    : runtime.dir;
+  const loaded = readIntakeLeaves(dir);
+  if (!loaded || loaded.ok !== true) return { booked: 0 };
+  const have = new Set();
+  for (const leaf of loaded.leaves || []) {
+    if (leaf && typeof leaf.paymentRef === 'string') have.add(leaf.paymentRef);
+  }
+  let booked = 0;
+  for (const rec of rows) {
+    const payment = spentPayment(rec);
+    if (!payment) continue;
+    const key = houseAuthorizationKey(payment);
+    if (!key.ok || have.has(key.hex)) continue;
+    const settlement = rec.settlement;
+    const observation = settlement.observation && typeof settlement.observation === 'object'
+      ? settlement.observation
+      : { txHash: settlement.txRef || null };
+    let issued = null;
+    try {
+      issued = await issueHouseReceipt({
+        env: env || process.env,
+        payment,
+        observation,
+        paymentHash: typeof settlement.paymentHash === 'string' ? settlement.paymentHash : null,
+        baseUrl: baseUrl || '',
+        store: runtime.store,
+        dir: runtime.dir,
+        caller: runtime.caller,
+        client: runtime.client,
+        send: runtime.send,
+      });
+    } catch {
+      continue;
+    }
+    const state = issued && issued.body && issued.body.state;
+    const bookedNow = !!(issued && (
+      issued.status === 202
+      || (issued.body && issued.body.v === 13)
+      || state === 'pending_anchor'
+      || state === 'awaiting_block'
+    ));
+    if (bookedNow) {
+      booked += 1;
+      have.add(key.hex);
+    }
+  }
+  return { booked };
 }
 
 /** Book an awaiting row once the block fields are known. Same pending id. */
