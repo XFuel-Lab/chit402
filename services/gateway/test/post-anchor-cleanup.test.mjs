@@ -22,8 +22,8 @@ import {
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
-import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
+import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { bindLegacyFinders, legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
 import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
@@ -614,7 +614,7 @@ test('L-16 a fresh publish during claimStale cannot pass a live gate', () => {
   }
 });
 
-test('L-17 a live lock moved aside is restored when another body lands on the path', () => {
+test('L-17 a live body on the path is left in place when recovery moved another live lock', () => {
   const dir = raceDir();
   try {
     const lockFile = join(dir, 'pending-intake.json.lock');
@@ -642,10 +642,17 @@ test('L-17 a live lock moved aside is restored when another body lands on the pa
       thrown = err;
     }
     assert.equal(thrown && thrown.code, 'intake_not_booked');
-    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+    assert.equal(readFileSync(lockFile, 'utf8'), liveD);
+    const quarantined = readdirSync(dir).filter((name) => name.includes('.stale.'));
+    assert.equal(quarantined.length, 1);
+    assert.equal(readFileSync(join(dir, quarantined[0]), 'utf8'), liveC);
+    assert.equal(readdirSync(dir).some((name) => name.includes('.bump.')), false);
     assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
-    const stranded = readdirSync(dir).filter((name) => name.includes('.stale.') || name.includes('.bump.'));
-    assert.equal(stranded.length, 0);
+    assert.throws(
+      () => bookLeaf(openIntake(dir), bookInput('f', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.equal(readFileSync(lockFile, 'utf8'), liveD);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -657,10 +664,18 @@ test('GT1 a live gate blocks recovery of a stale lock', () => {
     const lockFile = join(dir, 'pending-intake.json.lock');
     const liveGate = `${process.pid}:${procStart(process.pid)}:${'cd'.repeat(8)}`;
     writeFileSync(lockFile, '99999', { mode: 0o600 });
-    writeFileSync(`${lockFile}.gate`, liveGate, { mode: 0o600 });
+    // The gate appears after publishLock's gate check and before acquireGate
+    // finishes, which is the path that continues only when the gate is busy.
+    const io = {
+      ...fs,
+      linkSync(from, to) {
+        if (String(to) === `${lockFile}.gate` && !existsSync(to)) writeFileSync(to, liveGate);
+        return fs.linkSync(from, to);
+      },
+    };
     const started = Date.now();
     assert.throws(
-      () => bookLeaf(openIntake(dir), bookInput('g', 1)),
+      () => bookLeaf(openIntake(dir, { io }), bookInput('g', 1)),
       (err) => err && err.code === 'intake_not_booked',
     );
     assert.ok(Date.now() - started < 500);
@@ -2387,11 +2402,17 @@ function plantSpent(store, id, authNonce) {
   });
 }
 
+function admitV13Lookup() {
+  setLegacyLookup(() => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null }));
+}
+
 test('R3-heal a settled payment with no leaf is booked once, and a race still writes one leaf', async () => {
   flagsOn();
+  resetHouseState();
   const box = world([PAYER]);
   const store = new ChallengeStore();
   setActiveChallengeStore(store);
+  admitV13Lookup();
   try {
     plantSpent(store, 'heal-1', '81'.repeat(32));
     plantSpent(store, 'heal-rejected', '82'.repeat(32));
@@ -2416,6 +2437,7 @@ test('R3-heal a settled payment with no leaf is booked once, and a race still wr
     assert.equal(leaves.length, 2);
     assert.equal(leaves.filter((row) => row.state === 'refund_owed').length, 0);
   } finally {
+    setLegacyLookup(null);
     setActiveChallengeStore(null);
     rmSync(box.root, { recursive: true, force: true });
   }
@@ -2521,9 +2543,11 @@ test('SH-legacy a signed legacy receipt is not booked again', async () => {
 
 test('D3-4 a 4000-row backlog tick books at most 50 leaves in one write', async () => {
   flagsOn();
+  resetHouseState();
   const box = world([PAYER]);
   const store = new ChallengeStore();
   setActiveChallengeStore(store);
+  admitV13Lookup();
   let writes = 0;
   const io = {
     ...fs,
@@ -2544,6 +2568,7 @@ test('D3-4 a 4000-row backlog tick books at most 50 leaves in one write', async 
     assert.ok(elapsed < ANCHOR_TICK_MS / 2, `elapsed ${elapsed}`);
     assert.equal(readIntakeLeaves(box.dir).leaves.length, 50);
   } finally {
+    setLegacyLookup(null);
     setActiveChallengeStore(null);
     rmSync(box.root, { recursive: true, force: true });
   }
@@ -2551,9 +2576,11 @@ test('D3-4 a 4000-row backlog tick books at most 50 leaves in one write', async 
 
 test('SH8 a tick books a settled payment that missed its leaf', async () => {
   flagsOn();
+  resetHouseState();
   const box = world([PAYER]);
   const store = new ChallengeStore();
   setActiveChallengeStore(store);
+  admitV13Lookup();
   const lines = [];
   try {
     plantSpent(store, 'tick-heal', '96'.repeat(32));
@@ -2581,6 +2608,7 @@ test('SH8 a tick books a settled payment that missed its leaf', async () => {
     assert.equal(text.includes('0x'), false);
     assert.equal(text.includes(PAYER.slice(2)), false);
   } finally {
+    setLegacyLookup(null);
     setActiveChallengeStore(null);
     rmSync(box.root, { recursive: true, force: true });
   }
@@ -2619,6 +2647,119 @@ test('SH7 a throwing heal does not stop the tick', async () => {
   assert.equal(thrown, null);
   assert.equal(prepared, true);
   assert.equal(result && result.ok, false);
+});
+
+test('D4-2 a non-USDC settlement is not healed', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  admitV13Lookup();
+  try {
+    plantSpent(store, 'not-usdc', '96'.repeat(32));
+    store.replayRecord('not-usdc').settlement.token = '33'.repeat(20);
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D4-3 an unbound or throwing legacy lookup is skipped and not remembered', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(null);
+  bindLegacyFinders({});
+  try {
+    plantSpent(store, 'legacy-unbound', '97'.repeat(32));
+    const blocked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(blocked.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    setLegacyLookup(() => { throw new Error('lookup down'); });
+    const thrown = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(thrown.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    setLegacyLookup(() => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null }));
+    const booked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(booked.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+  } finally {
+    setLegacyLookup(null);
+    bindLegacyFinders({});
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D4-4 a payer refused once is healed after the wallet is admitted', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(() => ({ task: null, ledgerRow: null }));
+  try {
+    plantSpent(store, 'admit-later', '98'.repeat(32));
+    dropWallet(box);
+    const refused = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(refused.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    box.store.bookRecord(box.book.id).wallets.add(PAYER.toLowerCase());
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH4 heal does not promote an awaiting_block leaf', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(() => ({ task: null, ledgerRow: null }));
+  try {
+    plantSpent(store, 'await-promote', '99'.repeat(32));
+    const rec = store.replayRecord('await-promote');
+    rec.settlement.observation = { txHash: 'cd'.repeat(32) };
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 1);
+    const parked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].state, 'awaiting_block');
+    rec.settlement.observation = {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    };
+    resetHouseState();
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    const kept = readIntakeLeaves(box.dir).leaves;
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].state, 'awaiting_block');
+    assert.equal(kept[0].pendingId, parked[0].pendingId);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
 });
 
 test('D3-7 an unreadable intake on the paid path is intake_unavailable', async () => {

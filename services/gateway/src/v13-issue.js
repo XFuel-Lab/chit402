@@ -1013,6 +1013,7 @@ function spentPayment(rec) {
   const to = hex(settlement.payTo, 20);
   const value = settlement.amount != null && settlement.amount !== '' ? String(settlement.amount) : '';
   if (!authorizer || !nonce || !token || !to || value === '') return null;
+  if (normHex(token) !== normHex(MAINNET_USDC).replace(/^0x/, '')) return null;
   if (Number(settlement.chainId) !== 8453) return null;
   return {
     chainId: 8453,
@@ -1028,14 +1029,14 @@ function spentPayment(rec) {
 
 function spentLegacy(settlement) {
   const tx = settlement && (settlement.txRef || settlement.txHash);
-  if (!tx) return false;
+  if (!tx) return 'skip';
   let found = null;
-  try { found = lookupLegacyPayment(tx); } catch { return false; }
+  try { found = lookupLegacyPayment(tx); } catch { return 'retry'; }
   if (!found || typeof found !== 'object') return false;
   const task = found.task || null;
   const ledger = found.ledgerRow || found.ledger || null;
-  if (taskHasLegacyJws(task)) return true;
-  if ((task || ledger) && trackOf(task, ledger) !== 'v13') return true;
+  if (taskHasLegacyJws(task)) return 'skip';
+  if ((task || ledger) && trackOf(task, ledger) !== 'v13') return 'skip';
   return false;
 }
 
@@ -1121,8 +1122,13 @@ export async function healUnbookedSettlements({ challenges, env, io } = {}) {
       continue;
     }
     const settlement = rec.settlement;
-    if (spentLegacy(settlement)) {
+    const legacy = spentLegacy(settlement);
+    if (legacy === 'skip') {
       if (mark) healSeen.add(mark);
+      skipped += 1;
+      continue;
+    }
+    if (legacy === 'retry') {
       skipped += 1;
       continue;
     }
@@ -1139,7 +1145,6 @@ export async function healUnbookedSettlements({ challenges, env, io } = {}) {
     let spec = null;
     try { spec = healLeafSpec(runtime, payment, observation, paymentHash); } catch { spec = null; }
     if (!spec) {
-      if (mark) healSeen.add(mark);
       skipped += 1;
       continue;
     }

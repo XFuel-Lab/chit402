@@ -431,14 +431,16 @@ async function openTick(opts = {}) {
     deps.legacyLookup = async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
     deps.legacyLookup.testStub = true;
   }
+  const env = schedulerEnv(world.sealerDir, opts.env);
   const handle = await startV13AnchorScheduler({
-    env: schedulerEnv(world.sealerDir, opts.env),
+    env,
     clock: opts.clock || (() => world.clock.now),
     runtime: { store: world.store, client: opts.client || injected.client },
     deps,
   });
   return {
     world,
+    env,
     state,
     logs,
     handle,
@@ -1326,17 +1328,18 @@ describe('close-path sealer', { concurrency: false }, () => {
       await recover.close();
     }
     let releaseBump = null;
-    let bumps = 0;
+    let hang = false;
     const bump = await openTick({
-      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '1500' },
+      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '20000' },
       sign: (tx, opts, real) => {
-        bumps += 1;
-        if (bumps > 1) return new Promise((resolve) => { releaseBump = resolve; });
+        if (hang) return new Promise((resolve) => { releaseBump = resolve; });
         return real(tx, opts);
       },
     });
     try {
       assert.equal((await bump.handle.tick()).ok, true);
+      hang = true;
+      bump.env.CHIT_SEALER_CLOSE_TIMEOUT_MS = '200';
       bump.logs.length = 0;
       await bump.handle.tick();
       const lines = failureLines(bump.logs);

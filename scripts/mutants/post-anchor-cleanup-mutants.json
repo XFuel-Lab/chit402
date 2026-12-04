@@ -333,8 +333,8 @@
     {
       "id": "RN1",
       "file": "services/chit-store/intake.js",
-      "find": "      try { io.linkSync(bump, lockFile); } catch { /* occupant stays aside */ }\n      return false; /* path taken: leave the quarantine and do not steal */",
-      "replace": "      try { io.linkSync(bump, lockFile); } catch { /* occupant stays aside */ }\n      unlinkPath(io, quarantine);\n      return false;",
+      "find": "    // Only a stale body may be unlinked. A live body is never moved aside.\n    return false;",
+      "replace": "    unlinkPath(io, quarantine);\n    return false;",
       "note": "recovery deletes the quarantined lock when link-back fails"
     },
     {
@@ -417,9 +417,30 @@
     {
       "id": "SHL",
       "file": "services/gateway/src/v13-issue.js",
-      "find": "    if (spentLegacy(settlement)) {\n      if (mark) healSeen.add(mark);\n      skipped += 1;\n      continue;\n    }\n",
+      "find": "    const legacy = spentLegacy(settlement);\n    if (legacy === 'skip') {\n      if (mark) healSeen.add(mark);\n      skipped += 1;\n      continue;\n    }\n    if (legacy === 'retry') {\n      skipped += 1;\n      continue;\n    }\n",
       "replace": "",
       "note": "self-heal books a payment that already has a legacy receipt"
+    },
+    {
+      "id": "SH4",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    if (!key.ok || have.has(key.hex)) {\n",
+      "replace": "    if (!key.ok) {\n",
+      "note": "self-heal promotes an awaiting leaf once its block fields are known"
+    },
+    {
+      "id": "GT1",
+      "file": "services/chit-store/intake.js",
+      "find": "  const releaseGate = acquireGate(io, `${lockFile}.gate`);\n  if (!releaseGate) throw refuseBooked();\n",
+      "replace": "  const releaseGate = acquireGate(io, `${lockFile}.gate`) || (() => {});\n  if (releaseGate.token == null) releaseGate.token = '';\n",
+      "note": "stale recovery continues when the gate is busy"
+    },
+    {
+      "id": "D4T",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (normHex(token) !== normHex(MAINNET_USDC).replace(/^0x/, '')) return null;\n",
+      "replace": "",
+      "note": "self-heal books a non-USDC settlement"
     },
     {
       "id": "PR3",
@@ -471,13 +492,6 @@
       "find": "  const same = observed != null && movedText != null && String(observed).trim() === String(movedText).trim();\n",
       "replace": "  const same = true;\n",
       "reason": "Near-equivalent. The moved file is unlinked only when it is still stale. The byte compare matters for a live legacy-format lock that is older than the 30 second grace, which this pass does not create."
-    },
-    {
-      "id": "GT1",
-      "file": "services/chit-store/intake.js",
-      "find": "  const releaseGate = acquireGate(io, `${lockFile}.gate`);\n  if (!releaseGate) throw refuseBooked();\n",
-      "replace": "  const releaseGate = () => {};\n  releaseGate.token = '';\n",
-      "reason": "Equivalent. publishLock refuses a live foreign gate before linkSync. Skipping acquireGate does not let a publish land while that gate file is live, and a pre-planted gate is refused on the fast path either way. The release path no longer reads the gate."
     },
     {
       "id": "SH5",

@@ -178,21 +178,9 @@ function restoreQuarantine(io, quarantine, lockFile) {
     unlinkPath(io, quarantine);
     return true;
   } catch {
-    const bump = `${lockFile}.bump.${randomBytes(8).toString('hex')}`;
-    try {
-      io.renameSync(lockFile, bump);
-    } catch {
-      return false; /* path taken: leave the quarantine and do not steal */
-    }
-    try {
-      io.linkSync(quarantine, lockFile);
-      unlinkPath(io, quarantine);
-      unlinkPath(io, bump);
-      return true;
-    } catch {
-      try { io.linkSync(bump, lockFile); } catch { /* occupant stays aside */ }
-      return false; /* path taken: leave the quarantine and do not steal */
-    }
+    // The path holds another body. Leave that body and the quarantine.
+    // Only a stale body may be unlinked. A live body is never moved aside.
+    return false;
   }
 }
 
