@@ -63,6 +63,7 @@ Guide: https://github.com/XFuel-Lab/chit402/blob/main/docs/product/openrouter-br
 - Partner key (when issued): "Authorization: Bearer <key>" or "X-API-Key: <key>". No public demo key.
 - Point any chat-completions client's baseURL at api.chit402.com + /v1. Receipt in x-xfuel-*
   headers and the "xfuel" body field (ES256 issuer signature; it does not prove USDC moved).
+- A collected call returns the book session in the x-xfuel-book-session response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
 
 ## Paid door (USDC / x402)
 
@@ -187,6 +188,7 @@ const XFUEL_LLMS = `# XFuel Protocol
 - Partner key (when issued): "Authorization: Bearer <key>" or "X-API-Key: <key>". No public demo key.
 - Point any compatible chat client's baseURL at this host + /v1. Receipt in x-xfuel-*
   headers and the "xfuel" body field (ES256 issuer signature; it does not prove USDC moved).
+- A collected call returns the book session in the x-xfuel-book-session response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
 - proof_outcome may be pending on the chat body — poll GET /task-status.
 
 ## Paid door (USDC / x402)

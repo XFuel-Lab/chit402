@@ -348,13 +348,14 @@ test('SW-2 sweep and replay race on one row: one line, one receipt', async () =>
   const challenges = new ChallengeStore();
   const nonce = createHash('sha256').update('sw2').digest('hex');
   const txHash = createHash('sha256').update('sw2-tx').digest('hex');
-  let writes = 0;
+  let bodyWrites = 0;
   let inside = 0;
   let maxInside = 0;
   const intakeIo = {
     ...fs,
     writeSync(...args) {
-      writes += 1;
+      const buf = args[1];
+      if (Buffer.isBuffer(buf) && buf.includes(Buffer.from('{"v":1'))) bodyWrites += 1;
       return fs.writeSync(...args);
     },
   };
@@ -369,7 +370,7 @@ test('SW-2 sweep and replay race on one row: one line, one receipt', async () =>
     rememberChallenge(challenges, nonce, txHash);
     putBoth(left, right, txHash, 10);
     runtime(box);
-    writes = 0;
+    bodyWrites = 0;
     const observation = {
       blockNumber: 10,
       blockHash: left.hashOf(10).slice(2),
@@ -405,7 +406,7 @@ test('SW-2 sweep and replay race on one row: one line, one receipt', async () =>
     }));
     const [replayed, sweepResult] = await Promise.all([replay(), swept]);
     assert.equal(maxInside, 1);
-    assert.equal(writes, 1);
+    assert.equal(bodyWrites, 1);
     assert.equal(sweepResult.promoted >= 0, true);
     assert.equal(replayed.status, 202);
     const after = leafOf(box);
@@ -417,7 +418,7 @@ test('SW-2 sweep and replay race on one row: one line, one receipt', async () =>
     assert.equal(again.body.pending_id, after[0].pendingId);
     assert.equal(leafOf(box).length, 1);
     assert.equal(leafOf(box)[0].line, line);
-    assert.equal(writes, 1);
+    assert.equal(bodyWrites, 1);
   } finally {
     finish();
     await left.close();
@@ -435,13 +436,14 @@ test('SW-3 two concurrent sweep passes: one booking', async () => {
   const challenges = new ChallengeStore();
   const nonce = createHash('sha256').update('sw3').digest('hex');
   const txHash = createHash('sha256').update('sw3-tx').digest('hex');
-  let writes = 0;
+  let bodyWrites = 0;
   let inside = 0;
   let maxInside = 0;
   const intakeIo = {
     ...fs,
     writeSync(...args) {
-      writes += 1;
+      const buf = args[1];
+      if (Buffer.isBuffer(buf) && buf.includes(Buffer.from('{"v":1'))) bodyWrites += 1;
       return fs.writeSync(...args);
     },
   };
@@ -456,11 +458,11 @@ test('SW-3 two concurrent sweep passes: one booking', async () => {
     rememberChallenge(challenges, nonce, txHash);
     putBoth(left, right, txHash, 10);
     runtime(box);
-    writes = 0;
+    bodyWrites = 0;
     const opts = sweepOpts(box, left, right, { store: challenges, beforeBook, intakeIo });
     await Promise.all([sweepBaseAwaiting(opts), sweepBaseAwaiting(opts)]);
     assert.equal(maxInside, 1);
-    assert.equal(writes, 1);
+    assert.equal(bodyWrites, 1);
     const rows = leafOf(box);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].state, 'pending_anchor');

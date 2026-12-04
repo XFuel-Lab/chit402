@@ -42,6 +42,8 @@ console.log(chat.choices[0].message.content);
 console.log(chat.xfuel?.verify_url); // signed receipt — no USDC moved
 ```
 
+A collected call returns the book session in the `x-xfuel-book-session` response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
+
 `xfuel/auto` picks a live chat model. `await client.listModels()` lists the rest.
 
 ## Paid USDC (`/task-request`)
