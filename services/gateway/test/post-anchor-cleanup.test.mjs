@@ -3,14 +3,12 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import http from 'node:http';
+import { spawn } from 'node:child_process';import http from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import { fileURLToPath } from 'node:url';import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
 import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
@@ -23,14 +21,12 @@ import {
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
 import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
-import { bindLegacyFinders, legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
-import { renderHoldPage } from '../src/receipt-shell.js';
+import { bindLegacyFinders, legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
 import { UsageSettledLedger } from '../src/usage-settled.js';
 import { ANCHOR_TICK_MS, runAnchorTick, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
-
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
@@ -788,7 +784,6 @@ test('RL7 an intake write fsyncs the directory', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
 test('S4 an older random pending id is the redirect and still resolves', () => {
   const dir = raceDir();
   try {
@@ -1169,10 +1164,11 @@ test('H2-3 pendingId and v13VerifyUrl are set by production code', async () => {
     const task = await parkV13(box, 'task-h2-3', root);
     const key = settledKey(payment);
     assert.equal(key.ok, true);
-    assert.equal(task.meta.pendingId, pendingIdFor(key.hex));
-    assert.equal(typeof task.meta.v13VerifyUrl, 'string');
-    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${task.meta.pendingId}`);
-    assert.equal(task.meta.v13VerifyUrl.endsWith(`/receipt/${pendingIdFor(key.hex)}`), true);
+    const leaf = readIntakeLeaves(box.dir).leaves.find((row) => row.paymentRef === key.hex);
+    assert.equal(typeof leaf.pendingId, 'string');
+    assert.match(leaf.pendingId, /^[0-9a-f]{32}$/);
+    assert.equal(task.meta.pendingId, leaf.pendingId);
+    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
   } finally {
     rmSync(box.root, { recursive: true, force: true });
   }
@@ -1346,8 +1342,7 @@ test('H2-8 legacy-track tasks are unchanged', async () => {
   }
 });
 
-const RACE_CHILD = fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url));
-const RACE_LINE = 'ab'.repeat(1024);
+const RACE_CHILD = fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url));const RACE_LINE = 'ab'.repeat(1024);
 const RACE_CALLER = { bookId: 'aa'.repeat(32), token: 'book-token' };
 
 function raceRef(prefix, n) {
@@ -1596,7 +1591,6 @@ test('L-8 existing single-process behaviour is unchanged', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
 const HOLD_REFRESH = '<meta http-equiv="refresh" content="30">';
 
 test('D-1 pending hold page has a 30 s meta refresh', async () => {
@@ -1859,6 +1853,69 @@ test('N3-64 a 64-char base58 signature is not folded', async () => {
   }
 });
 
+const SIG87 = 'zN18FNVcjry6DLTahpw4BJRYfnu29GPWdksz7EMUbiqx5CKSZgov3AHQXemt18FNVcjry6DLTahpw4BJRYfnu29';
+const SIG88B = 'zN18FNVcjry6DLTahpw4BJRYfnu29GPWdksz7EMUbiqx5CKSZgov3AHQXemt18FNVcjry6DLTahpw4BJRYfnu29G';
+
+test('RX3 an 87-char and an 88-char base58 signature are not folded', async () => {
+  for (const sig of [SIG87, SIG88B]) {
+    assert.equal(sig.length === 87 || sig.length === 88, true);
+    assert.equal(/^[1-9A-HJ-NP-Za-km-z]+$/.test(sig), true);
+    assert.notEqual(sig.toLowerCase(), sig);
+    assert.equal(/[g-z]/i.test(sig), true);
+    assert.equal(/^[0-9a-fA-F]+$/.test(sig), false);
+    assert.equal(txLookupKey(sig), sig);
+    assert.equal(txLookupKey(sig.toLowerCase()), sig.toLowerCase());
+  }
+
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-b87-'));
+  chmodSync(snap, 0o700);
+  try {
+    const tasks = new PersistentTaskStore({ dir: snap, persist: true, autoFlushMs: 0 });
+    for (const [id, sig] of [['task-rx87', SIG87], ['task-rx88', SIG88B]]) {
+      tasks.set(id, {
+        taskId: id,
+        status: 'completed',
+        intent: { paymentRef: `solana:${sig}`, paymentRail: 'solana' },
+      });
+      tasks._refIndex.delete(sig);
+      tasks._refIndex.delete(`solana:${sig}`);
+      assert.equal(tasks.getByPaymentRef(sig).taskId, id);
+      assert.equal(tasks.getByPaymentRef(sig.toLowerCase()), undefined);
+      assert.equal(tasks.getByPaymentRef(`solana:${sig.toLowerCase()}`), undefined);
+    }
+  } finally {
+    rmSync(snap, { recursive: true, force: true });
+  }
+
+  const ledger = new UsageSettledLedger();
+  for (const [id, sig] of [['task-rx87-ledger', SIG87], ['task-rx88-ledger', SIG88B]]) {
+    const recorded = await ledger.append({
+      task_id: id,
+      payment: { rail: 'solana', collected: true, ref: sig, amount: '1' },
+    }, { agentId: 1 });
+    assert.equal(recorded.ok === true || recorded.code === 'duplicate_ref', true);
+    assert.equal(ledger.findByPaymentQuery(sig).task_id, id);
+    assert.equal(ledger.findByPaymentQuery(sig.toLowerCase()), null);
+  }
+
+  const httpd = await httpApp();
+  httpd.listener.activeTasks.set('task-rx87-http', {
+    taskId: 'task-rx87-http',
+    status: 'completed',
+    intent: { paymentRef: `solana:${SIG87}`, paymentRail: 'solana' },
+    issuerSignature: { jws: 'eyJ' },
+    meta: { source: 'openai-gateway' },
+  });
+  try {
+    const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87)}`, { redirect: 'manual' });
+    assert.equal(hit.status, 302);
+    assert.equal(hit.headers.get('location').endsWith('/receipt/task-rx87-http'), true);
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87.toLowerCase())}`, { redirect: 'manual' });
+    assert.equal(miss.headers.get('location'), null);
+  } finally {
+    await httpd.close();
+  }
+});
 test('RR1 a doubled row is counted once', async () => {
   const dir = raceDir();
   try {
@@ -2056,7 +2113,83 @@ test('PR3 a long hold on the awaiting path stays retryable and writes no refund 
   }
 });
 
+test('B1-1 an EIO on the awaiting path is intake_unavailable and writes no refund leaf', async () => {
+  const box = world([PAYER]);
+  const issue = paidIssue(box, '71'.repeat(32), false);
+  issue.intakeIo = {
+    ...fs,
+    openSync(p, flags, mode) {
+      if (String(p).endsWith('.tmp')) {
+        const err = new Error('eio');
+        err.code = 'EIO';
+        throw err;
+      }
+      return fs.openSync(p, flags, mode);
+    },
+  };
+  try {
+    const started = Date.now();
+    const issued = await issueHouseReceipt(issue);
+    assert.ok(Date.now() - started < 200, `elapsed ${Date.now() - started}`);
+    assert.equal(issued.status, 503, JSON.stringify(issued.body));
+    assert.equal(issued.body.code, 'intake_unavailable');
+    assert.equal(issued.body.paid, true);
+    assert.equal(issued.body.retryable, false);
+    assert.equal(issued.paid, true);
+    assert.equal(issued.retryAfter, null);
+    assert.notEqual(issued.body.state, 'refund_owed');
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
 
+function failFirstIntakeRead() {
+  let failed = false;
+  return {
+    ...fs,
+    openSync(p, flags, mode) {
+      const path = String(p);
+      if (!failed && path.endsWith('pending-intake.json') && !path.endsWith('.tmp')) {
+        failed = true;
+        const err = new Error('transient');
+        err.code = 'EIO';
+        throw err;
+      }
+      return fs.openSync(p, flags, mode);
+    },
+  };
+}
+
+test('PU2 a transient read failure then a good reread is not a refund', async () => {
+  const box = world([PAYER]);
+  writeFileSync(join(box.dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [] })}\n`, { mode: 0o600 });
+  const readyIssue = paidIssue(box, '72'.repeat(32), true);
+  readyIssue.intakeIo = failFirstIntakeRead();
+  const awaitIssue = paidIssue(box, '73'.repeat(32), false);
+  awaitIssue.intakeIo = failFirstIntakeRead();
+  try {
+    const ready = await issueHouseReceipt(readyIssue);
+    assert.equal(ready.status, 503, JSON.stringify(ready.body));
+    assert.equal(ready.body.code, 'intake_unavailable');
+    assert.equal(ready.body.paid, true);
+    assert.equal(ready.body.retryable, false);
+    assert.notEqual(ready.status, 409);
+    assert.notEqual(ready.body.code, 'refund_owed');
+    const parked = await issueHouseReceipt(awaitIssue);
+    assert.equal(parked.status, 503, JSON.stringify(parked.body));
+    assert.equal(parked.body.code, 'intake_unavailable');
+    assert.equal(parked.body.paid, true);
+    assert.equal(parked.body.retryable, false);
+    assert.notEqual(parked.status, 409);
+    assert.notEqual(parked.body.code, 'refund_owed');
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 0);
+    assert.equal(leaves.filter((row) => row.state === 'refund_owed').length, 0);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
 test('B-1 txLookupKey leaves mixed-case base58 unchanged', () => {
   assert.equal(txLookupKey(BASE58), BASE58);
   assert.equal(txLookupKey(`solana:${BASE58}`), `solana:${BASE58}`);
@@ -2761,7 +2894,6 @@ test('SH4 heal does not promote an awaiting_block leaf', async () => {
     rmSync(box.root, { recursive: true, force: true });
   }
 });
-
 test('D3-7 an unreadable intake on the paid path is intake_unavailable', async () => {
   flagsOn();
   const box = world([PAYER]);

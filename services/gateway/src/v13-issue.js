@@ -347,13 +347,47 @@ function intakeUnavailable(input) {
   };
 }
 
+function permanentStore(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.permanent === true) return true;
+  const cause = err.cause;
+  if (!cause || typeof cause !== 'object') return false;
+  // A bare intake_not_booked is contention. Any other cause is a store outage.
+  if (cause.code === 'intake_not_booked') return false;
+  return true;
+}
+
+// bookAwaiting returns intake_not_booked and keeps the cause on a local error.
+// Watch the io so a real store error is still visible to bookPaid.
+function watchStoreIo(io) {
+  const seen = { err: null };
+  if (!io || typeof io !== 'object') return { io, seen };
+  const wrapped = Object.create(io);
+  for (const name of ['mkdirSync', 'chmodSync', 'openSync', 'fchmodSync', 'writeSync', 'fsyncSync', 'closeSync', 'renameSync']) {
+    if (typeof io[name] !== 'function') continue;
+    wrapped[name] = function watched(...args) {
+      try {
+        return io[name].apply(io, args);
+      } catch (err) {
+        seen.err = err;
+        throw err;
+      }
+    };
+  }
+  return { io: wrapped, seen };
+}
+
+function storeOutage(err) {
+  return !!(err && typeof err === 'object' && err.code !== 'intake_not_booked');
+}
+
 async function bookPaid(run) {
   let last = null;
   for (let attempt = 0; attempt < INTAKE_BOOK_ATTEMPTS; attempt += 1) {
     try {
       last = run();
     } catch (err) {
-      if (err && err.permanent === true) return { ok: false, reason: 'intake_unavailable' };
+      if (permanentStore(err)) return { ok: false, reason: 'intake_unavailable' };
       if (!err || err.code !== 'intake_not_booked') throw err;
       last = { ok: false, reason: 'intake_not_booked' };
     }
@@ -516,6 +550,17 @@ function bindHold(dir, keyHex, caller, held) {
   });
 }
 
+function rereadPaidIntake(input, keyHex) {
+  try {
+    const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
+    const existing = findByPaymentRef(intake, keyHex);
+    if (existing) return liveHold(input, keyHex, existing);
+  } catch {
+    return intakeUnavailable(input);
+  }
+  return intakeUnavailable(input);
+}
+
 function liveHold(input, keyHex, row) {
   if (houseRowRetired(row)) return retiredAnswer(row);
   const kind = row.state === 'not_settled' ? 'not_settled' : 'pending_anchor';
@@ -526,17 +571,6 @@ function liveHold(input, keyHex, row) {
     held.bytes = Buffer.from(JSON.stringify(held.body));
   }
   return stampHeld(held, row);
-}
-
-function rereadPaidIntake(input, keyHex) {
-  try {
-    const intake = openIntake(intakeDirOf(input), { io: intakeIo(input) });
-    const existing = findByPaymentRef(intake, keyHex);
-    if (existing) return liveHold(input, keyHex, existing);
-  } catch {
-    return intakeUnavailable(input);
-  }
-  return intakeUnavailable(input);
 }
 
 function refundWithoutId(input) {
@@ -727,12 +761,23 @@ async function issueV13(input) {
         } catch {
           return rereadPaidIntake(input, key.hex);
         }
-        const parked = await bookPaid(() => bookAwaiting(intake, {
-          paymentRef: key.hex,
-          caller: input.caller,
-          paymentHash: input.paymentHash,
-          txHash: observation.txHash || null,
-        }));
+        const watch = watchStoreIo(intake.io);
+        const parked = await bookPaid(() => {
+          watch.seen.err = null;
+          const result = bookAwaiting({ ...intake, io: watch.io }, {
+            paymentRef: key.hex,
+            caller: input.caller,
+            paymentHash: input.paymentHash,
+            txHash: observation.txHash || null,
+          });
+          if (result && result.ok !== true && result.reason === 'intake_not_booked' && storeOutage(watch.seen.err)) {
+            const err = new Error('intake not booked');
+            err.code = 'intake_not_booked';
+            err.cause = watch.seen.err;
+            throw err;
+          }
+          return result;
+        });
         if (!parked || parked.ok !== true || !parked.row || typeof parked.row.pendingId !== 'string') {
           if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);
           if (parked && parked.reason === 'intake_unavailable') return intakeUnavailable(input);
