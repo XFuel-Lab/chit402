@@ -654,6 +654,10 @@ async function meterV1Request(req, res, {
     }
 
     if (decision.kind === 'house_answer') {
+      if (decision.booked === true) {
+        const task = v13TaskForPayment(decision.paymentRef);
+        rememberV13Target(task, decision.payment, baseUrl, { status: decision.status, body: decision.body });
+      }
       if (activeHold) await spendHolds.release(activeHold.request_id);
       if (decision.retryAfter != null) res.set('Retry-After', String(decision.retryAfter));
       res.status(decision.status || 202).json(decision.body || {});
@@ -1789,6 +1793,21 @@ function settleHouseObservation(payment) {
     txHash: obs.txHash,
     hourStart: obs.hourStart,
   };
+}
+
+function v13TaskForPayment(paymentRef) {
+  if (!paymentRef) return null;
+  let listener;
+  try { listener = getAIListener(); } catch { return null; }
+  const tasks = listener && listener.activeTasks;
+  if (!tasks || typeof tasks.values !== 'function') return null;
+  let found = null;
+  for (const task of tasks.values()) {
+    if (!task || task.meta?.receiptTrack !== 'v13') continue;
+    if (task.intent?.paymentRef !== paymentRef) continue;
+    found = task;
+  }
+  return found;
 }
 
 export function rememberV13Target(task, payment, baseUrl, issued) {

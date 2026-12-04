@@ -1688,6 +1688,200 @@ test('R3 a paid chat 503 while the lock is held replays into one leaf and one se
   }
 });
 
+test('SHOULD-1 a paid chat replay stays 503 until the awaiting row is booked, then one real redirect', async () => {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  const txRef = `0x${'6a'.repeat(32)}`;
+  let settles = 0;
+  const rpcMode = { receipt: false };
+  const fac = await listenLocal((req, res) => {
+    if (String(req.url || '').endsWith('/settle')) settles += 1;
+    const payload = String(req.url || '').endsWith('/verify')
+      ? { isValid: true, valid: true, payer: PAYER }
+      : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+  const word = (hex) => `0x${String(hex).replace(/^0x/i, '').toLowerCase().padStart(64, '0')}`;
+  const rpc = await listenLocal((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+      const block = { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` };
+      let result = block;
+      if (parsed.method === 'eth_getTransactionReceipt') {
+        result = rpcMode.receipt ? {
+          status: '0x1',
+          blockNumber: '0x28',
+          blockHash: block.hash,
+          transactionIndex: '0x1',
+          logs: [{
+            address: `0x${TOKEN.toLowerCase()}`,
+            topics: [transferTopic, word('11'.repeat(20)), word(payTo)],
+            data: word('7d0'),
+            logIndex: '0x0',
+          }],
+        } : null;
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
+    });
+  });
+  const { default: config } = await import('../src/config.js');
+  const { clearChainReaderForTests, setChainReaderForTests } = await import('../src/x402-chain.js');
+  const { stopBaseAwaitingSweep } = await import('../src/x402-settle.js');
+  const express = (await import('express')).default;
+  const prevX402 = { ...config.x402 };
+  const prevBase = config.service?.publicBaseUrl;
+  config.x402.enabled = true;
+  config.x402.network = 'base';
+  config.x402.payTo = payTo;
+  config.x402.gatewayUrl = fac.url;
+  config.x402.facilitatorProvider = 'zan';
+  config.x402.baseRpcUrl = rpc.url;
+  config.x402.apiKey = 'testkey';
+  setChainReaderForTests(async ({ challenge, facilitator }) => {
+    const tx = facilitator?.transaction || facilitator?.txRef || null;
+    const payer = facilitator?.payer || null;
+    if (!challenge || !tx || !payer) return { ok: false, code: 'settle_unconfirmed' };
+    return {
+      ok: true,
+      confirmed: true,
+      amount: String(challenge.amount),
+      payer,
+      payTo: challenge.payTo,
+      transaction: tx,
+      network: challenge.network,
+      logIndex: 0,
+      blockNumber: 40,
+      transactionIndex: 1,
+      localLogIndex: 0,
+      slot: null,
+    };
+  });
+  flagsOn();
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  stopBaseAwaitingSweep();
+  const bound = houseAuthorizationKey({
+    chainId: 8453,
+    token: TOKEN.toLowerCase(),
+    authorizer: '11'.repeat(20),
+    nonce: '4e'.repeat(32),
+  });
+  assert.equal(bound.ok, true);
+  plantAwaiting(box, bound.hex);
+  const hold = holdIntake(box.dir);
+  let server;
+  try {
+    if (config.service) config.service.publicBaseUrl = httpd.base;
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${'4e'.repeat(32)}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    const seen = new Set(httpd.listener.activeTasks.keys());
+    await hold.ready;
+    const paidHeaders = {
+      'content-type': 'application/json',
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const paid = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const missedText = await paid.text();
+    let missed = {};
+    try { missed = JSON.parse(missedText); } catch { missed = { raw: missedText }; }
+    assert.equal(paid.status, 503, missedText);
+    assert.equal(missed.code, 'intake_not_booked');
+    assert.equal(missed.retryable, true);
+    const opened = [...httpd.listener.activeTasks.keys()].filter((id) => !seen.has(id));
+    assert.equal(opened.length, 1);
+    const taskUrl = `${httpd.base}/receipt/${opened[0]}?format=json`;
+    hold.release();
+    rpcMode.receipt = false;
+    const cold = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const coldText = await cold.text();
+    let coldBody = {};
+    try { coldBody = JSON.parse(coldText); } catch { coldBody = { raw: coldText }; }
+    assert.equal(cold.status, 503, coldText);
+    assert.equal(coldBody.code, 'intake_not_booked');
+    assert.equal(coldBody.retryable, true);
+    const parked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].state, 'awaiting_block');
+    assert.equal(parked[0].line, null);
+    assert.equal(parked[0].paymentRef, bound.hex);
+    const orphan = await fetch(taskUrl, { redirect: 'manual' });
+    assert.equal(orphan.status, 409);
+    assert.equal(orphan.headers.get('location'), null);
+    assert.equal(await orphan.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    rpcMode.receipt = true;
+    const warm = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const warmText = await warm.text();
+    assert.equal(warm.status, 202, warmText);
+    assert.equal(settles, 1);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+    assert.equal(leaves[0].paymentRef, bound.hex);
+    assert.match(leaves[0].pendingId, /^[0-9a-f]{32}$/);
+    assert.equal(leaves[0].line == null, false);
+    const hops = await hopsOf(taskUrl);
+    assert.equal(hops.length, 2, JSON.stringify(hops.map((hop) => ({ status: hop.status, location: hop.location }))));
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${httpd.base}/receipt/${leaves[0].pendingId}`);
+    assert.match(hops[0].location, /\/receipt\/[0-9a-f]{32}$/);
+    assert.equal(hops[1].status, 202);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    stopBaseAwaitingSweep();
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    Object.assign(config.x402, prevX402);
+    if (config.service) config.service.publicBaseUrl = prevBase;
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await httpd.close();
+    await fac.close();
+    await rpc.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 function plantSpent(store, id, authNonce) {
   store.put(id, { state: 'claimed', expiresAt: Date.now() + 60_000 });
   store.markSpent(id, {
