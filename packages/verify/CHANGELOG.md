@@ -5,6 +5,12 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 
 ## Unreleased
 
+### Fixed: already-served outer possession `session`
+- A top-level outer `session` that is 64 lowercase hex, while the signed `session` claim is JSON `null`, is reported as `not_covered_by_signature` instead of `claim_mismatch`. The exit code is whatever the other checks give. The label does not turn a 1 or a 2 into 0. Nothing else is tolerated.
+- Human output adds `session: not covered by signature (unsigned possession field; ignored for this verdict)` after the verdict line. The session value is not printed.
+- A duplicate `session` key, or a duplicate of any compared key, at the top level of the outer JSON or inside the signed payload fails closed (exit 1) and is not labeled.
+- `unsigned_fields` is unchanged. Version stays `0.5.0-pre.0`. Not published.
+
 ### Added: served v13 holder receipt
 - A holder body with the exact 18 served keys is checked on the same path as the verifier shape. The contract is the one ceremony pin for the line's chain. `root`, `stateRoot`, `size`, and `hourStart` must match that epoch's anchored head (`served_field_mismatch`, exit 1). `id`, `bookId`, and `epochProof` are parsed and the verdict says they are not checked.
 - A duplicate JSON key in a file, on stdin, or in a JSON string is `bad_receipt` for either v13 shape. A library caller that passes an already-parsed object has already lost the earlier value, so that duplicate cannot be seen.

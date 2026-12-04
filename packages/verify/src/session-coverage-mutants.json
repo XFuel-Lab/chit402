@@ -1,0 +1,62 @@
+{
+  "suite": {
+    "argv": ["npx", "tsc", "--pretty", "false", "--incremental", "false"]
+  },
+  "test": ["node", "--test", "--test-concurrency=1", "test/session-outer-050.test.mjs"],
+  "mutants": [
+    {
+      "id": "widen_outer_only",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return false; // outer-only fields are not tolerated",
+      "replace": "return true; // outer-only fields are not tolerated"
+    },
+    {
+      "id": "case_or_nfkc",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return path;",
+      "replace": "return path.normalize('NFKC').toLowerCase();"
+    },
+    {
+      "id": "drop_signed_null",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return signed === null;",
+      "replace": "return true;"
+    },
+    {
+      "id": "accept_object_array",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "if (Array.isArray(outer) || (outer !== null && typeof outer === 'object')) return false;",
+      "replace": "if (Array.isArray(outer) || (outer !== null && typeof outer === 'object')) return true;"
+    },
+    {
+      "id": "drop_duplicate_keys",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return scanBlockingDuplicateKeys(outerText, signedText, signedTopKeys);",
+      "replace": "return [];"
+    },
+    {
+      "id": "label_forces_exit_0",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return exit;",
+      "replace": "return labeled ? 0 : exit;"
+    },
+    {
+      "id": "print_session_value",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return 'hex64';",
+      "replace": "return outer;"
+    },
+    {
+      "id": "nested_paths",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "return canonicalTolerancePath(path) === SESSION_TOLERANCE_PATH;",
+      "replace": "return canonicalTolerancePath(path) === SESSION_TOLERANCE_PATH || path.endsWith('.session');"
+    },
+    {
+      "id": "uppercase_hex",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "const SESSION_HEX64 = /^[0-9a-f]{64}$/;",
+      "replace": "const SESSION_HEX64 = /^[0-9a-fA-F]{64}$/;"
+    }
+  ]
+}

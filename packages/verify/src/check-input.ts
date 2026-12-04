@@ -53,6 +53,7 @@ import { verifyTreeHeadTrust } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
+import { stampSessionCoverage } from './session-coverage.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
   parsePublicAttestation,
@@ -1090,6 +1091,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     checkPayer,
     rpcUrl: options.rpcUrl || process.env.BASE_RPC_URL || BASE_RPC_URL,
     solanaRpcUrl: options.solanaRpcUrl || process.env.SOLANA_RPC_URL || SOLANA_RPC_URL,
+    rawText,
     ...historyOptions(resolved),
   }));
 
@@ -1155,6 +1157,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       reason: result.payer_binding.valid ? null : result.payer_binding.reason,
     };
   }
+  stampSessionCoverage(verdict, result.not_covered_by_signature);
   return linesOutcome(verdict);
 }
 
