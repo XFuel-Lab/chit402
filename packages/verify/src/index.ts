@@ -1366,9 +1366,11 @@ export function outerClaimReport(
   const blocked = blockingDuplicateKeys(outerText, signedText, Object.keys(claims));
   const kept: ClaimMismatch[] = [];
   const notCovered: NotCoveredBySignature[] = [];
-  if (blocked.length > 0) {
+  // A scan that did not finish is not a mismatch. The label stays off.
+  if (blocked.unscannable) return { mismatches, notCovered };
+  if (blocked.keys.length > 0) {
     kept.push(...mismatches);
-    for (const key of blocked) {
+    for (const key of blocked.keys) {
       kept.push({ field: key, outer: null, signed: null });
     }
   } else {

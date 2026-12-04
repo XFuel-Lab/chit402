@@ -612,23 +612,39 @@ test('D7 CLI duplicate session keys on a file and on stdin do not take the label
   assertNoSecret(stdinCli.stderr || '', 'cli-stdin-err');
 });
 
-test('D4 unscannable rawText blocks the label and keeps the fail-closed exit', async () => {
-  const doc = withSession(receipt);
-  const open = await verifyReceipt(doc, asRaw(doc));
-  assert.equal(open.verdict.exit_code, 2);
-
+test('D4 an unscannable scan keeps the base exit and withholds the label', async () => {
+  const plain = clone(receipt);
+  const plainBase = await verifyReceipt(plain, opts);
   const deep = `${'{"a":'.repeat(65)}null${'}'.repeat(65)}`;
-  const deepResult = await verifyReceipt(doc, { ...opts, rawText: deep });
-  assert.equal(deepResult.not_covered_by_signature, undefined);
-  assert.equal(deepResult.verdict.exit_code, 1);
-  assert.notEqual(deepResult.verdict.exit_code, open.verdict.exit_code);
-  assertNoSecret(blob(deepResult), 'deep');
 
-  // One leading BOM is stripped. A second one is still unscannable.
-  const bomLeft = await verifyReceipt(doc, { ...opts, rawText: `\uFEFF\uFEFF${JSON.stringify(doc)}` });
-  assert.equal(bomLeft.not_covered_by_signature, undefined);
-  assert.equal(bomLeft.verdict.exit_code, deepResult.verdict.exit_code);
-  assertNoSecret(blob(bomLeft), 'bom-left');
+  async function sameAsBase(head, base, where) {
+    assert.equal(head.verdict.exit_code, base.verdict.exit_code, where);
+    assert.equal(head.verdict.reason, base.verdict.reason, where);
+    assert.equal(head.not_covered_by_signature, undefined, where);
+    assert.equal(head.claim_mismatches.some((row) => row.field === 'duplicate_json_key'), false, where);
+    assert.equal(head.errors.join('\n').includes('duplicate_json_key'), false, where);
+    assertNoSecret(blob(head), where);
+  }
+
+  // (a) plain receipt, nesting 65.
+  await sameAsBase(
+    await verifyReceipt(plain, { ...opts, rawText: deep }),
+    plainBase,
+    'plain-nest',
+  );
+  // (b) plain receipt, a second leading BOM.
+  await sameAsBase(
+    await verifyReceipt(plain, { ...opts, rawText: `\uFEFF\uFEFF${JSON.stringify(plain)}` }),
+    plainBase,
+    'plain-bom2',
+  );
+  // (c) outer session, nesting 65. Base is the receipt with no tolerance.
+  const session = withSession(receipt);
+  await sameAsBase(
+    await verifyReceipt(session, { ...opts, rawText: deep }),
+    await verifyReceipt(session, opts),
+    'session-nest',
+  );
 });
 
 test('one leading BOM is stripped and does not change the exit', async () => {

@@ -32,7 +32,7 @@
       "id": "drop_duplicate_keys",
       "file": "packages/verify/src/session-coverage.ts",
       "find": "return scanBlockingDuplicateKeys(outerText, signedText, signedTopKeys);",
-      "replace": "return [];"
+      "replace": "return { keys: [], unscannable: false };"
     },
     {
       "id": "label_forces_exit_0",
@@ -61,8 +61,8 @@
     {
       "id": "drop_scan_block",
       "file": "packages/verify/src/session-coverage.ts",
-      "find": "found.add('duplicate_json_key'); // unscannable text blocks the label",
-      "replace": "void found;"
+      "find": "return true; // unscannable text withholds the label",
+      "replace": "return false;"
     },
     {
       "id": "drop_cli_raw_text",

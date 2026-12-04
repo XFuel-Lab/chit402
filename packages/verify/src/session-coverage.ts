@@ -277,43 +277,56 @@ function scanDuplicateKeys(text: string, scope: 'top' | 'deep'): string[] | null
   return [...found];
 }
 
+export interface DuplicateKeyScan {
+  /** Compared keys that appear twice. Empty when the scan cannot finish. */
+  keys: string[];
+  /**
+   * The text could not be scanned. The session label stays off and no
+   * mismatch is added. The other checks are the ones the receipt already had.
+   */
+  unscannable: boolean;
+}
+
 /**
  * Duplicate `session`, or a duplicate of any compared key, blocks the
- * tolerance. A scan that cannot finish blocks it too.
+ * tolerance. A scan that cannot finish withholds the label and adds nothing.
  */
 export function blockingDuplicateKeys(
   outerText: string | null,
   signedText: string | null,
   signedTopKeys: readonly string[],
-): string[] {
+): DuplicateKeyScan {
   return scanBlockingDuplicateKeys(outerText, signedText, signedTopKeys);
 }
 
-function takeScan(dups: string[] | null, found: Set<string>): string[] {
-  if (dups == null) {
-    found.add('duplicate_json_key'); // unscannable text blocks the label
-    return [];
-  }
-  return dups;
+function withholdUnscannable(dups: string[] | null): boolean {
+  if (dups == null) return true; // unscannable text withholds the label
+  return false;
 }
 
 function scanBlockingDuplicateKeys(
   outerText: string | null,
   signedText: string | null,
   signedTopKeys: readonly string[],
-): string[] {
+): DuplicateKeyScan {
   const found = new Set<string>();
+  let unscannable = false;
   if (signedText != null) {
-    for (const key of takeScan(duplicateKeyNames(signedText, 'deep'), found)) found.add(key);
+    const dups = duplicateKeyNames(signedText, 'deep');
+    if (withholdUnscannable(dups)) unscannable = true;
+    else for (const key of dups ?? []) found.add(key);
   }
   if (outerText != null) {
-    const compared = new Set<string>(signedTopKeys);
-    compared.add(SESSION_TOLERANCE_PATH);
-    for (const key of takeScan(duplicateKeyNames(outerText, 'top'), found)) {
-      if (compared.has(key)) found.add(key);
+    const dups = duplicateKeyNames(outerText, 'top');
+    if (withholdUnscannable(dups)) unscannable = true;
+    else {
+      const compared = new Set<string>(signedTopKeys);
+      compared.add(SESSION_TOLERANCE_PATH);
+      for (const key of dups ?? []) if (compared.has(key)) found.add(key);
     }
   }
-  return [...found];
+  if (unscannable) return { keys: [], unscannable: true };
+  return { keys: [...found], unscannable: false };
 }
 
 export function jwsPayloadText(receipt: unknown): string | null {

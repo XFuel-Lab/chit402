@@ -10,7 +10,7 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 - Human output adds `session: not covered by signature (unsigned possession field; ignored for this verdict)` after the verdict line. The session value is not printed.
 - A duplicate `session` key, or a duplicate of any compared key, at the top level of the outer JSON or inside the signed payload fails closed (exit 1) and is not labeled.
 - `unsigned_fields` is unchanged. Version stays `0.5.0-pre.0`. Not published.
-- The label is applied only when `rawText` is passed. A library object without it stays `claim_mismatch`. One leading U+FEFF on that text is stripped before the scan and before the CLI parses the file. Text the scan cannot read fails closed.
+- The label is applied only when `rawText` is passed. A library object without it stays `claim_mismatch`. One leading U+FEFF on that text is stripped before the scan and before the CLI parses the file. A scan that cannot finish withholds the label and does not add a mismatch.
 - Mismatch display for a leaf named `session` in any ASCII case (`Session`, `SESSION`) shows a kind, not the value. The allowlist stays an exact match.
 
 ### Added: served v13 holder receipt
