@@ -136,6 +136,7 @@ import {
   sessionMismatchText,
   sessionQualifies,
   stampSessionCoverage,
+  stripOneLeadingBom,
   valueAtPath,
   type NotCoveredBySignature,
 } from './session-coverage.js';
@@ -1260,8 +1261,14 @@ function schemaIsNotACopy(path: string): boolean {
   return path === 'schema';
 }
 
+function sessionLeaf(path: string): string {
+  const dot = path.lastIndexOf('.');
+  return dot === -1 ? path : path.slice(dot + 1);
+}
+
+/** Display only. `Session` and `SESSION` redact; the allowlist stays exact. */
 function sessionPathShown(path: string): boolean {
-  return path === 'session' || path.endsWith('.session');
+  return sessionLeaf(path).toLowerCase() === 'session';
 }
 
 function claimShown(path: string, value: unknown): string | null {
@@ -1350,8 +1357,13 @@ export function outerClaimReport(
       mismatches.push({ field: 'receipt_id', outer: formatClaim(outer), signed });
     }
   }
-  const signedText = raw.signedPayloadText !== undefined ? raw.signedPayloadText : jwsPayloadText(receipt);
-  const blocked = blockingDuplicateKeys(raw.outerText ?? null, signedText, Object.keys(claims));
+  // No raw text: JSON.parse already dropped earlier keys. The label stays off.
+  const outerText = typeof raw.outerText === 'string' ? stripOneLeadingBom(raw.outerText) : null;
+  if (outerText == null) return { mismatches, notCovered: [] };
+  const signedText = raw.signedPayloadText !== undefined
+    ? (raw.signedPayloadText == null ? null : stripOneLeadingBom(raw.signedPayloadText))
+    : jwsPayloadText(receipt);
+  const blocked = blockingDuplicateKeys(outerText, signedText, Object.keys(claims));
   const kept: ClaimMismatch[] = [];
   const notCovered: NotCoveredBySignature[] = [];
   if (blocked.length > 0) {
@@ -1715,8 +1727,10 @@ export interface VerifyReceiptOptions {
   /** Holder salt. 64 lowercase hex. Malformed values are rejected, not normalized. */
   salt?: string | null;
   /**
-   * Raw receipt JSON before `JSON.parse`. Duplicate top-level keys are
-   * invisible on an already-parsed object. The CLI passes the file or stdin.
+   * Raw receipt JSON before `JSON.parse`. Duplicate keys survive only in
+   * this text. The CLI passes the file or stdin. Without it the session
+   * label is not applied: a library object falls back to `claim_mismatch`.
+   * One leading U+FEFF is stripped before the scan.
    */
   rawText?: string | null;
   /**

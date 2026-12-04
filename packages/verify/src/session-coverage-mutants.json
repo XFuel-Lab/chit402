@@ -57,6 +57,18 @@
       "file": "packages/verify/src/session-coverage.ts",
       "find": "const SESSION_HEX64 = /^[0-9a-f]{64}$/;",
       "replace": "const SESSION_HEX64 = /^[0-9a-fA-F]{64}$/;"
+    },
+    {
+      "id": "drop_scan_block",
+      "file": "packages/verify/src/session-coverage.ts",
+      "find": "found.add('duplicate_json_key'); // unscannable text blocks the label",
+      "replace": "void found;"
+    },
+    {
+      "id": "drop_cli_raw_text",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "rawText,\n    ...historyOptions(resolved),",
+      "replace": "...historyOptions(resolved),"
     }
   ]
 }

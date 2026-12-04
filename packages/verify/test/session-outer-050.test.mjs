@@ -84,6 +84,10 @@ const opts = {
   },
 };
 
+function asRaw(doc, extra = {}) {
+  return { ...opts, ...extra, rawText: JSON.stringify(doc) };
+}
+
 function blob(value) {
   return JSON.stringify(value);
 }
@@ -105,8 +109,10 @@ test('B-T0 qualifying outer session keeps the exit and hides the value', async (
   assert.equal(claimsOf(receipt).session, null);
   assert.equal(Object.prototype.hasOwnProperty.call(receipt, 'session'), false);
 
-  const before = await verifyReceipt(clone(receipt), opts);
-  const after = await verifyReceipt(withSession(receipt), opts);
+  const beforeDoc = clone(receipt);
+  const afterDoc = withSession(receipt);
+  const before = await verifyReceipt(beforeDoc, asRaw(beforeDoc));
+  const after = await verifyReceipt(afterDoc, asRaw(afterDoc));
   assert.equal(after.verdict.exit_code, before.verdict.exit_code);
   assert.equal(after.verdict.exit_code, 2);
   assert.equal(after.verdict.reason, before.verdict.reason);
@@ -166,7 +172,7 @@ test('B-T1 payment, key, and log forges still fail with a qualifying session', a
   for (const [name, forge] of Object.entries(forges)) {
     const doc = clone(base);
     forge(doc);
-    const result = await verifyReceipt(doc, opts);
+    const result = await verifyReceipt(doc, asRaw(doc));
     assert.equal(result.verdict.exit_code, 1, name);
     assert.notEqual(result.verdict.reason, null, name);
     assert.ok(!result.claim_mismatches.some((row) => row.field === name && row.outer === HEX), name);
@@ -176,17 +182,16 @@ test('B-T1 payment, key, and log forges still fail with a qualifying session', a
   const chain = withClaims(base, (claims) => { claims.chainId = '8453'; });
   chain.chainId = '1';
   chain.session = HEX;
-  const chainResult = await verifyReceipt(chain, opts);
+  const chainResult = await verifyReceipt(chain, asRaw(chain));
   assert.equal(chainResult.verdict.exit_code, 1);
   assert.ok(chainResult.claim_mismatches.some((row) => row.field === 'chainId'));
   assert.deepEqual(chainResult.not_covered_by_signature, [LABEL]);
 
   const logged = clone(base);
-  const result = await verifyReceipt(logged, {
-    ...opts,
+  const result = await verifyReceipt(logged, asRaw(logged, {
     head: { root: receipt.tree_head_hash, tree_size: receipt.inclusion.tree_size },
     inclusion: { ...receipt.inclusion, leaf_index: 0 },
-  });
+  }));
   assert.equal(result.verdict.exit_code, 1);
   assert.deepEqual(result.not_covered_by_signature, [LABEL]);
   assertNoSecret(blob(result), 'log-index');
@@ -196,7 +201,7 @@ test('B-T2 outer-only names stay unsigned and a changed signed field fails', asy
   const doc = withSession(receipt);
   doc.session_note = HEX;
   doc.book_session = HEX;
-  const extra = await verifyReceipt(doc, opts);
+  const extra = await verifyReceipt(doc, asRaw(doc));
   assert.ok(extra.unsigned_fields.includes('session_note'));
   assert.ok(extra.unsigned_fields.includes('book_session'));
   assert.deepEqual(extra.not_covered_by_signature, [LABEL]);
@@ -212,14 +217,14 @@ test('B-T2 outer-only names stay unsigned and a changed signed field fails', asy
   assert.equal(claimsOf(receipt).action, null);
   const changed = withSession(receipt);
   changed.action = HEX;
-  const action = await verifyReceipt(changed, opts);
+  const action = await verifyReceipt(changed, asRaw(changed));
   assert.equal(action.verdict.exit_code, 1);
   assert.ok(action.claim_mismatches.some((row) => row.field === 'action'));
   assert.equal(action.not_covered_by_signature.some((row) => row.path === 'action'), false);
 
   const amount = withSession(receipt);
   amount.payment = { ...amount.payment, gross_amount: '1' };
-  const amountResult = await verifyReceipt(amount, opts);
+  const amountResult = await verifyReceipt(amount, asRaw(amount));
   assert.equal(amountResult.verdict.exit_code, 1);
   assert.equal(amountResult.verdict.reason, 'claim_mismatch');
   assert.ok(amountResult.claim_mismatches.some((row) => row.field === 'payment.gross_amount'));
@@ -237,11 +242,14 @@ test('B-T3 lookalike session keys are not the allowlisted path', async () => {
 
     const signed = withClaims(receipt, (claims) => { claims[name] = null; });
     signed[name] = HEX;
-    const differed = await verifyReceipt(signed, opts);
+    const differed = await verifyReceipt(signed, asRaw(signed));
     assert.equal(differed.verdict.exit_code, 1, name);
     assert.ok(differed.claim_mismatches.some((row) => row.field === name), name);
     assert.equal(differed.not_covered_by_signature, undefined, name);
-    assert.equal(JSON.stringify(differed.not_covered_by_signature ?? null).includes(HEX), false, name);
+    if (name.toLowerCase() === 'session') {
+      assertNoSecret(blob(differed), `${name} signed`);
+      assertNoSecret(differed.errors.join('\n'), `${name} errors`);
+    }
   }
 });
 
@@ -289,7 +297,7 @@ test('B-T4 duplicate session or payment keys fail closed with no label', async (
 test('B-T5 object and array outer session values are claim_mismatch', async () => {
   for (const value of [{ session: HEX }, [HEX]]) {
     const doc = withSession(receipt, value);
-    const result = await verifyReceipt(doc, opts);
+    const result = await verifyReceipt(doc, asRaw(doc));
     assert.equal(result.verdict.exit_code, 1);
     assert.equal(result.verdict.reason, 'claim_mismatch');
     assert.ok(result.claim_mismatches.some((row) => row.field === 'session'));
@@ -302,7 +310,7 @@ test('B-T5 object and array outer session values are claim_mismatch', async () =
 test('B-T6 a non-null signed session that differs is claim_mismatch', async () => {
   const asString = withClaims(receipt, (claims) => { claims.session = 'delegation-token'; });
   asString.session = HEX;
-  const stringResult = await verifyReceipt(asString, opts);
+  const stringResult = await verifyReceipt(asString, asRaw(asString));
   assert.equal(stringResult.verdict.exit_code, 1);
   assert.ok(stringResult.claim_mismatches.some((row) => row.field === 'session'));
   assert.equal(stringResult.not_covered_by_signature, undefined);
@@ -310,7 +318,7 @@ test('B-T6 a non-null signed session that differs is claim_mismatch', async () =
 
   const asObject = withClaims(receipt, (claims) => { claims.session = { kind: 'delegation', id: 'abc' }; });
   asObject.session = HEX;
-  const objectResult = await verifyReceipt(asObject, opts);
+  const objectResult = await verifyReceipt(asObject, asRaw(asObject));
   assert.equal(objectResult.verdict.exit_code, 1);
   assert.ok(objectResult.claim_mismatches.some((row) => row.field === 'session'));
   assert.equal(objectResult.not_covered_by_signature, undefined);
@@ -327,7 +335,7 @@ test('B-T7 the allowlisted name at another path is not tolerated', async () => {
   for (const path of ['payment.session', 'usage_settled.session', 'book_chain.session', 'links.session']) {
     const doc = clone(signed);
     setPath(doc, path, HEX);
-    const result = await verifyReceipt(doc, opts);
+    const result = await verifyReceipt(doc, asRaw(doc));
     assert.equal(result.verdict.exit_code, 1, path);
     assert.ok(result.claim_mismatches.some((row) => row.field === path), path);
     assert.equal(result.not_covered_by_signature, undefined, path);
@@ -346,7 +354,8 @@ test('B-T8 a session that is not 64 lowercase hex is claim_mismatch', async () =
     empty: '',
   };
   for (const [name, value] of Object.entries(cases)) {
-    const result = await verifyReceipt(withSession(receipt, value), opts);
+    const doc = withSession(receipt, value);
+    const result = await verifyReceipt(doc, asRaw(doc));
     assert.equal(result.verdict.exit_code, 1, name);
     assert.equal(result.verdict.reason, 'claim_mismatch', name);
     assert.ok(result.claim_mismatches.some((row) => row.field === 'session'), name);
@@ -399,6 +408,7 @@ test('B-T9 the label does not change exit 0, 1, or 2 and can sit beside pq: not_
   });
   assert.equal(invalid.exit_code, 1);
   stampSessionCoverage(invalid, entry);
+  // Caller-supplied note only. This is not the post-quantum slot contract.
   invalid.notes = ['pq: not_checked'];
   assert.equal(invalid.exit_code, 1);
   assert.ok(humanVerdictLines(invalid).includes(ADVISORY));
@@ -418,15 +428,17 @@ test('B-T9 the label does not change exit 0, 1, or 2 and can sit beside pq: not_
   const uncheckedExit = unchecked.exit_code;
   assert.equal(uncheckedExit, 2);
   stampSessionCoverage(unchecked, entry);
+  // Caller-supplied note only. This is not the post-quantum slot contract.
   unchecked.notes = ['pq: not_checked'];
   assert.equal(unchecked.exit_code, 2);
   assert.ok(humanVerdictLines(unchecked).includes(ADVISORY));
   assert.ok(humanVerdictLines(unchecked).includes('pq: not_checked'));
 
-  const clean = await verifyReceipt(withSession(receipt), opts);
+  const cleanDoc = withSession(receipt);
+  const clean = await verifyReceipt(cleanDoc, asRaw(cleanDoc));
   const tamper = withSession(receipt);
   tamper.payment = { ...tamper.payment, gross_amount: '1' };
-  const bad = await verifyReceipt(tamper, opts);
+  const bad = await verifyReceipt(tamper, asRaw(tamper));
   assert.equal(clean.verdict.exit_code, 2);
   assert.equal(bad.verdict.exit_code, 1);
   assert.deepEqual(clean.not_covered_by_signature, [LABEL]);
@@ -527,10 +539,126 @@ test('a second v10-shaped specimen with signed session null keeps its exit', asy
   if (!v7.issuer_signature?.jws) return;
   const claims = claimsOf(v7);
   if (claims.session !== null) return;
-  const before = await verifyReceipt(clone(v7), { fetchImpl: opts.fetchImpl, skipIssuerHistory: true });
-  const after = await verifyReceipt(withSession(v7), { fetchImpl: opts.fetchImpl, skipIssuerHistory: true });
+  const beforeDoc = clone(v7);
+  const afterDoc = withSession(v7);
+  const before = await verifyReceipt(beforeDoc, { fetchImpl: opts.fetchImpl, skipIssuerHistory: true, rawText: JSON.stringify(beforeDoc) });
+  const after = await verifyReceipt(afterDoc, { fetchImpl: opts.fetchImpl, skipIssuerHistory: true, rawText: JSON.stringify(afterDoc) });
   assert.equal(after.verdict.exit_code, before.verdict.exit_code);
   assert.equal(after.verdict.reason, before.verdict.reason);
   assert.deepEqual(after.not_covered_by_signature, [LABEL]);
   assertNoSecret(blob(after), 'v7');
+});
+
+test('D7 CLI duplicate session keys on a file and on stdin do not take the label', async () => {
+  const base = clone(receipt);
+  delete base.session;
+  delete base.verify_url;
+  if (base.verification) delete base.verification.jwks_uri;
+  const body = JSON.stringify(base).replaceAll('https://api.chit402.com', 'http://127.0.0.1:9');
+  // The last key matches the signed null. Dropping the raw text makes this look clean.
+  const text = body.replace('{', `{"session":"${HEX}","session":null,`);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.session, null);
+
+  const lib = await verifyReceipt(parsed, { ...opts, rawText: text });
+  assert.equal(lib.verdict.exit_code, 1);
+  assert.equal(lib.not_covered_by_signature, undefined);
+  assertNoSecret(blob(lib), 'lib-dup');
+
+  const dir = mkdtempSync(join(tmpdir(), 'session-dup-'));
+  const dupPath = join(dir, 'dup.json');
+  writeFileSync(dupPath, text);
+  const shared = { ...opts, checkPayer: false };
+  const fromFile = await checkReceiptInput(dupPath, shared);
+  assert.equal(fromFile.verdict.exit_code, lib.verdict.exit_code);
+  assert.equal(fromFile.verdict.reason, 'claim_mismatch');
+  assert.equal(fromFile.verdict.not_covered_by_signature, undefined);
+  assertNoSecret(blob(fromFile.verdict), 'file-verdict');
+  assertNoSecret(fromFile.lines.join('\n'), 'file-lines');
+
+  const cleanPath = join(dir, 'clean.json');
+  writeFileSync(cleanPath, JSON.stringify(parsed));
+  const clean = await checkReceiptInput(cleanPath, shared);
+  assert.notEqual(fromFile.verdict.exit_code, clean.verdict.exit_code);
+
+  const env = {
+    ...process.env,
+    BASE_RPC_URL: 'http://127.0.0.1:9',
+    SOLANA_RPC_URL: 'http://127.0.0.1:9',
+  };
+  const fileCli = spawnSync(process.execPath, [cli, dupPath, '--json'], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env,
+  });
+  assert.equal(fileCli.error ?? null, null);
+  assert.equal(fileCli.status, 1, fileCli.stderr || fileCli.stdout);
+  assert.equal((fileCli.stdout || '').includes('not_covered_by_signature'), false);
+  assert.equal((fileCli.stdout || '').includes(ADVISORY), false);
+  assertNoSecret(fileCli.stdout || '', 'cli-file');
+  assertNoSecret(fileCli.stderr || '', 'cli-file-err');
+
+  const stdinCli = spawnSync(process.execPath, [cli, '-', '--json'], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env,
+    input: text,
+  });
+  assert.equal(stdinCli.error ?? null, null);
+  assert.equal(stdinCli.status, fileCli.status, stdinCli.stderr || stdinCli.stdout);
+  assert.equal((stdinCli.stdout || '').includes('not_covered_by_signature'), false);
+  assert.equal((stdinCli.stdout || '').includes(ADVISORY), false);
+  assertNoSecret(stdinCli.stdout || '', 'cli-stdin');
+  assertNoSecret(stdinCli.stderr || '', 'cli-stdin-err');
+});
+
+test('D4 unscannable rawText blocks the label and keeps the fail-closed exit', async () => {
+  const doc = withSession(receipt);
+  const open = await verifyReceipt(doc, asRaw(doc));
+  assert.equal(open.verdict.exit_code, 2);
+
+  const deep = `${'{"a":'.repeat(65)}null${'}'.repeat(65)}`;
+  const deepResult = await verifyReceipt(doc, { ...opts, rawText: deep });
+  assert.equal(deepResult.not_covered_by_signature, undefined);
+  assert.equal(deepResult.verdict.exit_code, 1);
+  assert.notEqual(deepResult.verdict.exit_code, open.verdict.exit_code);
+  assertNoSecret(blob(deepResult), 'deep');
+
+  // One leading BOM is stripped. A second one is still unscannable.
+  const bomLeft = await verifyReceipt(doc, { ...opts, rawText: `\uFEFF\uFEFF${JSON.stringify(doc)}` });
+  assert.equal(bomLeft.not_covered_by_signature, undefined);
+  assert.equal(bomLeft.verdict.exit_code, deepResult.verdict.exit_code);
+  assertNoSecret(blob(bomLeft), 'bom-left');
+});
+
+test('one leading BOM is stripped and does not change the exit', async () => {
+  const plain = clone(receipt);
+  const bare = await verifyReceipt(plain, asRaw(plain));
+  const bom = await verifyReceipt(plain, { ...opts, rawText: `\uFEFF${JSON.stringify(plain)}` });
+  assert.equal(bom.verdict.exit_code, bare.verdict.exit_code);
+  assert.equal(bom.verdict.exit_code, 2);
+  assert.equal(bom.verdict.reason, bare.verdict.reason);
+  assert.equal(bom.not_covered_by_signature, undefined);
+  assert.equal(bom.claim_mismatches.some((row) => row.field === 'duplicate_json_key' || row.field === 'session'), false);
+
+  const doc = withSession(receipt);
+  const labeled = await verifyReceipt(doc, asRaw(doc));
+  const labeledBom = await verifyReceipt(doc, { ...opts, rawText: `\uFEFF${JSON.stringify(doc)}` });
+  assert.equal(labeledBom.verdict.exit_code, labeled.verdict.exit_code);
+  assert.deepEqual(labeledBom.not_covered_by_signature, [LABEL]);
+  assertNoSecret(blob(labeledBom), 'bom-label');
+});
+
+test('a library object with no rawText does not take the session label', async () => {
+  const doc = withSession(receipt);
+  const closed = await verifyReceipt(doc, opts);
+  const open = await verifyReceipt(doc, asRaw(doc));
+  assert.equal(closed.not_covered_by_signature, undefined);
+  assert.equal(closed.verdict.exit_code, 1);
+  assert.equal(closed.verdict.reason, 'claim_mismatch');
+  assert.ok(closed.claim_mismatches.some((row) => row.field === 'session'));
+  assert.deepEqual(open.not_covered_by_signature, [LABEL]);
+  assert.equal(open.verdict.exit_code, 2);
+  assertNoSecret(blob(closed), 'no-raw');
+  assertNoSecret(closed.errors.join('\n'), 'no-raw-errors');
 });

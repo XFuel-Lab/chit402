@@ -26,6 +26,11 @@ export interface NotCoveredBySignature {
 
 const SESSION_HEX64 = /^[0-9a-f]{64}$/;
 
+/** One leading U+FEFF. A second BOM, or a BOM after any other character, stays. */
+export function stripOneLeadingBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 /** Path compare. Exact bytes. A patch that folds case or NFKC is a mutant. */
 export function canonicalTolerancePath(path: string): string {
   return path;
@@ -284,6 +289,14 @@ export function blockingDuplicateKeys(
   return scanBlockingDuplicateKeys(outerText, signedText, signedTopKeys);
 }
 
+function takeScan(dups: string[] | null, found: Set<string>): string[] {
+  if (dups == null) {
+    found.add('duplicate_json_key'); // unscannable text blocks the label
+    return [];
+  }
+  return dups;
+}
+
 function scanBlockingDuplicateKeys(
   outerText: string | null,
   signedText: string | null,
@@ -291,17 +304,13 @@ function scanBlockingDuplicateKeys(
 ): string[] {
   const found = new Set<string>();
   if (signedText != null) {
-    const dups = duplicateKeyNames(signedText, 'deep');
-    if (dups == null) found.add('duplicate_json_key');
-    else for (const key of dups) found.add(key);
+    for (const key of takeScan(duplicateKeyNames(signedText, 'deep'), found)) found.add(key);
   }
   if (outerText != null) {
-    const dups = duplicateKeyNames(outerText, 'top');
-    if (dups == null) found.add('duplicate_json_key');
-    else {
-      const compared = new Set<string>(signedTopKeys);
-      compared.add(SESSION_TOLERANCE_PATH);
-      for (const key of dups) if (compared.has(key)) found.add(key);
+    const compared = new Set<string>(signedTopKeys);
+    compared.add(SESSION_TOLERANCE_PATH);
+    for (const key of takeScan(duplicateKeyNames(outerText, 'top'), found)) {
+      if (compared.has(key)) found.add(key);
     }
   }
   return [...found];

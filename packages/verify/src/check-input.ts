@@ -53,7 +53,7 @@ import { verifyTreeHeadTrust } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
-import { stampSessionCoverage } from './session-coverage.js';
+import { stampSessionCoverage, stripOneLeadingBom } from './session-coverage.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
   parsePublicAttestation,
@@ -744,7 +744,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'UNREADABLE';
       throw err;
     }
-    const text = readFileSync(0, 'utf8');
+    const text = stripOneLeadingBom(readFileSync(0, 'utf8'));
     return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
   }
   let url: string | null = null;
@@ -774,7 +774,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'REMOTE';
       throw err;
     }
-    const text = await res.text();
+    const text = stripOneLeadingBom(await res.text());
     try {
       return { receipt: JSON.parse(text) as XFuelReceipt, origin: new URL(url).origin, text };
     } catch {
@@ -788,7 +788,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     (err as { code?: string }).code = 'UNREADABLE';
     throw err;
   }
-  const text = readFileSync(target, 'utf8');
+  const text = stripOneLeadingBom(readFileSync(target, 'utf8'));
   return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
 }
 
@@ -921,8 +921,9 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   try {
     if (publicInput && classifyReceiptInput(target) === 'json') {
       let parsed: unknown;
+      const body = stripOneLeadingBom(target);
       try {
-        parsed = JSON.parse(target);
+        parsed = JSON.parse(body);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const failure = { status: 1 as const, message: `Error reading receipt: ${message}`, reason: 'unreadable' };
@@ -945,7 +946,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       }
       receipt = parsed as XFuelReceipt;
       receiptOrigin = null;
-      rawText = target;
+      rawText = body;
     } else {
       const loaded = await loadReceiptTarget(target, publicInput);
       receipt = loaded.receipt;
