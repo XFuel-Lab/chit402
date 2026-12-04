@@ -96,6 +96,8 @@ function holderIsStale(parsed, mtimeMs) {
   }
   if (!lockHolderAlive(parsed.pid)) return true;
   if (parsed.kind === 'full' && startTimeReused(parsed.pid, parsed.start)) return true;
+  // A pid-only lock whose pid is still alive is never reclaimed, even when
+  // the file is older than LOCK_GRACE_MS. A dead pid is stale immediately.
   return false;
 }
 
@@ -277,6 +279,37 @@ function acquireGate(io, gateFile) {
   return release;
 }
 
+function quarantineNames(io, lockFile) {
+  const dir = path.dirname(lockFile);
+  const prefix = `${path.basename(lockFile)}.stale.`;
+  let names = null;
+  try {
+    names = typeof io.readdirSync === 'function' ? io.readdirSync(dir) : fs.readdirSync(dir);
+  } catch { return []; }
+  if (!Array.isArray(names)) return [];
+  return names.filter((name) => typeof name === 'string' && name.startsWith(prefix));
+}
+
+function restoreLiveQuarantine(io, lockFile, releasedToken) {
+  // The path is already free. A live body left in quarantine is still writing.
+  // Put it back before the gate drops. A dead body stays where it is.
+  if (readLockText(io, lockFile) != null) return;
+  if (typeof io.linkSync !== 'function') return;
+  for (const name of quarantineNames(io, lockFile)) {
+    const file = path.join(path.dirname(lockFile), name);
+    const text = readLockText(io, file);
+    const parsed = text == null ? null : parseLockBody(text);
+    if (!parsed || (parsed.kind !== 'full' && parsed.kind !== 'legacy')) continue;
+    if (parsed.kind === 'full' && parsed.token === releasedToken) continue;
+    if (holderIsStale(parsed, lockMtime(io, file))) continue;
+    try {
+      io.linkSync(file, lockFile);
+      unlinkPath(io, file);
+    } catch { /* the path was taken: leave this quarantine */ }
+    return;
+  }
+}
+
 function dropOurLock(io, lockFile, token) {
   if (!io) return;
   // Hold the gate across the rename so a live holder is not uncovered while
@@ -285,6 +318,7 @@ function dropOurLock(io, lockFile, token) {
   try { releaseGate = acquireGate(io, `${lockFile}.gate`); } catch { releaseGate = null; }
   try {
     releaseHeld(io, lockFile, token);
+    restoreLiveQuarantine(io, lockFile, token);
   } finally {
     if (releaseGate) {
       try { releaseGate(); } catch { /* the lock release already ran */ }

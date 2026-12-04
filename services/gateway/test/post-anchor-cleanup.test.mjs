@@ -500,6 +500,67 @@ test('D5-1 D releases while C is live: C keeps the lock and E does not enter', (
   }
 });
 
+test('D5C-1 D quarantines live C, releases, and E does not enter while C is still live', () => {
+  // RN1 stops when link-back fails: the recoverer never books, so nobody releases.
+  // Here D's claim finishes, D holds the path (C cannot link back), D releases, then E arrives.
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'c2'.repeat(8)}`;
+    const parked = `${lockFile}.stale.holder`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let moved = false;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (moved !== true && String(from) === lockFile && String(to).includes('.stale.')) {
+          moved = true;
+          const staleBody = fs.readFileSync(lockFile);
+          fs.writeFileSync(lockFile, liveC);
+          fs.renameSync(lockFile, parked);
+          fs.writeFileSync(lockFile, staleBody);
+          return fs.renameSync(lockFile, to);
+        }
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 8));
+    assert.equal(booked && booked.ok, true);
+    let nested = null;
+    try {
+      nested = bookLeaf(openIntake(dir), bookInput('e', 8));
+    } catch (err) {
+      nested = err;
+    }
+    assert.equal(nested && nested.ok, undefined);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('d', 8));
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3-1 a dead quarantined body does not block a later book', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(`${lockFile}.stale.dead`, '99999', { mode: 0o600 });
+    const first = bookLeaf(openIntake(dir), bookInput('d', 9));
+    assert.equal(first && first.ok, true);
+    const second = bookLeaf(openIntake(dir), bookInput('e', 9));
+    assert.equal(second && second.ok, true);
+    assert.equal(readIntakeLeaves(dir).leaves.length, 2);
+    assert.equal(existsSync(lockFile), false);
+    assert.equal(existsSync(`${lockFile}.stale.dead`), true);
+    assert.equal(readFileSync(`${lockFile}.stale.dead`, 'utf8'), '99999');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('GT4 release frees our lock while the gate is busy', () => {
   const dir = raceDir();
   try {
@@ -730,7 +791,7 @@ test('GT1 a live gate blocks recovery of a stale lock', () => {
   }
 });
 
-test('RN1 a failed link-back during recovery leaves the live quarantine', () => {
+test('RN1 a failed link-back during recovery leaves the live quarantine and does not book', () => {
   const dir = raceDir();
   try {
     const lockFile = join(dir, 'pending-intake.json.lock');
@@ -1838,10 +1899,22 @@ test('N3-88 an 88-char base58 signature is not folded', async () => {
     const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88)}`, { redirect: 'manual' });
     assert.equal(hit.status, 302);
     assert.equal(hit.headers.get('location').endsWith('/receipt/task-n88-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88.toLowerCase())}`, { redirect: 'manual' });
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88.toLowerCase())}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(miss.status, 404);
     assert.equal(miss.headers.get('location'), null);
-    const oxMiss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(`0x${SIG88.toLowerCase()}`)}`, { redirect: 'manual' });
+    const missBody = await miss.json();
+    assert.equal(missBody.error, 'not_found');
+    const oxMiss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(`0x${SIG88.toLowerCase()}`)}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(oxMiss.status, 404);
     assert.equal(oxMiss.headers.get('location'), null);
+    const oxBody = await oxMiss.json();
+    assert.equal(oxBody.error, 'not_found');
   } finally {
     await httpd.close();
   }

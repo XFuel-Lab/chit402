@@ -1174,6 +1174,7 @@ export async function healUnbookedSettlements({ challenges, env, io } = {}) {
       continue;
     }
     if (legacy === 'retry') {
+      // Not remembered. Stopping the scan here would hide a later row behind a retry prefix.
       skipped += 1;
       continue;
     }
