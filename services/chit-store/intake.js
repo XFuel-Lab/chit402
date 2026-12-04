@@ -287,23 +287,24 @@ export function bookLeaf(intake, input) {
   if (existing) {
     if (!sameOwner(existing, input.caller)) return { ok: false, reason: 'not_owner' };
     if (existing.state === 'awaiting_block' && existing.line == null) {
-      existing.line = lineHex;
-      existing.state = 'pending_anchor';
-      existing.finality = 'pending';
-      if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
-      if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
+      const next = { ...existing, line: lineHex, state: 'pending_anchor', finality: 'pending' };
+      if (Number.isSafeInteger(input.hourStart)) next.hourStart = input.hourStart;
+      if (typeof input.txHash === 'string' && input.txHash) next.txHash = input.txHash;
       if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
-        existing.paymentHash = input.paymentHash;
+        next.paymentHash = input.paymentHash;
       }
+      const at = intake.leaves.indexOf(existing);
+      intake.leaves[at] = next;
       try {
         persist(intake);
       } catch (err) {
+        intake.leaves[at] = existing;
         const wrapped = new Error('intake not booked');
         wrapped.code = 'intake_not_booked';
         wrapped.cause = err;
         throw wrapped;
       }
-      return { ok: true, replay: false, row: existing };
+      return { ok: true, replay: false, row: next };
     }
     if (existing.state === 'refund_owed') return { ok: true, replay: true, row: existing };
     if (existing.line !== lineHex) {

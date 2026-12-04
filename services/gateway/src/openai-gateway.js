@@ -13,7 +13,6 @@ import {
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
 import { houseAuthorizationKey, issueHouseReceipt, readV13Runtime } from './v13-issue.js';
-import { pendingIdFor } from '../../chit-store/intake.js';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import {
   resolvePrivateSpendContext,
@@ -655,6 +654,10 @@ async function meterV1Request(req, res, {
     }
 
     if (decision.kind === 'house_answer') {
+      if (decision.booked === true) {
+        const task = v13TaskForPayment(decision.paymentRef);
+        rememberV13Target(task, decision.payment, baseUrl, { status: decision.status, body: decision.body });
+      }
       if (activeHold) await spendHolds.release(activeHold.request_id);
       if (decision.retryAfter != null) res.set('Retry-After', String(decision.retryAfter));
       res.status(decision.status || 202).json(decision.body || {});
@@ -1792,15 +1795,29 @@ function settleHouseObservation(payment) {
   };
 }
 
-function rememberV13Target(task, payment, baseUrl, issued) {
+function v13TaskForPayment(paymentRef) {
+  if (!paymentRef) return null;
+  let listener;
+  try { listener = getAIListener(); } catch { return null; }
+  const tasks = listener && listener.activeTasks;
+  if (!tasks || typeof tasks.values !== 'function') return null;
+  let found = null;
+  for (const task of tasks.values()) {
+    if (!task || task.meta?.receiptTrack !== 'v13') continue;
+    if (task.intent?.paymentRef !== paymentRef) continue;
+    found = task;
+  }
+  return found;
+}
+
+export function rememberV13Target(task, payment, baseUrl, issued) {
   if (!task || typeof task !== 'object') return;
   const settled = settleHousePayment(payment);
   const key = houseAuthorizationKey(settled);
   if (!key || key.ok !== true || typeof key.hex !== 'string' || !/^[0-9a-f]{160}$/.test(key.hex)) return;
-  const fromRow = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
+  const pendingId = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
     ? issued.body.pending_id
     : '';
-  const pendingId = fromRow || pendingIdFor(key.hex);
   if (!/^[0-9a-f]{32}$/.test(pendingId)) return;
   const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
   const verifyUrl = `${root}/receipt/${pendingId}`;

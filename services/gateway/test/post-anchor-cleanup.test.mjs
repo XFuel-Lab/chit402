@@ -10,13 +10,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, tokenHashHex, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
   buildReceipt,
   openPaidHouseTask,
   registerOpenAIRoutes,
+  rememberV13Target,
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
@@ -1687,6 +1688,473 @@ test('R3 a paid chat 503 while the lock is held replays into one leaf and one se
   }
 });
 
+test('SHOULD-1 a paid chat replay stays 503 until the awaiting row is booked, then one real redirect', async () => {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  const txRef = `0x${'6a'.repeat(32)}`;
+  let settles = 0;
+  const rpcMode = { receipt: false };
+  const fac = await listenLocal((req, res) => {
+    if (String(req.url || '').endsWith('/settle')) settles += 1;
+    const payload = String(req.url || '').endsWith('/verify')
+      ? { isValid: true, valid: true, payer: PAYER }
+      : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+  const word = (hex) => `0x${String(hex).replace(/^0x/i, '').toLowerCase().padStart(64, '0')}`;
+  const rpc = await listenLocal((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+      const block = { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` };
+      let result = block;
+      if (parsed.method === 'eth_getTransactionReceipt') {
+        result = rpcMode.receipt ? {
+          status: '0x1',
+          blockNumber: '0x28',
+          blockHash: block.hash,
+          transactionIndex: '0x1',
+          logs: [{
+            address: `0x${TOKEN.toLowerCase()}`,
+            topics: [transferTopic, word('11'.repeat(20)), word(payTo)],
+            data: word('7d0'),
+            logIndex: '0x0',
+          }],
+        } : null;
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
+    });
+  });
+  const { default: config } = await import('../src/config.js');
+  const { clearChainReaderForTests, setChainReaderForTests } = await import('../src/x402-chain.js');
+  const { stopBaseAwaitingSweep } = await import('../src/x402-settle.js');
+  const express = (await import('express')).default;
+  const prevX402 = { ...config.x402 };
+  const prevBase = config.service?.publicBaseUrl;
+  config.x402.enabled = true;
+  config.x402.network = 'base';
+  config.x402.payTo = payTo;
+  config.x402.gatewayUrl = fac.url;
+  config.x402.facilitatorProvider = 'zan';
+  config.x402.baseRpcUrl = rpc.url;
+  config.x402.apiKey = 'testkey';
+  setChainReaderForTests(async ({ challenge, facilitator }) => {
+    const tx = facilitator?.transaction || facilitator?.txRef || null;
+    const payer = facilitator?.payer || null;
+    if (!challenge || !tx || !payer) return { ok: false, code: 'settle_unconfirmed' };
+    return {
+      ok: true,
+      confirmed: true,
+      amount: String(challenge.amount),
+      payer,
+      payTo: challenge.payTo,
+      transaction: tx,
+      network: challenge.network,
+      logIndex: 0,
+      blockNumber: 40,
+      transactionIndex: 1,
+      localLogIndex: 0,
+      slot: null,
+    };
+  });
+  flagsOn();
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  stopBaseAwaitingSweep();
+  const bound = houseAuthorizationKey({
+    chainId: 8453,
+    token: TOKEN.toLowerCase(),
+    authorizer: '11'.repeat(20),
+    nonce: '4e'.repeat(32),
+  });
+  assert.equal(bound.ok, true);
+  plantAwaiting(box, bound.hex);
+  const hold = holdIntake(box.dir);
+  let server;
+  try {
+    if (config.service) config.service.publicBaseUrl = httpd.base;
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${'4e'.repeat(32)}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    const seen = new Set(httpd.listener.activeTasks.keys());
+    await hold.ready;
+    const paidHeaders = {
+      'content-type': 'application/json',
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const paid = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const missedText = await paid.text();
+    let missed = {};
+    try { missed = JSON.parse(missedText); } catch { missed = { raw: missedText }; }
+    assert.equal(paid.status, 503, missedText);
+    assert.equal(missed.code, 'intake_not_booked');
+    assert.equal(missed.retryable, true);
+    const opened = [...httpd.listener.activeTasks.keys()].filter((id) => !seen.has(id));
+    assert.equal(opened.length, 1);
+    const taskUrl = `${httpd.base}/receipt/${opened[0]}?format=json`;
+    hold.release();
+    rpcMode.receipt = false;
+    const cold = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const coldText = await cold.text();
+    let coldBody = {};
+    try { coldBody = JSON.parse(coldText); } catch { coldBody = { raw: coldText }; }
+    assert.equal(cold.status, 503, coldText);
+    assert.equal(coldBody.code, 'intake_not_booked');
+    assert.equal(coldBody.retryable, true);
+    const parked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].state, 'awaiting_block');
+    assert.equal(parked[0].line, null);
+    assert.equal(parked[0].paymentRef, bound.hex);
+    const orphan = await fetch(taskUrl, { redirect: 'manual' });
+    assert.equal(orphan.status, 409);
+    assert.equal(orphan.headers.get('location'), null);
+    assert.equal(await orphan.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    rpcMode.receipt = true;
+    const warm = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const warmText = await warm.text();
+    assert.equal(warm.status, 202, warmText);
+    assert.equal(settles, 1);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+    assert.equal(leaves[0].paymentRef, bound.hex);
+    assert.match(leaves[0].pendingId, /^[0-9a-f]{32}$/);
+    assert.equal(leaves[0].line == null, false);
+    const hops = await hopsOf(taskUrl);
+    assert.equal(hops.length, 2, JSON.stringify(hops.map((hop) => ({ status: hop.status, location: hop.location }))));
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${httpd.base}/receipt/${leaves[0].pendingId}`);
+    assert.match(hops[0].location, /\/receipt\/[0-9a-f]{32}$/);
+    assert.equal(hops[1].status, 202);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    stopBaseAwaitingSweep();
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    Object.assign(config.x402, prevX402);
+    if (config.service) config.service.publicBaseUrl = prevBase;
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await httpd.close();
+    await fac.close();
+    await rpc.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+// The committing rename of a booked leaf is the last write before
+// houseIntakeReplay re-reads the row for bookedAwaitingReplay. Rewriting
+// pendingId there leaves the response body on the real leaf id.
+function swapNextBookedPendingId(nextId) {
+  const real = fs.renameSync;
+  let armed = true;
+  fs.renameSync = function swapBookedId(from, to) {
+    if (armed && String(to).endsWith('pending-intake.json') && String(from).endsWith('pending-intake.json.tmp')) {
+      const parsed = JSON.parse(fs.readFileSync(from, 'utf8'));
+      const leaf = parsed && parsed.leaves && parsed.leaves[0];
+      if (leaf && leaf.state === 'pending_anchor' && typeof leaf.pendingId === 'string') {
+        leaf.pendingId = nextId;
+        fs.writeFileSync(from, JSON.stringify(parsed), { mode: 0o600 });
+        armed = false;
+      }
+    }
+    return real.call(fs, from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+
+async function openParkedPaidChat({ authNonce, txHex }) {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  const txRef = `0x${txHex}`;
+  let settles = 0;
+  const rpcMode = { receipt: false };
+  let hold = null;
+  let server = null;
+  let httpd = null;
+  let fac = null;
+  let rpc = null;
+  let box = null;
+  let config = null;
+  let prevX402 = null;
+  let prevBase = null;
+  let closed = false;
+  const { clearChainReaderForTests, setChainReaderForTests } = await import('../src/x402-chain.js');
+  const { stopBaseAwaitingSweep } = await import('../src/x402-settle.js');
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (hold) hold.restore();
+    stopBaseAwaitingSweep();
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    if (config) {
+      Object.assign(config.x402, prevX402);
+      if (config.service) config.service.publicBaseUrl = prevBase;
+    }
+    if (server) await new Promise((resolve) => server.close(resolve));
+    if (httpd) await httpd.close();
+    if (fac) await fac.close();
+    if (rpc) await rpc.close();
+    if (box) rmSync(box.root, { recursive: true, force: true });
+  };
+  try {
+    fac = await listenLocal((req, res) => {
+      if (String(req.url || '').endsWith('/settle')) settles += 1;
+      const payload = String(req.url || '').endsWith('/verify')
+        ? { isValid: true, valid: true, payer: PAYER }
+        : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(payload));
+    });
+    const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const word = (hex) => `0x${String(hex).replace(/^0x/i, '').toLowerCase().padStart(64, '0')}`;
+    rpc = await listenLocal((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+        const block = { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` };
+        let result = block;
+        if (parsed.method === 'eth_getTransactionReceipt') {
+          result = rpcMode.receipt ? {
+            status: '0x1',
+            blockNumber: '0x28',
+            blockHash: block.hash,
+            transactionIndex: '0x1',
+            logs: [{
+              address: `0x${TOKEN.toLowerCase()}`,
+              topics: [transferTopic, word('11'.repeat(20)), word(payTo)],
+              data: word('7d0'),
+              logIndex: '0x0',
+            }],
+          } : null;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
+      });
+    });
+    ({ default: config } = await import('../src/config.js'));
+    prevX402 = { ...config.x402 };
+    prevBase = config.service?.publicBaseUrl;
+    config.x402.enabled = true;
+    config.x402.network = 'base';
+    config.x402.payTo = payTo;
+    config.x402.gatewayUrl = fac.url;
+    config.x402.facilitatorProvider = 'zan';
+    config.x402.baseRpcUrl = rpc.url;
+    config.x402.apiKey = 'testkey';
+    setChainReaderForTests(async ({ challenge, facilitator }) => {
+      const tx = facilitator?.transaction || facilitator?.txRef || null;
+      const payer = facilitator?.payer || null;
+      if (!challenge || !tx || !payer) return { ok: false, code: 'settle_unconfirmed' };
+      return {
+        ok: true,
+        confirmed: true,
+        amount: String(challenge.amount),
+        payer,
+        payTo: challenge.payTo,
+        transaction: tx,
+        network: challenge.network,
+        logIndex: 0,
+        blockNumber: 40,
+        transactionIndex: 1,
+        localLogIndex: 0,
+        slot: null,
+      };
+    });
+    flagsOn();
+    httpd = await httpApp();
+    box = world([PAYER]);
+    stopBaseAwaitingSweep();
+    const bound = houseAuthorizationKey({
+      chainId: 8453,
+      token: TOKEN.toLowerCase(),
+      authorizer: '11'.repeat(20),
+      nonce: authNonce,
+    });
+    assert.equal(bound.ok, true);
+    plantAwaiting(box, bound.hex);
+    hold = holdIntake(box.dir);
+    if (config.service) config.service.publicBaseUrl = httpd.base;
+    const express = (await import('express')).default;
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${authNonce}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    const seen = new Set(httpd.listener.activeTasks.keys());
+    await hold.ready;
+    const paidHeaders = {
+      'content-type': 'application/json',
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const paid = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const missedText = await paid.text();
+    assert.equal(paid.status, 503, missedText);
+    hold.restore();
+    hold = null;
+    const opened = [...httpd.listener.activeTasks.keys()].filter((id) => !seen.has(id));
+    assert.equal(opened.length, 1);
+    const task = httpd.listener.activeTasks.get(opened[0]);
+    return {
+      settles: () => settles,
+      httpd,
+      box,
+      task,
+      taskUrl: `${httpd.base}/receipt/${opened[0]}?format=json`,
+      armReceipt() { rpcMode.receipt = true; },
+      replay: () => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) }),
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+test('D2-4 a landed pending id that is not the booked leaf stays 503 and stores no hint', async () => {
+  const ctx = await openParkedPaidChat({ authNonce: '3e'.repeat(32), txHex: '9d'.repeat(32) });
+  const unswap = swapNextBookedPendingId('cdcd');
+  try {
+    ctx.armReceipt();
+    const warm = await ctx.replay();
+    const warmText = await warm.text();
+    let body = {};
+    try { body = JSON.parse(warmText); } catch { body = { raw: warmText }; }
+    assert.notEqual(warm.status, 202);
+    assert.equal(warm.status, 503, warmText);
+    assert.equal(body.code, 'intake_not_booked');
+    assert.equal(body.retryable, true);
+    assert.equal(ctx.settles(), 1);
+    const leaves = readIntakeLeaves(ctx.box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.equal(leaves[0].pendingId, 'cdcd');
+    assert.equal(leaves[0].line == null, false);
+    assert.equal(ctx.task.meta.pendingId, undefined);
+    assert.equal(ctx.task.meta.v13VerifyUrl, undefined);
+    const orphan = await fetch(ctx.taskUrl, { redirect: 'manual' });
+    assert.equal(orphan.status, 409);
+    assert.equal(orphan.headers.get('location'), null);
+  } finally {
+    unswap();
+    await ctx.close();
+  }
+});
+
+test('D2-9 a newer legacy task with the same payment ref does not take the v13 hint', async () => {
+  const ctx = await openParkedPaidChat({ authNonce: 'c8'.repeat(32), txHex: '1f'.repeat(32) });
+  try {
+    const paymentRef = ctx.task.intent && ctx.task.intent.paymentRef;
+    assert.equal(typeof paymentRef, 'string');
+    assert.equal(ctx.task.meta.receiptTrack, 'v13');
+    const legacy = {
+      taskId: 'legacy-d2-9',
+      meta: { receiptTrack: 'legacy' },
+      intent: { paymentRef },
+    };
+    ctx.httpd.listener.activeTasks.set(legacy.taskId, legacy);
+    const order = [...ctx.httpd.listener.activeTasks.keys()];
+    assert.equal(order.indexOf(legacy.taskId) > order.indexOf(ctx.task.taskId), true);
+    ctx.armReceipt();
+    const warm = await ctx.replay();
+    const warmText = await warm.text();
+    assert.equal(warm.status, 202, warmText);
+    assert.equal(ctx.settles(), 1);
+    const leaves = readIntakeLeaves(ctx.box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+    assert.match(leaves[0].pendingId, /^[0-9a-f]{32}$/);
+    const leafId = leaves[0].pendingId;
+    assert.equal(ctx.task.meta.pendingId, leafId);
+    assert.equal(ctx.task.meta.v13VerifyUrl, `${ctx.httpd.base}/receipt/${leafId}`);
+    assert.equal(legacy.meta.pendingId, undefined);
+    assert.equal(legacy.meta.v13VerifyUrl, undefined);
+    const hops = await hopsOf(ctx.taskUrl);
+    assert.equal(hops.length, 2, JSON.stringify(hops.map((hop) => ({ status: hop.status, location: hop.location }))));
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${ctx.httpd.base}/receipt/${leafId}`);
+    assert.match(hops[0].location, /\/receipt\/[0-9a-f]{32}$/);
+    assert.equal(hops[1].status, 202);
+  } finally {
+    await ctx.close();
+  }
+});
+
 function plantSpent(store, id, authNonce) {
   store.put(id, { state: 'claimed', expiresAt: Date.now() + 60_000 });
   store.markSpent(id, {
@@ -1711,6 +2179,247 @@ function plantSpent(store, id, authNonce) {
     },
   });
 }
+
+function blockReadyPayment() {
+  return housePayment({
+    method: 1,
+    saltP: '55'.repeat(32),
+    observation: {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    },
+  });
+}
+
+function plantAwaiting(box, paymentRef) {
+  const row = {
+    paymentRef,
+    pendingId: 'ab'.repeat(16),
+    bookId: box.book.id,
+    tokenHash: tokenHashHex(box.book.token),
+    line: null,
+    hourStart: null,
+    state: 'awaiting_block',
+    finality: 'pending',
+    receiptId: null,
+    epoch: null,
+  };
+  writeFileSync(join(box.dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [row] })}\n`, { mode: 0o600 });
+  return row;
+}
+
+function failingPromoteIo() {
+  let failed = false;
+  return {
+    io: {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (!failed && String(p).endsWith('pending-intake.json.tmp')) {
+          failed = true;
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    },
+    failed: () => failed,
+  };
+}
+
+test('C1 a failed bookLeaf write leaves the awaiting row byte-equal', () => {
+  const box = world([PAYER]);
+  try {
+    const paymentRef = 'aa'.repeat(80);
+    plantAwaiting(box, paymentRef);
+    const failing = {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (String(p).endsWith('pending-intake.json.tmp')) {
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    };
+    const intake = openIntake(box.dir, { io: failing });
+    const row = intake.leaves[0];
+    const before = Buffer.from(JSON.stringify(row));
+    let thrown = null;
+    try {
+      bookLeaf(intake, {
+        paymentRef,
+        line: 'ab'.repeat(1024),
+        caller: { bookId: box.book.id, token: box.book.token },
+        hourStart: 10,
+        txHash: 'cd'.repeat(32),
+        paymentHash: 'ef'.repeat(32),
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    const now = Buffer.from(JSON.stringify(intake.leaves[0]));
+    const same = Buffer.from(JSON.stringify(row));
+    assert.equal(before.equals(now), true);
+    assert.equal(before.equals(same), true);
+    assert.equal(intake.leaves[0], row);
+    assert.equal(row.state, 'awaiting_block');
+    assert.equal(row.line, null);
+    const disk = JSON.parse(readFileSync(join(box.dir, 'pending-intake.json'), 'utf8'));
+    assert.equal(disk.leaves[0].state, 'awaiting_block');
+    assert.equal(disk.leaves[0].line, null);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C1b a failed promote retried on the paid path never answers 202 with disk still awaiting_block', async () => {
+  const box = world([PAYER]);
+  const issue = paidIssue(box, '81'.repeat(32), true);
+  const key = houseAuthorizationKey(issue.payment);
+  assert.equal(key.ok, true);
+  plantAwaiting(box, key.hex);
+  const failing = failingPromoteIo();
+  issue.intakeIo = failing.io;
+  try {
+    const issued = await issueHouseReceipt(issue);
+    const disk = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(failing.failed(), true);
+    assert.equal(issued.status === 202 && disk.state === 'awaiting_block', false);
+    if (issued.status === 202) {
+      assert.equal(disk.state, 'pending_anchor');
+      assert.equal(typeof disk.line, 'string');
+      assert.equal(disk.line.length, 2048);
+    } else {
+      assert.equal(issued.status, 503);
+      assert.equal(disk.state, 'awaiting_block');
+      assert.equal(disk.line, null);
+    }
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C2 a failed booking leaves the task URL at track_orphan and a replay stores one real redirect', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-c2-'));
+  chmodSync(snap, 0o700);
+  const hold = holdIntake(box.dir);
+  try {
+    const root = httpd.base;
+    const payment = blockReadyPayment();
+    const key = settledKey(payment);
+    assert.equal(key.ok, true);
+    const task = await markedTask(box, 'task-c2');
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const tasks = new PersistentTaskStore({ dir: snap, autoFlushMs: 0 });
+    tasks.set(task.taskId, task);
+    const taskFile = join(snap, `${task.taskId}.json`);
+    const before = readFileSync(taskFile);
+    assert.equal(before.includes(Buffer.from('v13VerifyUrl')), false);
+    await hold.ready;
+    let thrown = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    assert.equal(task.meta.v13VerifyUrl, undefined);
+    assert.equal(task.meta.pendingId, undefined);
+    assert.equal(readFileSync(taskFile).equals(before), true);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    const missed = await fetch(`${root}/receipt/${task.taskId}?format=json`, { redirect: 'manual' });
+    assert.equal(missed.status, 409);
+    assert.equal(missed.headers.get('location'), null);
+    assert.equal(await missed.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    hold.release();
+    let replayed = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      replayed = err;
+    }
+    assert.ok(replayed);
+    const leaf = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(leaf.state, 'pending_anchor');
+    assert.match(leaf.pendingId, /^[0-9a-f]{32}$/);
+    assert.notEqual(leaf.pendingId, pendingIdFor(key.hex));
+    assert.equal(task.meta.pendingId, leaf.pendingId);
+    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const saved = JSON.parse(readFileSync(taskFile, 'utf8'));
+    assert.equal(saved.meta.pendingId, leaf.pendingId);
+    assert.equal(saved.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const hops = await hopsOf(`${root}/receipt/${task.taskId}?format=json`);
+    assert.equal(hops.length, 2);
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${root}/receipt/${leaf.pendingId}`);
+    assert.equal(hops[1].status === 200 || hops[1].status === 202, true);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+    rmSync(snap, { recursive: true, force: true });
+  }
+});
+
+test('SHOULD-2 a malformed or uppercase pending_id stores no hint', () => {
+  const root = 'http://127.0.0.1:9';
+  const payment = blockReadyPayment();
+  const hintOf = (pendingId) => {
+    let writes = 0;
+    const task = {
+      meta: {},
+      persistSignatureSnapshot() { writes += 1; },
+    };
+    rememberV13Target(task, payment, root, { status: 202, body: { pending_id: pendingId } });
+    return { task, writes };
+  };
+  const good = 'ab'.repeat(16);
+  const kept = hintOf(good);
+  assert.equal(kept.writes, 1);
+  assert.equal(kept.task.meta.pendingId, good);
+  assert.equal(kept.task.meta.v13VerifyUrl, `${root}/receipt/${good}`);
+  for (const pendingId of [
+    'a'.repeat(31),
+    'a'.repeat(33),
+    'g'.repeat(32),
+    'A'.repeat(32),
+    `${'a'.repeat(31)}B`,
+    `0x${'ab'.repeat(16)}`,
+  ]) {
+    const missed = hintOf(pendingId);
+    assert.equal(missed.writes, 0, pendingId);
+    assert.equal(missed.task.meta.pendingId, undefined, pendingId);
+    assert.equal(missed.task.meta.v13VerifyUrl, undefined, pendingId);
+  }
+});
 
 test('D3-7 an unreadable intake on the paid path is intake_unavailable', async () => {
   flagsOn();
