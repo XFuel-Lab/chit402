@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, tokenHashHex, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
@@ -1711,6 +1711,215 @@ function plantSpent(store, id, authNonce) {
     },
   });
 }
+
+function blockReadyPayment() {
+  return housePayment({
+    method: 1,
+    saltP: '55'.repeat(32),
+    observation: {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    },
+  });
+}
+
+function plantAwaiting(box, paymentRef) {
+  const row = {
+    paymentRef,
+    pendingId: 'ab'.repeat(16),
+    bookId: box.book.id,
+    tokenHash: tokenHashHex(box.book.token),
+    line: null,
+    hourStart: null,
+    state: 'awaiting_block',
+    finality: 'pending',
+    receiptId: null,
+    epoch: null,
+  };
+  writeFileSync(join(box.dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [row] })}\n`, { mode: 0o600 });
+  return row;
+}
+
+function failingPromoteIo() {
+  let failed = false;
+  return {
+    io: {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (!failed && String(p).endsWith('pending-intake.json.tmp')) {
+          failed = true;
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    },
+    failed: () => failed,
+  };
+}
+
+test('C1 a failed bookLeaf write leaves the awaiting row byte-equal', () => {
+  const box = world([PAYER]);
+  try {
+    const paymentRef = 'aa'.repeat(80);
+    plantAwaiting(box, paymentRef);
+    const failing = {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (String(p).endsWith('pending-intake.json.tmp')) {
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    };
+    const intake = openIntake(box.dir, { io: failing });
+    const row = intake.leaves[0];
+    const before = Buffer.from(JSON.stringify(row));
+    let thrown = null;
+    try {
+      bookLeaf(intake, {
+        paymentRef,
+        line: 'ab'.repeat(1024),
+        caller: { bookId: box.book.id, token: box.book.token },
+        hourStart: 10,
+        txHash: 'cd'.repeat(32),
+        paymentHash: 'ef'.repeat(32),
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    const now = Buffer.from(JSON.stringify(intake.leaves[0]));
+    const same = Buffer.from(JSON.stringify(row));
+    assert.equal(before.equals(now), true);
+    assert.equal(before.equals(same), true);
+    assert.equal(intake.leaves[0], row);
+    assert.equal(row.state, 'awaiting_block');
+    assert.equal(row.line, null);
+    const disk = JSON.parse(readFileSync(join(box.dir, 'pending-intake.json'), 'utf8'));
+    assert.equal(disk.leaves[0].state, 'awaiting_block');
+    assert.equal(disk.leaves[0].line, null);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C1b a failed promote retried on the paid path never answers 202 with disk still awaiting_block', async () => {
+  const box = world([PAYER]);
+  const issue = paidIssue(box, '81'.repeat(32), true);
+  const key = houseAuthorizationKey(issue.payment);
+  assert.equal(key.ok, true);
+  plantAwaiting(box, key.hex);
+  const failing = failingPromoteIo();
+  issue.intakeIo = failing.io;
+  try {
+    const issued = await issueHouseReceipt(issue);
+    const disk = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(failing.failed(), true);
+    assert.equal(issued.status === 202 && disk.state === 'awaiting_block', false);
+    if (issued.status === 202) {
+      assert.equal(disk.state, 'pending_anchor');
+      assert.equal(typeof disk.line, 'string');
+      assert.equal(disk.line.length, 2048);
+    } else {
+      assert.equal(issued.status, 503);
+      assert.equal(disk.state, 'awaiting_block');
+      assert.equal(disk.line, null);
+    }
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C2 a failed booking leaves the task URL at track_orphan and a replay stores one real redirect', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-c2-'));
+  chmodSync(snap, 0o700);
+  const hold = holdIntake(box.dir);
+  try {
+    const root = httpd.base;
+    const payment = blockReadyPayment();
+    const key = settledKey(payment);
+    assert.equal(key.ok, true);
+    const task = await markedTask(box, 'task-c2');
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const tasks = new PersistentTaskStore({ dir: snap, autoFlushMs: 0 });
+    tasks.set(task.taskId, task);
+    const taskFile = join(snap, `${task.taskId}.json`);
+    const before = readFileSync(taskFile);
+    assert.equal(before.includes(Buffer.from('v13VerifyUrl')), false);
+    await hold.ready;
+    let thrown = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    assert.equal(task.meta.v13VerifyUrl, undefined);
+    assert.equal(task.meta.pendingId, undefined);
+    assert.equal(readFileSync(taskFile).equals(before), true);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    const missed = await fetch(`${root}/receipt/${task.taskId}?format=json`, { redirect: 'manual' });
+    assert.equal(missed.status, 409);
+    assert.equal(missed.headers.get('location'), null);
+    assert.equal(await missed.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    hold.release();
+    let replayed = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      replayed = err;
+    }
+    assert.ok(replayed);
+    const leaf = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(leaf.state, 'pending_anchor');
+    assert.match(leaf.pendingId, /^[0-9a-f]{32}$/);
+    assert.notEqual(leaf.pendingId, pendingIdFor(key.hex));
+    assert.equal(task.meta.pendingId, leaf.pendingId);
+    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const saved = JSON.parse(readFileSync(taskFile, 'utf8'));
+    assert.equal(saved.meta.pendingId, leaf.pendingId);
+    assert.equal(saved.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const hops = await hopsOf(`${root}/receipt/${task.taskId}?format=json`);
+    assert.equal(hops.length, 2);
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${root}/receipt/${leaf.pendingId}`);
+    assert.equal(hops[1].status === 200 || hops[1].status === 202, true);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+    rmSync(snap, { recursive: true, force: true });
+  }
+});
 
 test('D3-7 an unreadable intake on the paid path is intake_unavailable', async () => {
   flagsOn();

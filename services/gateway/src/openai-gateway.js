@@ -13,7 +13,6 @@ import {
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
 import { houseAuthorizationKey, issueHouseReceipt, readV13Runtime } from './v13-issue.js';
-import { pendingIdFor } from '../../chit-store/intake.js';
 import { bookAdmits } from '../../chit-sealer/close.js';
 import {
   resolvePrivateSpendContext,
@@ -1797,10 +1796,9 @@ function rememberV13Target(task, payment, baseUrl, issued) {
   const settled = settleHousePayment(payment);
   const key = houseAuthorizationKey(settled);
   if (!key || key.ok !== true || typeof key.hex !== 'string' || !/^[0-9a-f]{160}$/.test(key.hex)) return;
-  const fromRow = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
+  const pendingId = issued && issued.body && typeof issued.body.pending_id === 'string' && /^[0-9a-f]{32}$/.test(issued.body.pending_id)
     ? issued.body.pending_id
     : '';
-  const pendingId = fromRow || pendingIdFor(key.hex);
   if (!/^[0-9a-f]{32}$/.test(pendingId)) return;
   const root = baseUrl ? String(baseUrl).replace(/\/$/, '') : 'http://127.0.0.1';
   const verifyUrl = `${root}/receipt/${pendingId}`;
