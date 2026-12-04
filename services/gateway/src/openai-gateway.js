@@ -894,6 +894,16 @@ async function getRouterHandler() {
   return _handlerReady;
 }
 
+let chatInferenceForTests = null;
+
+/** Test-only. Production refuses the override. */
+export function setChatInferenceForTests(fn) {
+  if (!testSwitchesOn()) {
+    throw new Error('chat inference override is test-only');
+  }
+  chatInferenceForTests = typeof fn === 'function' ? fn : null;
+}
+
 /**
  * Chat inference: resolve catalog model → Theta EdgeCloud / AkashML by hub;
  * optional ComputeRouter fallthrough when allowFallback.
@@ -905,6 +915,7 @@ async function runChatInference({
   tools = null, tool_choice = null, strict = false,
   openrouterKey = '', openrouterMode = 'missing', openrouterUser = null,
 }) {
+  if (chatInferenceForTests) return chatInferenceForTests();
   const { models } = await getHubCatalog();
   const resolved = resolveCatalogModel(model, models, {
     modality: 'chat',
@@ -1906,6 +1917,13 @@ export async function buildReceipt({
     : { task_id: taskId, verify_url: verifyUrl, proof: {} };
 
   const view = mergeReceiptView(signed);
+  // The signed session claim is a delegation object or null. Copy only the
+  // object. A null claim stays inside the JWS and is not added on the outside.
+  // The book possession secret is not this field.
+  const signedSession = view.session ?? signed.session ?? null;
+  const signedSessionCopy = signedSession && typeof signedSession === 'object' && !Array.isArray(signedSession)
+    ? signedSession
+    : null;
 
   return {
     ...signed,
@@ -1944,7 +1962,7 @@ export async function buildReceipt({
     },
     output: view.output,
     caller_binding: view.caller_binding,
-    session: view.session ?? signed.session ?? null,
+    ...(signedSessionCopy ? { session: signedSessionCopy } : {}),
     agent_pubkey: view.agent_pubkey ?? view.session?.agent_pubkey ?? null,
     delegation_hash: view.delegation_hash ?? view.session?.delegation_hash ?? null,
     session_expiry: view.session_expiry ?? view.session?.session_expiry ?? null,
@@ -1992,6 +2010,42 @@ function paidResourceUrl(baseUrl, resourcePath) {
   return `${String(baseUrl).replace(/\/$/, '')}${absPath}`;
 }
 
+/** Book possession secret. Paid response only. Not a receipt field. */
+export const BOOK_SESSION_HEADER = 'x-xfuel-book-session';
+
+const BOOK_SESSION = Symbol('chit402.bookSession');
+
+function stashBookSession(receipt, session) {
+  if (!receipt || typeof receipt !== 'object') return;
+  if (typeof session !== 'string' || session.length === 0) return;
+  Object.defineProperty(receipt, BOOK_SESSION, {
+    value: session,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+}
+
+function bookSessionOf(receipt) {
+  if (!receipt || typeof receipt !== 'object') return null;
+  const value = receipt[BOOK_SESSION];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/** Test-only. Stashes the possession secret the way a paid response does. */
+export function stashBookSessionForTests(receipt, session) {
+  if (!testSwitchesOn()) {
+    throw new Error('book session stash inspection is test-only');
+  }
+  stashBookSession(receipt, session);
+  return receipt;
+}
+
+/** SSE `event: xfuel.receipt` data. The receipt object only. */
+function xfuelReceiptEventData(receipt) {
+  return JSON.stringify(receipt);
+}
+
 const REPLAY_HEADER_NAMES = [
   'payment-response',
   'x-payment-response',
@@ -2003,6 +2057,7 @@ const REPLAY_HEADER_NAMES = [
   'x-xfuel-proof-url',
   'x-xfuel-verify-url',
   'x-xfuel-agent-id',
+  'x-xfuel-book-session',
   'x-chit-requested-model',
   'x-chit-served-model',
   'x-chit-model-substituted',
@@ -2173,6 +2228,8 @@ async function setReceiptHeaders(res, receipt, resourceUrl = null) {
   if (receipt.verify_url) res.setHeader('x-xfuel-verify-url', receipt.verify_url);
   applyRequestSaltHeader(res, receipt);
   if (receipt.agent_id != null) res.setHeader('x-xfuel-agent-id', String(receipt.agent_id));
+  const bookSession = bookSessionOf(receipt);
+  if (bookSession) res.setHeader(BOOK_SESSION_HEADER, bookSession);
   if (receipt.openrouter?.generation_id) {
     res.setHeader('X-OpenRouter-Generation-Id', receipt.openrouter.generation_id);
   }
@@ -2194,8 +2251,9 @@ async function setReceiptHeaders(res, receipt, resourceUrl = null) {
 
 /**
  * On collected settle: append hub/model/amount under a bookable agent_id.
- * Session is possession for GET|POST book — returned once here, not on public GET /receipt.
- * Do not wait for POST /v1/agents/register. Reuse agent_id when session is presented.
+ * The possession session is returned once on `x-xfuel-book-session`, not on
+ * the receipt object and not on public GET /receipt. agent_id stays on
+ * `x-xfuel-agent-id`. Do not wait for POST /v1/agents/register.
  */
 async function withBookSpend(receipt, {
   ledger, registry, agentId = null, intentId = null, attemptIndex = null, payer = null,
@@ -2231,7 +2289,6 @@ async function withBookSpend(receipt, {
     const next = {
       ...receipt,
       agent_id: recorded.agent_id,
-      session: recorded.session,
       book_seq: recorded.entry?.seq ?? null,
       prev_row_hash: recorded.entry?.prev_hash ?? null,
       row_hash: recorded.entry?.row_hash ?? null,
@@ -2252,6 +2309,7 @@ async function withBookSpend(receipt, {
         replay_of: recorded.replay_of || null,
       },
     };
+    stashBookSession(next, recorded.session);
     bindRequestSalt(next, receipt);
     return next;
   } catch (err) {
@@ -2475,6 +2533,12 @@ async function respondPaidV1Failure(res, {
     attemptIndex: intentFields.attempt_index,
     settleRecord,
   });
+  // A refund-owed receipt is not collected, so the book write above no-ops.
+  // The settle row already issued the possession session. Return that once,
+  // still outside the receipt object.
+  if (!bookSessionOf(receipt) && typeof settleRecord?.session === 'string') {
+    stashBookSession(receipt, settleRecord.session);
+  }
   await setReceiptHeaders(res, receipt, paidResourceUrl(baseUrl, req?.path));
   return finishPaidBody(res, req, statusCode, {
     error: {
@@ -3989,7 +4053,7 @@ function streamCompletion(res, { id, created, model, content, receipt }) {
   send([{ index: 0, delta: {}, finish_reason: 'stop' }]);
 
   // 4) XFuel receipt (custom event; ignored by strict OpenAI clients, headers still carry it)
-  res.write(`event: xfuel.receipt\ndata: ${JSON.stringify(receipt)}\n\n`);
+  res.write(`event: xfuel.receipt\ndata: ${xfuelReceiptEventData(receipt)}\n\n`);
 
   res.write('data: [DONE]\n\n');
   res.end();

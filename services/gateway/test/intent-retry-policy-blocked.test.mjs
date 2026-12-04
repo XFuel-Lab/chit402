@@ -287,7 +287,7 @@ describe('policy_blocked mid-burn', () => {
     const first = await settlePaid();
     assert.equal(first.settles, 1);
     const agentId = first.body.xfuel?.agent_id;
-    const session = first.body.xfuel?.session;
+    const session = first.res.headers.get('x-xfuel-book-session');
     assert.ok(agentId && session);
 
     const policyRes = await fetch(`${base}/v1/agents/${agentId}/book/policy`, {

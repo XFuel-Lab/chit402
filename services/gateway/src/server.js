@@ -475,6 +475,7 @@ const LLMS_TXT = `# Chit402 — treasury desk for agent spend
 - Optional key (skips payment): "Authorization: Bearer <key>" or "X-API-Key: <key>".
 - Point any OpenAI client's baseURL at this host + /v1. Receipt in x-xfuel-*
   headers and the "xfuel" body field (ES256 issuer signature; it does not prove USDC moved).
+- A collected call returns the book session in the x-xfuel-book-session response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
 - proof_outcome may be pending on the chat body — poll GET /task-status.
 
 ## Paid door (USDC / x402)

@@ -1,0 +1,54 @@
+{
+  "test": ["node", "--test", "--test-concurrency=1", "services/gateway/test/book-session-beside-receipt.test.mjs"],
+  "mutants": [
+    {
+      "id": "M-A1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "re-add session: recorded.session on the paid receipt object",
+      "find": "    const next = {\n      ...receipt,\n      agent_id: recorded.agent_id,\n      book_seq:",
+      "replace": "    const next = {\n      ...receipt,\n      agent_id: recorded.agent_id,\n      session: recorded.session,\n      book_seq:"
+    },
+    {
+      "id": "M-A2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "put the possession session on the SSE xfuel.receipt event",
+      "find": "function xfuelReceiptEventData(receipt) {\n  return JSON.stringify(receipt);\n}",
+      "replace": "function xfuelReceiptEventData(receipt) {\n  const session = bookSessionOf(receipt);\n  return JSON.stringify(session ? { ...receipt, session } : receipt);\n}"
+    },
+    {
+      "id": "M-A3",
+      "file": "services/gateway/src/receipt.js",
+      "note": "stop stripping session from the stored public JSON",
+      "find": "  delete out.session;\n",
+      "replace": "  out.session = out.session;\n"
+    },
+    {
+      "id": "M-A4",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "drop the book-session header from the replay header list",
+      "find": "  'x-xfuel-agent-id',\n  'x-xfuel-book-session',\n",
+      "replace": "  'x-xfuel-agent-id',\n"
+    },
+    {
+      "id": "M-A5",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "attach the possession session on the receipt after signing",
+      "find": "    stashBookSession(next, recorded.session);\n",
+      "replace": "    next.session = recorded.session;\n    stashBookSession(next, recorded.session);\n"
+    },
+    {
+      "id": "M-A6",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "put the possession session inside usage_settled",
+      "find": "      usage_settled: {\n        agent_id: recorded.agent_id,\n        hub: recorded.entry.hub,\n",
+      "replace": "      usage_settled: {\n        agent_id: recorded.agent_id,\n        session: recorded.session,\n        hub: recorded.entry.hub,\n"
+    },
+    {
+      "id": "R2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "note": "make the book-session stash symbol enumerable",
+      "find": "    value: session,\n    enumerable: false,\n",
+      "replace": "    value: session,\n    enumerable: true,\n"
+    }
+  ]
+}

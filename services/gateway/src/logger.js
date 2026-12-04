@@ -21,6 +21,10 @@ export const LOG_REDACT = {
     'req.rawBody',
     'body.input',
     'req.body.input',
+    'x-xfuel-book-session',
+    'headers["x-xfuel-book-session"]',
+    'req.headers["x-xfuel-book-session"]',
+    'res.headers["x-xfuel-book-session"]',
   ],
   censor: '[Redacted]',
 };
