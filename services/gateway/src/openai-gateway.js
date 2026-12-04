@@ -1791,7 +1791,7 @@ function settleHouseObservation(payment) {
   };
 }
 
-function rememberV13Target(task, payment, baseUrl, issued) {
+export function rememberV13Target(task, payment, baseUrl, issued) {
   if (!task || typeof task !== 'object') return;
   const settled = settleHousePayment(payment);
   const key = houseAuthorizationKey(settled);

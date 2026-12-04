@@ -17,6 +17,7 @@ import {
   buildReceipt,
   openPaidHouseTask,
   registerOpenAIRoutes,
+  rememberV13Target,
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
@@ -1918,6 +1919,38 @@ test('C2 a failed booking leaves the task URL at track_orphan and a replay store
     await httpd.close();
     rmSync(box.root, { recursive: true, force: true });
     rmSync(snap, { recursive: true, force: true });
+  }
+});
+
+test('SHOULD-2 a malformed or uppercase pending_id stores no hint', () => {
+  const root = 'http://127.0.0.1:9';
+  const payment = blockReadyPayment();
+  const hintOf = (pendingId) => {
+    let writes = 0;
+    const task = {
+      meta: {},
+      persistSignatureSnapshot() { writes += 1; },
+    };
+    rememberV13Target(task, payment, root, { status: 202, body: { pending_id: pendingId } });
+    return { task, writes };
+  };
+  const good = 'ab'.repeat(16);
+  const kept = hintOf(good);
+  assert.equal(kept.writes, 1);
+  assert.equal(kept.task.meta.pendingId, good);
+  assert.equal(kept.task.meta.v13VerifyUrl, `${root}/receipt/${good}`);
+  for (const pendingId of [
+    'a'.repeat(31),
+    'a'.repeat(33),
+    'g'.repeat(32),
+    'A'.repeat(32),
+    `${'a'.repeat(31)}B`,
+    `0x${'ab'.repeat(16)}`,
+  ]) {
+    const missed = hintOf(pendingId);
+    assert.equal(missed.writes, 0, pendingId);
+    assert.equal(missed.task.meta.pendingId, undefined, pendingId);
+    assert.equal(missed.task.meta.v13VerifyUrl, undefined, pendingId);
   }
 });
 
