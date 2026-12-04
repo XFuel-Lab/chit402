@@ -366,16 +366,17 @@ test('T5 a paid house call ends pending, released, or refund_owed', async () => 
   writeFileSync(file, 'x');
   broken.store.dir = file;
   const owed = await book(broken, 6);
-  assert.equal(owed.status, 409);
-  assert.equal(owed.body.state, 'refund_owed');
-  assert.equal(owed.body.status, 'refund_owed');
-  assert.equal(owed.retryAfter ?? null, null);
-  assert.equal(JSON.stringify(owed.body).includes('Retry-After'), false);
+  assert.equal(owed.status, 503);
+  assert.equal(owed.body.code, 'intake_not_booked');
+  assert.equal(owed.body.retryable, true);
+  assert.notEqual(owed.body.state, 'refund_owed');
+  assert.equal(owed.paid, true);
+  assert.equal(leafCount(broken.store.dir), 0);
   const hook = v13PaidHookFailure(Object.assign(new Error('hold'), {
-    code: owed.body.state,
-    state: owed.body.state,
-    pending_id: owed.body.pending_id,
-    verify_url: owed.body.verify_url,
+    code: 'refund_owed',
+    state: 'refund_owed',
+    pending_id: 'ab'.repeat(16),
+    verify_url: `http://127.0.0.1/receipt/${'ab'.repeat(16)}`,
   }), { ref: 'base:local' });
   assert.equal(hook.status, 409);
   assert.equal(hook.body.retryable, false);
@@ -575,7 +576,7 @@ test('T11 a different caller does not receive the pending body', async () => {
   rmSync(box.root, { recursive: true, force: true });
 });
 
-test('T12 a store outage after payment is refund_owed', async () => {
+test('T12 a store outage after payment is retryable and writes no refund leaf', async () => {
   resetHouseState();
   const box = fresh();
   const file = join(box.root, 'blocked');
@@ -583,11 +584,13 @@ test('T12 a store outage after payment is refund_owed', async () => {
   box.store.dir = file;
   const log = [];
   const issued = await book(box, 12, { log });
-  assert.equal(issued.status, 409);
-  assert.equal(issued.body.state, 'refund_owed');
-  assert.equal(issued.body.code, 'refund_owed');
+  assert.equal(issued.status, 503);
+  assert.equal(issued.body.code, 'intake_not_booked');
+  assert.equal(issued.body.retryable, true);
+  assert.notEqual(issued.body.state, 'refund_owed');
   assert.notEqual(issued.status, 500);
-  assert.equal(issued.body.retryable, undefined);
+  assert.equal(issued.paid, true);
+  assert.equal(leafCount(box.store.dir), 0);
   const hook = v13PaidHookFailure(Object.assign(new Error('book'), {
     code: 'refund_owed',
     state: 'refund_owed',
@@ -628,7 +631,10 @@ test('T13 canaries stay out of logs and error bodies', async () => {
   assert.equal(packed.includes(access), false);
   assert.equal(packed.includes(session), false);
   assert.equal(packed.includes(keyId), false);
-  assert.equal(issued.status, 409);
+  assert.equal(issued.status, 503);
+  assert.equal(issued.body.code, 'intake_not_booked');
+  assert.equal(issued.body.retryable, true);
+  assert.equal(leafCount(box.store.dir), 0);
   rmSync(box.root, { recursive: true, force: true });
 });
 

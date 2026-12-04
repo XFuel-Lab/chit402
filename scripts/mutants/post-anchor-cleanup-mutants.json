@@ -273,6 +273,113 @@
       "find": "  const root = allowListedRoot(baseUrl);",
       "replace": "  const root = allowListedRoot(typeof task.meta.v13VerifyUrl === 'string' ? task.meta.v13VerifyUrl : baseUrl);",
       "note": "a stored verify url supplies the redirect origin"
+    },
+    {
+      "id": "RA2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "    if (issued?.body?.code === 'house_wallet_refused') {",
+      "replace": "    if (false && issued?.body?.code === 'house_wallet_refused') {",
+      "note": "a refused wallet falls into the v13 path and throws"
+    },
+    {
+      "id": "RB1",
+      "file": "services/gateway/src/server.js",
+      "find": "        if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);",
+      "replace": "        if (!canonicalUrl) return sendPublicMissing(res, wantsJson);",
+      "note": "by-tx orphan answers 404"
+    },
+    {
+      "id": "RB2",
+      "file": "services/gateway/src/server.js",
+      "find": "        if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);",
+      "replace": "        if (!canonicalUrl) return res.redirect(302, `${baseUrl}/receipt/${encodeURIComponent(task.taskId)}`);",
+      "note": "by-tx orphan redirects to itself"
+    },
+    {
+      "id": "RL7",
+      "file": "services/chit-store/intake.js",
+      "find": "  const dfd = io.openSync(dir, 'r');\n  try {\n    io.fsyncSync(dfd);\n  } finally {\n    io.closeSync(dfd);\n  }\n",
+      "replace": "",
+      "note": "the intake directory is not fsynced"
+    },
+    {
+      "id": "RX1",
+      "file": "services/gateway/src/server.js",
+      "find": "  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id);",
+      "replace": "  return true;",
+      "note": "every payment id, including base58, is case-folded"
+    },
+    {
+      "id": "RX2",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
+      "replace": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  if (String(a).toLowerCase() === String(b).toLowerCase()) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
+      "note": "ledger lookup folds a base58 id"
+    },
+    {
+      "id": "RX3",
+      "file": "services/gateway/src/task-store.js",
+      "find": "        if (taskRef !== ref && txOnly !== ref) continue;",
+      "replace": "        if (String(taskRef).toLowerCase() !== String(ref).toLowerCase() && String(txOnly).toLowerCase() !== String(ref).toLowerCase()) continue;",
+      "note": "a persisted snapshot matches a base58 id in another case"
+    },
+    {
+      "id": "RR1",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';",
+      "replace": "    const recordDouble = sealed && reason === 'legacy_receipt_exists';",
+      "note": "a doubled row is recorded again on the next pass"
+    },
+    {
+      "id": "RN1",
+      "file": "services/chit-store/intake.js",
+      "find": "  } catch { /* path taken: leave the quarantine and do not steal */ }",
+      "replace": "  } catch { try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* stolen */ } }",
+      "note": "recovery deletes the quarantined lock when link-back fails"
+    },
+    {
+      "id": "RN3",
+      "file": "services/chit-store/intake.js",
+      "find": "  } catch { /* next holder already published: leave the quarantine */ }",
+      "replace": "  } catch { unlinkPath(io, quarantine); }",
+      "note": "release deletes the quarantined lock when link-back fails"
+    },
+    {
+      "id": "RT2",
+      "file": "services/chit-store/intake.js",
+      "find": "  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);",
+      "replace": "  const owned = !parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed' || !!(parsed.kind === 'full' && parsed.token === token);",
+      "note": "release treats an empty or unparsable lock as ours"
+    }
+  ],
+  "equivalent": [
+    {
+      "id": "RB5",
+      "file": "services/gateway/src/server.js",
+      "find": "  function sendTrackOrphan(res, wantsJson) {\n    res.vary('Accept');\n    res.set('Cache-Control', 'private, no-store');\n",
+      "replace": "  function sendTrackOrphan(res, wantsJson) {\n    res.vary('Accept');\n",
+      "reason": "Equivalent. GET /receipt/:taskId and GET /receipt/by-tx both set Cache-Control: private, no-store before sendTrackOrphan. Dropping the set inside the helper does not change the orphan response. The 409 body is unchanged."
+    },
+    {
+      "id": "RB4",
+      "file": "services/gateway/src/task-store.js",
+      "find": "        && verifyUrl.endsWith(`/receipt/${pendingId}`)\n",
+      "replace": "",
+      "reason": "Near-equivalent after S5. v13ReceiptTarget builds the redirect from the allow-listed base and takes only a /receipt/{32 hex} path from a stored URL. Persisting a URL that does not end with that path cannot change the Location origin or the path."
+    },
+    {
+      "id": "RL4",
+      "file": "services/chit-store/intake.js",
+      "find": "  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;\n  const buf = Buffer.from(body);\n",
+      "replace": "  const flags = fs.constants.O_CREAT | fs.constants.O_WRONLY;\n  const buf = Buffer.from(body);\n",
+      "reason": "Near-equivalent. The lock temp name is pid plus randomBytes(8). A crash leftover cannot collide with the next name, so O_EXCL on that temp does not change the next write."
+    },
+    {
+      "id": "RL8",
+      "file": "services/chit-store/intake.js",
+      "find": "  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;\n  let tmp = '';\n",
+      "replace": "  const flags = fs.constants.O_CREAT | fs.constants.O_WRONLY;\n  let tmp = '';\n",
+      "reason": "Near-equivalent. The intake temp name is pid plus randomBytes(8), with a new name on EEXIST. Dropping O_EXCL does not make a crash leftover break the next write."
     }
   ]
 }

@@ -19,12 +19,13 @@ import {
   openPaidHouseTask,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { houseAuthorizationKey, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { houseAuthorizationKey, issueHouseReceipt, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
 import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
 import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
+import { UsageSettledLedger } from '../src/usage-settled.js';
 import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 
 process.env.NODE_ENV = 'test';
@@ -100,6 +101,26 @@ function housePayment(extra = {}) {
     network: 'base',
     ...extra,
   };
+}
+
+async function assertSignedLegacy(task, baseUrl) {
+  let thrown = null;
+  let receipt = null;
+  try {
+    receipt = await buildReceipt({
+      task,
+      taskId: task.taskId,
+      provider: 'mock',
+      mock: true,
+      proverConfigured: false,
+      baseUrl,
+      payment: housePayment(),
+    });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.equal(thrown, null);
+  return receipt;
 }
 
 function dropWallet(box) {
@@ -434,6 +455,195 @@ test('L-14 release unlinks the lock only when the token is ours', () => {
   }
 });
 
+test('N1 an unknown start time is not treated as pid reuse', () => {
+  for (const start of ['0', '-']) {
+    const dir = raceDir();
+    try {
+      const lockFile = join(dir, 'pending-intake.json.lock');
+      const body = `${process.pid}:${start}:${'ab'.repeat(8)}`;
+      writeFileSync(lockFile, body, { mode: 0o600 });
+      const started = Date.now();
+      assert.throws(
+        () => bookLeaf(openIntake(dir), bookInput('a', 9)),
+        (err) => err && err.code === 'intake_not_booked',
+      );
+      assert.ok(Date.now() - started < 500);
+      assert.equal(readFileSync(lockFile, 'utf8'), body);
+      assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const dir = raceDir();
+  try {
+    let seen = '';
+    const io = {
+      ...fs,
+      writeSync(fd, buf, offset, length, position) {
+        const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
+        if (/^[0-9]+:/.test(text)) seen = text;
+        return fs.writeSync(fd, buf, offset, length, position);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('a', 8));
+    assert.equal(booked.ok, true);
+    assert.match(seen, new RegExp(`^${process.pid}:${procStart(process.pid)}:[0-9a-f]{16}$`));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-15 a recoverer does not strand a live lock when a third writer takes the path', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'11'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let reads = 0;
+    const io = {
+      ...fs,
+      readFileSync(file, enc) {
+        const text = fs.readFileSync(file, enc);
+        if (String(file) === lockFile) {
+          reads += 1;
+          if (reads === 1) {
+            fs.writeFileSync(lockFile, liveC);
+            return text;
+          }
+        }
+        return text;
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, `${process.pid}:${procStart(process.pid)}:${'22'.repeat(8)}`);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('a', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+    const stranded = readdirSync(dir).filter((name) => name.includes('.stale.') && readFileSync(join(dir, name), 'utf8') === liveC);
+    assert.equal(stranded.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RN1 a failed link-back during recovery leaves the live quarantine', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'33'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, liveC);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('b', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    const kept = readdirSync(dir).filter((name) => name.includes('.stale.')).map((name) => readFileSync(join(dir, name), 'utf8'));
+    assert.equal(kept.includes(liveC), true);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RN3 a failed link-back during release leaves the other holder', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const foreign = `${process.pid}:${procStart(process.pid)}:${'44'.repeat(8)}`;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, foreign);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('c', 7));
+    assert.equal(booked && booked.ok, true);
+    const kept = readdirSync(dir).filter((name) => name.includes('.stale.')).map((name) => readFileSync(join(dir, name), 'utf8'));
+    assert.equal(kept.includes(foreign), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RT2 release does not take an empty lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        const out = fs.renameSync(from, to);
+        if (String(from) === lockFile && String(to).includes('.stale.')) fs.writeFileSync(to, '');
+        return out;
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 7));
+    assert.equal(booked && booked.ok, true);
+    assert.equal(existsSync(lockFile), true);
+    assert.equal(readFileSync(lockFile, 'utf8'), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RL7 an intake write fsyncs the directory', () => {
+  const dir = raceDir();
+  try {
+    let dirSync = 0;
+    const io = {
+      ...fs,
+      fsyncSync(fd) {
+        const st = fs.fstatSync(fd);
+        if (st.isDirectory()) dirSync += 1;
+        return fs.fsyncSync(fd);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('e', 7));
+    assert.equal(booked.ok, true);
+    assert.equal(dirSync >= 1, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('S4 an older random pending id is the redirect and still resolves', () => {
   const dir = raceDir();
   try {
@@ -504,15 +714,7 @@ test('H1-1 refused wallet after marking gets exactly one signed legacy receipt',
     const task = await markedTask(box, 'task-h1-1');
     dropWallet(box);
     const before = readIntakeLeaves(box.dir);
-    const receipt = await buildReceipt({
-      task,
-      taskId: task.taskId,
-      provider: 'mock',
-      mock: true,
-      proverConfigured: false,
-      baseUrl: 'http://127.0.0.1:9',
-      payment: housePayment(),
-    });
+    const receipt = await assertSignedLegacy(task, 'http://127.0.0.1:9');
     assert.equal(typeof receipt.issuer_signature.jws, 'string');
     assert.ok(receipt.issuer_signature.jws.length > 20);
     assert.equal(task.meta.receiptTrack, 'legacy');
@@ -533,15 +735,7 @@ test('H1-2 refused wallet leaves no stub on a later GET', async () => {
   const app = await createApp();
   const task = await markedTask(box, 'task-h1-2');
   dropWallet(box);
-  const receipt = await buildReceipt({
-    task,
-    taskId: task.taskId,
-    provider: 'mock',
-    mock: true,
-    proverConfigured: false,
-    baseUrl: 'http://127.0.0.1:9',
-    payment: housePayment(),
-  });
+  const receipt = await assertSignedLegacy(task, 'http://127.0.0.1:9');
   assert.equal(task.meta.receiptTrack, 'legacy');
   getAIListener().activeTasks.set(task.taskId, task);
   const server = await new Promise((resolve) => {
@@ -623,15 +817,7 @@ test('H1-4 refusal marker change survives a task-store reload', async () => {
     store.set(task.taskId, task);
     assert.equal(JSON.parse(readFileSync(join(snap, `${task.taskId}.json`), 'utf8')).meta.receiptTrack, 'v13');
     dropWallet(box);
-    await buildReceipt({
-      task,
-      taskId: task.taskId,
-      provider: 'mock',
-      mock: true,
-      proverConfigured: false,
-      baseUrl: 'http://127.0.0.1:9',
-      payment: housePayment(),
-    });
+    await assertSignedLegacy(task, 'http://127.0.0.1:9');
     const reloaded = new PersistentTaskStore({ dir: snap, autoFlushMs: 0 });
     const again = reloaded.get(task.taskId);
     assert.equal(again.meta.receiptTrack, 'legacy');
@@ -649,15 +835,7 @@ test('H1-5 a refused payment is never both', async () => {
   try {
     const task = await markedTask(box, 'task-h1-5');
     dropWallet(box);
-    const receipt = await buildReceipt({
-      task,
-      taskId: task.taskId,
-      provider: 'mock',
-      mock: true,
-      proverConfigured: false,
-      baseUrl: 'http://127.0.0.1:9',
-      payment: housePayment(),
-    });
+    const receipt = await assertSignedLegacy(task, 'http://127.0.0.1:9');
     assert.equal(typeof receipt.issuer_signature.jws, 'string');
     const pass = await retireLegacyRows({
       dir: box.dir,
@@ -967,21 +1145,42 @@ test('H2-7 orphan marked task never redirects to itself', async () => {
   }
 });
 
+test('N2 by-tx orphan is track_orphan and not a self redirect', async () => {
+  const httpd = await httpApp();
+  try {
+    const taskId = 'task-n2-orphan';
+    const tx = 'ab'.repeat(32);
+    httpd.listener.activeTasks.set(taskId, {
+      taskId,
+      status: 'completed',
+      intent: { paymentRef: `0x${tx}` },
+      meta: { receiptTrack: 'v13', source: 'openai-gateway' },
+    });
+    const json = await fetch(`${httpd.base}/receipt/by-tx?tx=0x${tx}&format=json`, { redirect: 'manual' });
+    assert.equal(json.status, 409);
+    assert.equal(json.headers.get('location'), null);
+    assert.equal(json.headers.get('cache-control'), 'private, no-store');
+    assert.equal(await json.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    const html = await fetch(`${httpd.base}/receipt/by-tx?tx=0x${tx}`, {
+      redirect: 'manual',
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(html.status, 409);
+    assert.equal(html.headers.get('location'), null);
+    assert.equal(html.headers.get('cache-control'), 'private, no-store');
+    assert.equal(await html.text(), '<!doctype html><title>Chit402</title><p>This receipt is not ready.</p>');
+  } finally {
+    await httpd.close();
+  }
+});
+
 test('H2-8 legacy-track tasks are unchanged', async () => {
   const httpd = await httpApp();
   const box = world([PAYER]);
   try {
     const task = await markedTask(box, 'task-h2-8');
     dropWallet(box);
-    const receipt = await buildReceipt({
-      task,
-      taskId: task.taskId,
-      provider: 'mock',
-      mock: true,
-      proverConfigured: false,
-      baseUrl: httpd.base,
-      payment: housePayment(),
-    });
+    const receipt = await assertSignedLegacy(task, httpd.base);
     assert.equal(typeof receipt.issuer_signature.jws, 'string');
     httpd.listener.activeTasks.set(task.taskId, task);
     const tx = `0x${'AB'.repeat(32)}`;
@@ -1358,6 +1557,216 @@ test('D-5 no id, address or payment fact appears in the page', async () => {
 });
 
 const BASE58 = 'ZooBase58MixCaseSigAaBbCc';
+
+test('N3 a mixed-case base58 id with a non-hex letter is not folded', async () => {
+  const sig = 'ZooBase58MixCaseSigAaBbCc';
+  const lower = sig.toLowerCase();
+  assert.notEqual(lower, sig);
+  assert.equal(/[^0-9a-f]/i.test(sig), true);
+  assert.equal(txLookupKey(sig), sig);
+  assert.equal(txLookupKey(lower), lower);
+
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-b58-'));
+  chmodSync(snap, 0o700);
+  try {
+    const tasks = new PersistentTaskStore({ dir: snap, persist: true, autoFlushMs: 0 });
+    tasks.set('task-n3', {
+      taskId: 'task-n3',
+      status: 'completed',
+      intent: { paymentRef: `solana:${sig}`, paymentRail: 'solana' },
+    });
+    tasks._refIndex.delete(sig);
+    tasks._refIndex.delete(`solana:${sig}`);
+    assert.equal(tasks.getByPaymentRef(sig).taskId, 'task-n3');
+    assert.equal(tasks.getByPaymentRef(lower), undefined);
+  } finally {
+    rmSync(snap, { recursive: true, force: true });
+  }
+
+  const ledger = new UsageSettledLedger();
+  const recorded = await ledger.append({
+    task_id: 'task-n3-ledger',
+    payment: { rail: 'solana', collected: true, ref: sig, amount: '1' },
+  }, { agentId: 1 });
+  assert.equal(recorded.ok === true || recorded.code === 'duplicate_ref', true);
+  assert.equal(ledger.findByPaymentQuery(sig).task_id, 'task-n3-ledger');
+  assert.equal(ledger.findByPaymentQuery(lower), null);
+});
+
+test('RR1 a doubled row is counted once', async () => {
+  const dir = raceDir();
+  try {
+    const row = {
+      paymentRef: raceRef('f', 9),
+      pendingId: 'bb'.repeat(16),
+      bookId: 'cc'.repeat(32),
+      tokenHash: 'dd'.repeat(32),
+      line: RACE_LINE,
+      hourStart: 0,
+      state: 'pending_anchor',
+      finality: 'pending',
+      receiptId: 'ee'.repeat(16),
+      epoch: 1,
+      txHash: 'ee'.repeat(32),
+    };
+    const intake = openIntake(dir);
+    intake.leaves.push(row);
+    intake.io.writeFileSync(join(dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: intake.leaves })}\n`);
+    const lookup = async () => ({
+      task: { taskId: 'leg', issuerSignature: { jws: 'eyJhbGciOiJub25lIn0.e30.e30' } },
+      ledgerRow: null,
+    });
+    let links = 0;
+    const io = {
+      ...fs,
+      linkSync(from, to) {
+        if (String(to).endsWith('.lock')) links += 1;
+        return fs.linkSync(from, to);
+      },
+    };
+    const first = await retireLegacyRows({ dir, lookup, io });
+    assert.equal(first.doubled, 1);
+    links = 0;
+    const second = await retireLegacyRows({ dir, lookup, io });
+    assert.equal(second.doubled, 0);
+    assert.equal(links, 0);
+    assert.equal(readIntakeLeaves(dir).leaves[0].doubled, 'legacy_receipt_exists');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function holdIntake(dir) {
+  const barrier = join(dir, 'barrier');
+  const child = spawn(process.execPath, [
+    fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url)),
+    'hold', dir, 'h', barrier, '0',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return {
+    child,
+    ready: new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (existsSync(`${barrier}.held`)) return resolve();
+        if (Date.now() > deadline) return reject(new Error('hold did not start'));
+        setTimeout(tick, 5);
+      };
+      tick();
+    }),
+    release() {
+      writeFileSync(join(dir, 'release-hold'), '1');
+    },
+  };
+}
+
+function paidIssue(box, nonce, ready) {
+  flagsOn();
+  return {
+    env: process.env,
+    dir: box.sealerDir,
+    store: box.store,
+    caller: { bookId: box.book.id, token: box.book.token },
+    client: { async send() { return {}; } },
+    send: async () => '0x1',
+    baseUrl: 'http://127.0.0.1:9',
+    payment: {
+      chainId: 8453,
+      token: TOKEN.toLowerCase(),
+      from: '11'.repeat(20),
+      to: '22'.repeat(20),
+      authorizer: '11'.repeat(20),
+      nonce,
+      value: '2000',
+      method: 1,
+      saltP: '55'.repeat(32),
+    },
+    observation: ready ? {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    } : { txHash: 'cd'.repeat(32) },
+  };
+}
+
+test('N1-short a brief intake hold still books the paid leaf', async () => {
+  const box = world([PAYER]);
+  const hold = holdIntake(box.dir);
+  try {
+    await hold.ready;
+    const pending = issueHouseReceipt(paidIssue(box, '61'.repeat(32), true));
+    await new Promise((resolve) => { setTimeout(resolve, 70); });
+    hold.release();
+    const issued = await pending;
+    assert.equal(issued.status, 202, JSON.stringify(issued.body));
+    assert.equal(issued.body.state, 'pending_anchor');
+    assert.notEqual(issued.body.code, 'refund_owed');
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('N1-long a held intake lock is retryable and a later replay books', async () => {
+  const box = world([PAYER]);
+  const hold = holdIntake(box.dir);
+  try {
+    await hold.ready;
+    const started = Date.now();
+    const issued = await issueHouseReceipt(paidIssue(box, '62'.repeat(32), true));
+    assert.ok(Date.now() - started < 1500);
+    assert.equal(issued.status, 503, JSON.stringify(issued.body));
+    assert.equal(issued.paid, true);
+    assert.equal(issued.body.retryable, true);
+    assert.equal(issued.body.code, 'intake_not_booked');
+    assert.notEqual(issued.body.code, 'refund_owed');
+    assert.notEqual(issued.body.state, 'refund_owed');
+    const blocked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(blocked.length, 0);
+    hold.release();
+    await new Promise((resolve) => { hold.child.on('close', resolve); });
+    const replay = await issueHouseReceipt(paidIssue(box, '62'.repeat(32), true));
+    assert.equal(replay.status, 202, JSON.stringify(replay.body));
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('N1-await a brief hold still parks an awaiting row', async () => {
+  const box = world([PAYER]);
+  const hold = holdIntake(box.dir);
+  try {
+    await hold.ready;
+    const pending = issueHouseReceipt(paidIssue(box, '63'.repeat(32), false));
+    await new Promise((resolve) => { setTimeout(resolve, 70); });
+    hold.release();
+    const issued = await pending;
+    assert.equal(issued.status, 202, JSON.stringify(issued.body));
+    assert.notEqual(issued.body.code, 'refund_owed');
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'awaiting_block');
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 
 test('B-1 txLookupKey leaves mixed-case base58 unchanged', () => {
   assert.equal(txLookupKey(BASE58), BASE58);

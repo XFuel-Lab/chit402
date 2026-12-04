@@ -532,10 +532,11 @@ test('T9 a store throw after the payment is final does not mint an unbound id', 
     client: mockKms(),
     send: async () => { sends += 1; return '0x1'; },
   });
-  assert.equal(issued.status, 409);
-  assert.equal(issued.body.state, 'refund_owed');
-  assert.equal(issued.body.status, 'refund_owed');
-  assert.equal(issued.retryAfter, null);
+  assert.equal(issued.status, 503);
+  assert.equal(issued.body.code, 'intake_not_booked');
+  assert.equal(issued.body.retryable, true);
+  assert.notEqual(issued.body.state, 'refund_owed');
+  assert.equal(issued.retryAfter, 1);
   assert.equal(issued.body.v, undefined);
   assert.equal(issued.body.pending_id, undefined);
   assert.equal(issued.body.verify_url, undefined);
