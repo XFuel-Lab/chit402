@@ -1,0 +1,511 @@
+{
+  "suite": {
+    "cwd": ".",
+    "argv": [
+      "node",
+      "--test",
+      "--test-force-exit",
+      "--test-concurrency=1",
+      "services/gateway/test/post-anchor-cleanup.test.mjs",
+      "services/gateway/test/v13-retire.test.mjs",
+      "services/gateway/test/v13-anchor-scheduler.test.mjs",
+      "services/gateway/test/house-wallet-gate.test.mjs",
+      "services/gateway/test/epoch-intake-crash.test.mjs",
+      "services/gateway/test/close-path-sealer.test.mjs"
+    ]
+  },
+  "mutants": [
+    {
+      "id": "H1-M1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "note": "refusal does not reset the marker"
+    },
+    {
+      "id": "H1-M2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        task.meta.receiptTrack = 'v13';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "note": "refusal sets v13 instead of legacy"
+    },
+    {
+      "id": "H1-M3",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "        task.meta.receiptTrack = 'legacy';\n        if (typeof task.persistSignatureSnapshot === 'function') task.persistSignatureSnapshot();",
+      "replace": "        task.meta.receiptTrack = 'legacy';",
+      "note": "refusal reset is not persisted"
+    },
+    {
+      "id": "H2-M1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  task.meta.pendingId = pendingId;\n",
+      "replace": "",
+      "note": "pendingId is not stored"
+    },
+    {
+      "id": "H2-M2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  task.meta.v13VerifyUrl = verifyUrl;\n",
+      "replace": "",
+      "note": "verify url is not stored"
+    },
+    {
+      "id": "H2-M3",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "    if (!target || locationPath(target) === requestReceiptPath(task)) return { kind: 'orphan' };\n",
+      "replace": "",
+      "note": "orphan and self-target are not refused"
+    },
+    {
+      "id": "H2-M4",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (task && task.meta && task.meta.receiptTrack === 'v13') {\n    return v13ReceiptTarget(task, baseUrl);\n  }\n",
+      "replace": "",
+      "note": "by-tx ignores the v13 target"
+    },
+    {
+      "id": "H2-M5",
+      "file": "services/gateway/src/server.js",
+      "find": "  function receiptLocation(req, location) {\n    void req;\n    return location;\n  }",
+      "replace": "  function receiptLocation(req, location) {\n    const host = req.get('x-forwarded-host') || req.get('host');\n    return `http://${host}${new URL(location).pathname}`;\n  }",
+      "note": "Location is built from the request host"
+    },
+    {
+      "id": "H2-M6",
+      "file": "services/gateway/src/task-store.js",
+      "find": "      const pendingId = task?.meta?.pendingId;\n      if (typeof pendingId === 'string' && /^[0-9a-f]{32}$/.test(pendingId)) {\n        disk.meta = disk.meta || {};\n        disk.meta.pendingId = pendingId;\n      }\n      const verifyUrl = task?.meta?.v13VerifyUrl;\n      if (\n        typeof pendingId === 'string'\n        && typeof verifyUrl === 'string'\n        && verifyUrl.endsWith(`/receipt/${pendingId}`)\n      ) {\n        disk.meta = disk.meta || {};\n        disk.meta.v13VerifyUrl = verifyUrl;\n      }\n",
+      "replace": "",
+      "note": "pendingId and v13VerifyUrl are not persisted"
+    },
+    {
+      "id": "H2-M7",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  return `${baseUrl}/receipt/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;",
+      "replace": "  return `${baseUrl}/receipt/moved/${encodeURIComponent(taskId)}${fmt ? `?format=${fmt}` : ''}`;",
+      "note": "legacy redirect target changed"
+    },
+    {
+      "id": "R-M1",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!row || row.state === 'retired') continue;\n    const sealed = row.receiptId != null;\n    if (!sealed && !OPEN.has(row.state)) continue;",
+      "replace": "    if (!row || row.state === 'retired' || row.receiptId != null || !OPEN.has(row.state)) continue;",
+      "note": "sealed rows are skipped before a double can be recorded"
+    },
+    {
+      "id": "R-M2",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "        if (target.receiptId != null) {\n          if (recordDouble) target.doubled = 'legacy_receipt_exists';\n          return;\n        }\n",
+      "replace": "",
+      "note": "a sealed row is retired"
+    },
+    {
+      "id": "R-M3",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "          if (recordDouble) target.doubled = 'legacy_receipt_exists';",
+      "replace": "          if (recordDouble) { target.doubled = 'legacy_receipt_exists'; target.state = 'retired'; }",
+      "note": "recording a double also changes state"
+    },
+    {
+      "id": "R-M4",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    if (!isSealed) unresolved += 1;",
+      "replace": "    unresolved += 1;",
+      "note": "sealed unresolved rows count as unresolved"
+    },
+    {
+      "id": "R-M5",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "        target.retiredFrom = target.state;\n        target.retiredReason = reason;\n        target.state = 'retired';",
+      "replace": "",
+      "note": "an open row with a legacy receipt is not retired"
+    },
+    {
+      "id": "R-M6",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';",
+      "replace": "    const recordDouble = sealed && row.doubled !== 'legacy_receipt_exists';",
+      "note": "a sealed row with no legacy receipt is marked doubled"
+    },
+    {
+      "id": "N17-M1",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!commit) legacy += 1;",
+      "replace": "      legacy += 1;",
+      "note": "an epoch with a journal commit still counts"
+    },
+    {
+      "id": "N17-M2",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!row || row.released === true || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "replace": "      if (!row || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "note": "a released epoch still counts"
+    },
+    {
+      "id": "N17-M3",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "      if (!row || row.released === true || isHouseShapedEpoch(session.sealer.store, row)) continue;",
+      "replace": "      if (!row || row.released === true) continue;",
+      "note": "a house-shaped epoch still counts"
+    },
+    {
+      "id": "L-M1",
+      "file": "services/chit-store/intake.js",
+      "find": "  const lockFile = `${file}.lock`;",
+      "replace": "  return () => {}; const lockFile = `${file}.lock`;",
+      "note": "lock acquire is a no-op"
+    },
+    {
+      "id": "L-M2",
+      "file": "services/chit-store/intake.js",
+      "find": "    tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;",
+      "replace": "    tmp = `${file}.tmp`;",
+      "note": "every write uses the same temp name. The find moved when the nonce became random bytes."
+    },
+    {
+      "id": "L-M3",
+      "file": "services/chit-store/intake.js",
+      "find": "    const fresh = openIntake(intake.dir, { io: intake.io });\n    intake.leaves = fresh.leaves;\n    indexPending(intake);\n",
+      "replace": "",
+      "note": "the lock does not re-read"
+    },
+    {
+      "id": "L-M4",
+      "file": "services/chit-store/intake.js",
+      "find": "    releaseLock();\n",
+      "replace": "",
+      "note": "the lock is not released after a write"
+    },
+    {
+      "id": "L-M5",
+      "file": "services/chit-store/intake.js",
+      "find": "    process.kill(pid, 0);\n    return true;",
+      "replace": "    process.kill(pid, 0);\n    return false;",
+      "note": "a live pid is treated as dead"
+    },
+    {
+      "id": "L-M6",
+      "file": "services/chit-store/intake.js",
+      "find": "  if (stale !== true) throw refuseBooked();",
+      "replace": "  return () => {};",
+      "note": "a live lock is treated as success. The find moved when the wait loop became a fail-fast refusal."
+    },
+    {
+      "id": "D-M1",
+      "file": "services/gateway/src/receipt-shell.js",
+      "find": "'<meta http-equiv=\"refresh\" content=\"30\">'",
+      "replace": "''",
+      "note": "the pending hold page has no refresh"
+    },
+    {
+      "id": "D-M2",
+      "file": "services/gateway/src/receipt-shell.js",
+      "find": "page === 'pending' ? '<meta http-equiv=\"refresh\" content=\"30\">' : ''",
+      "replace": "page === 'refund_owed' ? '<meta http-equiv=\"refresh\" content=\"30\">' : ''",
+      "note": "the refund page refreshes"
+    },
+    {
+      "id": "D-M3",
+      "file": "services/gateway/src/server.js",
+      "find": "<meta http-equiv=\"refresh\" content=\"30\">",
+      "replace": "",
+      "note": "the v13 pending page has no refresh"
+    },
+    {
+      "id": "B-M1",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  return raw;",
+      "replace": "  return raw.toLowerCase();",
+      "note": "a non-hex id is lowercased"
+    },
+    {
+      "id": "B-M2",
+      "file": "services/gateway/src/server.js",
+      "find": "  if (!hexPaymentId(stored) || !hexPaymentId(query)) return false;",
+      "replace": "  if (false) return false;",
+      "note": "case is folded without the hex guard"
+    },
+    {
+      "id": "B-M3",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  if (/^[0-9a-fA-F]{64}$/.test(id)) return `${prefix}0x${id.toLowerCase()}`;\n",
+      "replace": "",
+      "note": "bare hex is not given 0x"
+    },
+    {
+      "id": "LK-M1",
+      "file": "services/chit-store/intake.js",
+      "find": "  return current !== start;",
+      "replace": "  return false;",
+      "note": "a reused pid with a different start time is treated as the same holder"
+    },
+    {
+      "id": "LK-M2",
+      "file": "services/chit-store/intake.js",
+      "find": "const LOCK_GRACE_MS = 30000;",
+      "replace": "const LOCK_GRACE_MS = 0;",
+      "note": "an empty or legacy lock is recovered with no grace"
+    },
+    {
+      "id": "LK-M3",
+      "file": "services/chit-store/intake.js",
+      "find": "  try {\n    io.renameSync(lockFile, quarantine);\n  } catch {\n    return false;\n  }",
+      "replace": "  try {\n    io.unlinkSync(lockFile);\n    return true;\n  } catch {\n    return false;\n  }",
+      "note": "stale recovery unlinks the lock path instead of claiming it"
+    },
+    {
+      "id": "LK-M4",
+      "file": "services/chit-store/intake.js",
+      "find": "  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);",
+      "replace": "  const owned = true;",
+      "note": "release unlinks whatever is at the lock path"
+    },
+    {
+      "id": "LK-M5",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "      if (pendingIdFor(row.paymentRef) === hinted) return row.pendingId;",
+      "replace": "      if (false) return row.pendingId;",
+      "note": "an older random row id is not used when the task points at the hash"
+    },
+    {
+      "id": "LK-M6",
+      "file": "services/gateway/src/legacy-for-payment.js",
+      "find": "  const root = allowListedRoot(baseUrl);",
+      "replace": "  const root = allowListedRoot(typeof task.meta.v13VerifyUrl === 'string' ? task.meta.v13VerifyUrl : baseUrl);",
+      "note": "a stored verify url supplies the redirect origin"
+    },
+    {
+      "id": "RA2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "    if (issued?.body?.code === 'house_wallet_refused') {",
+      "replace": "    if (false && issued?.body?.code === 'house_wallet_refused') {",
+      "note": "a refused wallet falls into the v13 path and throws"
+    },
+    {
+      "id": "RB1",
+      "file": "services/gateway/src/server.js",
+      "find": "        if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);",
+      "replace": "        if (!canonicalUrl) return sendPublicMissing(res, wantsJson);",
+      "note": "by-tx orphan answers 404"
+    },
+    {
+      "id": "RB2",
+      "file": "services/gateway/src/server.js",
+      "find": "        if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);",
+      "replace": "        if (!canonicalUrl) return res.redirect(302, `${baseUrl}/receipt/${encodeURIComponent(task.taskId)}`);",
+      "note": "by-tx orphan redirects to itself"
+    },
+    {
+      "id": "RL7",
+      "file": "services/chit-store/intake.js",
+      "find": "  const dfd = io.openSync(dir, 'r');\n  try {\n    io.fsyncSync(dfd);\n  } finally {\n    io.closeSync(dfd);\n  }\n",
+      "replace": "",
+      "note": "the intake directory is not fsynced"
+    },
+    {
+      "id": "RX1",
+      "file": "services/gateway/src/server.js",
+      "find": "  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id);",
+      "replace": "  return /^0x[0-9a-zA-Z]+$/i.test(id) || /^[0-9a-zA-Z]{64,88}$/.test(id);",
+      "note": "an 87 or 88 character base58 id, or 0x plus base58, is case-folded"
+    },
+    {
+      "id": "RX2",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
+      "replace": "function samePaymentId(a, b) {\n  if (a === b) return true;\n  const fold = (value) => {\n    const text = String(value ?? '');\n    if (/^0x[0-9a-zA-Z]+$/i.test(text) || /^[0-9a-zA-Z]{64,88}$/.test(text)) return text.toLowerCase();\n    return text;\n  };\n  if (fold(a) === fold(b)) return true;\n  const left = hexPaymentId(a);\n  const right = hexPaymentId(b);\n  return left != null && left === right;\n}",
+      "note": "ledger lookup folds a 64 to 88 character base58 id or 0x plus base58"
+    },
+    {
+      "id": "RX3",
+      "file": "services/gateway/src/task-store.js",
+      "find": "        if (taskRef !== ref && txOnly !== ref) continue;",
+      "replace": "        const foldRef = (value) => /^[0-9a-zA-Z]{64,88}$/.test(String(value)) ? String(value).toLowerCase() : String(value);\n        if (foldRef(taskRef) !== foldRef(ref) && foldRef(txOnly) !== foldRef(ref)) continue;",
+      "note": "a persisted snapshot folds an 87 or 88 character base58 id"
+    },
+    {
+      "id": "RR1",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "    const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';",
+      "replace": "    const recordDouble = sealed && reason === 'legacy_receipt_exists';",
+      "note": "a doubled row is recorded again on the next pass"
+    },
+    {
+      "id": "RN1",
+      "file": "services/chit-store/intake.js",
+      "find": "    // Only a stale body may be unlinked. A live body is never moved aside.\n    return false;",
+      "replace": "    unlinkPath(io, quarantine);\n    return false;",
+      "note": "recovery deletes the quarantined lock when link-back fails"
+    },
+    {
+      "id": "RN3",
+      "file": "services/chit-store/intake.js",
+      "find": "  } catch { /* next holder already published: leave the quarantine */ }",
+      "replace": "  } catch { unlinkPath(io, quarantine); }",
+      "note": "release deletes the quarantined lock when link-back fails"
+    },
+    {
+      "id": "RT2",
+      "file": "services/chit-store/intake.js",
+      "find": "  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);",
+      "replace": "  const owned = !parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed' || !!(parsed.kind === 'full' && parsed.token === token);",
+      "note": "release treats an empty or unparsable lock as ours"
+    },
+    {
+      "id": "GT4",
+      "file": "services/chit-store/intake.js",
+      "find": "function dropOurLock(io, lockFile, token) {\n  if (!io) return;\n  releaseHeld(io, lockFile, token);\n}",
+      "replace": "function dropOurLock(io, lockFile, token) {\n  if (!io) return;\n  try { if (fs.existsSync(`${lockFile}.gate`)) return; } catch { /* a busy gate still releases */ }\n  releaseHeld(io, lockFile, token);\n}",
+      "note": "release keeps our lock while a gate file exists"
+    },
+    {
+      "id": "SH11",
+      "file": "services/chit-store/intake.js",
+      "find": "      if (foreignGate(lockFile, ownGateToken)) {\n        try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }\n        throw refuseBooked();\n      }\n",
+      "replace": "",
+      "note": "publish ignores a live foreign gate"
+    },
+    {
+      "id": "RX64",
+      "file": "services/gateway/src/server.js",
+      "find": "  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id);",
+      "replace": "  return /^0x[0-9a-fA-F]+$/i.test(id) || /^[0-9a-fA-F]{64}$/.test(id) || /^[0-9a-zA-Z]{64}$/.test(id);",
+      "note": "a 64 character base58 id is case-folded"
+    },
+    {
+      "id": "RX3S",
+      "file": "services/gateway/src/server.js",
+      "find": "function samePaymentRef(stored, query) {\n  if (stored === query) return true;\n  if (!hexPaymentId(stored) || !hexPaymentId(query)) return false;\n  return stored.toLowerCase() === query.toLowerCase();\n}",
+      "replace": "function samePaymentRef(stored, query) {\n  if (stored === query) return true;\n  const fold = (value) => /^[0-9a-zA-Z]{64}$/.test(String(value)) ? String(value).toLowerCase() : String(value);\n  if (fold(stored) === fold(query)) return true;\n  if (!hexPaymentId(stored) || !hexPaymentId(query)) return false;\n  return stored.toLowerCase() === query.toLowerCase();\n}",
+      "note": "the server index folds a 64 character base58 id"
+    },
+    {
+      "id": "SH2",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (Number(settlement.chainId) !== 8453) return null;\n",
+      "replace": "",
+      "note": "self-heal books a non-8453 settlement"
+    },
+    {
+      "id": "SH3",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (Number(settlement.chainId) !== 8453) return null;\n",
+      "replace": "  if (settlement.chainId != null && Number(settlement.chainId) !== 8453) return null;\n",
+      "note": "a missing chainId is treated as 8453"
+    },
+    {
+      "id": "SH6",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "function houseIssuanceOpen(env) {\n  return issuanceEnabled(env || {}) === true;\n}",
+      "replace": "function houseIssuanceOpen(env) {\n  return true;\n}",
+      "note": "self-heal books while issuance is off"
+    },
+    {
+      "id": "SH7",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "  try {\n    const result = await healUnbookedSettlements({ challenges: getActiveChallengeStore(), env: session && session.env });\n    if (result && typeof result.booked === 'number') healed = result;\n  } catch { /* a missed heal does not stop the tick */ }",
+      "replace": "  const result = await healUnbookedSettlements({ challenges: getActiveChallengeStore(), env: session && session.env });\n  if (result && typeof result.booked === 'number') healed = result;",
+      "note": "a heal error stops the tick"
+    },
+    {
+      "id": "SH8",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "    const result = await healUnbookedSettlements({ challenges: getActiveChallengeStore(), env: session && session.env });",
+      "replace": "    const result = { booked: 0, skipped: 0 };",
+      "note": "the tick never calls heal"
+    },
+    {
+      "id": "SHL",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    const legacy = spentLegacy(settlement);\n    if (legacy === 'skip') {\n      if (mark) healSeen.add(mark);\n      skipped += 1;\n      continue;\n    }\n    if (legacy === 'retry') {\n      skipped += 1;\n      continue;\n    }\n",
+      "replace": "",
+      "note": "self-heal books a payment that already has a legacy receipt"
+    },
+    {
+      "id": "SH4",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    if (!key.ok || have.has(key.hex)) {\n",
+      "replace": "    if (!key.ok) {\n",
+      "note": "self-heal promotes an awaiting leaf once its block fields are known"
+    },
+    {
+      "id": "GT1",
+      "file": "services/chit-store/intake.js",
+      "find": "  const releaseGate = acquireGate(io, `${lockFile}.gate`);\n  if (!releaseGate) throw refuseBooked();\n",
+      "replace": "  const releaseGate = acquireGate(io, `${lockFile}.gate`) || (() => {});\n  if (releaseGate.token == null) releaseGate.token = '';\n",
+      "note": "stale recovery continues when the gate is busy"
+    },
+    {
+      "id": "D4T",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (normHex(token) !== normHex(MAINNET_USDC).replace(/^0x/, '')) return null;\n",
+      "replace": "",
+      "note": "self-heal books a non-USDC settlement"
+    },
+    {
+      "id": "PR3",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "          if (parked && parked.reason === 'intake_not_booked') return intakeBusy(input);\n",
+      "replace": "",
+      "note": "an exhausted awaiting retry becomes refund_owed"
+    }
+  ],
+  "equivalent": [
+    {
+      "id": "RB5",
+      "file": "services/gateway/src/server.js",
+      "find": "  function sendTrackOrphan(res, wantsJson) {\n    res.vary('Accept');\n    res.set('Cache-Control', 'private, no-store');\n",
+      "replace": "  function sendTrackOrphan(res, wantsJson) {\n    res.vary('Accept');\n",
+      "reason": "Equivalent. GET /receipt/:taskId and GET /receipt/by-tx both set Cache-Control: private, no-store before sendTrackOrphan. Dropping the set inside the helper does not change the orphan response. The 409 body is unchanged."
+    },
+    {
+      "id": "RB4",
+      "file": "services/gateway/src/task-store.js",
+      "find": "        && verifyUrl.endsWith(`/receipt/${pendingId}`)\n",
+      "replace": "",
+      "reason": "Near-equivalent after S5. v13ReceiptTarget builds the redirect from the allow-listed base and takes only a /receipt/{32 hex} path from a stored URL. Persisting a URL that does not end with that path cannot change the Location origin or the path."
+    },
+    {
+      "id": "RL4",
+      "file": "services/chit-store/intake.js",
+      "find": "  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;\n  const buf = Buffer.from(body);\n",
+      "replace": "  const flags = fs.constants.O_CREAT | fs.constants.O_WRONLY;\n  const buf = Buffer.from(body);\n",
+      "reason": "Near-equivalent. The lock temp name is pid plus randomBytes(8). A crash leftover cannot collide with the next name, so O_EXCL on that temp does not change the next write."
+    },
+    {
+      "id": "RL8",
+      "file": "services/chit-store/intake.js",
+      "find": "  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;\n  let tmp = '';\n",
+      "replace": "  const flags = fs.constants.O_CREAT | fs.constants.O_WRONLY;\n  let tmp = '';\n",
+      "reason": "Near-equivalent. The intake temp name is pid plus randomBytes(8), with a new name on EEXIST. Dropping O_EXCL does not make a crash leftover break the next write."
+    },
+    {
+      "id": "GT2",
+      "file": "services/chit-store/intake.js",
+      "find": "    if (!again || !sameParsed(held, again) || !holderIsStale(again, lockMtime(io, lockFile))) {\n",
+      "replace": "    if (!again || !holderIsStale(again, lockMtime(io, lockFile))) {\n",
+      "reason": "Near-equivalent. Under the gate a different full-format lock is either live, and holderIsStale refuses it, or stale, and it is safe to claim. sameParsed adds a distinction only for a legacy pid-only lock with the same pid."
+    },
+    {
+      "id": "GT3",
+      "file": "services/chit-store/intake.js",
+      "find": "  const same = observed != null && movedText != null && String(observed).trim() === String(movedText).trim();\n",
+      "replace": "  const same = true;\n",
+      "reason": "Near-equivalent. The moved file is unlinked only when it is still stale. The byte compare matters for a live legacy-format lock that is older than the 30 second grace, which this pass does not create."
+    },
+    {
+      "id": "SH5",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "  if (!issuanceRuntimeReady(runtime)) return none;\n",
+      "replace": "",
+      "reason": "Equivalent. An unready runtime has no store directory. The intake read then fails closed and no leaf is booked, which is the same result as the readiness check."
+    },
+    {
+      "id": "SH9",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "    if (result && result.ok === true && result.replay !== true) {\n",
+      "replace": "    if (result && result.ok === true && result.replay !== true && result.row && result.row.state === 'pending_anchor') {\n",
+      "reason": "Equivalent for the tick. The tick does not read the booked count. The leaf is still written, and the next pass rebuilds the dedupe set from disk."
+    }
+  ]
+}

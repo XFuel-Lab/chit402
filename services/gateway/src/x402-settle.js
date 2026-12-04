@@ -970,18 +970,87 @@ export function stopBaseAwaitingSweep() {
   baseBackoff.clear();
 }
 
+function awaitingReplayMiss() {
+  return {
+    kind: 'house_answer',
+    status: 503,
+    retryAfter: 1,
+    body: {
+      error: { code: 'intake_not_booked', type: 'server_error' },
+      code: 'intake_not_booked',
+      retryable: true,
+      paid: true,
+    },
+  };
+}
+
+function replayPayment(challenge) {
+  const settlement = challenge && challenge.settlement;
+  if (!settlement || typeof settlement !== 'object') return null;
+  return {
+    chainId: settlement.chainId,
+    token: settlement.token,
+    authorizer: settlement.authorizer,
+    nonce: settlement.authNonce,
+    from: settlement.authorizer,
+    payer: settlement.payer,
+    value: settlement.amount,
+    method: 1,
+  };
+}
+
+function bookedAwaitingReplay(resumed, row) {
+  const pendingId = resumed && resumed.body && resumed.body.pending_id;
+  if (typeof pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(pendingId)) return false;
+  if (!row || row.line == null || row.state === 'awaiting_block' || row.state === 'refund_owed') return false;
+  if (row.pendingId !== pendingId) return false;
+  return resumed.status === 202 || resumed.status === 200;
+}
+
 async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) {
   const chainId = Number(challenge?.chainId || expectedEvmChainId(challenge?.network) || 0);
   if (!houseReplayOpen({ chainId })) return null;
   const row = intakeRowForHeader(paymentHeader, challenge);
   if (!row) return null;
   const baseUrl = (cfg && (cfg.publicBaseUrl || cfg.publicBase)) || requestBaseUrl || '';
+  // A row with no line is not a receipt. 202 only when this call books it.
+  if (row.state === 'awaiting_block' && row.line == null) {
+    const fresh = await rereadBaseObservation(challenge, cfg || {});
+    const ready = fresh && fresh.blockNumber != null && fresh.blockHash && fresh.blockTime != null
+      && fresh.txIndex != null && fresh.localLogIndex != null;
+    if (ready) {
+      let resumed = null;
+      try {
+        resumed = await resumeAwaitingHouse({
+          row,
+          observation: fresh,
+          paymentHeader,
+          challenge,
+          baseUrl,
+        });
+      } catch {
+        resumed = null;
+      }
+      const landed = intakeRowForHeader(paymentHeader, challenge);
+      if (bookedAwaitingReplay(resumed, landed)) {
+        return {
+          kind: 'house_answer',
+          status: resumed.status,
+          body: resumed.body,
+          retryAfter: resumed.retryAfter ?? null,
+          booked: true,
+          payment: replayPayment(challenge),
+          paymentRef: challenge?.settlement?.txRef || null,
+        };
+      }
+    }
+    return awaitingReplayMiss();
+  }
   if (row.state === 'awaiting_block') {
     const fresh = await rereadBaseObservation(challenge, cfg || {});
     const ready = fresh && fresh.blockNumber != null && fresh.blockHash && fresh.blockTime != null
       && fresh.txIndex != null && fresh.localLogIndex != null;
     if (ready) {
-      const { resumeAwaitingHouse } = await import('./v13-issue.js');
       const resumed = await resumeAwaitingHouse({
         row,
         observation: fresh,
@@ -998,9 +1067,6 @@ async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) 
         };
       }
     }
-    const held = answerStoredHouseRow(row, baseUrl);
-    if (!held) return null;
-    return { kind: 'house_answer', status: held.status, body: held.body, retryAfter: held.retryAfter };
   }
   const answered = answerStoredHouseRow(row, baseUrl);
   if (!answered) return null;

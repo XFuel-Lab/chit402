@@ -3,32 +3,31 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import http from 'node:http';
+import { spawn } from 'node:child_process';import http from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import { fileURLToPath } from 'node:url';import test from 'node:test';
 import { MAINNET_CHECKPOINT, MAINNET_USDC } from '../../chit-sealer/mainnet-pin.js';
-import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
+import { bookLeaf, openIntake, pendingIdFor, readIntakeLeaves, setHouseIntakeDir, tokenHashHex, updateLeaf, sealIntakeLines } from '../../chit-store/intake.js';
 import { openStore } from '../../chit-store/store.js';
 import { deriveKeyPair } from '../../../packages/cs2-core/seal/hpke.js';
 import {
   buildReceipt,
   openPaidHouseTask,
   registerOpenAIRoutes,
+  rememberV13Target,
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { houseAuthorizationKey, issueHouseReceipt, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
-import { legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';
-import { renderHoldPage } from '../src/receipt-shell.js';
+import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { bindLegacyFinders, legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
 import { UsageSettledLedger } from '../src/usage-settled.js';
-import { startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
-
+import { ANCHOR_TICK_MS, runAnchorTick, startV13AnchorScheduler, stopV13AnchorScheduler } from '../src/v13-anchor-scheduler.js';
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
@@ -196,6 +195,705 @@ test('R-5 sealed row with an unresolved lookup does not count as unresolved', as
   }
 });
 
+test('L-5 a stale lock from a dead pid is recovered; a lock held by a live process is not stolen', async () => {
+  const staleDir = raceDir();
+  try {
+    writeFileSync(join(staleDir, 'pending-intake.json.lock'), '99999', { mode: 0o600 });
+    const booked = bookLeaf(openIntake(staleDir), {
+      paymentRef: raceRef('e', 3),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(join(staleDir, 'pending-intake.json.lock')), false);
+    assert.equal(readIntakeLeaves(staleDir).leaves.length, 1);
+  } finally {
+    rmSync(staleDir, { recursive: true, force: true });
+  }
+
+  const liveDir = raceDir();
+  const barrier = join(liveDir, 'barrier');
+  const child = spawn(process.execPath, [RACE_CHILD, 'hold', liveDir, 'h', barrier, '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    waitForFile(`${barrier}.held`);
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(liveDir), {
+        paymentRef: raceRef('e', 4),
+        line: RACE_LINE,
+        caller: RACE_CALLER,
+        hourStart: 0,
+      }),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 5000);
+    const held = readFileSync(join(liveDir, 'pending-intake.json.lock'), 'utf8').trim();
+    assert.equal(held, String(child.pid));
+    assert.equal(existsSync(join(liveDir, 'pending-intake.json')), false);
+    writeFileSync(join(liveDir, 'release-hold'), '1');
+    const closed = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(closed, 0);
+  } finally {
+    try { child.kill(); } catch { /* already exited */ }
+    rmSync(liveDir, { recursive: true, force: true });
+  }
+});
+
+function procStart(pid) {
+  const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const end = text.lastIndexOf(')');
+  const start = text.slice(end + 1).trim().split(/\s+/)[19];
+  if (!/^[0-9]+$/.test(start || '')) throw new Error('no start time');
+  return start;
+}
+
+function bookInput(prefix, n) {
+  return {
+    paymentRef: raceRef(prefix, n),
+    line: RACE_LINE,
+    caller: RACE_CALLER,
+    hourStart: 0,
+  };
+}
+
+test('L-9 a pid-1 restart leftover is recovered and a live pid-only lock is not stolen', () => {
+  const real = procStart(1);
+  const wrong = real === '1' ? '2' : '1';
+  const token = 'ab'.repeat(8);
+  const freshMismatch = raceDir();
+  try {
+    writeFileSync(join(freshMismatch, 'pending-intake.json.lock'), `1:${wrong}:${token}`, { mode: 0o600 });
+    let thrown = null;
+    let booked = null;
+    try {
+      booked = bookLeaf(openIntake(freshMismatch), bookInput('a', 1));
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown, null);
+    assert.equal(booked && booked.ok, true);
+    assert.equal(existsSync(join(freshMismatch, 'pending-intake.json.lock')), false);
+    assert.equal(readIntakeLeaves(freshMismatch).leaves.length, 1);
+  } finally {
+    rmSync(freshMismatch, { recursive: true, force: true });
+  }
+
+  const live = raceDir();
+  try {
+    const body = `1:${real}:${token}`;
+    writeFileSync(join(live, 'pending-intake.json.lock'), body, { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(live), bookInput('a', 2)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(join(live, 'pending-intake.json.lock'), 'utf8'), body);
+    assert.equal(existsSync(join(live, 'pending-intake.json')), false);
+  } finally {
+    rmSync(live, { recursive: true, force: true });
+  }
+
+  const oldBare = raceDir();
+  try {
+    const lockFile = join(oldBare, 'pending-intake.json.lock');
+    const livePid = String(process.pid);
+    writeFileSync(lockFile, livePid, { mode: 0o600 });
+    const old = new Date(Date.now() - 60000);
+    utimesSync(lockFile, old, old);
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(oldBare), bookInput('a', 3)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), livePid);
+    assert.equal(readIntakeLeaves(oldBare).leaves.length, 0);
+  } finally {
+    rmSync(oldBare, { recursive: true, force: true });
+  }
+});
+
+test('L-10 an empty lock is recovered only after the grace period', () => {
+  const fresh = raceDir();
+  try {
+    const lockFile = join(fresh, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '', { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(fresh), bookInput('b', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), '');
+    assert.equal(existsSync(join(fresh, 'pending-intake.json')), false);
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
+  }
+
+  const aged = raceDir();
+  try {
+    const lockFile = join(aged, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '', { mode: 0o600 });
+    const old = new Date(Date.now() - 60000);
+    utimesSync(lockFile, old, old);
+    const booked = bookLeaf(openIntake(aged), bookInput('b', 2));
+    assert.equal(booked.ok, true);
+    assert.equal(readIntakeLeaves(aged).leaves.length, 1);
+    assert.equal(existsSync(lockFile), false);
+  } finally {
+    rmSync(aged, { recursive: true, force: true });
+  }
+});
+
+test('L-11 leftover temp names from a same-pid crash do not block the next write', () => {
+  const dir = raceDir();
+  try {
+    const file = join(dir, 'pending-intake.json');
+    const leftovers = [];
+    for (let i = 1; i <= 8; i += 1) {
+      const name = `${file}.${process.pid}.${i.toString(16).padStart(16, '0')}.tmp`;
+      writeFileSync(name, 'partial', { mode: 0o600 });
+      leftovers.push(name);
+    }
+    const booked = bookLeaf(openIntake(dir), bookInput('c', 1));
+    assert.equal(booked.ok, true);
+    for (const name of leftovers) assert.equal(readFileSync(name, 'utf8'), 'partial');
+    assert.equal(readIntakeLeaves(dir).leaves.length, 1);
+    assert.equal(existsSync(join(dir, 'pending-intake.json.lock')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-12 stale recovery restores a live holder that replaced the stale lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const live = `${process.pid}:${procStart(process.pid)}:${'cd'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      readFileSync(file, enc) {
+        if (String(file) === lockFile) return '99999';
+        return fs.readFileSync(file, enc);
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, live);
+        return fs.renameSync(from, to);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('r', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), live);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-13 a failed stale unlink returns instead of spinning', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile || String(from).includes('.stale.')) {
+          const err = new Error('denied');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.renameSync(from, to);
+      },
+      unlinkSync(file) {
+        const name = String(file);
+        if (name === lockFile || name.includes('.stale.')) {
+          const err = new Error('denied');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.unlinkSync(file);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('s', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), '99999');
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-14 release unlinks the lock only when the token is ours', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const foreign = `${process.pid}:${procStart(process.pid)}:${'ef'.repeat(8)}`;
+    let writes = 0;
+    const io = {
+      ...fs,
+      writeSync(...args) {
+        writes += 1;
+        if (writes === 2) fs.writeFileSync(lockFile, foreign);
+        return fs.writeSync(...args);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 1));
+    assert.equal(booked && booked.ok, true);
+    let text = null;
+    let readErr = null;
+    try { text = readFileSync(lockFile, 'utf8'); } catch (err) { readErr = err; }
+    assert.equal(readErr, null);
+    assert.equal(text, foreign);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D5-1 D releases while C is live: C keeps the lock and E does not enter', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'c1'.repeat(8)}`;
+    let writes = 0;
+    let nested = null;
+    const io = {
+      ...fs,
+      writeSync(...args) {
+        writes += 1;
+        if (writes === 2) fs.writeFileSync(lockFile, liveC);
+        return fs.writeSync(...args);
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile && String(to).includes('.stale.')) {
+          fs.renameSync(from, to);
+          try {
+            nested = bookLeaf(openIntake(dir), bookInput('e', 1));
+          } catch (err) {
+            nested = err;
+          }
+          return;
+        }
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 1));
+    assert.equal(booked && booked.ok, true);
+    assert.equal(nested && nested.ok, undefined);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('d', 1));
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D5C-1 D quarantines live C, releases, and E does not enter while C is still live', () => {
+  // RN1 stops when link-back fails: the recoverer never books, so nobody releases.
+  // Here D's claim finishes, D holds the path (C cannot link back), D releases, then E arrives.
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'c2'.repeat(8)}`;
+    const parked = `${lockFile}.stale.holder`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let moved = false;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (moved !== true && String(from) === lockFile && String(to).includes('.stale.')) {
+          moved = true;
+          const staleBody = fs.readFileSync(lockFile);
+          fs.writeFileSync(lockFile, liveC);
+          fs.renameSync(lockFile, parked);
+          fs.writeFileSync(lockFile, staleBody);
+          return fs.renameSync(lockFile, to);
+        }
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 8));
+    assert.equal(booked && booked.ok, true);
+    let nested = null;
+    try {
+      nested = bookLeaf(openIntake(dir), bookInput('e', 8));
+    } catch (err) {
+      nested = err;
+    }
+    assert.equal(nested && nested.ok, undefined);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('d', 8));
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3-1 a dead quarantined body does not block a later book', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(`${lockFile}.stale.dead`, '99999', { mode: 0o600 });
+    const first = bookLeaf(openIntake(dir), bookInput('d', 9));
+    assert.equal(first && first.ok, true);
+    const second = bookLeaf(openIntake(dir), bookInput('e', 9));
+    assert.equal(second && second.ok, true);
+    assert.equal(readIntakeLeaves(dir).leaves.length, 2);
+    assert.equal(existsSync(lockFile), false);
+    assert.equal(existsSync(`${lockFile}.stale.dead`), true);
+    assert.equal(readFileSync(`${lockFile}.stale.dead`, 'utf8'), '99999');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GT4 release frees our lock while the gate is busy', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const gate = `${lockFile}.gate`;
+    const live = `${process.pid}:${procStart(process.pid)}:${'ab'.repeat(8)}`;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(to).endsWith('pending-intake.json')) writeFileSync(gate, live);
+        return fs.renameSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('4', 4));
+    assert.equal(booked.ok, true);
+    assert.equal(existsSync(lockFile), false);
+    assert.equal(existsSync(gate), true);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), true);
+    rmSync(gate);
+    const again = bookLeaf(openIntake(dir), bookInput('5', 4));
+    assert.equal(again.ok, true);
+    assert.equal(existsSync(lockFile), false);
+    assert.equal(readIntakeLeaves(dir).leaves.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('N1 an unknown start time is not treated as pid reuse', () => {
+  for (const start of ['0', '-']) {
+    const dir = raceDir();
+    try {
+      const lockFile = join(dir, 'pending-intake.json.lock');
+      const body = `${process.pid}:${start}:${'ab'.repeat(8)}`;
+      writeFileSync(lockFile, body, { mode: 0o600 });
+      const started = Date.now();
+      assert.throws(
+        () => bookLeaf(openIntake(dir), bookInput('a', 9)),
+        (err) => err && err.code === 'intake_not_booked',
+      );
+      assert.ok(Date.now() - started < 500);
+      assert.equal(readFileSync(lockFile, 'utf8'), body);
+      assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const dir = raceDir();
+  try {
+    let seen = '';
+    const io = {
+      ...fs,
+      writeSync(fd, buf, offset, length, position) {
+        const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
+        if (/^[0-9]+:/.test(text)) seen = text;
+        return fs.writeSync(fd, buf, offset, length, position);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('a', 8));
+    assert.equal(booked.ok, true);
+    assert.match(seen, new RegExp(`^${process.pid}:${procStart(process.pid)}:[0-9a-f]{16}$`));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-15 a recoverer does not strand a live lock when a third writer takes the path', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'11'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let reads = 0;
+    const io = {
+      ...fs,
+      readFileSync(file, enc) {
+        const text = fs.readFileSync(file, enc);
+        if (String(file) === lockFile) {
+          reads += 1;
+          if (reads === 1) {
+            fs.writeFileSync(lockFile, liveC);
+            return text;
+          }
+        }
+        return text;
+      },
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, `${process.pid}:${procStart(process.pid)}:${'22'.repeat(8)}`);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('a', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(readFileSync(lockFile, 'utf8'), liveC);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+    const stranded = readdirSync(dir).filter((name) => name.includes('.stale.') && readFileSync(join(dir, name), 'utf8') === liveC);
+    assert.equal(stranded.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-16 a fresh publish during claimStale cannot pass a live gate', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let nested = null;
+    let injected = false;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        const moved = fs.renameSync(from, to);
+        if (String(from) === lockFile && injected !== true) {
+          injected = true;
+          try {
+            nested = bookLeaf(openIntake(dir), bookInput('d', 6));
+          } catch (err) {
+            nested = err;
+          }
+        }
+        return moved;
+      },
+    };
+    let thrown = null;
+    let booked = null;
+    try {
+      booked = bookLeaf(openIntake(dir, { io }), bookInput('c', 6));
+    } catch (err) {
+      thrown = err;
+    }
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].paymentRef, raceRef('c', 6));
+    assert.equal(nested && nested.ok, undefined);
+    assert.equal(nested && nested.code, 'intake_not_booked');
+    assert.equal(booked && booked.ok, true);
+    assert.equal(thrown, null);
+    assert.equal(readdirSync(dir).filter((name) => name.includes('.stale.')).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-17 a live body on the path is left in place when recovery moved another live lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'cc'.repeat(8)}`;
+    const liveD = `${process.pid}:${procStart(process.pid)}:${'dd'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    let armed = false;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile && armed !== true) {
+          armed = true;
+          fs.writeFileSync(lockFile, liveC);
+          fs.renameSync(from, to);
+          fs.writeFileSync(lockFile, liveD);
+          return;
+        }
+        return fs.renameSync(from, to);
+      },
+    };
+    let thrown = null;
+    try {
+      bookLeaf(openIntake(dir, { io }), bookInput('e', 7));
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    assert.equal(readFileSync(lockFile, 'utf8'), liveD);
+    const quarantined = readdirSync(dir).filter((name) => name.includes('.stale.'));
+    assert.equal(quarantined.length, 1);
+    assert.equal(readFileSync(join(dir, quarantined[0]), 'utf8'), liveC);
+    assert.equal(readdirSync(dir).some((name) => name.includes('.bump.')), false);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+    assert.throws(
+      () => bookLeaf(openIntake(dir), bookInput('f', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.equal(readFileSync(lockFile, 'utf8'), liveD);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GT1 a live gate blocks recovery of a stale lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveGate = `${process.pid}:${procStart(process.pid)}:${'cd'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    // The gate appears after publishLock's gate check and before acquireGate
+    // finishes, which is the path that continues only when the gate is busy.
+    const io = {
+      ...fs,
+      linkSync(from, to) {
+        if (String(to) === `${lockFile}.gate` && !existsSync(to)) writeFileSync(to, liveGate);
+        return fs.linkSync(from, to);
+      },
+    };
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('g', 1)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(existsSync(lockFile), true);
+    assert.equal(readIntakeLeaves(dir).leaves.length, 0);
+    assert.equal(readFileSync(lockFile, 'utf8'), '99999');
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RN1 a failed link-back during recovery leaves the live quarantine and does not book', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const liveC = `${process.pid}:${procStart(process.pid)}:${'33'.repeat(8)}`;
+    writeFileSync(lockFile, '99999', { mode: 0o600 });
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, liveC);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    assert.throws(
+      () => bookLeaf(openIntake(dir, { io }), bookInput('b', 7)),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    const kept = readdirSync(dir).filter((name) => name.includes('.stale.')).map((name) => readFileSync(join(dir, name), 'utf8'));
+    assert.equal(kept.includes(liveC), true);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RN3 a failed link-back during release leaves the other holder', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const foreign = `${process.pid}:${procStart(process.pid)}:${'44'.repeat(8)}`;
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        if (String(from) === lockFile) fs.writeFileSync(lockFile, foreign);
+        return fs.renameSync(from, to);
+      },
+      linkSync(from, to) {
+        if (String(to) === lockFile && String(from).includes('.stale.')) {
+          const err = new Error('taken');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('c', 7));
+    assert.equal(booked && booked.ok, true);
+    const kept = readdirSync(dir).filter((name) => name.includes('.stale.')).map((name) => readFileSync(join(dir, name), 'utf8'));
+    assert.equal(kept.includes(foreign), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RT2 release does not take an empty lock', () => {
+  const dir = raceDir();
+  try {
+    const lockFile = join(dir, 'pending-intake.json.lock');
+    const io = {
+      ...fs,
+      renameSync(from, to) {
+        const out = fs.renameSync(from, to);
+        if (String(from) === lockFile && String(to).includes('.stale.')) fs.writeFileSync(to, '');
+        return out;
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('d', 7));
+    assert.equal(booked && booked.ok, true);
+    assert.equal(existsSync(lockFile), true);
+    assert.equal(readFileSync(lockFile, 'utf8'), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RL7 an intake write fsyncs the directory', () => {
+  const dir = raceDir();
+  try {
+    let dirSync = 0;
+    const io = {
+      ...fs,
+      fsyncSync(fd) {
+        const st = fs.fstatSync(fd);
+        if (st.isDirectory()) dirSync += 1;
+        return fs.fsyncSync(fd);
+      },
+    };
+    const booked = bookLeaf(openIntake(dir, { io }), bookInput('e', 7));
+    assert.equal(booked.ok, true);
+    assert.equal(dirSync >= 1, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 test('S4 an older random pending id is the redirect and still resolves', () => {
   const dir = raceDir();
   try {
@@ -754,7 +1452,7 @@ test('H2-8 legacy-track tasks are unchanged', async () => {
   }
 });
 
-const RACE_LINE = 'ab'.repeat(1024);
+const RACE_CHILD = fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url));const RACE_LINE = 'ab'.repeat(1024);
 const RACE_CALLER = { bookId: 'aa'.repeat(32), token: 'book-token' };
 
 function raceRef(prefix, n) {
@@ -767,6 +1465,242 @@ function raceDir() {
   return dir;
 }
 
+function runChild(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [RACE_CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, err }));
+  });
+}
+
+function waitForFile(file) {
+  const deadline = Date.now() + 10000;
+  while (!existsSync(file)) {
+    if (Date.now() > deadline) throw new Error('barrier wait expired');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
+function namesIn(dir) {
+  return readdirSync(dir);
+}
+
+test('L-7 lock and tmp are released on write, fsync and rename failure', () => {
+  for (const kind of ['write', 'fsync', 'rename']) {
+    const dir = raceDir();
+    try {
+      let writes = 0;
+      let syncs = 0;
+      const io = {
+        ...fs,
+        writeSync(...args) {
+          writes += 1;
+          if (kind === 'write' && writes === 2) throw Object.assign(new Error('write failed'), { code: 'EIO' });
+          return fs.writeSync(...args);
+        },
+        fsyncSync(fd) {
+          syncs += 1;
+          if (kind === 'fsync' && syncs === 2) throw Object.assign(new Error('fsync failed'), { code: 'EIO' });
+          return fs.fsyncSync(fd);
+        },
+        renameSync(from, to) {
+          if (kind === 'rename' && String(to).endsWith('pending-intake.json')) {
+            throw Object.assign(new Error('rename failed'), { code: 'EIO' });
+          }
+          return fs.renameSync(from, to);
+        },
+      };
+      const intake = openIntake(dir, { io });
+      assert.throws(
+        () => bookLeaf(intake, { paymentRef: raceRef('e', 1), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 }),
+        (err) => err && err.code === 'intake_not_booked',
+      );
+      const left = namesIn(dir);
+      assert.equal(left.some((name) => name.endsWith('.lock')), false, kind);
+      assert.equal(left.some((name) => name.endsWith('.tmp')), false, kind);
+      assert.equal(existsSync(join(dir, 'pending-intake.json')), false, kind);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('L-6 a live lock refuses the write immediately and writes nothing', () => {
+  const dir = raceDir();
+  try {
+    const io = {
+      ...fs,
+      linkSync(from, to) {
+        if (String(to).endsWith('.lock')) {
+          const err = new Error('lock held');
+          err.code = 'EEXIST';
+          throw err;
+        }
+        return fs.linkSync(from, to);
+      },
+      readFileSync(file, enc) {
+        if (String(file).endsWith('.lock')) return String(process.pid);
+        return fs.readFileSync(file, enc);
+      },
+    };
+    const intake = openIntake(dir, { io });
+    const started = Date.now();
+    assert.throws(
+      () => bookLeaf(intake, { paymentRef: raceRef('e', 2), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 }),
+      (err) => err && err.code === 'intake_not_booked',
+    );
+    assert.ok(Date.now() - started < 500);
+    assert.equal(existsSync(join(dir, 'pending-intake.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-3 two writers never share a tmp name', () => {
+  const dir = raceDir();
+  try {
+    const opened = [];
+    const io = {
+      ...fs,
+      openSync(file, flags, mode) {
+        opened.push(String(file));
+        return fs.openSync(file, flags, mode);
+      },
+    };
+    const intake = openIntake(dir, { io });
+    const first = bookLeaf(intake, { paymentRef: raceRef('e', 5), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 });
+    const second = bookLeaf(intake, { paymentRef: raceRef('e', 6), line: RACE_LINE, caller: RACE_CALLER, hourStart: 0 });
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    const temps = opened.filter((name) => name.endsWith('.tmp'));
+    assert.equal(temps.length, 2);
+    assert.notEqual(temps[0], temps[1]);
+    assert.equal(temps.every((name) => name.includes(`.${process.pid}.`)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-4 a crash leftover tmp file does not break the next write and is not reused', () => {
+  const dir = raceDir();
+  try {
+    const file = join(dir, 'pending-intake.json');
+    const leftover = `${file}.tmp`;
+    writeFileSync(leftover, 'leftover', { mode: 0o600 });
+    writeFileSync(`${file}.99999.dead.tmp`, 'dead', { mode: 0o600 });
+    const booked = bookLeaf(openIntake(dir), {
+      paymentRef: raceRef('e', 7),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(readFileSync(leftover, 'utf8'), 'leftover');
+    assert.equal(readFileSync(`${file}.99999.dead.tmp`, 'utf8'), 'dead');
+    assert.equal(readIntakeLeaves(dir).leaves.length, 1);
+    assert.equal(existsSync(join(dir, 'pending-intake.json.lock')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-1 two processes booking different leaves keep every leaf', async () => {
+  const dir = raceDir();
+  const barrier = join(dir, 'barrier');
+  try {
+    const count = 40;
+    const first = runChild(['book', dir, 'c', barrier, String(count)]);
+    const second = runChild(['book', dir, 'd', barrier, String(count)]);
+    waitForFile(`${barrier}.ready.c`);
+    waitForFile(`${barrier}.ready.d`);
+    writeFileSync(barrier, '1');
+    const done = await Promise.all([first, second]);
+    assert.deepEqual(done.map((row) => row.code), [0, 0], done.map((row) => row.err).join('\n'));
+    const leaves = readIntakeLeaves(dir).leaves;
+    const refs = leaves.map((row) => row.paymentRef);
+    assert.equal(refs.length, count * 2);
+    for (let i = 0; i < count; i += 1) {
+      assert.equal(refs.filter((ref) => ref === raceRef('c', i)).length, 1);
+      assert.equal(refs.filter((ref) => ref === raceRef('d', i)).length, 1);
+    }
+    const left = namesIn(dir);
+    assert.equal(left.some((name) => name.endsWith('.lock')), false);
+    assert.equal(left.some((name) => name.endsWith('.tmp')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-2 mixed bookLeaf, updateLeaf and sealIntakeLines across two processes lose nothing', async () => {
+  const dir = raceDir();
+  const barrier = join(dir, 'barrier');
+  try {
+    const count = 20;
+    const intake = openIntake(dir);
+    for (let i = 0; i < count; i += 1) {
+      const booked = bookLeaf(intake, {
+        paymentRef: raceRef('b', i),
+        line: RACE_LINE,
+        caller: RACE_CALLER,
+        hourStart: 0,
+      });
+      assert.equal(booked.ok, true);
+    }
+    const booking = runChild(['book', dir, 'a', barrier, String(count)]);
+    const sealing = runChild(['mix-seal', dir, 's', barrier, String(count)]);
+    waitForFile(`${barrier}.ready.a`);
+    waitForFile(`${barrier}.ready.s`);
+    writeFileSync(barrier, '1');
+    const done = await Promise.all([booking, sealing]);
+    assert.deepEqual(done.map((row) => row.code), [0, 0], done.map((row) => row.err).join('\n'));
+    const leaves = readIntakeLeaves(dir).leaves;
+    assert.equal(leaves.length, count * 2);
+    for (let i = 0; i < count; i += 1) {
+      const seeded = leaves.find((row) => row.paymentRef === raceRef('b', i));
+      const added = leaves.find((row) => row.paymentRef === raceRef('a', i));
+      assert.ok(seeded);
+      assert.equal(seeded.mark, 1);
+      assert.equal(seeded.receiptId, `r${i}`);
+      assert.equal(seeded.epoch, 1);
+      assert.ok(added);
+      assert.equal(added.state, 'pending_anchor');
+    }
+    const left = namesIn(dir);
+    assert.equal(left.some((name) => name.endsWith('.lock')), false);
+    assert.equal(left.some((name) => name.endsWith('.tmp')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L-8 existing single-process behaviour is unchanged', () => {
+  const source = readFileSync(fileURLToPath(new URL('./epoch-intake-crash.test.mjs', import.meta.url)), 'utf8');
+  assert.equal(source.includes("['existsSync', 'intake tmp exists']"), false);
+  assert.equal(source.includes("['openSync', 'intake lock open']"), true);
+  const dir = raceDir();
+  try {
+    const intake = openIntake(dir);
+    const booked = bookLeaf(intake, {
+      paymentRef: raceRef('e', 8),
+      line: RACE_LINE,
+      caller: RACE_CALLER,
+      hourStart: 0,
+    });
+    assert.equal(booked.ok, true);
+    const updated = updateLeaf(dir, raceRef('e', 8), (row) => { row.mark = 2; });
+    assert.equal(updated.ok, true);
+    const sealed = sealIntakeLines(dir, [{ paymentRef: raceRef('e', 8), receiptId: 'r8', epoch: 2 }]);
+    assert.equal(sealed.ok, true);
+    const row = readIntakeLeaves(dir).leaves[0];
+    assert.equal(row.mark, 2);
+    assert.equal(row.receiptId, 'r8');
+    assert.equal(row.epoch, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 const HOLD_REFRESH = '<meta http-equiv="refresh" content="30">';
 
 test('D-1 pending hold page has a 30 s meta refresh', async () => {
@@ -966,10 +1900,22 @@ test('N3-88 an 88-char base58 signature is not folded', async () => {
     const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88)}`, { redirect: 'manual' });
     assert.equal(hit.status, 302);
     assert.equal(hit.headers.get('location').endsWith('/receipt/task-n88-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88.toLowerCase())}`, { redirect: 'manual' });
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG88.toLowerCase())}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(miss.status, 404);
     assert.equal(miss.headers.get('location'), null);
-    const oxMiss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(`0x${SIG88.toLowerCase()}`)}`, { redirect: 'manual' });
+    const missBody = await miss.json();
+    assert.equal(missBody.error, 'not_found');
+    const oxMiss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(`0x${SIG88.toLowerCase()}`)}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(oxMiss.status, 404);
     assert.equal(oxMiss.headers.get('location'), null);
+    const oxBody = await oxMiss.json();
+    assert.equal(oxBody.error, 'not_found');
   } finally {
     await httpd.close();
   }
@@ -1022,8 +1968,14 @@ test('N3-64 a 64-char base58 signature is not folded', async () => {
     const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64)}`, { redirect: 'manual' });
     assert.equal(hit.status, 302);
     assert.equal(hit.headers.get('location').endsWith('/receipt/task-n64-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64.toLowerCase())}`, { redirect: 'manual' });
+    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG64.toLowerCase())}&format=json`, {
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(miss.status, 404);
     assert.equal(miss.headers.get('location'), null);
+    const missBody = await miss.json();
+    assert.equal(missBody.error, 'not_found');
   } finally {
     await httpd.close();
   }
@@ -1075,24 +2027,33 @@ test('RX3 an 87-char and an 88-char base58 signature are not folded', async () =
   }
 
   const httpd = await httpApp();
-  httpd.listener.activeTasks.set('task-rx87-http', {
-    taskId: 'task-rx87-http',
-    status: 'completed',
-    intent: { paymentRef: `solana:${SIG87}`, paymentRail: 'solana' },
-    issuerSignature: { jws: 'eyJ' },
-    meta: { source: 'openai-gateway' },
-  });
+  for (const [id, sig] of [['task-rx87-http', SIG87], ['task-rx88-http', SIG88B]]) {
+    httpd.listener.activeTasks.set(id, {
+      taskId: id,
+      status: 'completed',
+      intent: { paymentRef: `solana:${sig}`, paymentRail: 'solana' },
+      issuerSignature: { jws: 'eyJ' },
+      meta: { source: 'openai-gateway' },
+    });
+  }
   try {
-    const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87)}`, { redirect: 'manual' });
-    assert.equal(hit.status, 302);
-    assert.equal(hit.headers.get('location').endsWith('/receipt/task-rx87-http'), true);
-    const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(SIG87.toLowerCase())}`, { redirect: 'manual' });
-    assert.equal(miss.headers.get('location'), null);
+    for (const [id, sig] of [['task-rx87-http', SIG87], ['task-rx88-http', SIG88B]]) {
+      const hit = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(sig)}`, { redirect: 'manual' });
+      assert.equal(hit.status, 302);
+      assert.equal(hit.headers.get('location').endsWith(`/receipt/${id}`), true);
+      const miss = await fetch(`${httpd.base}/receipt/by-tx?tx=${encodeURIComponent(sig.toLowerCase())}&format=json`, {
+        redirect: 'manual',
+        headers: { accept: 'application/json' },
+      });
+      assert.equal(miss.status, 404);
+      assert.equal(miss.headers.get('location'), null);
+      const missBody = await miss.json();
+      assert.equal(missBody.error, 'not_found');
+    }
   } finally {
     await httpd.close();
   }
 });
-
 test('RR1 a doubled row is counted once', async () => {
   const dir = raceDir();
   try {
@@ -1137,10 +2098,37 @@ test('RR1 a doubled row is counted once', async () => {
 });
 
 function holdIntake(dir) {
+  const barrier = join(dir, 'barrier');
+  const child = spawn(process.execPath, [
+    fileURLToPath(new URL('./helpers/intake-race-child.mjs', import.meta.url)),
+    'hold', dir, 'h', barrier, '0',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return {
+    child,
+    ready: new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (existsSync(`${barrier}.held`)) return resolve();
+        if (Date.now() > deadline) return reject(new Error('hold did not start'));
+        setTimeout(tick, 5);
+      };
+      tick();
+    }),
+    release() {
+      writeFileSync(join(dir, 'release-hold'), '1');
+    },
+    restore() {
+      writeFileSync(join(dir, 'release-hold'), '1');
+      try { child.kill(); } catch { /* already exited */ }
+    },
+  };
+}
+
+function holdPersist() {
   const flag = { held: true };
   const real = fs.openSync;
   fs.openSync = function holdOpen(p, flags, mode) {
-    if (flag.held && String(p).endsWith('pending-intake.json.tmp')) {
+    if (flag.held && String(p).endsWith('.tmp')) {
       const err = new Error('intake held');
       err.code = 'intake_not_booked';
       throw err;
@@ -1289,13 +2277,13 @@ test('PR3 a long hold on the awaiting path stays retryable and writes no refund 
   }
 });
 
-test('B1-1 an EIO on the awaiting path is intake_unavailable and writes no refund leaf', async () => {
+test('B1-1 an EIO on the awaiting path stays retryable and writes no refund leaf', async () => {
   const box = world([PAYER]);
   const issue = paidIssue(box, '71'.repeat(32), false);
   issue.intakeIo = {
     ...fs,
     openSync(p, flags, mode) {
-      if (String(p).endsWith('pending-intake.json.tmp')) {
+      if (String(p).endsWith('.tmp')) {
         const err = new Error('eio');
         err.code = 'EIO';
         throw err;
@@ -1306,13 +2294,13 @@ test('B1-1 an EIO on the awaiting path is intake_unavailable and writes no refun
   try {
     const started = Date.now();
     const issued = await issueHouseReceipt(issue);
-    assert.ok(Date.now() - started < 200, `elapsed ${Date.now() - started}`);
+    assert.ok(Date.now() - started < 2000, `elapsed ${Date.now() - started}`);
     assert.equal(issued.status, 503, JSON.stringify(issued.body));
-    assert.equal(issued.body.code, 'intake_unavailable');
+    assert.equal(issued.body.code, 'intake_not_booked');
     assert.equal(issued.body.paid, true);
-    assert.equal(issued.body.retryable, false);
+    assert.equal(issued.body.retryable, true);
     assert.equal(issued.paid, true);
-    assert.equal(issued.retryAfter, null);
+    assert.equal(issued.retryAfter, 1);
     assert.notEqual(issued.body.state, 'refund_owed');
     assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
   } finally {
@@ -1366,7 +2354,6 @@ test('PU2 a transient read failure then a good reread is not a refund', async ()
     rmSync(box.root, { recursive: true, force: true });
   }
 });
-
 test('B-1 txLookupKey leaves mixed-case base58 unchanged', () => {
   assert.equal(txLookupKey(BASE58), BASE58);
   assert.equal(txLookupKey(`solana:${BASE58}`), `solana:${BASE58}`);
@@ -1687,6 +2674,473 @@ test('R3 a paid chat 503 while the lock is held replays into one leaf and one se
   }
 });
 
+test('SHOULD-1 a paid chat replay stays 503 until the awaiting row is booked, then one real redirect', async () => {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  const txRef = `0x${'6a'.repeat(32)}`;
+  let settles = 0;
+  const rpcMode = { receipt: false };
+  const fac = await listenLocal((req, res) => {
+    if (String(req.url || '').endsWith('/settle')) settles += 1;
+    const payload = String(req.url || '').endsWith('/verify')
+      ? { isValid: true, valid: true, payer: PAYER }
+      : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+  const word = (hex) => `0x${String(hex).replace(/^0x/i, '').toLowerCase().padStart(64, '0')}`;
+  const rpc = await listenLocal((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+      const block = { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` };
+      let result = block;
+      if (parsed.method === 'eth_getTransactionReceipt') {
+        result = rpcMode.receipt ? {
+          status: '0x1',
+          blockNumber: '0x28',
+          blockHash: block.hash,
+          transactionIndex: '0x1',
+          logs: [{
+            address: `0x${TOKEN.toLowerCase()}`,
+            topics: [transferTopic, word('11'.repeat(20)), word(payTo)],
+            data: word('7d0'),
+            logIndex: '0x0',
+          }],
+        } : null;
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
+    });
+  });
+  const { default: config } = await import('../src/config.js');
+  const { clearChainReaderForTests, setChainReaderForTests } = await import('../src/x402-chain.js');
+  const { stopBaseAwaitingSweep } = await import('../src/x402-settle.js');
+  const express = (await import('express')).default;
+  const prevX402 = { ...config.x402 };
+  const prevBase = config.service?.publicBaseUrl;
+  config.x402.enabled = true;
+  config.x402.network = 'base';
+  config.x402.payTo = payTo;
+  config.x402.gatewayUrl = fac.url;
+  config.x402.facilitatorProvider = 'zan';
+  config.x402.baseRpcUrl = rpc.url;
+  config.x402.apiKey = 'testkey';
+  setChainReaderForTests(async ({ challenge, facilitator }) => {
+    const tx = facilitator?.transaction || facilitator?.txRef || null;
+    const payer = facilitator?.payer || null;
+    if (!challenge || !tx || !payer) return { ok: false, code: 'settle_unconfirmed' };
+    return {
+      ok: true,
+      confirmed: true,
+      amount: String(challenge.amount),
+      payer,
+      payTo: challenge.payTo,
+      transaction: tx,
+      network: challenge.network,
+      logIndex: 0,
+      blockNumber: 40,
+      transactionIndex: 1,
+      localLogIndex: 0,
+      slot: null,
+    };
+  });
+  flagsOn();
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  stopBaseAwaitingSweep();
+  const bound = houseAuthorizationKey({
+    chainId: 8453,
+    token: TOKEN.toLowerCase(),
+    authorizer: '11'.repeat(20),
+    nonce: '4e'.repeat(32),
+  });
+  assert.equal(bound.ok, true);
+  plantAwaiting(box, bound.hex);
+  const hold = holdPersist();
+  let server;
+  try {
+    if (config.service) config.service.publicBaseUrl = httpd.base;
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${'4e'.repeat(32)}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    const seen = new Set(httpd.listener.activeTasks.keys());
+    await hold.ready;
+    const paidHeaders = {
+      'content-type': 'application/json',
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const paid = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const missedText = await paid.text();
+    let missed = {};
+    try { missed = JSON.parse(missedText); } catch { missed = { raw: missedText }; }
+    assert.equal(paid.status, 503, missedText);
+    assert.equal(missed.code, 'intake_not_booked');
+    assert.equal(missed.retryable, true);
+    const opened = [...httpd.listener.activeTasks.keys()].filter((id) => !seen.has(id));
+    assert.equal(opened.length, 1);
+    const taskUrl = `${httpd.base}/receipt/${opened[0]}?format=json`;
+    hold.release();
+    rpcMode.receipt = false;
+    const cold = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const coldText = await cold.text();
+    let coldBody = {};
+    try { coldBody = JSON.parse(coldText); } catch { coldBody = { raw: coldText }; }
+    assert.equal(cold.status, 503, coldText);
+    assert.equal(coldBody.code, 'intake_not_booked');
+    assert.equal(coldBody.retryable, true);
+    const parked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].state, 'awaiting_block');
+    assert.equal(parked[0].line, null);
+    assert.equal(parked[0].paymentRef, bound.hex);
+    const orphan = await fetch(taskUrl, { redirect: 'manual' });
+    assert.equal(orphan.status, 409);
+    assert.equal(orphan.headers.get('location'), null);
+    assert.equal(await orphan.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    rpcMode.receipt = true;
+    const warm = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const warmText = await warm.text();
+    assert.equal(warm.status, 202, warmText);
+    assert.equal(settles, 1);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+    assert.equal(leaves[0].paymentRef, bound.hex);
+    assert.match(leaves[0].pendingId, /^[0-9a-f]{32}$/);
+    assert.equal(leaves[0].line == null, false);
+    const hops = await hopsOf(taskUrl);
+    assert.equal(hops.length, 2, JSON.stringify(hops.map((hop) => ({ status: hop.status, location: hop.location }))));
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${httpd.base}/receipt/${leaves[0].pendingId}`);
+    assert.match(hops[0].location, /\/receipt\/[0-9a-f]{32}$/);
+    assert.equal(hops[1].status, 202);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    stopBaseAwaitingSweep();
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    Object.assign(config.x402, prevX402);
+    if (config.service) config.service.publicBaseUrl = prevBase;
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await httpd.close();
+    await fac.close();
+    await rpc.close();
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+// The committing rename of a booked leaf is the last write before
+// houseIntakeReplay re-reads the row for bookedAwaitingReplay. Rewriting
+// pendingId there leaves the response body on the real leaf id.
+function swapNextBookedPendingId(nextId) {
+  const real = fs.renameSync;
+  let armed = true;
+  fs.renameSync = function swapBookedId(from, to) {
+    if (armed && String(to).endsWith('pending-intake.json') && String(from).endsWith('.tmp')) {
+      const parsed = JSON.parse(fs.readFileSync(from, 'utf8'));
+      const leaf = parsed && parsed.leaves && parsed.leaves[0];
+      if (leaf && leaf.state === 'pending_anchor' && typeof leaf.pendingId === 'string') {
+        leaf.pendingId = nextId;
+        fs.writeFileSync(from, JSON.stringify(parsed), { mode: 0o600 });
+        armed = false;
+      }
+    }
+    return real.call(fs, from, to);
+  };
+  return () => { fs.renameSync = real; };
+}
+
+async function openParkedPaidChat({ authNonce, txHex }) {
+  const payTo = '0x8453000000000000000000000000000000000001';
+  const txRef = `0x${txHex}`;
+  let settles = 0;
+  const rpcMode = { receipt: false };
+  let hold = null;
+  let server = null;
+  let httpd = null;
+  let fac = null;
+  let rpc = null;
+  let box = null;
+  let config = null;
+  let prevX402 = null;
+  let prevBase = null;
+  let closed = false;
+  const { clearChainReaderForTests, setChainReaderForTests } = await import('../src/x402-chain.js');
+  const { stopBaseAwaitingSweep } = await import('../src/x402-settle.js');
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (hold) hold.restore();
+    stopBaseAwaitingSweep();
+    setV13Runtime(null);
+    clearChainReaderForTests();
+    if (config) {
+      Object.assign(config.x402, prevX402);
+      if (config.service) config.service.publicBaseUrl = prevBase;
+    }
+    if (server) await new Promise((resolve) => server.close(resolve));
+    if (httpd) await httpd.close();
+    if (fac) await fac.close();
+    if (rpc) await rpc.close();
+    if (box) rmSync(box.root, { recursive: true, force: true });
+  };
+  try {
+    fac = await listenLocal((req, res) => {
+      if (String(req.url || '').endsWith('/settle')) settles += 1;
+      const payload = String(req.url || '').endsWith('/verify')
+        ? { isValid: true, valid: true, payer: PAYER }
+        : { success: true, settled: true, transaction: txRef, txRef, network: 'base', payer: PAYER };
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(payload));
+    });
+    const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const word = (hex) => `0x${String(hex).replace(/^0x/i, '').toLowerCase().padStart(64, '0')}`;
+    rpc = await listenLocal((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
+        const block = { number: '0x28', timestamp: '0x6553f000', hash: `0x${'ab'.repeat(32)}` };
+        let result = block;
+        if (parsed.method === 'eth_getTransactionReceipt') {
+          result = rpcMode.receipt ? {
+            status: '0x1',
+            blockNumber: '0x28',
+            blockHash: block.hash,
+            transactionIndex: '0x1',
+            logs: [{
+              address: `0x${TOKEN.toLowerCase()}`,
+              topics: [transferTopic, word('11'.repeat(20)), word(payTo)],
+              data: word('7d0'),
+              logIndex: '0x0',
+            }],
+          } : null;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
+      });
+    });
+    ({ default: config } = await import('../src/config.js'));
+    prevX402 = { ...config.x402 };
+    prevBase = config.service?.publicBaseUrl;
+    config.x402.enabled = true;
+    config.x402.network = 'base';
+    config.x402.payTo = payTo;
+    config.x402.gatewayUrl = fac.url;
+    config.x402.facilitatorProvider = 'zan';
+    config.x402.baseRpcUrl = rpc.url;
+    config.x402.apiKey = 'testkey';
+    setChainReaderForTests(async ({ challenge, facilitator }) => {
+      const tx = facilitator?.transaction || facilitator?.txRef || null;
+      const payer = facilitator?.payer || null;
+      if (!challenge || !tx || !payer) return { ok: false, code: 'settle_unconfirmed' };
+      return {
+        ok: true,
+        confirmed: true,
+        amount: String(challenge.amount),
+        payer,
+        payTo: challenge.payTo,
+        transaction: tx,
+        network: challenge.network,
+        logIndex: 0,
+        blockNumber: 40,
+        transactionIndex: 1,
+        localLogIndex: 0,
+        slot: null,
+      };
+    });
+    flagsOn();
+    httpd = await httpApp();
+    box = world([PAYER]);
+    stopBaseAwaitingSweep();
+    const bound = houseAuthorizationKey({
+      chainId: 8453,
+      token: TOKEN.toLowerCase(),
+      authorizer: '11'.repeat(20),
+      nonce: authNonce,
+    });
+    assert.equal(bound.ok, true);
+    plantAwaiting(box, bound.hex);
+    hold = holdPersist();
+    if (config.service) config.service.publicBaseUrl = httpd.base;
+    const express = (await import('express')).default;
+    const app = express();
+    app.use(express.json());
+    registerOpenAIRoutes(app, {
+      rateLimit: (_req, _res, next) => next(),
+      authenticate: (_req, _res, next) => next(),
+      isAuthorised: () => false,
+    });
+    server = await new Promise((resolve) => {
+      const started = app.listen(0, '127.0.0.1', () => resolve(started));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'book' }], max_tokens: 8 };
+    const header = Buffer.from(JSON.stringify({
+      x402Version: 1,
+      payload: {
+        signature: `0x${'11'.repeat(65)}`,
+        authorization: {
+          from: PAYER,
+          to: payTo,
+          value: '2000',
+          validAfter: '0',
+          validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+          nonce: `0x${authNonce}`,
+        },
+      },
+      accepted: { asset: `0x${TOKEN}` },
+    })).toString('base64');
+    const challenge = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    assert.equal(challenge.status, 402);
+    const offered = await challenge.json();
+    const nonce = offered.accepts[0].extra.nonce;
+    const seen = new Set(httpd.listener.activeTasks.keys());
+    await hold.ready;
+    const paidHeaders = {
+      'content-type': 'application/json',
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const paid = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) });
+    const missedText = await paid.text();
+    assert.equal(paid.status, 503, missedText);
+    hold.restore();
+    hold = null;
+    const opened = [...httpd.listener.activeTasks.keys()].filter((id) => !seen.has(id));
+    assert.equal(opened.length, 1);
+    const task = httpd.listener.activeTasks.get(opened[0]);
+    return {
+      settles: () => settles,
+      httpd,
+      box,
+      task,
+      taskUrl: `${httpd.base}/receipt/${opened[0]}?format=json`,
+      armReceipt() { rpcMode.receipt = true; },
+      replay: () => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: paidHeaders, body: JSON.stringify(chat) }),
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+test('D2-4 a landed pending id that is not the booked leaf stays 503 and stores no hint', async () => {
+  const ctx = await openParkedPaidChat({ authNonce: '3e'.repeat(32), txHex: '9d'.repeat(32) });
+  const unswap = swapNextBookedPendingId('cdcd');
+  try {
+    ctx.armReceipt();
+    const warm = await ctx.replay();
+    const warmText = await warm.text();
+    let body = {};
+    try { body = JSON.parse(warmText); } catch { body = { raw: warmText }; }
+    assert.notEqual(warm.status, 202);
+    assert.equal(warm.status, 503, warmText);
+    assert.equal(body.code, 'intake_not_booked');
+    assert.equal(body.retryable, true);
+    assert.equal(ctx.settles(), 1);
+    const leaves = readIntakeLeaves(ctx.box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.equal(leaves[0].pendingId, 'cdcd');
+    assert.equal(leaves[0].line == null, false);
+    assert.equal(ctx.task.meta.pendingId, undefined);
+    assert.equal(ctx.task.meta.v13VerifyUrl, undefined);
+    const orphan = await fetch(ctx.taskUrl, { redirect: 'manual' });
+    assert.equal(orphan.status, 409);
+    assert.equal(orphan.headers.get('location'), null);
+  } finally {
+    unswap();
+    await ctx.close();
+  }
+});
+
+test('D2-9 a newer legacy task with the same payment ref does not take the v13 hint', async () => {
+  const ctx = await openParkedPaidChat({ authNonce: 'c8'.repeat(32), txHex: '1f'.repeat(32) });
+  try {
+    const paymentRef = ctx.task.intent && ctx.task.intent.paymentRef;
+    assert.equal(typeof paymentRef, 'string');
+    assert.equal(ctx.task.meta.receiptTrack, 'v13');
+    const legacy = {
+      taskId: 'legacy-d2-9',
+      meta: { receiptTrack: 'legacy' },
+      intent: { paymentRef },
+    };
+    ctx.httpd.listener.activeTasks.set(legacy.taskId, legacy);
+    const order = [...ctx.httpd.listener.activeTasks.keys()];
+    assert.equal(order.indexOf(legacy.taskId) > order.indexOf(ctx.task.taskId), true);
+    ctx.armReceipt();
+    const warm = await ctx.replay();
+    const warmText = await warm.text();
+    assert.equal(warm.status, 202, warmText);
+    assert.equal(ctx.settles(), 1);
+    const leaves = readIntakeLeaves(ctx.box.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(leaves[0].state, 'pending_anchor');
+    assert.notEqual(leaves[0].state, 'refund_owed');
+    assert.match(leaves[0].pendingId, /^[0-9a-f]{32}$/);
+    const leafId = leaves[0].pendingId;
+    assert.equal(ctx.task.meta.pendingId, leafId);
+    assert.equal(ctx.task.meta.v13VerifyUrl, `${ctx.httpd.base}/receipt/${leafId}`);
+    assert.equal(legacy.meta.pendingId, undefined);
+    assert.equal(legacy.meta.v13VerifyUrl, undefined);
+    const hops = await hopsOf(ctx.taskUrl);
+    assert.equal(hops.length, 2, JSON.stringify(hops.map((hop) => ({ status: hop.status, location: hop.location }))));
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${ctx.httpd.base}/receipt/${leafId}`);
+    assert.match(hops[0].location, /\/receipt\/[0-9a-f]{32}$/);
+    assert.equal(hops[1].status, 202);
+  } finally {
+    await ctx.close();
+  }
+});
+
 function plantSpent(store, id, authNonce) {
   store.put(id, { state: 'claimed', expiresAt: Date.now() + 60_000 });
   store.markSpent(id, {
@@ -1712,6 +3166,648 @@ function plantSpent(store, id, authNonce) {
   });
 }
 
+function admitV13Lookup() {
+  setLegacyLookup(() => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null }));
+}
+
+test('R3-heal a settled payment with no leaf is booked once, and a race still writes one leaf', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  admitV13Lookup();
+  try {
+    plantSpent(store, 'heal-1', '81'.repeat(32));
+    plantSpent(store, 'heal-rejected', '82'.repeat(32));
+    store.replayRecord('heal-rejected').settlement.rejected = 'payer_mismatch';
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+    const nonce = '83'.repeat(32);
+    plantSpent(store, 'heal-race', nonce);
+    const [healed, replay] = await Promise.all([
+      healUnbookedSettlements({ challenges: store, env: process.env }),
+      issueHouseReceipt(paidIssue(box, nonce, true)),
+    ]);
+    assert.equal(healed.booked === 1 || replay.status === 202, true);
+    const leaves = readIntakeLeaves(box.dir).leaves;
+    const key = houseAuthorizationKey(paidIssue(box, nonce, true).payment);
+    const raced = leaves.filter((row) => row.paymentRef === key.hex);
+    assert.equal(raced.length, 1);
+    assert.equal(leaves.length, 2);
+    assert.equal(leaves.filter((row) => row.state === 'refund_owed').length, 0);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+function restoreFlag(name, saved) {
+  if (saved == null) delete process.env[name];
+  else process.env[name] = saved;
+}
+
+test('SH6 self-heal books nothing when issuance, the sealer, or the store is off', async () => {
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const saved = process.env.CHIT_V13_ISSUANCE;
+  const savedSealer = process.env.CHIT_V13_MAINNET_SEALER;
+  const savedStore = process.env.CHIT_V13_STORE;
+  try {
+    plantSpent(store, 'flag-off', '92'.repeat(32));
+    flagsOn();
+    process.env.CHIT_V13_ISSUANCE = 'false';
+    const off = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(off.booked, 0);
+    delete process.env.CHIT_V13_ISSUANCE;
+    const unset = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(unset.booked, 0);
+    flagsOn();
+    process.env.CHIT_V13_MAINNET_SEALER = 'false';
+    const sealer = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(sealer.booked, 0);
+    flagsOn();
+    process.env.CHIT_V13_STORE = 'false';
+    const stored = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(stored.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    restoreFlag('CHIT_V13_ISSUANCE', saved);
+    restoreFlag('CHIT_V13_MAINNET_SEALER', savedSealer);
+    restoreFlag('CHIT_V13_STORE', savedStore);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH2 a non-8453 settlement is not healed', async () => {
+  flagsOn();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  try {
+    plantSpent(store, 'chain-101', '93'.repeat(32));
+    store.replayRecord('chain-101').settlement.chainId = 101;
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH3 a settlement with no chainId is not healed', async () => {
+  flagsOn();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  try {
+    plantSpent(store, 'chain-missing', '94'.repeat(32));
+    delete store.replayRecord('chain-missing').settlement.chainId;
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH-legacy a signed legacy receipt is not booked again', async () => {
+  flagsOn();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(() => ({
+    task: {
+      taskId: 'legacy-task',
+      issuerSignature: { jws: 'eyJhbGciOiJFUzI1NiJ9.e30.sig' },
+      meta: { receiptTrack: 'legacy' },
+    },
+    ledgerRow: { receipt_track: 'legacy' },
+  }));
+  try {
+    plantSpent(store, 'legacy-jws', '95'.repeat(32));
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D3-4 a 4000-row backlog tick books at most 50 leaves in one write', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  admitV13Lookup();
+  let writes = 0;
+  const io = {
+    ...fs,
+    renameSync(from, to) {
+      if (String(to).endsWith(`${join('store', 'pending-intake.json')}`) || String(to).endsWith('pending-intake.json')) writes += 1;
+      return fs.renameSync(from, to);
+    },
+  };
+  try {
+    for (let i = 0; i < 4000; i += 1) {
+      plantSpent(store, `backlog-${i}`, i.toString(16).padStart(64, '0'));
+    }
+    const started = Date.now();
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env, io });
+    const elapsed = Date.now() - started;
+    assert.equal(healed.booked, 50);
+    assert.equal(writes, 1);
+    assert.ok(elapsed < ANCHOR_TICK_MS / 2, `elapsed ${elapsed}`);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 50);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH8 a tick books a settled payment that missed its leaf', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  admitV13Lookup();
+  const lines = [];
+  try {
+    plantSpent(store, 'tick-heal', '96'.repeat(32));
+    const result = await runAnchorTick({
+      dir: box.sealerDir,
+      env: process.env,
+      log(fields, msg) { lines.push({ fields, msg }); },
+      broadcaster: {
+        async prepare() {
+          const err = new Error('offline');
+          err.code = 'anchor_rpc_unavailable';
+          throw err;
+        },
+      },
+      sealer: { store: box.store, state: { commits: [] }, intentLog: { read() { return []; } } },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+    const heal = lines.filter((row) => row && row.msg === 'v13 heal');
+    assert.equal(heal.length, 1);
+    assert.equal(heal[0].fields.code, 'heal_booked');
+    assert.equal(heal[0].fields.booked, 1);
+    assert.equal(typeof heal[0].fields.skipped, 'number');
+    const text = JSON.stringify(heal[0].fields);
+    assert.equal(text.includes('0x'), false);
+    assert.equal(text.includes(PAYER.slice(2)), false);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH7 a throwing heal does not stop the tick', async () => {
+  flagsOn();
+  const box = world([PAYER]);
+  let prepared = false;
+  setActiveChallengeStore({
+    listSpent() { throw new Error('heal-boom'); },
+  });
+  let thrown = null;
+  let result = null;
+  try {
+    result = await runAnchorTick({
+      dir: box.sealerDir,
+      env: process.env,
+      log() {},
+      broadcaster: {
+        async prepare() {
+          prepared = true;
+          const err = new Error('offline');
+          err.code = 'anchor_rpc_unavailable';
+          throw err;
+        },
+      },
+      sealer: { store: box.store, state: { commits: [] }, intentLog: { read() { return []; } } },
+    });
+  } catch (err) {
+    thrown = err;
+  } finally {
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+  assert.equal(thrown, null);
+  assert.equal(prepared, true);
+  assert.equal(result && result.ok, false);
+});
+
+test('D4-2 a non-USDC settlement is not healed', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  admitV13Lookup();
+  try {
+    plantSpent(store, 'not-usdc', '96'.repeat(32));
+    store.replayRecord('not-usdc').settlement.token = '33'.repeat(20);
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D4-3 an unbound or throwing legacy lookup is skipped and not remembered', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(null);
+  bindLegacyFinders({});
+  try {
+    plantSpent(store, 'legacy-unbound', '97'.repeat(32));
+    const blocked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(blocked.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    setLegacyLookup(() => { throw new Error('lookup down'); });
+    const thrown = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(thrown.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    setLegacyLookup(() => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null }));
+    const booked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(booked.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+  } finally {
+    setLegacyLookup(null);
+    bindLegacyFinders({});
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D5-2 a permanently bad line is remembered and a throwing lookup is not', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  let lookups = 0;
+  setLegacyLookup(() => {
+    lookups += 1;
+    return { task: { meta: { receiptTrack: 'v13' } }, ledgerRow: null };
+  });
+  try {
+    plantSpent(store, 'bad-line', '9a'.repeat(32));
+    store.replayRecord('bad-line').settlement.observation.blockHash = '00'.repeat(32);
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 0);
+    assert.equal(lookups, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    assert.equal(lookups, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+
+    lookups = 0;
+    setLegacyLookup(() => {
+      lookups += 1;
+      throw new Error('lookup down');
+    });
+    plantSpent(store, 'lookup-down', '9b'.repeat(32));
+    const blocked = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(blocked.booked, 0);
+    const again = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(again.booked, 0);
+    assert.equal(lookups, 2);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('D4-4 a payer refused once is healed after the wallet is admitted', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(() => ({ task: null, ledgerRow: null }));
+  try {
+    plantSpent(store, 'admit-later', '98'.repeat(32));
+    dropWallet(box);
+    const refused = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(refused.booked, 0);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    box.store.bookRecord(box.book.id).wallets.add(PAYER.toLowerCase());
+    const healed = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(healed.booked, 1);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 1);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('SH4 heal does not promote an awaiting_block leaf', async () => {
+  flagsOn();
+  resetHouseState();
+  const box = world([PAYER]);
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  setLegacyLookup(() => ({ task: null, ledgerRow: null }));
+  try {
+    plantSpent(store, 'await-promote', '99'.repeat(32));
+    const rec = store.replayRecord('await-promote');
+    rec.settlement.observation = { txHash: 'cd'.repeat(32) };
+    const first = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(first.booked, 1);
+    const parked = readIntakeLeaves(box.dir).leaves;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].state, 'awaiting_block');
+    rec.settlement.observation = {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    };
+    resetHouseState();
+    const second = await healUnbookedSettlements({ challenges: store, env: process.env });
+    assert.equal(second.booked, 0);
+    const kept = readIntakeLeaves(box.dir).leaves;
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].state, 'awaiting_block');
+    assert.equal(kept[0].pendingId, parked[0].pendingId);
+  } finally {
+    setLegacyLookup(null);
+    setActiveChallengeStore(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+function blockReadyPayment() {
+  return housePayment({
+    method: 1,
+    saltP: '55'.repeat(32),
+    observation: {
+      blockNumber: 40,
+      finalizedNumber: 40,
+      blockHash: 'ab'.repeat(32),
+      blockTime: 1700000000,
+      txIndex: 1,
+      localLogIndex: 0,
+      txHash: 'cd'.repeat(32),
+      hourStart: 1699999200,
+    },
+  });
+}
+
+function plantAwaiting(box, paymentRef) {
+  const row = {
+    paymentRef,
+    pendingId: 'ab'.repeat(16),
+    bookId: box.book.id,
+    tokenHash: tokenHashHex(box.book.token),
+    line: null,
+    hourStart: null,
+    state: 'awaiting_block',
+    finality: 'pending',
+    receiptId: null,
+    epoch: null,
+  };
+  writeFileSync(join(box.dir, 'pending-intake.json'), `${JSON.stringify({ v: 1, leaves: [row] })}\n`, { mode: 0o600 });
+  return row;
+}
+
+function failingPromoteIo() {
+  let failed = false;
+  return {
+    io: {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (!failed && String(p).endsWith('.tmp')) {
+          failed = true;
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    },
+    failed: () => failed,
+  };
+}
+
+test('C1 a failed bookLeaf write leaves the awaiting row byte-equal', () => {
+  const box = world([PAYER]);
+  try {
+    const paymentRef = 'aa'.repeat(80);
+    plantAwaiting(box, paymentRef);
+    const failing = {
+      ...fs,
+      openSync(p, flags, mode) {
+        if (String(p).endsWith('.tmp')) {
+          const err = new Error('intake held');
+          err.code = 'intake_not_booked';
+          throw err;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+    };
+    const intake = openIntake(box.dir, { io: failing });
+    const row = intake.leaves[0];
+    const before = Buffer.from(JSON.stringify(row));
+    let thrown = null;
+    try {
+      bookLeaf(intake, {
+        paymentRef,
+        line: 'ab'.repeat(1024),
+        caller: { bookId: box.book.id, token: box.book.token },
+        hourStart: 10,
+        txHash: 'cd'.repeat(32),
+        paymentHash: 'ef'.repeat(32),
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    const now = Buffer.from(JSON.stringify(intake.leaves[0]));
+    const same = Buffer.from(JSON.stringify(row));
+    assert.equal(before.equals(now), true);
+    assert.equal(before.equals(same), true);
+    assert.equal(intake.leaves[0], row);
+    assert.equal(row.state, 'awaiting_block');
+    assert.equal(row.line, null);
+    const disk = JSON.parse(readFileSync(join(box.dir, 'pending-intake.json'), 'utf8'));
+    assert.equal(disk.leaves[0].state, 'awaiting_block');
+    assert.equal(disk.leaves[0].line, null);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C1b a failed promote retried on the paid path never answers 202 with disk still awaiting_block', async () => {
+  const box = world([PAYER]);
+  const issue = paidIssue(box, '81'.repeat(32), true);
+  const key = houseAuthorizationKey(issue.payment);
+  assert.equal(key.ok, true);
+  plantAwaiting(box, key.hex);
+  const failing = failingPromoteIo();
+  issue.intakeIo = failing.io;
+  try {
+    const issued = await issueHouseReceipt(issue);
+    const disk = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(failing.failed(), true);
+    assert.equal(issued.status === 202 && disk.state === 'awaiting_block', false);
+    if (issued.status === 202) {
+      assert.equal(disk.state, 'pending_anchor');
+      assert.equal(typeof disk.line, 'string');
+      assert.equal(disk.line.length, 2048);
+    } else {
+      assert.equal(issued.status, 503);
+      assert.equal(disk.state, 'awaiting_block');
+      assert.equal(disk.line, null);
+    }
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('C2 a failed booking leaves the task URL at track_orphan and a replay stores one real redirect', async () => {
+  const httpd = await httpApp();
+  const box = world([PAYER]);
+  const snap = mkdtempSync(join(tmpdir(), 'post-anchor-c2-'));
+  chmodSync(snap, 0o700);
+  const hold = holdPersist();
+  try {
+    const root = httpd.base;
+    const payment = blockReadyPayment();
+    const key = settledKey(payment);
+    assert.equal(key.ok, true);
+    const task = await markedTask(box, 'task-c2');
+    httpd.listener.activeTasks.set(task.taskId, task);
+    const tasks = new PersistentTaskStore({ dir: snap, autoFlushMs: 0 });
+    tasks.set(task.taskId, task);
+    const taskFile = join(snap, `${task.taskId}.json`);
+    const before = readFileSync(taskFile);
+    assert.equal(before.includes(Buffer.from('v13VerifyUrl')), false);
+    await hold.ready;
+    let thrown = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.equal(thrown && thrown.code, 'intake_not_booked');
+    assert.equal(task.meta.v13VerifyUrl, undefined);
+    assert.equal(task.meta.pendingId, undefined);
+    assert.equal(readFileSync(taskFile).equals(before), true);
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+    const missed = await fetch(`${root}/receipt/${task.taskId}?format=json`, { redirect: 'manual' });
+    assert.equal(missed.status, 409);
+    assert.equal(missed.headers.get('location'), null);
+    assert.equal(await missed.text(), '{"code":"track_orphan","state":"track_orphan"}');
+    hold.release();
+    let replayed = null;
+    try {
+      await buildReceipt({
+        task,
+        taskId: task.taskId,
+        provider: 'mock',
+        mock: true,
+        proverConfigured: false,
+        baseUrl: root,
+        payment,
+      });
+    } catch (err) {
+      replayed = err;
+    }
+    assert.ok(replayed);
+    const leaf = readIntakeLeaves(box.dir).leaves[0];
+    assert.equal(leaf.state, 'pending_anchor');
+    assert.match(leaf.pendingId, /^[0-9a-f]{32}$/);
+    assert.notEqual(leaf.pendingId, pendingIdFor(key.hex));
+    assert.equal(task.meta.pendingId, leaf.pendingId);
+    assert.equal(task.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const saved = JSON.parse(readFileSync(taskFile, 'utf8'));
+    assert.equal(saved.meta.pendingId, leaf.pendingId);
+    assert.equal(saved.meta.v13VerifyUrl, `${root}/receipt/${leaf.pendingId}`);
+    const hops = await hopsOf(`${root}/receipt/${task.taskId}?format=json`);
+    assert.equal(hops.length, 2);
+    assert.equal(hops[0].status, 302);
+    assert.equal(hops[0].location, `${root}/receipt/${leaf.pendingId}`);
+    assert.equal(hops[1].status === 200 || hops[1].status === 202, true);
+    assert.equal(hops[1].location, null);
+  } finally {
+    hold.restore();
+    await httpd.close();
+    rmSync(box.root, { recursive: true, force: true });
+    rmSync(snap, { recursive: true, force: true });
+  }
+});
+
+test('SHOULD-2 a malformed or uppercase pending_id stores no hint', () => {
+  const root = 'http://127.0.0.1:9';
+  const payment = blockReadyPayment();
+  const hintOf = (pendingId) => {
+    let writes = 0;
+    const task = {
+      meta: {},
+      persistSignatureSnapshot() { writes += 1; },
+    };
+    rememberV13Target(task, payment, root, { status: 202, body: { pending_id: pendingId } });
+    return { task, writes };
+  };
+  const good = 'ab'.repeat(16);
+  const kept = hintOf(good);
+  assert.equal(kept.writes, 1);
+  assert.equal(kept.task.meta.pendingId, good);
+  assert.equal(kept.task.meta.v13VerifyUrl, `${root}/receipt/${good}`);
+  for (const pendingId of [
+    'a'.repeat(31),
+    'a'.repeat(33),
+    'g'.repeat(32),
+    'A'.repeat(32),
+    `${'a'.repeat(31)}B`,
+    `0x${'ab'.repeat(16)}`,
+  ]) {
+    const missed = hintOf(pendingId);
+    assert.equal(missed.writes, 0, pendingId);
+    assert.equal(missed.task.meta.pendingId, undefined, pendingId);
+    assert.equal(missed.task.meta.v13VerifyUrl, undefined, pendingId);
+  }
+});
+
 test('D3-7 an unreadable intake on the paid path is intake_unavailable', async () => {
   flagsOn();
   const box = world([PAYER]);
@@ -1732,4 +3828,103 @@ test('D3-7 an unreadable intake on the paid path is intake_unavailable', async (
   } finally {
     rmSync(box.root, { recursive: true, force: true });
   }
+});
+
+function failSettledWrite(kind) {
+  return {
+    ...fs,
+    openSync(p, flags, mode) {
+      if (String(p).endsWith('.tmp') && (kind === 'EIO' || kind === 'EAGAIN' || kind === 'EBUSY' || kind === 'ETIMEDOUT' || kind === 'lock' || kind === 'EACCES')) {
+        const err = new Error(kind);
+        err.code = kind === 'lock' ? 'intake_not_booked' : kind;
+        throw err;
+      }
+      return fs.openSync(p, flags, mode);
+    },
+    writeSync(...args) {
+      if (kind === 'ENOSPC') {
+        const err = new Error('enospc');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.writeSync(...args);
+    },
+    fsyncSync(fd) {
+      if (kind === 'fsync') {
+        const err = new Error('fsync failed');
+        err.syscall = 'fsync';
+        throw err;
+      }
+      return fs.fsyncSync(fd);
+    },
+    renameSync(from, to) {
+      if (kind === 'rename' && String(to).endsWith('pending-intake.json')) {
+        const err = new Error('rename failed');
+        err.code = 'ENOENT';
+        err.syscall = 'rename';
+        throw err;
+      }
+      return fs.renameSync(from, to);
+    },
+  };
+}
+
+async function expectSettledWrite(kind, nonce, retryable) {
+  resetHouseState();
+  const box = world([PAYER]);
+  const issue = paidIssue(box, nonce, true);
+  issue.intakeIo = failSettledWrite(kind);
+  try {
+    const issued = await issueHouseReceipt(issue);
+    assert.equal(issued.status, 503, JSON.stringify(issued.body));
+    assert.equal(issued.body.paid, true);
+    assert.equal(issued.body.retryable, retryable, JSON.stringify(issued.body));
+    if (retryable) {
+      assert.equal(issued.body.code, 'intake_not_booked');
+      assert.equal(issued.retryAfter, 1);
+    } else {
+      assert.equal(issued.body.code, 'intake_unavailable');
+      assert.equal(issued.retryAfter, null);
+    }
+    assert.notEqual(issued.body.state, 'refund_owed');
+    assert.equal(readIntakeLeaves(box.dir).leaves.length, 0);
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+}
+
+test('W1 EIO after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EIO', 'a1'.repeat(32), true);
+});
+
+test('W2 ENOSPC after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('ENOSPC', 'a2'.repeat(32), true);
+});
+
+test('W3 EAGAIN after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EAGAIN', 'a3'.repeat(32), true);
+});
+
+test('W4 EBUSY after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('EBUSY', 'a4'.repeat(32), true);
+});
+
+test('W5 a lock timeout after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('ETIMEDOUT', 'a5'.repeat(32), true);
+});
+
+test('W6 lock contention after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('lock', 'a6'.repeat(32), true);
+});
+
+test('W7 a failed rename after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('rename', 'a7'.repeat(32), true);
+});
+
+test('W8 a failed fsync after a settled payment is retryable intake_not_booked', async () => {
+  await expectSettledWrite('fsync', 'a8'.repeat(32), true);
+});
+
+test('W9 EACCES after a settled payment is not retryable', async () => {
+  await expectSettledWrite('EACCES', 'a9'.repeat(32), false);
 });

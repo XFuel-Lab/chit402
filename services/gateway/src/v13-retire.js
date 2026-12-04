@@ -59,7 +59,7 @@ export async function retireLegacyRows(input = {}) {
     }
     const recordDouble = sealed && reason === 'legacy_receipt_exists' && row.doubled !== 'legacy_receipt_exists';
     if (!recordDouble && !reason) continue;
-    if (!recordDouble && sealed && reason !== 'legacy_track') continue;
+    if (!recordDouble && sealed) continue;
     const prior = row.state;
     await withLock(row.paymentRef, async () => {
       const wrote = updateLeaf(dir, row.paymentRef, (target) => {

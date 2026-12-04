@@ -3,7 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -416,4 +416,128 @@ function sealedRow(over) {
 }
 
 const LEGACY_TASK = { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: {} };
+
+function countIntakeRenames(storeDir) {
+  let writes = 0;
+  const file = join(storeDir, 'pending-intake.json');
+  const io = {
+    ...fs,
+    renameSync(from, to) {
+      if (String(to) === file) writes += 1;
+      return fs.renameSync(from, to);
+    },
+  };
+  return {
+    io,
+    writes: () => writes,
+    file,
+  };
+}
+
+test('RC-1 a sealed legacy_track pass does not write', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const spy = countIntakeRenames(box.storeDir);
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(spy.file, past, past);
+  const before = statSync(spy.file);
+  const beforeSha = sha(box.storeDir);
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    io: spy.io,
+    lookup: async () => ({ task: null, ledgerRow: { task_id: 'leg-track' } }),
+  });
+  const after = statSync(spy.file);
+  assert.equal(pass.retired, 0);
+  assert.equal(pass.doubled, 0);
+  assert.equal(spy.writes(), 0);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  assert.equal(after.ino, before.ino);
+  assert.equal(sha(box.storeDir), beforeSha);
+  assert.equal(Object.hasOwn(readIntakeLeaves(box.storeDir).leaves[0], 'doubled'), false);
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('RC-2 a pass that retires a row still writes', async () => {
+  const box = dir();
+  plant(box.storeDir, baseRow());
+  const spy = countIntakeRenames(box.storeDir);
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(spy.file, past, past);
+  const before = statSync(spy.file);
+  const pass = await retireLegacyRows({
+    dir: box.storeDir,
+    io: spy.io,
+    lookup: async () => ({ task: LEGACY_TASK, ledgerRow: null }),
+  });
+  const after = statSync(spy.file);
+  assert.equal(pass.retired, 1);
+  assert.equal(spy.writes(), 1);
+  assert.ok(after.mtimeMs > before.mtimeMs);
+  assert.equal(readIntakeLeaves(box.storeDir).leaves[0].state, 'retired');
+  rmSync(box.root, { recursive: true, force: true });
+});
+
+test('RC-3 a leaf booked after the retire read survives a sealed legacy_track no-op', async () => {
+  const box = dir();
+  plant(box.storeDir, sealedRow());
+  const file = join(box.storeDir, 'pending-intake.json');
+  const planted = [];
+  let armed = true;
+  let writes = 0;
+  const io = {
+    ...fs,
+    readFileSync(target, encoding) {
+      const text = fs.readFileSync(target, encoding);
+      if (!armed || typeof target !== 'number') return text;
+      let parsed;
+      try { parsed = JSON.parse(text); } catch { return text; }
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.leaves)) return text;
+      const n = planted.length;
+      const leaf = {
+        paymentRef: (n === 0 ? 'c3' : 'd4').repeat(80),
+        pendingId: (n === 0 ? 'a1' : 'b2').repeat(16),
+        bookId: 'cc'.repeat(32),
+        tokenHash: 'dd'.repeat(32),
+        line: null,
+        hourStart: 0,
+        state: 'pending_anchor',
+        finality: 'pending',
+        receiptId: null,
+        epoch: null,
+        txHash: (n === 0 ? '11' : '22').repeat(32),
+      };
+      planted.push(leaf.pendingId);
+      const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+      disk.leaves.push(leaf);
+      fs.writeFileSync(file, JSON.stringify(disk));
+      return text;
+    },
+    renameSync(from, to) {
+      if (String(to) === file) writes += 1;
+      return fs.renameSync(from, to);
+    },
+  };
+  try {
+    const pass = await retireLegacyRows({
+      dir: box.storeDir,
+      io,
+      lookup: async () => ({ task: null, ledgerRow: { task_id: 'leg-track' } }),
+    });
+    armed = false;
+    assert.equal(pass.retired, 0);
+    assert.equal(pass.doubled, 0);
+    assert.ok(planted.length >= 1);
+    const saved = readIntakeLeaves(box.storeDir).leaves;
+    for (let i = 0; i < planted.length; i += 1) {
+      assert.equal(saved.some((row) => row.pendingId === planted[i]), true, planted[i]);
+    }
+    assert.equal(writes, 0);
+    assert.equal(saved[0].receiptId, 'rcpt-sealed');
+    assert.equal(Object.hasOwn(saved[0], 'doubled'), false);
+  } finally {
+    armed = false;
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
 

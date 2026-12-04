@@ -356,6 +356,13 @@
       "find": "    if (heldLeaves.ok) {\n      const pruned = pruneParkedRows(seen.rows, heldLeaves.leaves);",
       "replace": "    if (true) {\n      const pruned = pruneParkedRows(seen.rows, heldLeaves.ok ? heldLeaves.leaves : []);",
       "note": "an unreadable intake still prunes parked-stall stamps"
+    },
+    {
+      "id": "WS1",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "  if (resumed.paid === false || (resumed.body && resumed.body.code === 'house_wallet_refused')) return 'skip';\n",
+      "replace": "",
+      "note": "house_wallet_refused counts as promoted"
     }
   ]
 }

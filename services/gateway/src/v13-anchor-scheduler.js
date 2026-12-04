@@ -34,7 +34,7 @@ import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
-import { houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
+import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -226,7 +226,10 @@ function defaultReport(fields, msg) {
     logger.error(line, msg);
     return;
   }
-  logger.error({ code: fields && fields.code, reason: fields && fields.reason }, msg);
+  const line = { code: fields && fields.code, reason: fields && fields.reason };
+  if (fields && Number.isInteger(fields.booked)) line.booked = fields.booked;
+  if (fields && Number.isInteger(fields.skipped)) line.skipped = fields.skipped;
+  logger.error(line, msg);
 }
 
 function emitLine(log, fields, msg) {
@@ -1528,6 +1531,12 @@ function finish(session, body) {
  * @param {object} session
  */
 export async function runAnchorTick(session) {
+  let healed = { booked: 0, skipped: 0 };
+  try {
+    const result = await healUnbookedSettlements({ challenges: getActiveChallengeStore(), env: session && session.env });
+    if (result && typeof result.booked === 'number') healed = result;
+  } catch { /* a missed heal does not stop the tick */ }
+  emitLine(session && session.log, { code: 'heal_booked', booked: healed.booked || 0, skipped: healed.skipped || 0 }, 'v13 heal');
   try {
     await session.broadcaster.prepare();
   } catch (err) {

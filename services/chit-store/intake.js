@@ -16,16 +16,378 @@ export const INTAKE_FILE = 'pending-intake.json';
 const PAYMENT_REF = /^[0-9a-f]{160}$/;
 const LINE_HEX = /^[0-9a-f]{2048}$/;
 const PENDING_ID = /^[0-9a-f]{32}$/;
+const LOCK_BODY = /^([0-9]+):([0-9]+|-):([0-9a-f]{16})$/;
+const LOCK_GRACE_MS = 30000;
+const START_UNKNOWN = '-';
+
+function refuseBooked() {
+  const err = new Error('intake not booked');
+  err.code = 'intake_not_booked';
+  return err;
+}
+
+const TRANSIENT_WRITE_CODES = new Set([
+  'EIO',
+  'ENOSPC',
+  'EAGAIN',
+  'EWOULDBLOCK',
+  'EBUSY',
+  'ETIMEDOUT',
+  'EDEADLK',
+  'ENOLCK',
+]);
+
+// A settled payment retries a write that can succeed later. Permission and a
+// read-only filesystem cannot. Anything else stays non-retryable.
+export function intakeWriteIsPermanent(err) {
+  if (!err || typeof err !== 'object') return true;
+  if (err.code === 'intake_not_booked') return false;
+  if (TRANSIENT_WRITE_CODES.has(err.code)) return false;
+  if (err.syscall === 'rename' || err.syscall === 'fsync') return false;
+  return true;
+}
+
+function refusePermanent(cause) {
+  const err = refuseBooked();
+  err.permanent = intakeWriteIsPermanent(cause);
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function procStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = text.lastIndexOf(')');
+    if (end < 0) return null;
+    const start = text.slice(end + 1).trim().split(/\s+/)[19];
+    return /^[0-9]+$/.test(start || '') ? start : null;
+  } catch {
+    return null;
+  }
+}
+
+function lockHolderAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return !!(err && err.code === 'EPERM');
+  }
+}
+
+function startTimeReused(pid, start) {
+  // '0' and '-' mean the writer could not read a start time. A reader that
+  // can read /proc must not treat that live holder as a pid reuse.
+  if (start == null || start === START_UNKNOWN || start === '0') return false;
+  const current = procStartTime(pid);
+  if (current == null || current === '0') return false;
+  return current !== start;
+}
+
+function parseLockBody(text) {
+  const raw = String(text ?? '').trim();
+  if (raw === '') return { kind: 'empty' };
+  const full = LOCK_BODY.exec(raw);
+  if (full) {
+    const pid = Number(full[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { kind: 'unparsed' };
+    return { kind: 'full', pid, start: full[2], token: full[3] };
+  }
+  if (/^[0-9]+$/.test(raw)) {
+    const pid = Number(raw);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { kind: 'unparsed' };
+    return { kind: 'legacy', pid };
+  }
+  return { kind: 'unparsed' };
+}
+
+function lockMtime(io, file) {
+  try {
+    const st = typeof io.statSync === 'function' ? io.statSync(file) : null;
+    if (st && Number.isFinite(st.mtimeMs)) return st.mtimeMs;
+  } catch { /* missing or unreadable: treat as fresh */ }
+  return Date.now();
+}
+
+function holderIsStale(parsed, mtimeMs) {
+  if (!parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed') {
+    return Date.now() - mtimeMs >= LOCK_GRACE_MS;
+  }
+  if (!lockHolderAlive(parsed.pid)) return true;
+  if (parsed.kind === 'full' && startTimeReused(parsed.pid, parsed.start)) return true;
+  // A pid-only lock whose pid is still alive is never reclaimed, even when
+  // the file is older than LOCK_GRACE_MS. A dead pid is stale immediately.
+  return false;
+}
+
+function readHolder(io, file) {
+  try {
+    return parseLockBody(String(io.readFileSync(file, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+function ourLockBody() {
+  const read = procStartTime(process.pid);
+  const start = read && read !== '0' ? read : START_UNKNOWN;
+  const token = randomBytes(8).toString('hex');
+  return { body: `${process.pid}:${start}:${token}`, token };
+}
+
+function sameParsed(left, right) {
+  if (!left || !right || left.kind !== right.kind) return false;
+  if (left.kind === 'full') return left.pid === right.pid && left.start === right.start && left.token === right.token;
+  if (left.kind === 'legacy') return left.pid === right.pid;
+  return left.kind === 'empty';
+}
+
+function foreignGate(lockFile, ownGateToken) {
+  let text = null;
+  try { text = fs.readFileSync(`${lockFile}.gate`, 'utf8'); } catch { return false; }
+  const parsed = parseLockBody(text);
+  if (!parsed || parsed.kind === 'empty' || parsed.kind === 'unparsed') return false;
+  if (holderIsStale(parsed, lockMtime(fs, `${lockFile}.gate`))) return false;
+  if (ownGateToken && parsed.kind === 'full' && parsed.token === ownGateToken) return false;
+  return true;
+}
+
+function publishLock(io, lockFile, body, ownGateToken) {
+  if (typeof io.openSync !== 'function' || typeof io.linkSync !== 'function') throw refuseBooked();
+  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
+  const buf = Buffer.from(body);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const tmp = `${lockFile}.${process.pid}.${randomBytes(8).toString('hex')}.lck`;
+    let fd = null;
+    try {
+      fd = io.openSync(tmp, flags, 0o600);
+      if (typeof io.writeSync === 'function') io.writeSync(fd, buf, 0, buf.length);
+      if (typeof io.fsyncSync === 'function') io.fsyncSync(fd);
+      if (typeof io.closeSync === 'function') io.closeSync(fd);
+      fd = null;
+    } catch (err) {
+      if (fd != null && typeof io.closeSync === 'function') {
+        try { io.closeSync(fd); } catch { /* already closed */ }
+      }
+      try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+      if (err && err.code === 'EEXIST' && attempt < 7) continue;
+      if (err && err.code === 'EEXIST') throw refuseBooked();
+      throw refusePermanent(err);
+    }
+    try {
+      if (foreignGate(lockFile, ownGateToken)) {
+        try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+        throw refuseBooked();
+      }
+      io.linkSync(tmp, lockFile);
+    } catch (err) {
+      try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not the lock */ }
+      if (err && err.code === 'intake_not_booked') throw err;
+      if (err && err.code === 'EEXIST') return false;
+      throw refusePermanent(err);
+    }
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* lock is already linked */ }
+    return true;
+  }
+  throw refuseBooked();
+}
+
+function restoreQuarantine(io, quarantine, lockFile) {
+  try {
+    io.linkSync(quarantine, lockFile);
+    unlinkPath(io, quarantine);
+    return true;
+  } catch {
+    // The path holds another body. Leave that body and the quarantine.
+    // Only a stale body may be unlinked. A live body is never moved aside.
+    return false;
+  }
+}
+
+function claimStale(io, lockFile) {
+  if (typeof io.renameSync !== 'function' || typeof io.linkSync !== 'function') return false;
+  const observed = readLockText(io, lockFile);
+  const seen = observed == null ? null : parseLockBody(observed);
+  if (!seen || !holderIsStale(seen, lockMtime(io, lockFile))) return false;
+  const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
+  try {
+    io.renameSync(lockFile, quarantine);
+  } catch {
+    return false;
+  }
+  const movedText = readLockText(io, quarantine);
+  const moved = movedText == null ? null : parseLockBody(movedText);
+  // The renamed body has to be the stale one we observed. A different token
+  // is a live holder that published into the window. Put it back and refuse.
+  const identity = seen.kind === 'unparsed'
+    ? observed != null && movedText != null && String(observed).trim() === String(movedText).trim()
+    : sameParsed(seen, moved);
+  if (!identity) {
+    restoreQuarantine(io, quarantine, lockFile);
+    return false;
+  }
+  if (moved && holderIsStale(moved, lockMtime(io, quarantine))) {
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(quarantine); } catch { /* path is already free */ }
+    return true;
+  }
+  restoreQuarantine(io, quarantine, lockFile);
+  return false;
+}
+
+function readLockText(io, file) {
+  if (io && typeof io.readFileSync === 'function') {
+    try { return String(io.readFileSync(file, 'utf8')); } catch { /* the caller may be failing every later read */ }
+  }
+  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+function moveAside(io, from, to) {
+  if (io && typeof io.renameSync === 'function') {
+    try { io.renameSync(from, to); return true; } catch { /* not moved */ }
+  }
+  try { fs.renameSync(from, to); return true; } catch { return false; }
+}
+
+function unlinkPath(io, file) {
+  try {
+    if (io && typeof io.unlinkSync === 'function') io.unlinkSync(file);
+    else fs.unlinkSync(file);
+  } catch { /* already gone */ }
+}
+
+function releaseHeld(io, lockFile, token) {
+  const quarantine = `${lockFile}.stale.${randomBytes(8).toString('hex')}`;
+  const moved = moveAside(io, lockFile, quarantine);
+  const held = moved ? quarantine : lockFile;
+  const text = readLockText(io, held);
+  const parsed = text == null ? null : parseLockBody(text);
+  const owned = !!(parsed && parsed.kind === 'full' && parsed.token === token);
+  if (!moved) {
+    if (!owned) return;
+    unlinkPath(io, lockFile);
+    return;
+  }
+  if (owned) {
+    unlinkPath(io, quarantine);
+    return;
+  }
+  try {
+    if (io && typeof io.linkSync === 'function') io.linkSync(quarantine, lockFile);
+    else fs.linkSync(quarantine, lockFile);
+    unlinkPath(io, quarantine);
+  } catch { /* next holder already published: leave the quarantine */ }
+}
+
+function tryPublish(io, file, body) {
+  try { return publishLock(io, file, body); } catch { return false; }
+}
+
+function acquireGate(io, gateFile) {
+  if (!io || typeof io.linkSync !== 'function') return null;
+  const issued = ourLockBody();
+  let published = tryPublish(io, gateFile, issued.body);
+  if (!published) {
+    const held = readHolder(io, gateFile);
+    if (!held || !holderIsStale(held, lockMtime(io, gateFile))) return null;
+    if (!claimStale(io, gateFile)) return null;
+    published = tryPublish(io, gateFile, issued.body);
+    if (!published) return null;
+  }
+  const release = () => releaseHeld(io, gateFile, issued.token);
+  release.token = issued.token;
+  return release;
+}
+
+function quarantineNames(io, lockFile) {
+  const dir = path.dirname(lockFile);
+  const prefix = `${path.basename(lockFile)}.stale.`;
+  let names = null;
+  try {
+    names = typeof io.readdirSync === 'function' ? io.readdirSync(dir) : fs.readdirSync(dir);
+  } catch { return []; }
+  if (!Array.isArray(names)) return [];
+  return names.filter((name) => typeof name === 'string' && name.startsWith(prefix));
+}
+
+function restoreLiveQuarantine(io, lockFile, releasedToken) {
+  // The path is already free. A live body left in quarantine is still writing.
+  // Put it back before the gate drops. A dead body stays where it is.
+  if (readLockText(io, lockFile) != null) return;
+  if (typeof io.linkSync !== 'function') return;
+  for (const name of quarantineNames(io, lockFile)) {
+    const file = path.join(path.dirname(lockFile), name);
+    const text = readLockText(io, file);
+    const parsed = text == null ? null : parseLockBody(text);
+    if (!parsed || (parsed.kind !== 'full' && parsed.kind !== 'legacy')) continue;
+    if (parsed.kind === 'full' && parsed.token === releasedToken) continue;
+    if (holderIsStale(parsed, lockMtime(io, file))) continue;
+    try {
+      io.linkSync(file, lockFile);
+      unlinkPath(io, file);
+    } catch { /* the path was taken: leave this quarantine */ }
+    return;
+  }
+}
+
+function dropOurLock(io, lockFile, token) {
+  if (!io) return;
+  // Hold the gate across the rename so a live holder is not uncovered while
+  // we check the moved body. A busy gate still releases; it must not pin our lock.
+  let releaseGate = null;
+  try { releaseGate = acquireGate(io, `${lockFile}.gate`); } catch { releaseGate = null; }
+  try {
+    releaseHeld(io, lockFile, token);
+    restoreLiveQuarantine(io, lockFile, token);
+  } finally {
+    if (releaseGate) {
+      try { releaseGate(); } catch { /* the lock release already ran */ }
+    }
+  }
+}
+
+function acquireIntakeLock(io, file) {
+  if (!io || typeof io.openSync !== 'function' || typeof file !== 'string' || file === '') throw refuseBooked();
+  const lockFile = `${file}.lock`;
+  const issued = ourLockBody();
+  const release = () => dropOurLock(io, lockFile, issued.token);
+  if (publishLock(io, lockFile, issued.body)) return release;
+  const held = readHolder(io, lockFile);
+  const stale = !!(held && holderIsStale(held, lockMtime(io, lockFile)));
+  if (stale !== true) throw refuseBooked();
+  const releaseGate = acquireGate(io, `${lockFile}.gate`);
+  if (!releaseGate) throw refuseBooked();
+  try {
+    const again = readHolder(io, lockFile);
+    if (!again || !sameParsed(held, again) || !holderIsStale(again, lockMtime(io, lockFile))) {
+      throw refuseBooked();
+    }
+    if (!claimStale(io, lockFile)) throw refuseBooked();
+    if (publishLock(io, lockFile, issued.body, releaseGate.token)) return release;
+    throw refuseBooked();
+  } finally {
+    releaseGate();
+  }
+}
 
 function atomicWrite(io, dir, file, text) {
   io.mkdirSync(dir, { recursive: true });
-  const tmp = `${file}.tmp`;
-  if (typeof io.existsSync === 'function' && io.existsSync(tmp) && typeof io.chmodSync === 'function') {
-    io.chmodSync(tmp, 0o600);
+  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
+  let tmp = '';
+  let fd = null;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      fd = io.openSync(tmp, flags, 0o600);
+      break;
+    } catch (err) {
+      fd = null;
+      if (!err || err.code !== 'EEXIST' || attempt === 7) throw err;
+    }
   }
-  const fd = io.openSync(tmp, 'w', 0o600);
-  if (typeof io.fchmodSync === 'function') io.fchmodSync(fd, 0o600);
   try {
+    if (typeof io.fchmodSync === 'function') io.fchmodSync(fd, 0o600);
     const buf = Buffer.from(text);
     let offset = 0;
     while (offset < buf.length) {
@@ -34,15 +396,49 @@ function atomicWrite(io, dir, file, text) {
       offset += n;
     }
     io.fsyncSync(fd);
-  } finally {
-    io.closeSync(fd);
+  } catch (err) {
+    try { io.closeSync(fd); } catch { /* already closed */ }
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not reused */ }
+    throw err;
   }
-  io.renameSync(tmp, file);
+  io.closeSync(fd);
+  try {
+    io.renameSync(tmp, file);
+  } catch (err) {
+    try { if (typeof io.unlinkSync === 'function') io.unlinkSync(tmp); } catch { /* leftover is not reused */ }
+    throw err;
+  }
   const dfd = io.openSync(dir, 'r');
   try {
     io.fsyncSync(dfd);
   } finally {
     io.closeSync(dfd);
+  }
+}
+
+function locked(intake, style, run) {
+  let releaseLock;
+  try {
+    releaseLock = acquireIntakeLock(intake && intake.io, intake && intake.file);
+  } catch (err) {
+    if (style === 'throw') throw err;
+    return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
+  }
+  const previous = intake.leaves;
+  try {
+    intake._intakeLockHeld = true;
+    const fresh = openIntake(intake.dir, { io: intake.io });
+    intake.leaves = fresh.leaves;
+    indexPending(intake);
+    return run();
+  } catch (err) {
+    intake.leaves = previous;
+    indexPending(intake);
+    if (style === 'throw') throw err;
+    return { ok: false, reason: (err && err.code) || 'intake_not_booked', permanent: !!(err && err.permanent) };
+  } finally {
+    delete intake._intakeLockHeld;
+    releaseLock();
   }
 }
 
@@ -229,6 +625,7 @@ export function houseIntakeDir() {
  */
 export function bookAwaiting(intake, input) {
   if (!intake || !Array.isArray(intake.leaves)) return { ok: false, reason: 'intake_unreadable' };
+  if (intake._intakeLockHeld !== true) return locked(intake, 'return', () => bookAwaiting(intake, input));
   const paymentRef = typeof input?.paymentRef === 'string' ? input.paymentRef : '';
   if (!PAYMENT_REF.test(paymentRef)) return { ok: false, reason: 'bad_payment_ref' };
   const bookId = input?.caller?.bookId;
@@ -257,21 +654,23 @@ export function bookAwaiting(intake, input) {
   }
   if (typeof input.txHash === 'string' && input.txHash) row.txHash = input.txHash;
   intake.leaves.push(row);
+  if (input.deferPersist === true) return { ok: true, row };
   try {
     persist(intake);
   } catch (err) {
     intake.leaves.pop();
     indexPending(intake);
-    const wrapped = new Error('intake not booked');
-    wrapped.code = 'intake_not_booked';
-    wrapped.cause = err;
-    return { ok: false, reason: wrapped.code };
+    if (intakeWriteIsPermanent(err)) {
+      return { ok: false, reason: 'intake_unavailable', permanent: true };
+    }
+    return { ok: false, reason: 'intake_not_booked' };
   }
   return { ok: true, row };
 }
 
 export function bookLeaf(intake, input) {
   if (!intake || !Array.isArray(intake.leaves)) return { ok: false, reason: 'intake_unreadable' };
+  if (intake._intakeLockHeld !== true) return locked(intake, 'throw', () => bookLeaf(intake, input));
   const paymentRef = typeof input?.paymentRef === 'string' ? input.paymentRef : '';
   if (!PAYMENT_REF.test(paymentRef)) return { ok: false, reason: 'bad_payment_ref' };
   const lineHex = lineHexOf(input?.line);
@@ -287,23 +686,26 @@ export function bookLeaf(intake, input) {
   if (existing) {
     if (!sameOwner(existing, input.caller)) return { ok: false, reason: 'not_owner' };
     if (existing.state === 'awaiting_block' && existing.line == null) {
-      existing.line = lineHex;
-      existing.state = 'pending_anchor';
-      existing.finality = 'pending';
-      if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
-      if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
+      const next = { ...existing, line: lineHex, state: 'pending_anchor', finality: 'pending' };
+      if (Number.isSafeInteger(input.hourStart)) next.hourStart = input.hourStart;
+      if (typeof input.txHash === 'string' && input.txHash) next.txHash = input.txHash;
       if (typeof input.paymentHash === 'string' && /^[0-9a-f]{64}$/.test(input.paymentHash)) {
-        existing.paymentHash = input.paymentHash;
+        next.paymentHash = input.paymentHash;
       }
+      const at = intake.leaves.indexOf(existing);
+      intake.leaves[at] = next;
+      if (input.deferPersist === true) return { ok: true, replay: false, row: next };
       try {
         persist(intake);
       } catch (err) {
+        intake.leaves[at] = existing;
         const wrapped = new Error('intake not booked');
         wrapped.code = 'intake_not_booked';
         wrapped.cause = err;
+        wrapped.permanent = intakeWriteIsPermanent(err);
         throw wrapped;
       }
-      return { ok: true, replay: false, row: existing };
+      return { ok: true, replay: false, row: next };
     }
     if (existing.state === 'refund_owed') return { ok: true, replay: true, row: existing };
     if (existing.line !== lineHex) {
@@ -318,12 +720,14 @@ export function bookLeaf(intake, input) {
         existing.epoch = null;
         if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
         if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
+        if (input.deferPersist === true) return { ok: true, replay: false, rebooked: true, row: existing };
         try {
           persist(intake);
         } catch (err) {
           const wrapped = new Error('intake not booked');
           wrapped.code = 'intake_not_booked';
           wrapped.cause = err;
+          wrapped.permanent = intakeWriteIsPermanent(err);
           throw wrapped;
         }
         return { ok: true, replay: false, rebooked: true, row: existing };
@@ -341,6 +745,7 @@ export function bookLeaf(intake, input) {
     txHash: input.txHash,
   }, lineHex);
   intake.leaves.push(row);
+  if (input.deferPersist === true) return { ok: true, replay: false, row };
   try {
     persist(intake);
   } catch (err) {
@@ -348,9 +753,36 @@ export function bookLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
+}
+
+/**
+ * Book many leaves under one lock and one intake rewrite.
+ * @param {object} intake
+ * @param {object[]} inputs
+ */
+export function bookHeldBatch(intake, inputs) {
+  if (!intake || !Array.isArray(intake.leaves)) {
+    const err = new Error('intake not booked');
+    err.code = 'intake_not_booked';
+    err.permanent = true;
+    throw err;
+  }
+  if (intake._intakeLockHeld !== true) return locked(intake, 'throw', () => bookHeldBatch(intake, inputs));
+  const out = [];
+  let dirty = false;
+  const list = Array.isArray(inputs) ? inputs : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const spec = { ...list[i], deferPersist: true };
+    const result = spec.awaiting === true ? bookAwaiting(intake, spec) : bookLeaf(intake, spec);
+    if (result && result.ok === true && result.replay !== true) dirty = true;
+    out.push(result);
+  }
+  if (dirty) persist(intake);
+  return out;
 }
 
 /**
@@ -359,6 +791,7 @@ export function bookLeaf(intake, input) {
  */
 export function bookBoundLeaf(intake, input) {
   if (!intake || !Array.isArray(intake.leaves)) return { ok: false, reason: 'intake_unreadable' };
+  if (intake._intakeLockHeld !== true) return locked(intake, 'throw', () => bookBoundLeaf(intake, input));
   const paymentRef = typeof input?.paymentRef === 'string' ? input.paymentRef : '';
   if (!PAYMENT_REF.test(paymentRef)) return { ok: false, reason: 'bad_payment_ref' };
   const lineHex = lineHexOf(input?.line);
@@ -388,6 +821,7 @@ export function bookBoundLeaf(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -398,6 +832,7 @@ export function bookBoundLeaf(intake, input) {
  */
 export function writeRefund(intake, input) {
   if (!intake || !Array.isArray(intake.leaves)) return { ok: false, reason: 'intake_unreadable' };
+  if (intake._intakeLockHeld !== true) return locked(intake, 'throw', () => writeRefund(intake, input));
   const paymentRef = typeof input?.paymentRef === 'string' ? input.paymentRef : '';
   if (!PAYMENT_REF.test(paymentRef)) return { ok: false, reason: 'bad_payment_ref' };
   const bookId = input?.caller?.bookId;
@@ -434,6 +869,7 @@ export function writeRefund(intake, input) {
     const wrapped = new Error('intake not booked');
     wrapped.code = 'intake_not_booked';
     wrapped.cause = err;
+    wrapped.permanent = intakeWriteIsPermanent(err);
     throw wrapped;
   }
   return { ok: true, replay: false, row };
@@ -451,21 +887,21 @@ export function readIntakeLeaves(dir, io = fs) {
 }
 
 export function updateLeaf(dir, paymentRef, mutate, io = fs) {
-  let intake;
-  try {
-    intake = openIntake(dir, { io });
-  } catch (err) {
-    return { ok: false, reason: err?.code || 'intake_unreadable' };
-  }
-  const row = findRef(intake, paymentRef);
-  if (!row) return { ok: false, reason: 'intake_unreadable' };
-  mutate(row);
-  try {
-    persist(intake);
-  } catch (err) {
-    return { ok: false, reason: err?.code || 'intake_not_booked' };
-  }
-  return { ok: true, row };
+  if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'intake_unreadable' };
+  const intake = { dir, file: path.join(dir, INTAKE_FILE), io, leaves: [] };
+  return locked(intake, 'return', () => {
+    const row = findRef(intake, paymentRef);
+    if (!row) return { ok: false, reason: 'intake_unreadable' };
+    const before = JSON.stringify(row);
+    mutate(row);
+    if (JSON.stringify(row) === before) return { ok: true, row };
+    try {
+      persist(intake);
+    } catch (err) {
+      return { ok: false, reason: err?.code || 'intake_not_booked' };
+    }
+    return { ok: true, row };
+  });
 }
 
 export function findLeafByPendingId(dir, pendingId, io = fs) {
@@ -523,12 +959,12 @@ export function readPendingLines(dir, io = fs) {
  */
 export function sealIntakeLines(dir, pairs, io = fs) {
   if (!Array.isArray(pairs) || pairs.length === 0) return { ok: true, sealed: 0 };
-  let intake;
-  try {
-    intake = openIntake(dir, { io });
-  } catch (err) {
-    return { ok: false, reason: err?.code || 'intake_unreadable' };
-  }
+  if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'intake_unreadable' };
+  const intake = { dir, file: path.join(dir, INTAKE_FILE), io, leaves: [] };
+  return locked(intake, 'return', () => sealIntakeBody(intake, pairs));
+}
+
+function sealIntakeBody(intake, pairs) {
   let sealed = 0;
   for (let i = 0; i < pairs.length; i += 1) {
     const pair = pairs[i];

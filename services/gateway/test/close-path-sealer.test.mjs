@@ -431,14 +431,16 @@ async function openTick(opts = {}) {
     deps.legacyLookup = async () => ({ task: { meta: { receiptTrack: 'v13' } }, ledgerRow: { receipt_track: 'v13' } });
     deps.legacyLookup.testStub = true;
   }
+  const env = schedulerEnv(world.sealerDir, opts.env);
   const handle = await startV13AnchorScheduler({
-    env: schedulerEnv(world.sealerDir, opts.env),
+    env,
     clock: opts.clock || (() => world.clock.now),
     runtime: { store: world.store, client: opts.client || injected.client },
     deps,
   });
   return {
     world,
+    env,
     state,
     logs,
     handle,
@@ -962,7 +964,7 @@ describe('close-path sealer', { concurrency: false }, () => {
   test('SR-5 close_timeout: the guard timer and a stale close map to close_timeout', async () => {
     let release = null;
     const ctx = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     try {
@@ -1067,8 +1069,13 @@ describe('close-path sealer', { concurrency: false }, () => {
         assert.deepEqual(keysOf(row.fields), ['code', 'reason']);
         assert.equal(row.fields.reason, 'other');
       }
-      assert.equal(spy.lines.length, 1);
-      assert.deepEqual(keysOf(spy.lines[0].fields), ['code', 'reason']);
+      const heal = spy.lines.filter((row) => row.msg === 'v13 heal');
+      const rest = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(rest.length, 1);
+      assert.deepEqual(keysOf(rest[0].fields), ['code', 'reason']);
+      assert.equal(heal.length, 1);
+      assert.equal(typeof heal[0].fields.booked, 'number');
+      assert.equal(typeof heal[0].fields.skipped, 'number');
     } finally {
       spy.restore();
       await ctx.close();
@@ -1100,7 +1107,10 @@ describe('close-path sealer', { concurrency: false }, () => {
         reason: 'close_refused',
         closeReason: 'unknown_wallet',
       });
-      assert.deepEqual(keysOf(spy.lines[0].fields), ['closeReason', 'code', 'reason']);
+      const failure = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(failure.length, 1);
+      assert.deepEqual(keysOf(failure[0].fields), ['closeReason', 'code', 'reason']);
+      assert.equal(spy.lines.filter((row) => row.msg === 'v13 heal').length, 1);
     } finally {
       spy.restore();
       await ctx.close();
@@ -1202,7 +1212,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     }
     let release = null;
     const timed = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     try {
@@ -1318,17 +1328,18 @@ describe('close-path sealer', { concurrency: false }, () => {
       await recover.close();
     }
     let releaseBump = null;
-    let bumps = 0;
+    let hang = false;
     const bump = await openTick({
-      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '10000' },
+      env: { CHIT_SEALER_STUCK_MS: '0', CHIT_SEALER_CLOSE_TIMEOUT_MS: '20000' },
       sign: (tx, opts, real) => {
-        bumps += 1;
-        if (bumps > 1) return new Promise((resolve) => { releaseBump = resolve; });
+        if (hang) return new Promise((resolve) => { releaseBump = resolve; });
         return real(tx, opts);
       },
     });
     try {
       assert.equal((await bump.handle.tick()).ok, true);
+      hang = true;
+      bump.env.CHIT_SEALER_CLOSE_TIMEOUT_MS = '200';
       bump.logs.length = 0;
       await bump.handle.tick();
       const lines = failureLines(bump.logs);
@@ -1349,7 +1360,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     paths.push(thrown);
     let release = null;
     const timer = await openTick({
-      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '1000' },
+      env: { CHIT_SEALER_CLOSE_TIMEOUT_MS: '200' },
       sign: () => new Promise((resolve) => { release = resolve; }),
     });
     paths.push(timer);
@@ -1393,9 +1404,10 @@ describe('close-path sealer', { concurrency: false }, () => {
       const result = await before.handle.tick();
       assert.equal(result.reason, 'sealer_unavailable');
       await new Promise((resolve) => setTimeout(resolve, 20));
-      assert.equal(spy.lines.length, 1);
-      assert.equal(spy.lines[0].msg, 'v13 anchor tick');
-      assert.equal(spy.lines[0].fields.reason, 'other');
+      const rest = spy.lines.filter((row) => row.msg !== 'v13 heal');
+      assert.equal(rest.length, 1);
+      assert.equal(rest[0].msg, 'v13 anchor tick');
+      assert.equal(rest[0].fields.reason, 'other');
     } finally {
       spy.restore();
       await before.close();
@@ -1492,6 +1504,7 @@ describe('close-path sealer', { concurrency: false }, () => {
     const ctx = await openTick({ lookup: legacy, patch: stampTx });
     try {
       const row = readIntakeLeaves(ctx.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
       assert.equal(row.state, 'retired');
       const signsBefore = ctx.injected.calls.filter((name) => name === 'Sign').length;
       const closed = await ctx.handle.tick();
@@ -1500,7 +1513,9 @@ describe('close-path sealer', { concurrency: false }, () => {
       assert.notEqual(closed.reason, 'sealer_unavailable');
       assert.equal(ctx.state.sends.length, 0);
       assert.equal(ctx.injected.calls.filter((name) => name === 'Sign').length, signsBefore);
-      assert.equal(readIntakeLeaves(ctx.world.store.dir).leaves[0].receiptId, null);
+      const kept = readIntakeLeaves(ctx.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.receiptId, null);
       const sealed = sealCandidates([{
         state: 'retired',
         receiptId: null,
@@ -1518,11 +1533,15 @@ describe('close-path sealer', { concurrency: false }, () => {
     const legacy = async () => ({ task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' } }, ledgerRow: null });
     const before = await openTick({ lookup: legacy, patch: stampTx });
     try {
-      assert.equal(readIntakeLeaves(before.world.store.dir).leaves[0].state, 'retired');
+      const row = readIntakeLeaves(before.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
+      assert.equal(row.state, 'retired');
       const closed = await before.handle.tick();
       assert.equal(closed.ok, true, closed.reason);
       assert.equal(before.state.sends.length, 0);
-      assert.equal(readIntakeLeaves(before.world.store.dir).leaves[0].state, 'retired');
+      const kept = readIntakeLeaves(before.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.state, 'retired');
     } finally {
       await before.close();
     }
@@ -1534,12 +1553,16 @@ describe('close-path sealer', { concurrency: false }, () => {
       },
     });
     try {
-      assert.equal(readIntakeLeaves(after.world.store.dir).leaves[0].state, 'retired');
+      const row = readIntakeLeaves(after.world.store.dir).leaves[0];
+      assert.ok(row, 'the retired row is still stored');
+      assert.equal(row.state, 'retired');
       after.world.store.bookRecord(after.world.book.id).wallets.add(PAYER.toLowerCase());
       const closed = await after.handle.tick();
       assert.equal(closed.ok, true, closed.reason);
       assert.equal(after.state.sends.length, 0);
-      assert.equal(readIntakeLeaves(after.world.store.dir).leaves[0].state, 'retired');
+      const kept = readIntakeLeaves(after.world.store.dir).leaves[0];
+      assert.ok(kept, 'the retired row is still stored');
+      assert.equal(kept.state, 'retired');
       assert.equal(after.injected.calls.includes('Sign'), false);
     } finally {
       await after.close();
