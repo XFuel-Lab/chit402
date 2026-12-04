@@ -49,6 +49,8 @@ Responses include:
 - `x-xfuel-*` headers (task id, proof status, verify URL, …)
 - `xfuel` body field (`compute.real`, `proof.status`, `proof.attests`, links)
 
+A collected call returns the book possession secret once, on the response header `x-xfuel-book-session` (64 lowercase hex). `x-xfuel-agent-id` is unchanged. The secret is not a field of `xfuel`, not in the SSE `event: xfuel.receipt` payload, and not on public `GET /receipt` (JSON, HTML, by-tx, inclusion, or `og.png`). Send it back as `x-xfuel-session`, or as JSON `session`, on `GET|POST /v1/agents/:agent_id/book`. A replay of the same payment nonce returns the same body bytes and the same header.
+
 Tier-2 SP1 proofs attest settlement metadata and an output-hash commitment — not black-box model correctness. See [POSITIONING.md](./POSITIONING.md).
 
 The chat-completions path is unmetered in Phase 1. For x402 USDC metering use `POST /task-request` with `payment.rail: "usdc"`. Full REST: [M2M_API.md](./M2M_API.md).
