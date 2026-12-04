@@ -128,6 +128,18 @@ import {
   verdictFromVerification,
   type VerifyVerdict,
 } from './verdict.js';
+import {
+  blockingDuplicateKeys,
+  coverOuterOnlyField,
+  jwsPayloadText,
+  notCoveredEntry,
+  sessionMismatchText,
+  sessionQualifies,
+  stampSessionCoverage,
+  stripOneLeadingBom,
+  valueAtPath,
+  type NotCoveredBySignature,
+} from './session-coverage.js';
 
 export {
   computePaymentCommitment,
@@ -376,7 +388,9 @@ export interface PayerVerification {
   amount?: string | null;
 }
 
-export type LibraryVerdict = Pick<VerifyVerdict, 'result' | 'exit_code' | 'reason' | 'checks'>;
+export type LibraryVerdict = Pick<VerifyVerdict, 'result' | 'exit_code' | 'reason' | 'checks'> & {
+  not_covered_by_signature?: NotCoveredBySignature[];
+};
 
 export interface ReceiptVerification {
   /**
@@ -402,6 +416,11 @@ export interface ReceiptVerification {
    * `issuer_signature` is omitted: those bytes are the signature that was checked.
    */
   unsigned_fields: string[];
+  /**
+   * Top-level `session` only: outer 64-lowercase-hex, signed claim JSON null.
+   * Omitted when nothing qualifies. Not a signature check. Does not change exit.
+   */
+  not_covered_by_signature?: NotCoveredBySignature[];
   /** Overall covers signed claims and the checks named in `errors`. */
   verified_scope: 'signed_claims';
   /**
@@ -1242,6 +1261,21 @@ function schemaIsNotACopy(path: string): boolean {
   return path === 'schema';
 }
 
+function sessionLeaf(path: string): string {
+  const dot = path.lastIndexOf('.');
+  return dot === -1 ? path : path.slice(dot + 1);
+}
+
+/** Display only. `Session` and `SESSION` redact; the allowlist stays exact. */
+function sessionPathShown(path: string): boolean {
+  return sessionLeaf(path).toLowerCase() === 'session';
+}
+
+function claimShown(path: string, value: unknown): string | null {
+  if (sessionPathShown(path)) return sessionMismatchText(value);
+  return formatClaim(value);
+}
+
 function compareSignedNode(
   signed: unknown,
   outer: unknown,
@@ -1268,7 +1302,7 @@ function compareSignedNode(
       continue;
     }
     if (!sameLeaf(sv, ov)) {
-      mismatches.push({ field: path, outer: formatClaim(ov), signed: formatClaim(sv) });
+      mismatches.push({ field: path, outer: claimShown(path, ov), signed: claimShown(path, sv) });
     }
   }
 }
@@ -1288,8 +1322,29 @@ export function signedReceiptId(payload: Record<string, unknown> | null | undefi
   return null;
 }
 
-export function diffOuterClaims(receipt: XFuelReceipt, claims: Record<string, unknown> | null): ClaimMismatch[] {
-  if (!claims) return [];
+export interface OuterClaimText {
+  /** Raw outer JSON. Duplicate keys are invisible after JSON.parse. */
+  outerText?: string | null;
+  /** Raw signed JWS payload JSON. Defaults to the receipt's JWS payload segment. */
+  signedPayloadText?: string | null;
+}
+
+export interface OuterClaimReport {
+  mismatches: ClaimMismatch[];
+  notCovered: NotCoveredBySignature[];
+}
+
+/**
+ * Signed claims against the outer receipt. A qualifying top-level `session`
+ * is removed from the mismatches and reported as not covered. Duplicate
+ * compared keys fail closed: the label is not applied.
+ */
+export function outerClaimReport(
+  receipt: XFuelReceipt,
+  claims: Record<string, unknown> | null,
+  raw: OuterClaimText = {},
+): OuterClaimReport {
+  if (!claims) return { mismatches: [], notCovered: [] };
   const mismatches: ClaimMismatch[] = [];
   compareSignedNode(claims, receipt, '', mismatches);
   // `receipt_id` is not a v10 signed key. When the outer document names one,
@@ -1302,7 +1357,49 @@ export function diffOuterClaims(receipt: XFuelReceipt, claims: Record<string, un
       mismatches.push({ field: 'receipt_id', outer: formatClaim(outer), signed });
     }
   }
-  return mismatches;
+  // No raw text: JSON.parse already dropped earlier keys. The label stays off.
+  const outerText = typeof raw.outerText === 'string' ? stripOneLeadingBom(raw.outerText) : null;
+  if (outerText == null) return { mismatches, notCovered: [] };
+  const signedText = raw.signedPayloadText !== undefined
+    ? (raw.signedPayloadText == null ? null : stripOneLeadingBom(raw.signedPayloadText))
+    : jwsPayloadText(receipt);
+  const blocked = blockingDuplicateKeys(outerText, signedText, Object.keys(claims));
+  const kept: ClaimMismatch[] = [];
+  const notCovered: NotCoveredBySignature[] = [];
+  // A scan that did not finish is not a mismatch. The label stays off.
+  if (blocked.unscannable) return { mismatches, notCovered };
+  if (blocked.keys.length > 0) {
+    kept.push(...mismatches);
+    for (const key of blocked.keys) {
+      kept.push({ field: key, outer: null, signed: null });
+    }
+  } else {
+    for (const row of mismatches) {
+      const signedValue = valueAtPath(claims, row.field);
+      const outerValue = valueAtPath(receipt, row.field);
+      if (sessionQualifies(row.field, signedValue, outerValue)) {
+        notCovered.push(notCoveredEntry(outerValue));
+        continue;
+      }
+      kept.push(row);
+    }
+  }
+  if (coverOuterOnlyField(SESSION_OUTER_ONLY_PROBE)) {
+    for (const path of unsignedOuterFields(receipt, claims)) {
+      if (coverOuterOnlyField(path)) notCovered.push(notCoveredEntry(''));
+    }
+  }
+  return { mismatches: kept, notCovered };
+}
+
+const SESSION_OUTER_ONLY_PROBE = 'session';
+
+export function diffOuterClaims(
+  receipt: XFuelReceipt,
+  claims: Record<string, unknown> | null,
+  raw: OuterClaimText = {},
+): ClaimMismatch[] {
+  return outerClaimReport(receipt, claims, raw).mismatches;
 }
 
 function pushUnsignedLeaves(value: unknown, path: string, paths: string[]): void {
@@ -1631,6 +1728,13 @@ export interface VerifyReceiptOptions {
   canonicalPreimage?: string | null;
   /** Holder salt. 64 lowercase hex. Malformed values are rejected, not normalized. */
   salt?: string | null;
+  /**
+   * Raw receipt JSON before `JSON.parse`. Duplicate keys survive only in
+   * this text. The CLI passes the file or stdin. Without it the session
+   * label is not applied: a library object falls back to `claim_mismatch`.
+   * One leading U+FEFF is stripped before the scan.
+   */
+  rawText?: string | null;
   /**
    * Holder openings. `output` is raw bytes. The others are UTF-8 JSON of the
    * committed object.
@@ -2027,6 +2131,7 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
       failureReason,
     })
     : unsignedDocumentVerdict({ version: verifierPackageVersion(), failureReason });
+  stampSessionCoverage(full, result.not_covered_by_signature);
   // `overall` is read from the shared verdict. Only exit 0 is verified.
   // Exit 1 is failed. Exit 2 is partial: some check did not run.
   if (full.exit_code === 0) {
@@ -2041,6 +2146,7 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
     exit_code: full.exit_code,
     reason: full.reason,
     checks: full.checks,
+    ...(full.not_covered_by_signature ? { not_covered_by_signature: full.not_covered_by_signature } : {}),
   };
   return result;
 }
@@ -2166,7 +2272,9 @@ async function verifyReceiptChecks(
   const decoded = receipt.issuer_signature?.jws
     ? decodeJwsPayload(receipt.issuer_signature.jws)
     : null;
-  const claim_mismatches = diffOuterClaims(receipt, decoded);
+  const compared = outerClaimReport(receipt, decoded, { outerText: options.rawText ?? null });
+  const claim_mismatches = compared.mismatches;
+  const not_covered_by_signature = compared.notCovered;
   const unsigned_fields = unsignedOuterFields(receipt, decoded);
   for (const mismatch of claim_mismatches) {
     errors.push(`outer/signed mismatch: ${mismatch.field} (outer ${mismatch.outer}, signed ${mismatch.signed})`);
@@ -2604,6 +2712,7 @@ async function verifyReceiptChecks(
     tx: facts.tx,
     claim_mismatches,
     unsigned_fields,
+    ...(not_covered_by_signature.length > 0 ? { not_covered_by_signature } : {}),
     verified_scope: 'signed_claims',
     claim_id,
     head_binding: signedBinding
