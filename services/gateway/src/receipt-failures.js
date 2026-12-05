@@ -70,7 +70,7 @@ export const REFUSAL_SUB_REASONS = Object.freeze([
   'amount_inconsistent', 'quote_unavailable', 'price_increased', 'payload_network_shape',
   'value_not_integer', 'amount_short', 'amount_unparseable', 'auth_value_short',
   // pre-settle: replay
-  'exact_replay', 'spent_same_payment', 'auth_spent', 'claim_replayed', 'inflight_settled',
+  'exact_replay', 'public_auth_nonce', 'spent_same_payment', 'auth_spent', 'claim_replayed', 'inflight_settled',
   'late_other_nonce', 'auth_used_onchain', 'late_open',
   // pre-settle: in flight and claim
   'inflight_timeout', 'inflight_claimed', 'claim_other',
