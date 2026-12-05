@@ -238,6 +238,23 @@ test('buildOpenApiSpec: x402scan document lists chat first with x-payment-info',
   assert.ok(task.requestBody.content['application/json'].schema.required.includes('sender'));
 });
 
+test('GET /openapi.json has contact email and external docs URL', () => {
+  for (const baseUrl of ['https://api.chit402.com', '']) {
+    const spec = buildOpenApiSpec(baseUrl);
+    assert.equal(spec.info.contact.email, 'hello@chit402.com');
+    assert.deepEqual(spec.info.contact, {
+      name: 'Chit402',
+      email: 'hello@chit402.com',
+      url: 'https://www.chit402.com',
+    });
+    assert.equal(spec.externalDocs.url, 'https://www.chit402.com/docs');
+    assert.deepEqual(spec.externalDocs, {
+      description: 'Chit402 docs',
+      url: 'https://www.chit402.com/docs',
+    });
+  }
+});
+
 test('book policy copy says caps are session limits, not signed', () => {
   const spec = buildOpenApiSpec('https://api.chit402.com');
   const policy = spec.paths['/v1/agents/{agent_id}/book/policy'];
