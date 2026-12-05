@@ -1,6 +1,6 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 3241,
+  "total": 3242,
   "skipped": 3,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
@@ -246,7 +246,7 @@
     "test/version-windows-doc.test.mjs": 5,
     "test/webhooks.test.mjs": 6,
     "test/x402-adapter.test.mjs": 36,
-    "test/x402-discovery.test.mjs": 13,
+    "test/x402-discovery.test.mjs": 14,
     "test/x402-durable-store-fail-closed.test.mjs": 5,
     "test/x402-facilitator.test.mjs": 131,
     "test/x402-payment-binding-stopgap.test.mjs": 21,

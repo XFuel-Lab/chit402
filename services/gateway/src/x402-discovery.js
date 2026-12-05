@@ -1201,6 +1201,15 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust '
       + 'POST /task-request is a lower-level M2M alternative that returns task_id for '
         + 'polling — do not treat it as the public door.',
+      contact: {
+        name: 'Chit402',
+        email: 'hello@chit402.com',
+        url: 'https://www.chit402.com',
+      },
+    },
+    externalDocs: {
+      description: 'Chit402 docs',
+      url: 'https://www.chit402.com/docs',
     },
     'x-discovery': {
       ownershipProofs,
