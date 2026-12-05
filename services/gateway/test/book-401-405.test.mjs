@@ -428,7 +428,7 @@ test('401 hint is referenced at the four book and export sites; llms files are u
   const llms = src.slice(start, end + 2);
   assert.equal(
     createHash('sha256').update(llms).digest('hex'),
-    'c4db2c7587473e31028b3e3893ad97052422b2af11f95c64601b117d064268a0',
+    'e49fb71f2a9c22accc1cabe59f22e9be6621354df3dd34af7a0ac3ac60e1b5ab',
   );
   const apiLlms = readFileSync(new URL('../../../api/llms.txt.ts', import.meta.url));
   const apiSha = createHash('sha256').update(apiLlms).digest('hex');
