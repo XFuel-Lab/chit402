@@ -25,9 +25,9 @@
     {
       "id": "M-A4",
       "file": "services/gateway/src/openai-gateway.js",
-      "note": "drop the book-session header from the replay header list",
-      "find": "  'x-xfuel-agent-id',\n  'x-xfuel-book-session',\n",
-      "replace": "  'x-xfuel-agent-id',\n"
+      "note": "re-add the book-session header to the replay header list",
+      "find": "  'x-xfuel-agent-id',\n  'x-chit-requested-model',\n",
+      "replace": "  'x-xfuel-agent-id',\n  'x-xfuel-book-session',\n  'x-chit-requested-model',\n"
     },
     {
       "id": "M-A5",

@@ -1084,7 +1084,39 @@ function houseReplayOpen(prior) {
   return Number(prior?.chainId) === 8453;
 }
 
+/**
+ * EIP-3009 nonce as lowercase 0x plus 64 hex. A missing 0x prefix is the same
+ * bytes32 the challenge store already accepts. Anything else is not this nonce.
+ */
+function canonicalReplayNonce(nonce) {
+  if (typeof nonce !== 'string') return null;
+  const trimmed = nonce.trim();
+  if (!trimmed) return null;
+  const body = trimmed.length >= 2 && trimmed.slice(0, 2).toLowerCase() === '0x'
+    ? trimmed.slice(2)
+    : trimmed;
+  return canonicalAuthNonce(`0x${body}`);
+}
+
+/**
+ * Guard G. The challenge nonce is the EIP-3009 auth nonce, so both inputs are
+ * public. Refuse before a stored body is chosen.
+ */
+function publicAuthNonceReplay(nonce, paymentHeader) {
+  const challenge = canonicalReplayNonce(nonce);
+  if (!challenge) return false;
+  const authNonce = canonicalReplayNonce(readEvmAuthorization(paymentHeader)?.nonce);
+  return !!authNonce && challenge === authNonce;
+}
+
 function decideReplay(req, prior, { resourceHave, issued, paymentHeader, nonce, serveStoredResponse }) {
+  if (publicAuthNonceReplay(nonce, paymentHeader)) {
+    return refused(req, 'payment_replayed', {
+      preSettle: true,
+      network: prior?.network || null,
+      sub: 'public_auth_nonce',
+    });
+  }
   if (!replayAllowed(prior, { resourceHave, issued, paymentHeader })) return null;
   if (serveStoredResponse === true && replayBytesReady(nonce)) {
     return idempotentReplay(prior);
@@ -1471,6 +1503,9 @@ export async function settleBoundPayment({
   const claim = active.claim(nonce, owner, undefined, headerDigest(paymentHeader));
   if (!claim.ok) {
     if (claim.reason === 'payment_in_flight') {
+      if (publicAuthNonceReplay(nonce, paymentHeader)) {
+        return deny('payment_replayed', 'public_auth_nonce');
+      }
       const pending = inflightByNonce.get(String(nonce));
       if (pending) {
         const winner = await awaitInflight(pending);

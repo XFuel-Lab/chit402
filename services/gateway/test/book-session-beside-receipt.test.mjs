@@ -1,6 +1,7 @@
 /**
  * PR-A: the book possession session stays off the receipt object.
- * It is returned once on x-xfuel-book-session. Signed bytes, public GET
+ * It is returned once on x-xfuel-book-session, not on a payment replay.
+ * Signed bytes, public GET
  * bodies, and v13 issuance stay as they are. Local dummy keys only.
  */
 import { test, before, after } from 'node:test';
@@ -478,7 +479,12 @@ test('A-T paid doors keep the possession session beside the receipt', async () =
   });
   assert.equal(again.status, 200, again.text.slice(0, 400));
   assert.equal(again.text, success.first.text, 'A-T7 body bytes');
-  assert.equal(again.headers.get(BOOK_SESSION_HEADER), secret, 'A-T7 header');
+  assert.equal(again.headers.get(BOOK_SESSION_HEADER), null, 'A-T7 header');
+  assert.equal(again.headers.get('x-xfuel-book-session-status'), 'issued_once', 'A-T7 issued once');
+  const replayNames = readFileSync(join(HERE, '../src/openai-gateway.js'), 'utf8');
+  const replayList = replayNames.match(/const REPLAY_HEADER_NAMES = \[([\s\S]*?)\];/);
+  assert.ok(replayList, 'A-T7 replay list');
+  assert.equal(replayList[1].includes('x-xfuel-book-session'), false, 'A-T7 replay names');
   assert.equal(again.headers.get('x-xfuel-task-id'), success.first.headers.get('x-xfuel-task-id'));
   assert.equal(again.body.xfuel.issuer_signature.jws, success.first.body.xfuel.issuer_signature.jws);
   assert.equal(paidFulfillmentRuns(), 1, 'A-T7 one fulfillment, no second sign');

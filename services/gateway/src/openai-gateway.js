@@ -2046,6 +2046,15 @@ function xfuelReceiptEventData(receipt) {
   return JSON.stringify(receipt);
 }
 
+/** Possession headers. Never copied into the in-memory paid response. */
+const POSSESSION_REPLAY_DENY = new Set([
+  BOOK_SESSION_HEADER,
+]);
+
+function possessionReplayHeader(name) {
+  return POSSESSION_REPLAY_DENY.has(String(name || '').trim().toLowerCase());
+}
+
 const REPLAY_HEADER_NAMES = [
   'payment-response',
   'x-payment-response',
@@ -2057,17 +2066,24 @@ const REPLAY_HEADER_NAMES = [
   'x-xfuel-proof-url',
   'x-xfuel-verify-url',
   'x-xfuel-agent-id',
-  'x-xfuel-book-session',
   'x-chit-requested-model',
   'x-chit-served-model',
   'x-chit-model-substituted',
 ];
 
+/** Replay tells the caller the session was issued once. Not the secret, and not CORS-exposed. */
+const BOOK_SESSION_STATUS_HEADER = 'x-xfuel-book-session-status';
+const BOOK_SESSION_ISSUED_ONCE = 'issued_once';
+
 function captureReplayHeaders(res) {
   const headers = {};
   for (const name of REPLAY_HEADER_NAMES) {
+    if (possessionReplayHeader(name)) continue;
     const value = res.getHeader(name);
     if (value != null && value !== '') headers[name] = String(value);
+  }
+  for (const name of Object.keys(headers)) {
+    if (possessionReplayHeader(name)) delete headers[name];
   }
   return headers;
 }
@@ -2076,8 +2092,10 @@ function sendStoredPaidResponse(res, stored) {
   res.status(stored.status || 200);
   res.setHeader('content-type', 'application/json; charset=utf-8');
   for (const [name, value] of Object.entries(stored.headers || {})) {
-    if (value != null) res.setHeader(name, value);
+    if (value == null || possessionReplayHeader(name)) continue;
+    res.setHeader(name, value);
   }
+  res.setHeader(BOOK_SESSION_STATUS_HEADER, BOOK_SESSION_ISSUED_ONCE);
   return res.end(Buffer.from(stored.bytes, 'utf8'));
 }
 
@@ -2252,7 +2270,8 @@ async function setReceiptHeaders(res, receipt, resourceUrl = null) {
 /**
  * On collected settle: append hub/model/amount under a bookable agent_id.
  * The possession session is returned once on `x-xfuel-book-session`, not on
- * the receipt object and not on public GET /receipt. agent_id stays on
+ * a payment replay, not on the receipt object, and not on public GET /receipt.
+ * A lost first response is recovered by wallet signature. agent_id stays on
  * `x-xfuel-agent-id`. Do not wait for POST /v1/agents/register.
  */
 async function withBookSpend(receipt, {
