@@ -176,9 +176,9 @@ test('buildPaymentChallenge: includes service metadata for bazaar', async () => 
 
   // Per spec: iconUrl must be absolute https:// and a real image, not the SPA.
   // iconUrl is now host-aware: it matches the baseUrl host.
-  // Per naming law: uses chit402-icon.svg (no legacy xfuel-icon).
+  // Directory icon is the PNG on the same host. The SVG route stays up separately.
   assert.ok(r.iconUrl.startsWith('https://'), 'iconUrl is absolute https');
-  assert.equal(r.iconUrl, 'https://api.xfuel.app/chit402-icon.svg', 'iconUrl uses Chit402 icon');
+  assert.equal(r.iconUrl, 'https://api.xfuel.app/chit402-icon.png', 'iconUrl uses Chit402 icon');
   assert.ok(!r.iconUrl.includes('xfuel-icon'), 'iconUrl has no legacy xfuel-icon');
 });
 
@@ -498,9 +498,33 @@ test('buildPaymentChallenge: dual-network 402 lists both Base and Solana', async
   assert.equal(solAccept.extra.name, undefined, 'Solana has no EIP-712 domain (Ed25519 sig)');
   assert.equal(solAccept.extra.version, undefined, 'Solana has no EIP-712 version');
 
-  // Description mentions both networks
+  // Default door (/task-request) still names both rails. The chat door does not.
   assert.ok(body.resource.description.includes('Base'), 'description mentions Base');
   assert.ok(body.resource.description.includes('Solana'), 'description mentions Solana');
+});
+
+test('buildPaymentChallenge: chat Variant B omits Solana while accepts still lists it', async () => {
+  const { LISTING_VARIANT_B } = await import('../src/listing-copy.js');
+  const { body } = await buildPaymentChallenge({
+    taskId: 'task-chat-variant-b',
+    maxAmountRequired: '2000',
+    network: 'base',
+    payTo: '0xBasetreasury',
+    baseUrl: 'https://api.xfuel.app',
+    resource: 'https://api.xfuel.app/v1/chat/completions',
+    description: LISTING_VARIANT_B,
+    solana: {
+      enabled: true,
+      payTo: 'SolanaATAaddress123',
+      network: 'solana',
+    },
+  });
+
+  assert.equal(body.resource.description, LISTING_VARIANT_B);
+  assert.equal(body.resource.description.includes('Solana'), false);
+  assert.equal(body.accepts.length, 2, 'Solana stays on accepts');
+  assert.equal(body.accepts[0].amount, '2000');
+  assert.ok(body.resource.iconUrl.endsWith('/chit402-icon.png'));
 });
 
 test('buildPaymentChallenge: Solana disabled when payTo missing', async () => {

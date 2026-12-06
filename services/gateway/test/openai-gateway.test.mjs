@@ -1,8 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 
 // Config reads these at import time — set before server.js loads (ESM hoists static imports).
 process.env.HUB_CATALOG_OFFLINE = 'true';
@@ -47,8 +50,9 @@ test('GET /openapi.json is public OpenAPI 3.1 with x-payment-info', async () => 
   const spec = await res.json();
   assert.equal(spec.openapi, '3.1.0');
   assert.equal(spec.info.title, 'Chit402', 'OpenAPI title is Chit402 (public/searchable name)');
-  assert.match(spec.info.description, /www\.chit402\.com\/trust/);
+  assert.equal(spec.info.description, LISTING_VARIANT_A);
   assert.equal(typeof spec.info['x-guidance'], 'string');
+  assert.match(spec.info['x-guidance'], /www\.chit402\.com\/trust/);
   assert.deepEqual(Object.keys(spec.paths), [
     '/v1/chat/completions',
     '/v1/responses',
@@ -224,6 +228,77 @@ test('GET /chit402-icon.svg is the black/white/blue receipt mark', async () => {
   assert.match(body, /#ffffff/);
   assert.match(body, /#dfe3ea/);
   assert.doesNotMatch(body, /#00d4ff/);
+});
+
+const PNG_SHA = 'b1dd40da6b2738e2fdc17caebc0bc9d3b9dcfb5e7940ea5f310897e165471e09';
+
+function rawRequest(method, urlPath) {
+  const u = new URL(base);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      method,
+      path: urlPath,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('GET and HEAD /chit402-icon.png serve the approved raster', async () => {
+  const res = await rawRequest('GET', '/chit402-icon.png');
+  assert.equal(res.status, 200);
+  assert.match(String(res.headers['content-type']), /^image\/png\b/);
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
+  assert.equal(res.headers['cache-control'], 'public, max-age=86400');
+  assert.equal(res.headers['set-cookie'], undefined);
+  assert.equal(createHash('sha256').update(res.body).digest('hex'), PNG_SHA);
+  assert.equal(res.body.length, 42843);
+  assert.equal(res.body.subarray(12, 16).toString('ascii'), 'IHDR');
+  assert.equal(res.body.readUInt32BE(16), 1024);
+  assert.equal(res.body.readUInt32BE(20), 1024);
+  const head = await rawRequest('HEAD', '/chit402-icon.png');
+  assert.equal(head.status, 200);
+  assert.match(String(head.headers['content-type']), /^image\/png\b/);
+  assert.equal(head.headers['x-content-type-options'], 'nosniff');
+  assert.equal(head.body.length, 0);
+  assert.equal(head.headers['set-cookie'], undefined);
+});
+
+test('POST PUT DELETE /chit402-icon.png are 405 and are not the PNG', async () => {
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const res = await rawRequest(method, '/chit402-icon.png');
+    assert.equal(res.status, 405, method);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.notEqual(res.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', method);
+    assert.equal(createHash('sha256').update(res.body).digest('hex') === PNG_SHA, false, method);
+  }
+});
+
+test('icon lookalikes do not return the PNG bytes', async () => {
+  const paths = [
+    '/chit402-icon.png/../x',
+    '/chit402-icon.png/../../package.json',
+    '/chit402-icon.png/%2e%2e/x',
+    '/chit402-icon.png%2f%2e%2e%2fx',
+    '/chit402-icon.png/',
+    '/chit402-icon.png%00.png',
+    '/assets/chit402-icon.png',
+  ];
+  for (const urlPath of paths) {
+    const res = await rawRequest('GET', urlPath);
+    assert.equal(res.status, 404, urlPath);
+    assert.notEqual(res.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', urlPath);
+  }
 });
 
 test('GET /v1/models lists live hub catalog in OpenAI shape', async () => {

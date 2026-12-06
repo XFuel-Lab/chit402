@@ -99,6 +99,28 @@ import {
 } from './settlement-proof-flag.js';
 import { buildPaymentChallenge } from './x402-adapter.js';
 import { CHIT402_ICON_SVG, XFUEL_ICON_SVG } from './xfuel-icon.js';
+
+// Approved raster. Path is a constant under src/assets (the image copies src/).
+// Read once at startup so a missing or swapped file fails boot instead of
+// advertising a 404 iconUrl. No request path, query, or header is used.
+const CHIT402_ICON_PNG_SHA256 = 'b1dd40da6b2738e2fdc17caebc0bc9d3b9dcfb5e7940ea5f310897e165471e09';
+const CHIT402_ICON_PNG_LENGTH = 42843;
+const CHIT402_ICON_PNG_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'assets',
+  'chit402-icon.png',
+);
+
+function loadChit402IconPng() {
+  const bytes = readFileSync(CHIT402_ICON_PNG_PATH);
+  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (bytes.length !== CHIT402_ICON_PNG_LENGTH || hash !== CHIT402_ICON_PNG_SHA256) {
+    throw new Error('chit402-icon.png failed integrity check');
+  }
+  return bytes;
+}
+
+const CHIT402_ICON_PNG = loadChit402IconPng();
 import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
 import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt } from './usage-settled.js';
@@ -4469,6 +4491,30 @@ export async function createApp() {
     res.set('Cache-Control', 'public, max-age=86400');
     res.type('image/svg+xml; charset=utf-8').send(XFUEL_ICON_SVG);
   });
+
+  // Featured directory icon. Exact path only: no directory static, no
+  // request data in the file path. Other methods are 405. Express serves
+  // HEAD from GET; the handler also ends HEAD with an empty body.
+  function sendChit402IconPng(req, res) {
+    if (req.path !== '/chit402-icon.png') {
+      res.set('X-Content-Type-Options', 'nosniff');
+      return res.status(404).type('text/plain; charset=utf-8').send('Not Found');
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.set('Allow', 'GET, HEAD');
+      res.set('X-Content-Type-Options', 'nosniff');
+      res.set('Cache-Control', 'public, max-age=86400');
+      return res.status(405).type('text/plain; charset=utf-8').send('Method Not Allowed');
+    }
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Type', 'image/png');
+    res.set('Content-Length', String(CHIT402_ICON_PNG.length));
+    if (req.method === 'HEAD') return res.status(200).end();
+    return res.status(200).end(CHIT402_ICON_PNG);
+  }
+  app.get('/chit402-icon.png', sendChit402IconPng);
+  app.all('/chit402-icon.png', sendChit402IconPng);
 
   // ═══════════════════════════════════════════════════════════════════════
   // GET /.well-known/x402 — x402 Bazaar discovery manifest (public, no auth)
