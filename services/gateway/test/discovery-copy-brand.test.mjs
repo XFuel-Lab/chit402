@@ -3,6 +3,7 @@
 // never lead with OpenAI. "OpenAI-compatible wire" may appear later as a how.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { LISTING_VARIANT_A, LISTING_VARIANT_B } from '../src/listing-copy.js';
 
 const { buildX402Manifest, buildOpenApiSpec } = await import('../src/x402-discovery.js');
 
@@ -10,23 +11,27 @@ const LEAD = 'Signed spend receipts for agent x402 payments — who paid which c
 const PAID_LEAD = /^Signed spend receipt \/ x402 payment receipt/;
 const firstSentence = (s) => String(s).split(/(?<=\.)\s/)[0];
 
-test('manifest: top description leads with the spend-receipt line', () => {
+test('manifest: service description is listing Variant A', () => {
   const m = buildX402Manifest('https://api.example.test');
-  assert.ok(m.description.startsWith(LEAD), m.description);
+  assert.equal(m.description, LISTING_VARIANT_A);
 });
 
-test('manifest: every paid resource leads with signed spend receipt, no OpenAI in first sentence', () => {
+test('manifest: chat resource is Variant B; other paid resources keep the receipt lead', () => {
   const m = buildX402Manifest('https://api.example.test');
   assert.ok(m.resources.length >= 4);
   for (const r of m.resources) {
-    assert.match(r.description, PAID_LEAD, r.resource);
     assert.doesNotMatch(firstSentence(r.description), /openai/i, r.resource);
+    if (r.resource.endsWith('/v1/chat/completions')) {
+      assert.equal(r.description, LISTING_VARIANT_B, r.resource);
+      continue;
+    }
+    assert.match(r.description, PAID_LEAD, r.resource);
   }
 });
 
-test('openapi: info leads with the spend-receipt line; paid ops lead with receipt, never OpenAI', () => {
+test('openapi: info.description is Variant A; x-guidance and paid ops keep the receipt lead', () => {
   const spec = buildOpenApiSpec('https://api.example.test');
-  assert.ok(spec.info.description.startsWith(LEAD));
+  assert.equal(spec.info.description, LISTING_VARIANT_A);
   assert.ok(spec.info['x-guidance'].startsWith(LEAD));
   let paid = 0;
   for (const ops of Object.values(spec.paths)) {

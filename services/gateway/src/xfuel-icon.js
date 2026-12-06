@@ -1,19 +1,18 @@
 /**
- * Brand mark served at GET /chit402-icon.svg (gateway) and apps/web/public/.
- * Discovery `iconUrl` uses the request's resolved base URL so the icon
- * host matches the API host (e.g. api.chit402.com → api.chit402.com/chit402-icon.svg).
- * Crawlers stay on the same host and do not follow the apex 307 into the SPA.
+ * Directory iconUrl points at GET /chit402-icon.png on the API host.
+ * CDP featured listings accept PNG, not SVG. The URL stays host-relative
+ * to the request base (api.chit402.com → api.chit402.com/chit402-icon.png),
+ * not www.chit402.com. GET /chit402-icon.svg still serves the vector mark.
  *
  * Per naming law: public/searchable name is Chit402; Chit is spoken shorthand only.
  * No legacy XF art in directory-facing iconUrl.
  *
- * Artwork is the black/white/blue receipt. Regenerate with
- * scripts/render-chit402-brand.py so this string matches
- * apps/web/public/chit402-icon.svg.
+ * The SVG string below is the vector mark. The PNG bytes are the approved
+ * raster in src/assets/chit402-icon.png (same file as apps/web/public/).
  */
 
 /** Fallback when no base URL is provided. */
-export const CHIT402_ICON_URL = 'https://api.chit402.com/chit402-icon.svg';
+export const CHIT402_ICON_URL = 'https://api.chit402.com/chit402-icon.png';
 
 /**
  * Build the icon URL from the resolved base URL.
@@ -23,7 +22,7 @@ export const CHIT402_ICON_URL = 'https://api.chit402.com/chit402-icon.svg';
 export function buildIconUrl(baseUrl) {
   if (!baseUrl) return CHIT402_ICON_URL;
   const base = String(baseUrl).replace(/\/$/, '');
-  return `${base}/chit402-icon.svg`;
+  return `${base}/chit402-icon.png`;
 }
 
 /** Legacy export for backward compatibility. */

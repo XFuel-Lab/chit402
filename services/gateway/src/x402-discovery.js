@@ -1,6 +1,7 @@
 import config from './config.js';
 import { isX402Enabled, defaultRail, toCaip2Network, usdcFor, BAZAAR_DISCOVERY_TAGS } from './x402-adapter.js';
 import { buildIconUrl } from './xfuel-icon.js';
+import { LISTING_VARIANT_A, LISTING_VARIANT_B } from './listing-copy.js';
 import { defaultFacilitatorUrlForNetwork, PAYAI_FACILITATOR_URL, PAYAI_DEFAULT_FEE_PAYER } from './x402-facilitator.js';
 import { describePricing } from './pricing.js';
 import {
@@ -873,16 +874,9 @@ export function buildX402Manifest(baseUrl = '') {
   const solWireNetwork = solNetwork ? toCaip2Network(solNetwork) : null;
   const solUsdcInfo = solNetwork ? usdcFor(solNetwork) : null;
 
-  // Description for Bazaar search discoverability.
-  const description = solanaEnabled
-    ? 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-      + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Each call returns a signed receipt: '
-      + 'hub, model, amount, verify_url. $0.002 per signed receipt. Real mainnet USDC.'
-    : 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-      + 'POST /v1/chat/completions is the x402 USDC door on Base. Each call returns a signed receipt: '
-      + 'hub, model, amount, verify_url. $0.002 per signed receipt. Real mainnet USDC.';
+  // Service-level CDP listing copy. Per-resource blurbs stay on each resource.
+  // Variant A does not follow the Solana accepts[] rail; that drop is intentional.
+  const description = LISTING_VARIANT_A;
 
   // Per CDP Bazaar spec: tags ≤5. Per naming law: Chit402 is the public/searchable name.
   const serviceName = 'Chit402';
@@ -961,11 +955,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description:
-          'Signed spend receipt / x402 payment receipt on every call — hub, model, amount, public verify_url '
-          + '(who paid which call, verifiable by a third party). Chat completions door. $0.002 per signed receipt — '
-          + 'pay USDC on Base or Solana (x402 exact scheme). Returns completion + signed Chit receipt. '
-          + 'You hold hub, model, and amount. OpenAI-compatible wire.',
+        description: LISTING_VARIANT_B,
         accepts,
         input: CHAT_COMPLETIONS_INPUT_SCHEMA,
         outputSchema: CHAT_COMPLETIONS_OUTPUT_SCHEMA,
@@ -1171,17 +1161,7 @@ export function buildOpenApiSpec(baseUrl = '') {
     info: {
       title: 'Chit402',
       version: '1.0.0',
-      description:
-      'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-      + 'Treasury desk for agent spend — export, policy, evidence. '
-      + 'Possession book for principals. POST /v1/chat/completions returns a signed receipt: '
-      + 'hub, model, amount, verify_url. USDC on Base or Solana. POST /a2a-message is the same paid door. '
-      + 'GET|POST /v1/agents/{agent_id}/book is possession-gated last-N collected spend '
-      + 'with budget Y and remaining (prepaid ceiling). '
-      + 'Private Spend: registered sessions get vendor_blind by default. '
-      + 'Replaceable Signer: receipts carry dual signatures (primary + co_signature); '
-      + 'verify offline via docs/VERIFY_ALGORITHM.md. '
-      + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust.',
+      description: LISTING_VARIANT_A,
       'x-guidance':
         'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
         + 'Treasury desk for agent spend — export, policy, evidence. '

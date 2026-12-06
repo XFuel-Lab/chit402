@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { evmAuthHeader } from './helpers/evm-auth-header.mjs';
+import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 
 // The payer the mock facilitator reports, and the `from` the fixture headers sign.
 const MOCK_PAYER = `0x${'5b'.repeat(20)}`;
@@ -387,7 +388,7 @@ test('card / llms / openapi mention book budget Y + remaining', async () => {
   assert.match(spec.paths['/v1/agents/{agent_id}/book'].post.description, /budget Y/i);
   assert.match(spec.paths['/v1/agents/{agent_id}/book'].post.description, /remaining/i);
   assert.ok(spec.paths['/v1/agents/{agent_id}/book'].post.requestBody.content['application/json'].schema.properties.budget);
-  assert.match(spec.info.description, /treasury desk/i);
+  assert.equal(spec.info.description, LISTING_VARIANT_A);
   assert.doesNotMatch(spec.info.description, /Not a smart router/);
   assert.doesNotMatch(spec.info.description, /Not a model shop/);
 });

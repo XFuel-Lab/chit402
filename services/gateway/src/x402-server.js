@@ -37,6 +37,7 @@ import { readHeadBlock } from './x402-chain.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
 import { capGate } from './issuance-cap.js';
 import { settlementProofEnabled } from './settlement-proof-flag.js';
+import { isChatCompletionsResource, LISTING_VARIANT_B } from './listing-copy.js';
 
 /**
  * Server-side x402 handshake glue for POST /task-request.
@@ -580,23 +581,30 @@ export async function runX402Handshake(req, {
     }
     const activeStore = store || getActiveChallengeStore() || challengeStore;
     const issueBlock = await readHeadBlock(evmRpcUrlFor(cfg.network, cfg), 250);
-    const { body: challengeBody } = await buildPaymentChallenge(
-      {
-        taskId,
-        maxAmountRequired: charge,
-        network: cfg.network,
-        asset: cfg.asset,
-        payTo: payTo || cfg.payTo,
-        baseUrl,  // Required for absolute resource URL (CDP Bazaar cataloging)
-        resource,
-        issuance_bind,
-        // Solana as second payment network (optional). Register is Base-only.
-        solana: evmOnly || !cfg.solana?.enabled ? undefined : {
-          enabled: true,
-          payTo: cfg.solana.payTo,
-          network: cfg.solana.network,
-        },
+    // Variant B is the chat door only. Exact pathname, not isV1Chat
+    // (that helper also matches /a2a-message). Other doors keep the
+    // default description inside buildPaymentChallenge.
+    const challengeFields = {
+      taskId,
+      maxAmountRequired: charge,
+      network: cfg.network,
+      asset: cfg.asset,
+      payTo: payTo || cfg.payTo,
+      baseUrl,  // Required for absolute resource URL (CDP Bazaar cataloging)
+      resource,
+      issuance_bind,
+      // Solana as second payment network (optional). Register is Base-only.
+      solana: evmOnly || !cfg.solana?.enabled ? undefined : {
+        enabled: true,
+        payTo: cfg.solana.payTo,
+        network: cfg.solana.network,
       },
+    };
+    if (isChatCompletionsResource(resource)) {
+      challengeFields.description = LISTING_VARIANT_B;
+    }
+    const { body: challengeBody } = await buildPaymentChallenge(
+      challengeFields,
       { store: activeStore, issueBlock },
     );
     const qHash = quoteBodyHash(priceBody);

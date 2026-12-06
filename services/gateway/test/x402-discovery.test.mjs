@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildX402Manifest, buildOpenApiSpec } from '../src/x402-discovery.js';
+import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 import { buildPaymentChallenge, BAZAAR_EXTENSION_KEY } from '../src/x402-adapter.js';
 
 test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () => {
@@ -18,7 +19,7 @@ test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () =>
   assert.ok(!m.tags.includes('inference'), 'manifest tags demotes inference-only story');
   assert.ok(!m.tags.includes('llm'), 'manifest tags demotes llm-only story');
   assert.equal(typeof m.x402_enabled, 'boolean');
-  assert.equal(m.iconUrl, 'https://api.xfuel.app/chit402-icon.svg', 'iconUrl uses Chit402 icon');
+  assert.equal(m.iconUrl, 'https://api.xfuel.app/chit402-icon.png', 'iconUrl uses Chit402 icon');
   assert.ok(!m.iconUrl.includes('xfuel-icon'), 'iconUrl does not contain legacy xfuel-icon');
   assert.ok(['usdc', 'tfuel'].includes(m.default_rail));
 
@@ -129,9 +130,10 @@ test('buildOpenApiSpec: x402scan document lists chat first with x-payment-info',
   assert.equal(spec.openapi, '3.1.0');
   assert.equal(spec.info.title, 'Chit402', 'OpenAPI title is Chit402 (public/searchable name)');
   assert.equal(typeof spec.info.version, 'string');
-  assert.match(spec.info.description, /treasury desk/i);
-  assert.match(spec.info.description, /who paid which call/i);
-  assert.match(spec.info.description, /verify_url/);
+  assert.equal(spec.info.description, LISTING_VARIANT_A);
+  assert.match(spec.info['x-guidance'], /treasury desk/i);
+  assert.match(spec.info['x-guidance'], /who paid which call/i);
+  assert.match(spec.info['x-guidance'], /www\.chit402\.com\/trust/);
   assert.doesNotMatch(spec.info.description, /crypto control plane/i);
   assert.doesNotMatch(spec.info.description, /best available/i);
   assert.doesNotMatch(spec.info.description, /Not a smart router/);
@@ -287,15 +289,15 @@ test('buildX402Manifest: all serviceName values are Chit402 (per naming law)', (
   }
 });
 
-test('buildX402Manifest: iconUrl uses chit402-icon.svg, not xfuel-icon.svg', () => {
+test('buildX402Manifest: iconUrl uses chit402-icon.png, not xfuel-icon.svg', () => {
   const m = buildX402Manifest('https://api.chit402.com');
-  assert.equal(m.iconUrl, 'https://api.chit402.com/chit402-icon.svg');
+  assert.equal(m.iconUrl, 'https://api.chit402.com/chit402-icon.png');
   assert.ok(!m.iconUrl.includes('xfuel-icon'), 'no legacy xfuel-icon in manifest iconUrl');
   for (const resource of m.resources) {
+    assert.ok(resource.iconUrl.endsWith('/chit402-icon.png'),
+      `resource ${resource.resource} iconUrl is the PNG`);
     assert.ok(!resource.iconUrl.includes('xfuel-icon'),
       `resource ${resource.resource} iconUrl has no legacy xfuel-icon`);
-    assert.ok(resource.iconUrl.includes('chit402-icon'),
-      `resource ${resource.resource} iconUrl uses chit402-icon`);
   }
 });
 
@@ -322,7 +324,7 @@ test('buildOpenApiSpec: book ingest documents fulfillment_invoice + job_kind', (
 
 test('manifest pricing copy leads with the flat $0.002 receipt and keeps the amounts', () => {
   const m = buildX402Manifest('https://api.xfuel.app');
-  assert.match(m.description, /\$0\.002 per signed receipt/);
+  assert.match(m.description, /\$0\.002 per receipt/);
   assert.doesNotMatch(m.description, /cost-plus/i);
   for (const r of m.resources) {
     assert.doesNotMatch(r.description, /cost-plus/i, r.resource);
