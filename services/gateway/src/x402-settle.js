@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import logger from './logger.js';
 import { verifyPayment, settlePayment, challengeStore as defaultStore } from './x402-adapter.js';
 import { decodePaymentHeader, isSolanaNetwork, toCaip2Network, toPaymentPayload } from './x402-facilitator.js';
-import { abortUnfinishedPaidIdempotency, beginPaidIdempotency, replayPaidIdempotency } from './paid-idempotency.js';
+import { abortUnfinishedPaidIdempotency, beginPaidIdempotency } from './paid-idempotency.js';
 import {
   assertX402Boot,
   bindingEnforced,
@@ -1602,13 +1602,6 @@ export async function settleBoundPayment({
     if (lateRow?.sent) return;
     try { active.release(nonce, owner); } catch { /* already spent */ }
   };
-  // A new authorization for a logical request that already failed after payment
-  // returns the stored result. Same-header replay returned above this function.
-  const idempotent = replayPaidIdempotency(req);
-  if (idempotent) {
-    release();
-    return idempotent;
-  }
   const hold = async (why, publicReason, { terminal = false, txHint = null } = {}) => {
     const hint = txHint || seenTx || null;
     if (lateRow && hint) lateRow.tx_hint = hint;
@@ -1848,14 +1841,17 @@ export async function settleBoundPayment({
     try { active.markSubmitted(nonce); } catch { /* store */ }
   }
 
-  // The slot is on disk before /settle. A crash after the transfer and
-  // before the outcome is filled fail-closes to refund_owed.
+  // The slot is fsynced before /settle. A failed write refuses the settle.
+  // A crash after the transfer and before the outcome is filled fail-closes
+  // to payment_outcome_held. The stored result is served only after verify.
   const claimed = beginPaidIdempotency(req);
   if (claimed) {
     if (lateRow) {
       try { active.abortLate(lateRow.pending_id); } catch { /* store */ }
     }
+    try { active.revertSubmitted(nonce, owner); } catch { /* store */ }
     release();
+    lateRow = null;
     return claimed;
   }
   let settled;

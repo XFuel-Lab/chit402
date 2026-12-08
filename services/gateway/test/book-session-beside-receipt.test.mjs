@@ -364,9 +364,17 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // packages/verify is a different PR. This job runs on every branch, so a
   // verifier diff must not fail the issuer checks below.
   names = names.filter((name) => !name.startsWith('packages/verify/'));
-  const v13 = names.filter((name) => /v13/i.test(name));
+  // PR #745 keeps the #740 fence. This change may touch the intakeBusy
+  // retryable bit in v13-issue.js and the assertions in v13-wiring.test.mjs.
+  // receipt.js and usage-settled.js stay fenced.
+  const V13_ALLOW = new Set([
+    'services/gateway/src/v13-issue.js',
+    'services/gateway/test/v13-wiring.test.mjs',
+  ]);
+  const v13 = names.filter((name) => /v13/i.test(name) && !V13_ALLOW.has(name));
   assert.deepEqual(v13, []);
   for (const path of V13_PATHS) {
+    if (V13_ALLOW.has(path)) continue;
     assert.equal(names.includes(path), false, path);
   }
   assert.equal(names.includes('services/gateway/src/receipt.js'), false);

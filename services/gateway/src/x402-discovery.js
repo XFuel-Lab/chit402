@@ -1051,11 +1051,13 @@ export function buildOpenApiSpec(baseUrl = '') {
     in: 'header',
     required: false,
     description:
-      'Optional. Scoped to the paying wallet. The slot is written before settle. After 503 intake_not_booked, '
-      + '503 intake_unavailable, or 409 refund_owed, not_settled, or payment_replayed, a retry with the same key '
-      + 'and the same body returns that result for 120 seconds and does not settle another payment. After 120 seconds, '
-      + 'or if the outcome was never recorded, the retry is 409 refund_owed and still does not settle. A different body '
-      + 'is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result.',
+      'Optional. Scoped to the paying wallet. The slot is written before settle. A 202 pending_anchor is returned '
+      + 'with the same pending_id for 24 hours, including when the retry signs a new authorization, and that retry '
+      + 'does not settle another payment. After 503 intake_not_booked, 503 intake_unavailable, 503 inference_failed '
+      + 'once payment_ref is set, or 409 refund_owed, not_settled, or payment_replayed, a retry with the same key and '
+      + 'the same body returns that result for 120 seconds and does not settle another payment. After 120 seconds, or '
+      + 'if the outcome was never recorded, the retry is 409 payment_outcome_held and still does not settle. A different '
+      + 'body is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result.',
     schema: { type: 'string', maxLength: 200 },
   };
   const paidHoldResponses = {
@@ -1063,17 +1065,22 @@ export function buildOpenApiSpec(baseUrl = '') {
       description:
         'Payment accepted. Receipt pending anchor. error.type and code are pending_anchor, retryable is false, '
         + 'and the message is "Payment accepted. Receipt pending anchor. Do not pay again." '
-        + 'pending_id, verify_url, and Retry-After 30 stay. Resending the same payment header is free. Do not pay again.',
+        + 'pending_id, verify_url, and Retry-After 30 stay. Resending the same payment header is free. '
+        + 'A new authorization with the same Idempotency-Key returns this same 202, including the same pending_id, '
+        + 'for 24 hours and does not settle again.',
     },
     409: {
       description:
-        'After payment: refund_owed, not_settled, or payment_replayed. retryable is false. '
-        + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again.',
+        'After payment: refund_owed, not_settled, payment_replayed, or payment_outcome_held. retryable is false. '
+        + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again. '
+        + 'payment_outcome_held means the outcome was not stored or its 120 second copy expired, and no refund row was written.',
     },
     503: {
       description:
-        'After payment: intake_not_booked or intake_unavailable. retryable is false. '
-        + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again.',
+        'After payment: intake_not_booked, intake_unavailable, or inference_failed when payment_ref is set. '
+        + 'retryable is false. x-should-retry is false. inference_failed says '
+        + '"Payment collected; refund owed. Do not pay again." '
+        + 'A retry with the same Idempotency-Key does not settle again.',
     },
   };
 

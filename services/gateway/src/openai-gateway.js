@@ -58,7 +58,7 @@ import {
   takeServedReceipt,
 } from './paid-response-replay.js';
 import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
-import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES } from './paid-idempotency.js';
+import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES, storesPaidOutcome } from './paid-idempotency.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
 import { lateVerifyUrl } from './late-issue.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
@@ -2243,7 +2243,13 @@ async function maybeServePaidReplay(req, res, metering) {
 
 function finishPaidBody(res, req, status, body, receipt) {
   const code = body?.code || body?.error?.code;
-  if (GUARDED_PAID_CODES.has(code)) guardPaidFailure(req, res, { status, body, retryAfter: null });
+  const owed = status !== 200 && storesPaidOutcome(body);
+  if (owed && typeof body?.payment_ref === 'string' && body.payment_ref && body.error
+    && !GUARDED_PAID_CODES.has(code) && code !== 'pending_anchor' && code !== 'reorged') {
+    body.retryable = false;
+    body.error.message = 'Payment collected; refund owed. Do not pay again.';
+  }
+  if (owed) guardPaidFailure(req, res, { status, body, retryAfter: null });
   else if (req) abortUnfinishedPaidIdempotency(req);
   const bytes = Buffer.from(JSON.stringify(body));
   const nonce = req ? extractPaymentNonce(req) : null;

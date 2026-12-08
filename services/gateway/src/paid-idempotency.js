@@ -8,13 +8,22 @@
  * fingerprint is 409 idempotency_conflict and returns none of the stored
  * result (the same shape as a payment id bound to one request).
  *
- * beginPaidIdempotency writes the slot before facilitator /settle. A crash
- * before the outcome is filled answers 409 refund_owed and does not settle.
- * A stored outcome is replayed for 120 seconds. After that, and until the
- * tombstone expires, the answer is refund_owed and still not a second settle.
- * Outside test and development the slots are also written to
- * data/paid-idempotency.json, so a process restart reloads them. Set
- * CHIT_PAID_IDEMPOTENCY_FILE to choose the file.
+ * beginPaidIdempotency writes the slot before facilitator /settle. A failed
+ * write refuses the settle. A crash before the outcome is filled answers
+ * 409 payment_outcome_held and does not settle. A stored failure is replayed
+ * for 120 seconds. A pending_anchor or reorged 202 is replayed for the whole
+ * tombstone (24 hours), including the same pending_id. After the replay
+ * window, and until the tombstone expires, the answer is payment_outcome_held
+ * and still not a second settle. That code means no refund row was written.
+ *
+ * rememberPaidFailure only fills a slot this request's begin created. A
+ * pre-verify refusal does not create one. The cap is per payer, then global,
+ * and expired tombstones are dropped before either cap is applied.
+ *
+ * The journal is data/paid-idempotency.json (mode 0600, directory 0700), or
+ * CHIT_PAID_IDEMPOTENCY_FILE. It is skipped only while test switches are on.
+ * A corrupt journal is renamed aside and keyed settles are refused until
+ * that file is removed. A completed 200 does not keep the key.
  *
  * Re-presenting the same signed payment header is still the free retry.
  * This store is the additional guard for a new authorization.
@@ -22,12 +31,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import logger from './logger.js';
 import { clientRequestForRefusal } from './request-binding.js';
+import { testSwitchesOn } from './test-switch.js';
 import { payerFromPaymentHeader } from './x402-facilitator.js';
 
 const TTL_MS = 120_000;
 const TOMBSTONE_MS = 24 * 60 * 60 * 1000;
 const MAX_ENTRIES = 256;
+const MAX_PER_PAYER = 16;
 const MAX_BODY_BYTES = 8192;
 const KEY_MAX = 200;
 
@@ -45,16 +57,24 @@ export const GUARDED_PAID_CODES = new Set([
   'payment_replayed',
 ]);
 
+const HOLD_CODES = new Set(['pending_anchor', 'reorged']);
+
 const slots = new Map();
 let clock = () => Date.now();
 let loaded = false;
 let skipOutcome = false;
-let limits = {
-  ttlMs: TTL_MS,
-  tombstoneMs: TOMBSTONE_MS,
-  maxEntries: MAX_ENTRIES,
-  maxBodyBytes: MAX_BODY_BYTES,
-};
+let journalCorrupt = false;
+let limits = defaultLimits();
+
+function defaultLimits() {
+  return {
+    ttlMs: TTL_MS,
+    tombstoneMs: TOMBSTONE_MS,
+    maxEntries: MAX_ENTRIES,
+    maxPerPayer: MAX_PER_PAYER,
+    maxBodyBytes: MAX_BODY_BYTES,
+  };
+}
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
@@ -81,7 +101,7 @@ function chatRoute(req) {
 
 export function journalFile() {
   if (process.env.CHIT_PAID_IDEMPOTENCY_FILE) return process.env.CHIT_PAID_IDEMPOTENCY_FILE;
-  if (process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'development') return null;
+  if (testSwitchesOn()) return null;
   return path.join(process.cwd(), 'data', 'paid-idempotency.json');
 }
 
@@ -134,11 +154,42 @@ function cloneBody(body) {
   return JSON.parse(JSON.stringify(body));
 }
 
+/** A replay that fits the cap. Drops the receipt and any other large field. */
+function compactBody(body) {
+  const code = codeOf(body);
+  const message = typeof body?.error?.message === 'string'
+    ? body.error.message.slice(0, 300)
+    : 'Payment may already have moved. Do not pay again.';
+  const compact = {
+    error: {
+      message,
+      type: typeof body?.error?.type === 'string' ? body.error.type.slice(0, 80) : 'server_error',
+      code,
+    },
+    code,
+    retryable: false,
+  };
+  if (body?.paid === true) compact.paid = true;
+  if (typeof body?.message === 'string') compact.message = body.message.slice(0, 300);
+  if (typeof body?.payment_ref === 'string' && body.payment_ref.length <= 200) compact.payment_ref = body.payment_ref;
+  if (typeof body?.pending_id === 'string' && body.pending_id.length <= 80) compact.pending_id = body.pending_id;
+  if (typeof body?.verify_url === 'string' && body.verify_url.length <= 300) compact.verify_url = body.verify_url;
+  return compact;
+}
+
 function codeOf(body) {
   if (!body || typeof body !== 'object') return null;
   if (typeof body.code === 'string' && body.code) return body.code;
   if (typeof body.error?.code === 'string' && body.error.code) return body.error.code;
   return null;
+}
+
+/** A body worth replaying. payment_ref means money moved, including inference_failed. */
+export function storesPaidOutcome(body) {
+  const code = codeOf(body);
+  if (!code || !body || typeof body !== 'object') return false;
+  if (GUARDED_PAID_CODES.has(code) || HOLD_CODES.has(code)) return true;
+  return typeof body.payment_ref === 'string' && body.payment_ref.length > 0;
 }
 
 const CONFLICT_BODY = {
@@ -151,13 +202,13 @@ const CONFLICT_BODY = {
   retryable: false,
 };
 
-const CLOSED_BODY = {
+const HELD_BODY = {
   error: {
     message: 'Payment may already have moved. Do not pay again.',
-    type: 'refund_owed',
-    code: 'refund_owed',
+    type: 'payment_outcome_held',
+    code: 'payment_outcome_held',
   },
-  code: 'refund_owed',
+  code: 'payment_outcome_held',
   retryable: false,
   paid: true,
 };
@@ -165,6 +216,16 @@ const CLOSED_BODY = {
 const FULL_BODY = {
   error: {
     message: 'Idempotency store is full. Do not pay again for a key that already settled.',
+    type: 'server_error',
+    code: 'idempotency_unavailable',
+  },
+  code: 'idempotency_unavailable',
+  retryable: false,
+};
+
+const UNAVAILABLE_BODY = {
+  error: {
+    message: 'Idempotency store is unavailable. Do not pay again for a key that already settled.',
     type: 'server_error',
     code: 'idempotency_unavailable',
   },
@@ -181,11 +242,24 @@ function paidDecision(status, body, retryAfter = null) {
   };
 }
 
+function corruptNames(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  return names.filter((name) => name.startsWith(`${base}.corrupt-`));
+}
+
 function ensureLoaded() {
   if (loaded) return;
   loaded = true;
   const file = journalFile();
-  if (!file || !fs.existsSync(file)) return;
+  if (!file) return;
+  if (corruptNames(file).length > 0) {
+    journalCorrupt = true;
+    return;
+  }
+  if (!fs.existsSync(file)) return;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     const rows = Array.isArray(parsed?.slots) ? parsed.slots : [];
@@ -196,21 +270,45 @@ function ensureLoaded() {
       if (typeof id !== 'string' || !slot || typeof slot.payer !== 'string' || typeof slot.digest !== 'string') continue;
       slots.set(id, slot);
     }
+    journalCorrupt = false;
   } catch {
+    const aside = `${file}.corrupt-${Date.now()}`;
+    try { fs.renameSync(file, aside); } catch { /* the original file stays put */ }
     slots.clear();
+    journalCorrupt = true;
+    logger.error({ file: path.basename(aside) }, 'paid idempotency journal unreadable');
   }
 }
 
 function persist() {
   const file = journalFile();
-  if (!file) return;
+  if (!file) return true;
+  if (journalCorrupt) return false;
+  const dir = path.dirname(file);
+  const tmp = `${file}.${process.pid}.tmp`;
+  let fd = null;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ v: 1, slots: [...slots.entries()] }));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o700);
+    fd = fs.openSync(tmp, 'w', 0o600);
+    fs.writeSync(fd, JSON.stringify({ v: 1, slots: [...slots.entries()] }));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, file);
+    fs.chmodSync(file, 0o600);
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch { /* some hosts cannot fsync a directory; the file fsync already landed */ }
+    return true;
   } catch {
-    /* memory still holds the slot for this process */
+    if (fd != null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    try { fs.unlinkSync(tmp); } catch { /* no tmp left */ }
+    return false;
   }
 }
 
@@ -221,24 +319,42 @@ function sweep(now) {
   }
 }
 
+function payerCount(payer) {
+  let n = 0;
+  for (const slot of slots.values()) {
+    if (slot.payer === payer) n += 1;
+  }
+  return n;
+}
+
+function roomFor(payer) {
+  if (payerCount(payer) >= limits.maxPerPayer) return false;
+  if (slots.size >= limits.maxEntries) return false;
+  return true;
+}
+
 function decisionFor(slot, digest) {
   if (digest !== slot.digest) return paidDecision(409, CONFLICT_BODY);
   const now = clock();
   const outcome = slot.outcome;
-  if (outcome && outcome.body && now - Number(outcome.at) <= limits.ttlMs) {
-    return paidDecision(Number(outcome.status) || 409, outcome.body, outcome.retryAfter ?? null);
+  if (outcome && outcome.body) {
+    const age = now - Number(outcome.at);
+    if (HOLD_CODES.has(codeOf(outcome.body)) || age <= limits.ttlMs) {
+      return paidDecision(Number(outcome.status) || 409, outcome.body, outcome.retryAfter ?? null);
+    }
   }
-  return paidDecision(409, CLOSED_BODY);
+  return paidDecision(409, HELD_BODY);
 }
 
 /**
- * Stored result, a fingerprint conflict, or a fail-closed refund_owed.
+ * Stored result, a fingerprint conflict, or a fail-closed payment_outcome_held.
  * Null when this call should settle as usual.
  */
 export function replayPaidIdempotency(req) {
   ensureLoaded();
   const ctx = contextOf(req);
   if (!ctx) return null;
+  if (journalCorrupt) return paidDecision(503, UNAVAILABLE_BODY);
   sweep(clock());
   const slot = slots.get(ctx.id);
   if (!slot || slot.payer !== ctx.payer) return null;
@@ -247,12 +363,14 @@ export function replayPaidIdempotency(req) {
 
 /**
  * Write the slot before /settle. A slot that is already here is the answer
- * and the caller must not settle. Null means settle.
+ * and the caller must not settle. Null means settle. A journal that cannot
+ * be written, or a corrupt journal, refuses the settle.
  */
 export function beginPaidIdempotency(req) {
   ensureLoaded();
   const ctx = contextOf(req);
   if (!ctx) return null;
+  if (journalCorrupt) return paidDecision(503, UNAVAILABLE_BODY);
   const now = clock();
   sweep(now);
   const slot = slots.get(ctx.id);
@@ -260,14 +378,17 @@ export function beginPaidIdempotency(req) {
     if (slot.payer !== ctx.payer) return null;
     return decisionFor(slot, ctx.digest);
   }
-  if (slots.size >= limits.maxEntries) return paidDecision(503, FULL_BODY);
+  if (!roomFor(ctx.payer)) return paidDecision(503, FULL_BODY);
   slots.set(ctx.id, {
     payer: ctx.payer,
     digest: ctx.digest,
     begunAt: now,
     outcome: null,
   });
-  persist();
+  if (!persist()) {
+    slots.delete(ctx.id);
+    return paidDecision(503, UNAVAILABLE_BODY);
+  }
   return null;
 }
 
@@ -284,16 +405,15 @@ export function abortUnfinishedPaidIdempotency(req) {
 }
 
 /**
- * Store a guarded post-payment failure. No-ops without a chat route, a
- * payer, or an Idempotency-Key. A body over the size cap is not stored;
- * the pre-settle slot then fail-closes to refund_owed.
+ * Fill the slot beginPaidIdempotency created for this request. Does not
+ * create a slot, so a pre-verify refusal cannot fill the cap.
  */
 export function rememberPaidFailure(req, failure) {
   ensureLoaded();
+  if (journalCorrupt) return false;
   const ctx = contextOf(req);
   const body = failure?.body;
-  const code = codeOf(body);
-  if (!ctx || !GUARDED_PAID_CODES.has(code) || !body) return false;
+  if (!ctx || !storesPaidOutcome(body)) return false;
   if (skipOutcome) return false;
   let encoded;
   try {
@@ -301,38 +421,30 @@ export function rememberPaidFailure(req, failure) {
   } catch {
     return false;
   }
-  if (Buffer.byteLength(encoded) > limits.maxBodyBytes) return false;
+  if (Buffer.byteLength(encoded) > limits.maxBodyBytes) {
+    try { encoded = JSON.stringify(compactBody(body)); } catch { return false; }
+    if (Buffer.byteLength(encoded) > limits.maxBodyBytes) return false;
+  }
   const now = clock();
   sweep(now);
   const prev = slots.get(ctx.id);
-  if (!prev && slots.size >= limits.maxEntries) return false;
+  if (!prev || prev.outcome || prev.digest !== ctx.digest || prev.payer !== ctx.payer) return false;
   const retryAfter = Number.isInteger(failure.retryAfter) ? failure.retryAfter : null;
-  slots.set(ctx.id, {
-    payer: ctx.payer,
-    digest: ctx.digest,
-    begunAt: prev?.begunAt || now,
-    outcome: {
-      status: Number(failure.status) || 409,
-      body: JSON.parse(encoded),
-      retryAfter,
-      at: now,
-    },
-  });
+  prev.outcome = {
+    status: Number(failure.status) || 409,
+    body: JSON.parse(encoded),
+    retryAfter,
+    at: now,
+  };
   persist();
   return true;
 }
 
-/** x-should-retry: false on the guarded after-payment failures, and remember. */
+/** x-should-retry: false on a stored after-payment result, and remember it. */
 export function guardPaidFailure(req, res, failure) {
-  const code = codeOf(failure?.body);
-  const guarded = GUARDED_PAID_CODES.has(code);
-  const hold = code === 'pending_anchor' || code === 'reorged';
-  if ((guarded || hold) && res && typeof res.set === 'function') res.set('x-should-retry', 'false');
-  if (guarded) {
-    if (req) rememberPaidFailure(req, failure);
-    return;
-  }
-  if (hold && req) abortUnfinishedPaidIdempotency(req);
+  if (!storesPaidOutcome(failure?.body)) return;
+  if (res && typeof res.set === 'function') res.set('x-should-retry', 'false');
+  if (req) rememberPaidFailure(req, failure);
 }
 
 export function resetPaidIdempotencyForTests() {
@@ -340,14 +452,15 @@ export function resetPaidIdempotencyForTests() {
   clock = () => Date.now();
   skipOutcome = false;
   loaded = false;
-  limits = {
-    ttlMs: TTL_MS,
-    tombstoneMs: TOMBSTONE_MS,
-    maxEntries: MAX_ENTRIES,
-    maxBodyBytes: MAX_BODY_BYTES,
-  };
+  journalCorrupt = false;
+  limits = defaultLimits();
   const file = journalFile();
-  if (file && fs.existsSync(file)) {
+  if (!file) return;
+  const dir = path.dirname(file);
+  for (const name of corruptNames(file)) {
+    try { fs.unlinkSync(path.join(dir, name)); } catch { /* test cleanup */ }
+  }
+  if (fs.existsSync(file)) {
     try { fs.unlinkSync(file); } catch { /* test cleanup */ }
   }
 }
@@ -361,25 +474,24 @@ export function setSkipPaidOutcomeForTests(on) {
 }
 
 export function setPaidIdempotencyLimitsForTests(next = null) {
-  limits = next
-    ? {
-      ttlMs: TTL_MS,
-      tombstoneMs: TOMBSTONE_MS,
-      maxEntries: MAX_ENTRIES,
-      maxBodyBytes: MAX_BODY_BYTES,
-      ...next,
-    }
-    : {
-      ttlMs: TTL_MS,
-      tombstoneMs: TOMBSTONE_MS,
-      maxEntries: MAX_ENTRIES,
-      maxBodyBytes: MAX_BODY_BYTES,
-    };
+  limits = next ? { ...defaultLimits(), ...next } : defaultLimits();
 }
 
 /** Drop the in-memory copy and read the journal, as a process restart would. */
 export function reloadPaidIdempotencyForTests() {
   slots.clear();
   loaded = false;
+  journalCorrupt = false;
   ensureLoaded();
+}
+
+export function paidIdempotencySlotsForTests() {
+  return [...slots.entries()].map(([id, slot]) => ({
+    id,
+    payer: slot.payer,
+    digest: slot.digest,
+    begunAt: slot.begunAt,
+    status: slot.outcome?.status ?? null,
+    code: codeOf(slot.outcome?.body),
+  }));
 }

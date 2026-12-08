@@ -7,7 +7,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,10 +21,14 @@ process.env.TASK_STORE_PERSIST = 'false';
 const { openStore } = await import('../../chit-store/store.js');
 const { MAINNET_CHECKPOINT } = await import('../../chit-sealer/mainnet-pin.js');
 const { setV13Runtime, readV13Runtime, resetHouseState } = await import('../src/v13-issue.js');
-const { registerOpenAIRoutes } = await import('../src/openai-gateway.js');
+const { openAiFailurePayload, registerOpenAIRoutes, setChatInferenceForTests } = await import('../src/openai-gateway.js');
+const { challengeStore } = await import('../src/x402-adapter.js');
+const { getActiveChallengeStore } = await import('../src/x402-durable-store.js');
 const {
   abortUnfinishedPaidIdempotency,
   beginPaidIdempotency,
+  guardPaidFailure,
+  paidIdempotencySlotsForTests,
   rememberPaidFailure,
   replayPaidIdempotency,
   resetPaidIdempotencyForTests,
@@ -84,13 +88,21 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     assert.equal(beginPaidIdempotency(a), null);
     assert.equal(rememberPaidFailure(a, failure('ref-a')), true);
     const again = replayPaidIdempotency(a);
+    assert.ok(again);
     assert.equal(again.status, 503);
     assert.equal(again.body.payment_ref, 'ref-a');
 
     const b = chatReq(PAYER_B, 'same-key', body);
     assert.equal(replayPaidIdempotency(b), null);
     assert.equal(beginPaidIdempotency(b), null);
-    assert.equal(JSON.stringify(replayPaidIdempotency(b) || {}).includes('ref-a'), false);
+    assert.equal(rememberPaidFailure(b, failure('ref-b')), true);
+    const bReplay = replayPaidIdempotency(b);
+    assert.ok(bReplay);
+    assert.equal(bReplay.body.payment_ref, 'ref-b');
+    assert.equal(JSON.stringify(bReplay.body).includes('ref-a'), false);
+    const ids = paidIdempotencySlotsForTests().map((row) => row.id);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.equal(ids.length >= 2, true);
 
     const clash = replayPaidIdempotency(chatReq(PAYER_A, 'same-key', other));
     assert.equal(clash.status, 409);
@@ -120,16 +132,18 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     assert.equal(rememberPaidFailure(crash, failure('ref-crash')), false);
     setSkipPaidOutcomeForTests(false);
     const closed = replayPaidIdempotency(crash);
+    assert.ok(closed);
     assert.equal(closed.status, 409);
-    assert.equal(closed.body.code, 'refund_owed');
+    assert.equal(closed.body.code, 'payment_outcome_held');
     assert.equal(closed.body.paid, true);
     assert.equal(JSON.stringify(closed.body).includes('ref-crash'), false);
 
     const started = Date.now();
     setPaidIdempotencyClockForTests(() => started + 121_000);
     const stale = replayPaidIdempotency(a);
+    assert.ok(stale);
     assert.equal(stale.status, 409);
-    assert.equal(stale.body.code, 'refund_owed');
+    assert.equal(stale.body.code, 'payment_outcome_held');
     assert.equal(JSON.stringify(stale.body).includes('ref-a'), false);
     setPaidIdempotencyClockForTests(() => started);
     reloadPaidIdempotencyForTests();
@@ -146,6 +160,7 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     setPaidIdempotencyLimitsForTests({ maxEntries: 1 });
     assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'cap-a', body)), null);
     const full = beginPaidIdempotency(chatReq(PAYER_B, 'cap-b', body));
+    assert.ok(full);
     assert.equal(full.status, 503);
     assert.equal(full.body.code, 'idempotency_unavailable');
     assert.equal(full.body.retryable, false);
@@ -153,6 +168,175 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     resetPaidIdempotencyForTests();
     delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
   }
+});
+
+test('paid idempotency slots fail closed, stay payer-scoped, and do not open from a refusal', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paid-id-more-'));
+  const file = join(dir, 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  const body = { messages: [{ role: 'user', content: 'one' }] };
+  const headers = {};
+  const res = { set(name, value) { headers[name] = value; } };
+  try {
+    const begun = chatReq(PAYER_A, 'persist-key', body);
+    assert.equal(beginPaidIdempotency(begun), null);
+    assert.equal(existsSync(file), true);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+    reloadPaidIdempotencyForTests();
+    const crashed = replayPaidIdempotency(begun);
+    assert.ok(crashed);
+    assert.equal(crashed.status, 409);
+    assert.equal(crashed.body.code, 'payment_outcome_held');
+
+    resetPaidIdempotencyForTests();
+    const race = chatReq(PAYER_A, 'race-key', body);
+    assert.equal(beginPaidIdempotency(race), null);
+    const second = beginPaidIdempotency(race);
+    assert.ok(second);
+    assert.equal(second.status, 409);
+    assert.equal(second.body.code, 'payment_outcome_held');
+    assert.equal(paidIdempotencySlotsForTests().length, 1);
+
+    resetPaidIdempotencyForTests();
+    assert.equal(beginPaidIdempotency({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'idempotency-key': 'no-payer' },
+      body,
+    }), null);
+    assert.equal(beginPaidIdempotency({
+      method: 'POST',
+      path: '/v1/models',
+      headers: { 'idempotency-key': 'wrong-route', 'x-payment': payHeader(PAYER_A) },
+      body,
+    }), null);
+    assert.equal(paidIdempotencySlotsForTests().length, 0);
+
+    const owed = chatReq(PAYER_A, 'owed-key', body);
+    assert.equal(beginPaidIdempotency(owed), null);
+    const owedBody = {
+      status: 409,
+      body: { error: { code: 'refund_owed', type: 'server_error' }, code: 'refund_owed' },
+    };
+    guardPaidFailure(owed, res, owedBody);
+    assert.equal(headers['x-should-retry'], 'false');
+    const owedReplay = replayPaidIdempotency(owed);
+    assert.ok(owedReplay);
+    assert.equal(owedReplay.body.code, 'refund_owed');
+
+    const unsettled = chatReq(PAYER_A, 'unset-key', body);
+    assert.equal(beginPaidIdempotency(unsettled), null);
+    assert.equal(rememberPaidFailure(unsettled, {
+      status: 409,
+      body: { error: { code: 'not_settled', type: 'server_error' }, code: 'not_settled' },
+    }), true);
+    assert.equal(replayPaidIdempotency(unsettled).body.code, 'not_settled');
+
+    const hold = chatReq(PAYER_A, 'hold-unit', body);
+    assert.equal(beginPaidIdempotency(hold), null);
+    assert.equal(rememberPaidFailure(hold, {
+      status: 202,
+      retryAfter: 30,
+      body: {
+        error: { code: 'pending_anchor', type: 'pending_anchor', message: HOLD },
+        code: 'pending_anchor',
+        message: HOLD,
+        pending_id: 'pending-same',
+        retryable: false,
+      },
+    }), true);
+    const holdStart = Date.now();
+    setPaidIdempotencyClockForTests(() => holdStart + 121_000);
+    const heldLater = replayPaidIdempotency(hold);
+    assert.equal(heldLater.status, 202);
+    assert.equal(heldLater.body.pending_id, 'pending-same');
+    assert.equal(heldLater.body.message, HOLD);
+    setPaidIdempotencyClockForTests(() => holdStart + (24 * 60 * 60 * 1000) + 1);
+    assert.equal(replayPaidIdempotency(hold), null);
+    assert.equal(beginPaidIdempotency(hold), null);
+
+    resetPaidIdempotencyForTests();
+    setPaidIdempotencyClockForTests(() => Date.now());
+    setPaidIdempotencyLimitsForTests({ maxBodyBytes: 250 });
+    const capped = chatReq(PAYER_A, 'big-body', body);
+    assert.equal(beginPaidIdempotency(capped), null);
+    assert.equal(rememberPaidFailure(capped, {
+      status: 503,
+      body: {
+        error: { code: 'intake_not_booked', type: 'server_error' },
+        code: 'intake_not_booked',
+        blob: 'x'.repeat(400),
+      },
+    }), true);
+    const cappedReplay = replayPaidIdempotency(capped);
+    assert.ok(cappedReplay);
+    assert.equal(cappedReplay.body.code, 'intake_not_booked');
+    assert.equal(JSON.stringify(cappedReplay.body).includes('xxx'), false);
+
+    resetPaidIdempotencyForTests();
+    setPaidIdempotencyLimitsForTests({ maxPerPayer: 1, maxEntries: 10 });
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'payer-cap', body)), null);
+    const payerFull = beginPaidIdempotency(chatReq(PAYER_A, 'payer-cap-2', body));
+    assert.ok(payerFull);
+    assert.equal(payerFull.status, 503);
+    assert.equal(payerFull.body.code, 'idempotency_unavailable');
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_B, 'payer-other', body)), null);
+
+    resetPaidIdempotencyForTests();
+    setPaidIdempotencyLimitsForTests({ maxEntries: 1 });
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'expire-cap', body)), null);
+    const filledAt = Date.now();
+    setPaidIdempotencyClockForTests(() => filledAt + (24 * 60 * 60 * 1000) + 1);
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_B, 'after-expiry', body)), null);
+
+    resetPaidIdempotencyForTests();
+    setPaidIdempotencyClockForTests(() => Date.now());
+    for (let i = 0; i < 300; i += 1) {
+      guardPaidFailure(chatReq(PAYER_A, `forged-${i}`, body), res, {
+        status: 409,
+        body: { error: { code: 'payment_replayed', type: 'payment_required' }, code: 'payment_replayed' },
+      });
+    }
+    assert.equal(paidIdempotencySlotsForTests().length, 0);
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_B, 'after-forged', body)), null);
+
+    resetPaidIdempotencyForTests();
+    writeFileSync(file, '{');
+    reloadPaidIdempotencyForTests();
+    const refused = beginPaidIdempotency(chatReq(PAYER_A, 'corrupt-key', body));
+    assert.ok(refused);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.code, 'idempotency_unavailable');
+    const aside = readdirSync(dir).find((name) => name.startsWith('journal.json.corrupt-'));
+    assert.equal(typeof aside, 'string');
+    assert.equal(readFileSync(join(dir, aside), 'utf8'), '{');
+    assert.equal(existsSync(file), false);
+    unlinkSync(join(dir, aside));
+    reloadPaidIdempotencyForTests();
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'corrupt-key', body)), null);
+
+    resetPaidIdempotencyForTests();
+    const blocked = join(dir, 'not-a-directory');
+    writeFileSync(blocked, 'x');
+    process.env.CHIT_PAID_IDEMPOTENCY_FILE = join(blocked, 'journal.json');
+    const unwritable = beginPaidIdempotency(chatReq(PAYER_A, 'unwritable', body));
+    assert.ok(unwritable);
+    assert.equal(unwritable.status, 503);
+    assert.equal(unwritable.body.code, 'idempotency_unavailable');
+    assert.equal(paidIdempotencySlotsForTests().length, 0);
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('openAiFailurePayload marks a guarded payment failure retryable false', () => {
+  const payload = openAiFailurePayload({ code: 'payment_replayed', reason: 'payment_replayed' });
+  assert.equal(payload.body.retryable, false);
+  assert.equal(payload.body.error.code, 'payment_replayed');
 });
 
 function listenLocal(handler) {
@@ -234,6 +418,7 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
 
   let settles = 0;
   let quoted = '2000';
+  let spendChallengeOnVerify = false;
   const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
   const topicAddr = (addr) => `0x${addr.toLowerCase().replace(/^0x/, '').padStart(64, '0')}`;
   const hex256 = (dec) => `0x${BigInt(dec).toString(16).padStart(64, '0')}`;
@@ -242,6 +427,17 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       if (String(req.url || '').endsWith('/settle')) settles += 1;
+      if (spendChallengeOnVerify && String(req.url || '').endsWith('/verify')) {
+        try {
+          const sent = JSON.parse(body || '{}');
+          const nonce = sent.expected?.nonce;
+          if (nonce) {
+            for (const store of [getActiveChallengeStore(), challengeStore]) {
+              if (store && typeof store.markSpent === 'function') store.markSpent(nonce);
+            }
+          }
+        } catch { /* the header is still verified */ }
+      }
       let payer = payerA;
       try {
         const sent = JSON.parse(body || '{}');
@@ -413,6 +609,14 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     const same = await pay(chat, payerA, 'hold-key', { nonce: held.nonce, payment: held.payment });
     assert.equal(same.status, 202, JSON.stringify(same.body));
     assert.equal(same.body.pending_id, held.body.pending_id);
+    assert.equal(same.retry, 'false');
+    assert.equal(settles, 1);
+    const sameNoKey = await post(chat, {
+      'x-payment': held.payment,
+      'x-payment-nonce': held.nonce,
+    });
+    assert.equal(sameNoKey.status, 202, JSON.stringify(sameNoKey.body));
+    assert.equal(sameNoKey.retry, 'false');
     assert.equal(settles, 1);
 
     const replayedNonce = await challenge(chat, 'hold-key');
@@ -421,10 +625,20 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(replayed.body.code || replayed.body.error?.code, 'payment_replayed');
     assert.equal(replayed.retry, 'false');
     assert.equal(settles, 1);
-    const replayedAgain = await pay(chat, payerA, 'hold-key');
-    assert.equal(replayedAgain.status, 409, JSON.stringify(replayedAgain.body));
-    assert.equal(replayedAgain.body.code || replayedAgain.body.error?.code, 'payment_replayed');
+    const freshAuth = await pay(chat, payerA, 'hold-key');
+    assert.equal(freshAuth.status, 202, JSON.stringify(freshAuth.body));
+    assert.equal(freshAuth.body.pending_id, held.body.pending_id);
+    assert.equal(freshAuth.body.error.message, HOLD);
+    assert.equal(freshAuth.retry, 'false');
     assert.equal(settles, 1);
+    const agedAt = Date.now();
+    setPaidIdempotencyClockForTests(() => agedAt + 121_000);
+    const agedHold = await pay(chat, payerA, 'hold-key');
+    assert.equal(agedHold.status, 202, JSON.stringify(agedHold.body));
+    assert.equal(agedHold.body.pending_id, held.body.pending_id);
+    assert.equal(agedHold.body.message, HOLD);
+    assert.equal(settles, 1);
+    setPaidIdempotencyClockForTests(() => Date.now());
 
     const bookedChat = {
       model: 'theta/qwen3',
@@ -446,6 +660,12 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(busyRetry.status, 503, JSON.stringify(busyRetry.body));
     assert.equal(busyRetry.body.code, 'intake_not_booked');
     assert.equal(busyRetry.body.payment_ref, busy.body.payment_ref);
+    assert.equal(busyRetry.retry, 'false');
+    assert.equal(settles, 2);
+    const resent = await pay(bookedChat, payerA, 'busy-key', { nonce: busyRetry.nonce, payment: busyRetry.payment });
+    assert.equal(resent.status, 503, JSON.stringify(resent.body));
+    assert.equal(resent.body.code || resent.body.error?.code, 'intake_not_booked');
+    assert.notEqual(resent.body.code || resent.body.error?.code, 'payment_in_flight');
     assert.equal(settles, 2);
 
     const clash = await pay({
@@ -498,7 +718,7 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
       max_tokens: 8,
     }, payerA, 'crash-key');
     assert.equal(closed.status, 409, JSON.stringify(closed.body));
-    assert.equal(closed.body.code, 'refund_owed');
+    assert.equal(closed.body.code, 'payment_outcome_held');
     assert.equal(closed.body.retryable, false);
     assert.equal(settles, crashSettles);
 
@@ -522,7 +742,7 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
       max_tokens: 8,
     }, payerA, 'window-key');
     assert.equal(aged.status, 409, JSON.stringify(aged.body));
-    assert.equal(aged.body.code, 'refund_owed');
+    assert.equal(aged.body.code, 'payment_outcome_held');
     assert.equal(settles, windowSettles);
     setPaidIdempotencyClockForTests(() => marked);
     reloadPaidIdempotencyForTests();
@@ -551,7 +771,96 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(outsideAgain.status, 200, JSON.stringify(outsideAgain.body));
     assert.ok(Array.isArray(outsideAgain.body.choices) && outsideAgain.body.choices.length > 0);
     assert.equal(settles, outsideSettles + 1);
+
+    const inferBody = {
+      model: 'theta/qwen3',
+      messages: [{ role: 'user', content: 'inference boom' }],
+      max_tokens: 8,
+    };
+    setChatInferenceForTests(async () => {
+      throw new Error('inference boom');
+    });
+    const failed = await pay(inferBody, PAYER_C, 'infer-key');
+    assert.equal(failed.status, 503, JSON.stringify(failed.body));
+    assert.equal(failed.body.error.code, 'inference_failed');
+    assert.equal(failed.body.retryable, false);
+    assert.equal(failed.body.error.message, 'Payment collected; refund owed. Do not pay again.');
+    assert.equal(failed.retry, 'false');
+    assert.equal(typeof failed.body.payment_ref, 'string');
+    const inferSettles = settles;
+    const failedAgain = await pay(inferBody, PAYER_C, 'infer-key');
+    assert.equal(failedAgain.status, 503, JSON.stringify(failedAgain.body));
+    assert.equal(failedAgain.retry, 'false');
+    assert.equal(failedAgain.body.payment_ref, failed.body.payment_ref);
+    assert.equal(settles, inferSettles);
+    const unkeyed = await pay(inferBody, PAYER_C, null);
+    assert.equal(unkeyed.status, 503, JSON.stringify(unkeyed.body));
+    assert.equal(unkeyed.body.retryable, false);
+    assert.equal(unkeyed.body.error.message, 'Payment collected; refund owed. Do not pay again.');
+    assert.equal(unkeyed.retry, 'false');
+    assert.equal(settles, inferSettles + 1);
+
+    setChatInferenceForTests(async () => ({
+      content: 'streamed',
+      provider: 'mock',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: {},
+    }));
+    const streamBody = {
+      model: 'theta/qwen3',
+      messages: [{ role: 'user', content: 'stream once' }],
+      max_tokens: 8,
+      stream: true,
+    };
+    const streamed = await pay(streamBody, PAYER_C, 'stream-key');
+    assert.equal(streamed.status, 200, streamed.text.slice(0, 200));
+    const streamSettles = settles;
+    const streamedAgain = await pay(streamBody, PAYER_C, 'stream-key');
+    assert.equal(streamedAgain.status, 200, streamedAgain.text.slice(0, 200));
+    assert.equal(settles, streamSettles + 1);
+    setChatInferenceForTests(null);
+
+    const unsentBody = {
+      model: 'theta/qwen3',
+      messages: [{ role: 'user', content: 'settle not sent' }],
+      max_tokens: 8,
+    };
+    const unsentNonce = await challenge(unsentBody, 'unsent-key');
+    const unsentBefore = settles;
+    spendChallengeOnVerify = true;
+    const unsentPayment = headerFor(PAYER_C);
+    const unsent = await post(unsentBody, {
+      'x-payment': unsentPayment,
+      'x-payment-nonce': unsentNonce,
+      'idempotency-key': 'unsent-key',
+    });
+    spendChallengeOnVerify = false;
+    assert.equal(settles, unsentBefore);
+    assert.notEqual(unsent.status, 200);
+    const recovered = await pay(unsentBody, PAYER_C, 'unsent-key');
+    assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+    assert.equal(settles, unsentBefore + 1);
+
+    const slotsBeforeFlood = paidIdempotencySlotsForTests().length;
+    const floodHeader = held.payment;
+    for (let i = 0; i < 20; i += 1) {
+      const nonce = await challenge(chat, `flood-${i}`);
+      const flooded = await pay(chat, payerA, `flood-${i}`, { nonce, payment: floodHeader });
+      assert.equal(flooded.status, 409, JSON.stringify(flooded.body));
+      assert.equal(flooded.body.code || flooded.body.error?.code, 'payment_replayed');
+    }
+    assert.equal(paidIdempotencySlotsForTests().length, slotsBeforeFlood);
+    const floodSettles = settles;
+    const afterFlood = await pay({
+      model: 'theta/qwen3',
+      messages: [{ role: 'user', content: 'after flood' }],
+      max_tokens: 8,
+    }, PAYER_B, 'after-flood');
+    assert.equal(afterFlood.status === 202 || afterFlood.status === 200, true, JSON.stringify(afterFlood.body));
+    assert.equal(settles, floodSettles + 1);
   } finally {
+    setChatInferenceForTests(null);
     setSkipPaidOutcomeForTests(false);
     setPaidIdempotencyClockForTests(null);
     resetPaidIdempotencyForTests();

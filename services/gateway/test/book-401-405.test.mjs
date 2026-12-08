@@ -357,7 +357,7 @@ test('a registered agent book and export stay 200', async () => {
   assert.equal(getExport.text.includes('possession_required'), false);
 });
 
-const OPENAPI_STRIPPED_SHA = '1253573c84efb1e1c4ed069c52da41af869dc2672106b6683ec5f9985e56c6ad';
+const OPENAPI_STRIPPED_SHA = 'a2e1fbb086da3dbb455eaed10ed90c887f713e158af80947394a4c1eddf9dd8e';
 
 function stripOpenApi(spec) {
   delete spec.servers;
