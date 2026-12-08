@@ -319,7 +319,7 @@ function intakeBusy(input) {
   const body = {
     error: { code: 'intake_not_booked', type: 'server_error' },
     code: 'intake_not_booked',
-    retryable: true,
+    retryable: false,
     paid: true,
   };
   return {

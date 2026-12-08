@@ -1046,6 +1046,37 @@ export function buildOpenApiSpec(baseUrl = '') {
     protocols: [{ x402: {} }],
   };
 
+  const paidIdempotencyParameter = {
+    name: 'Idempotency-Key',
+    in: 'header',
+    required: false,
+    description:
+      'Optional. Scoped to the paying wallet. The slot is written before settle. After 503 intake_not_booked, '
+      + '503 intake_unavailable, or 409 refund_owed, not_settled, or payment_replayed, a retry with the same key '
+      + 'and the same body returns that result for 120 seconds and does not settle another payment. After 120 seconds, '
+      + 'or if the outcome was never recorded, the retry is 409 refund_owed and still does not settle. A different body '
+      + 'is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result.',
+    schema: { type: 'string', maxLength: 200 },
+  };
+  const paidHoldResponses = {
+    202: {
+      description:
+        'Payment accepted. Receipt pending anchor. error.type and code are pending_anchor, retryable is false, '
+        + 'and the message is "Payment accepted. Receipt pending anchor. Do not pay again." '
+        + 'pending_id, verify_url, and Retry-After 30 stay. Resending the same payment header is free. Do not pay again.',
+    },
+    409: {
+      description:
+        'After payment: refund_owed, not_settled, or payment_replayed. retryable is false. '
+        + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again.',
+    },
+    503: {
+      description:
+        'After payment: intake_not_booked or intake_unavailable. retryable is false. '
+        + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again.',
+    },
+  };
+
   const chatPost = {
     operationId: 'chatCompletions',
     summary: 'Signed spend receipt / x402 payment receipt — chat completions (public x402 door)',
@@ -1058,6 +1089,7 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'Unauthenticated calls receive HTTP 402 before body validation.',
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
+    parameters: [paidIdempotencyParameter],
     requestBody: {
       required: true,
       content: {
@@ -1072,6 +1104,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         },
       },
       402: { description: 'Payment Required' },
+      ...paidHoldResponses,
     },
   };
 
@@ -1086,6 +1119,7 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'Collected rows are bookable via GET|POST /v1/agents/{agent_id}/book.',
     tags: ['A2A'],
     'x-payment-info': paymentInfo,
+    parameters: [paidIdempotencyParameter],
     requestBody: {
       required: true,
       content: {
@@ -1100,6 +1134,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         },
       },
       402: { description: 'Payment Required' },
+      ...paidHoldResponses,
     },
   };
 
@@ -1139,6 +1174,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'Returns Responses-shaped output + Chit receipt with verify_url. Stateless one-shot.',
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
+    parameters: [paidIdempotencyParameter],
     requestBody: {
       required: true,
       content: {
@@ -1153,6 +1189,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         },
       },
       402: { description: 'Payment Required' },
+      ...paidHoldResponses,
     },
   };
 

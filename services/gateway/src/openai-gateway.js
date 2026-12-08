@@ -58,6 +58,7 @@ import {
   takeServedReceipt,
 } from './paid-response-replay.js';
 import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
+import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES } from './paid-idempotency.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
 import { lateVerifyUrl } from './late-issue.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
@@ -659,8 +660,21 @@ async function meterV1Request(req, res, {
         rememberV13Target(task, decision.payment, baseUrl, { status: decision.status, body: decision.body });
       }
       if (activeHold) await spendHolds.release(activeHold.request_id);
+      guardPaidFailure(req, res, {
+        status: decision.status,
+        body: decision.body,
+        retryAfter: decision.retryAfter,
+      });
       if (decision.retryAfter != null) res.set('Retry-After', String(decision.retryAfter));
       res.status(decision.status || 202).json(decision.body || {});
+      return { halted: true };
+    }
+
+    if (decision.kind === 'paid_idempotent') {
+      if (activeHold) await spendHolds.release(activeHold.request_id);
+      res.set('x-should-retry', 'false');
+      if (decision.retryAfter != null) res.set('Retry-After', String(decision.retryAfter));
+      res.status(decision.status || 409).json(decision.body || {});
       return { halted: true };
     }
 
@@ -683,6 +697,7 @@ async function meterV1Request(req, res, {
     logger.warn({ reqId: req.id, code }, 'openai-gateway: x402 payment failed');
     const shaped = { ...decision, code, reason: code };
     if (shaped.holdClass !== 'resolvable' && shaped.holdClass !== 'terminal') delete shaped.holdClass;
+    guardPaidFailure(req, res, openAiFailurePayload(shaped));
     sendOpenAiPaymentResult(res, shaped);
     return { halted: true };
   } catch (err) {
@@ -2109,10 +2124,18 @@ function unheldOpenAiMessage() {
   return 'Payment could not be settled';
 }
 
+function withGuardedRetryable(payload) {
+  const code = payload?.body?.code || payload?.body?.error?.code;
+  if (!GUARDED_PAID_CODES.has(code) || !payload?.body) return payload;
+  payload.body.retryable = false;
+  if (!payload.body.code) payload.body.code = code;
+  return payload;
+}
+
 export function openAiFailurePayload(decision) {
   if (decision?.code === 'not_settled' || decision?.reason === 'not_settled') {
     const pending = decision.pendingId || decision.pending_id || null;
-    return {
+    return withGuardedRetryable({
       status: 409,
       retryAfter: null,
       body: {
@@ -2126,7 +2149,7 @@ export function openAiFailurePayload(decision) {
         retryable: false,
         ...(pending ? { pending_id: pending } : {}),
       },
-    };
+    });
   }
   const view = paymentFailureStatus(decision);
   const failure = paymentFailureBody(decision);
@@ -2134,7 +2157,7 @@ export function openAiFailurePayload(decision) {
     || decision?.holdClass === 'terminal'
     || typeof decision?.pendingId === 'string' && decision.pendingId.length > 0;
   const message = held ? heldOpenAiMessage(failure) : unheldOpenAiMessage();
-  return {
+  return withGuardedRetryable({
     status: view.status,
     retryAfter: view.retryAfter,
     body: {
@@ -2148,7 +2171,7 @@ export function openAiFailurePayload(decision) {
         ...(failure.status ? { status: failure.status } : {}),
       },
     },
-  };
+  });
 }
 
 function sendOpenAiPaymentResult(res, decision) {
@@ -2219,6 +2242,9 @@ async function maybeServePaidReplay(req, res, metering) {
 }
 
 function finishPaidBody(res, req, status, body, receipt) {
+  const code = body?.code || body?.error?.code;
+  if (GUARDED_PAID_CODES.has(code)) guardPaidFailure(req, res, { status, body, retryAfter: null });
+  else if (req) abortUnfinishedPaidIdempotency(req);
   const bytes = Buffer.from(JSON.stringify(body));
   const nonce = req ? extractPaymentNonce(req) : null;
   if (nonce) {
@@ -2692,6 +2718,8 @@ function priceForCatalogModel(m) {
   return publishedPrice(m.id, rateForModel(m));
 }
 
+export const PENDING_ANCHOR_HOLD_MESSAGE = 'Payment accepted. Receipt pending anchor. Do not pay again.';
+
 const V13_HOOK_CODES = new Set([
   'v13_boot_refused',
   'v13_flag_invalid',
@@ -2746,10 +2774,15 @@ export function v13PaidHookFailure(err, payment) {
   }
   if (raw === 'pending_anchor' || err?.state === 'pending_anchor' || raw === 'reorged' || err?.state === 'reorged') {
     const body = {
-      error: { code: 'pending_anchor', type: 'server_error' },
+      error: {
+        code: 'pending_anchor',
+        type: 'pending_anchor',
+        message: PENDING_ANCHOR_HOLD_MESSAGE,
+      },
       code: 'pending_anchor',
+      message: PENDING_ANCHOR_HOLD_MESSAGE,
       state: err?.state === 'reorged' ? 'reorged' : 'pending_anchor',
-      retryable: true,
+      retryable: false,
       finality: err?.finality === 'final' ? 'final' : 'pending',
     };
     if (payment?.ref) body.payment_ref = payment.ref;
@@ -2763,7 +2796,7 @@ export function v13PaidHookFailure(err, payment) {
     const body = {
       error: { code: 'intake_not_booked', type: 'server_error' },
       code: 'intake_not_booked',
-      retryable: true,
+      retryable: false,
       paid: true,
     };
     if (payment?.ref) body.payment_ref = payment.ref;
@@ -2870,6 +2903,7 @@ export function registerOpenAIRoutes(app, {
         } catch (again) {
           const second = v13PaidHookFailure(again, metering?.payment || null);
           setPaidRetryAfter(res, second);
+          guardPaidFailure(req, res, second);
           res.status(second.status).json(second.body);
           return null;
         }
@@ -2887,6 +2921,7 @@ export function registerOpenAIRoutes(app, {
         abortServedReceipt(extractPaymentNonce(req));
       }
       setPaidRetryAfter(res, failure);
+      guardPaidFailure(req, res, failure);
       res.status(failure.status).json(failure.body);
       return null;
     }
@@ -2898,6 +2933,7 @@ export function registerOpenAIRoutes(app, {
     } catch (err) {
       const failure = v13PaidHookFailure(err, null);
       setPaidRetryAfter(res, failure);
+      guardPaidFailure(null, res, failure);
       res.status(failure.status).json(failure.body);
       return null;
     }
@@ -3423,6 +3459,7 @@ export function registerOpenAIRoutes(app, {
     applySubstitutionHeaders(res, modelSubstitution(requestedModel, echoModel));
 
     if (stream) {
+      abortUnfinishedPaidIdempotency(req);
       abortServedReceipt(extractPaymentNonce(req));
       return streamCompletion(res, { id, created, model: catalogModel, content, receipt });
     }

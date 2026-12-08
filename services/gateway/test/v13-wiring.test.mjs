@@ -1281,13 +1281,17 @@ test('B8 a paid hook throw is retryable JSON, 202 with a hold and 503 without', 
     const held = await withProcessFlags(true, () => settle('b8-hold'));
     assert.equal(held.status, 202);
     assert.equal(held.body.code, 'pending_anchor');
-    assert.equal(held.body.retryable, true);
+    assert.equal(held.body.error.type, 'pending_anchor');
+    assert.equal(held.body.error.code, 'pending_anchor');
+    assert.equal(held.body.retryable, false);
+    assert.equal(held.body.message, 'Payment accepted. Receipt pending anchor. Do not pay again.');
+    assert.equal(held.body.error.message, held.body.message);
     assert.equal(held.body.finality, 'pending');
     assert.equal(held.body.state, 'pending_anchor');
     assert.equal(typeof held.body.pending_id, 'string');
     assert.equal(typeof held.body.verify_url, 'string');
     assert.equal(typeof held.body.payment_ref, 'string');
-    assert.equal(held.text.toLowerCase().includes('pay again'), false);
+    assert.equal(held.text.includes('Payment accepted. Receipt pending anchor. Do not pay again.'), true);
     assert.equal(held.text.toLowerCase().includes('retry-after'), false);
     assert.equal(pendingOpen(held.body.pending_id), false);
   } finally {

@@ -309,8 +309,10 @@ test('FA1 a lagging finalized head books one pending leaf and returns 202', asyn
       assert.equal(out.status, 202, JSON.stringify(out.body));
       assert.equal(out.headers.get('retry-after'), '30');
       assert.equal(out.body.code, 'pending_anchor');
+      assert.equal(out.body.error.type, 'pending_anchor');
       assert.equal(out.body.finality, 'pending');
-      assert.equal(out.body.retryable, true);
+      assert.equal(out.body.retryable, false);
+      assert.equal(out.body.message, 'Payment accepted. Receipt pending anchor. Do not pay again.');
       assert.match(out.body.pending_id, /^[0-9a-f]{32}$/);
       assert.match(out.body.verify_url, /\/receipt\/[0-9a-f]{32}$/);
       const leaves = readIntakeLeaves(box.store.dir);
