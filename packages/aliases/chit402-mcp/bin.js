@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * chit402-mcp — Chit402 MCP server
+ * chit402-mcp: Chit402 MCP server
  *
  * This is the public-facing CLI. Internally it runs xfuel-mcp.
  */

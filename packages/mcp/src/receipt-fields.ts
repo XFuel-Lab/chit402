@@ -31,7 +31,7 @@ export function verifyUrlOf(res: ReceiptLike, apiUrl: string): string {
 
 /**
  * Return a shallow copy with top-level `task_id` and `verify_url` when known.
- * Does not remove nested `xfuel` — callers keep the raw API shape too.
+ * Does not remove nested `xfuel`. Callers keep the raw API shape too.
  */
 export function withReceiptFields(
   payload: Record<string, unknown>,

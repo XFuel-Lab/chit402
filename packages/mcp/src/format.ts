@@ -71,10 +71,10 @@ export function describeError(err: unknown): string {
   if (err instanceof XFuelApiError) {
     const base = `Chit402 API ${err.status || ''} ${err.code}: ${err.message}`.replace(/\s+/g, ' ').trim();
     const details = err.details?.length ? ` (${err.details.join('; ')})` : '';
-    // Code-specific checks first — several of these carry status 0, so they must
+    // Code-specific checks first. Several of these carry status 0, so they must
     // precede the generic status-0 (network) branch below.
     if (err.code === 'polling_timeout') {
-      return `${base}${details} — the task has not settled yet; poll get_task_status again in a moment.`;
+      return `${base}${details}. The task has not settled yet; check the receipt again in a moment.`;
     }
     const raw = err.body;
     const named = err as { pendingId?: unknown; verifyUrl?: unknown };
@@ -83,21 +83,21 @@ export function describeError(err: unknown): string {
       verify_url: typeof named.verifyUrl === 'string' ? named.verifyUrl : undefined,
       status: err.code === 'refund_owed' ? 'refund_owed' : undefined,
     });
-    if (held) return `${base}${details} — ${held}`;
+    if (held) return `${base}${details}. ${held}`;
     if (err.status === 402 || err.code === 'payment_rejected') {
-      return `${base}${details} — USDC/x402 payment was rejected; check the payer wallet balance, network, and that the server has x402 enabled.`;
+      return `${base}${details}. No payment was accepted; check the quote and your caps before paying.`;
     }
     // Transport-level failures surface as status 0 / network_error in the SDK.
     if (err.status === 0 || err.code === 'network_error') {
-      return `${base}${details} — could not reach the Chit402 API (network/timeout). Check XFUEL_API_URL and connectivity.`;
+      return `${base}${details}. could not reach the Chit402 API (network/timeout). Check CHIT402_API_URL or XFUEL_API_URL and connectivity.`;
     }
     if (err.status === 400 || err.code === 'validation_error') {
-      return `${base}${details} — invalid request; fix the flagged fields and retry.`;
+      return `${base}${details}. invalid request; fix the flagged fields and retry.`;
     }
-    if (err.status === 401) return `${base}${details} — check XFUEL_API_KEY.`;
-    if (err.status === 429) return `${base}${details} — rate limited; slow down or use a private API key.`;
-    if (err.status === 404) return `${base}${details} — resource not found (check the task_id).`;
-    if (err.status >= 500) return `${base}${details} — the Chit402 API had a server error; retry shortly.`;
+    if (err.status === 401) return `${base}${details}. Check CHIT402_API_KEY or XFUEL_API_KEY.`;
+    if (err.status === 429) return `${base}${details}. rate limited; slow down or use a private API key.`;
+    if (err.status === 404) return `${base}${details}. Resource not found (check the id).`;
+    if (err.status >= 500) return `${base}${details}. The Chit402 API had a server error; retry shortly.`;
     return `${base}${details}`;
   }
   if (err instanceof Error) return err.message;

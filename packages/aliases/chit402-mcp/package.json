@@ -1,8 +1,8 @@
 {
   "name": "chit402-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "mcpName": "io.github.XFuel-Lab/chit402-mcp",
-  "description": "Chit402 MCP server — chat completions, task submit, quotes, and receipts for AI agents.",
+  "description": "Chit402 MCP server. Paid chat completions, quotes, and signed receipts for AI agents.",
   "type": "module",
   "main": "./index.js",
   "bin": {
@@ -44,6 +44,6 @@
     "directory": "packages/aliases/chit402-mcp"
   },
   "dependencies": {
-    "xfuel-mcp": "^0.5.0"
+    "xfuel-mcp": "^0.6.0"
   }
 }

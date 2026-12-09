@@ -1,8 +1,8 @@
 {
   "name": "xfuel-mcp",
-  "version": "0.5.0",
-  "mcpName": "io.github.XFuel-Lab/xfuel-mcp",
-  "description": "Official MCP server for Chit402 \u2014 chat completions (unmetered /v1), paid task submit, quotes, and signed receipts. Runs over stdio or streamable HTTP.",
+  "version": "0.6.0",
+  "mcpName": "io.github.XFuel-Lab/chit402-mcp",
+  "description": "Official MCP server for Chit402. Paid chat completions (x402 USDC on Base or Solana, $0.002 floor), quotes, and signed receipts. Runs over stdio or streamable HTTP.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -26,9 +26,9 @@
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "node --import tsx --test src/__tests__/config.test.ts src/__tests__/format.test.ts src/__tests__/hold-tools.test.ts src/__tests__/receipt-fields.test.ts src/__tests__/tools.test.ts src/__tests__/verify-receipt.test.ts",
+    "test": "node --import tsx --test src/__tests__/config.test.ts src/__tests__/format.test.ts src/__tests__/hold-tools.test.ts src/__tests__/index.test.ts src/__tests__/receipt-fields.test.ts src/__tests__/tools.test.ts src/__tests__/verify-receipt.test.ts",
     "smoke": "node --import tsx scripts/smoke.mjs",
-    "prepublishOnly": "npm run build && npm test",
+    "prepublishOnly": "npm run clean && npm run build && npm test",
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js"
   },
   "keywords": [
@@ -38,8 +38,6 @@
     "model-context-protocol",
     "ai",
     "depin",
-    "zk",
-    "sp1",
     "inference",
     "agent-tools"
   ],
@@ -57,9 +55,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "chit402-verify": "^0.4.11",
-    "ethers": "^6.16.0",
     "express": "^5.2.1",
-    "xfuel-sdk": "^0.6.0",
+    "xfuel-sdk": "^0.6.1",
     "zod": "^4.4.3"
   },
   "devDependencies": {
