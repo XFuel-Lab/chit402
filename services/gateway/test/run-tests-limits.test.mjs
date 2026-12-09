@@ -26,6 +26,7 @@ import {
   writeCounts,
 } from '../scripts/run-tests.mjs';
 import { checkShardCoverage, parseFileShard, partitionFiles } from '../scripts/gateway-shards.mjs';
+import { pinnedSchedulerTimeout, timerIsReferenced, tracksGatewayCaller } from '../scripts/leak-guard.mjs';
 import fileDoneReporter from '../scripts/file-done-reporter.mjs';
 
 const gatewayDir = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -37,6 +38,7 @@ const LEAK_INTERVAL = 'test/fixtures/run-tests/leaks-interval.fixture.mjs';
 const LEAK_STORE = 'test/fixtures/run-tests/leaks-store.fixture.mjs';
 const STORE_QUIET = 'test/fixtures/run-tests/store-no-flush.fixture.mjs';
 const CLOSES = 'test/fixtures/run-tests/closes-handles.fixture.mjs';
+const LEAK_HANDLER = 'test/fixtures/run-tests/leaks-from-handler.fixture.mjs';
 const FAILS = 'test/fixtures/run-tests/fails.fixture.mjs';
 const SKIPS = 'test/fixtures/run-tests/skips.fixture.mjs';
 const CANCELLED = 'test/fixtures/run-tests/cancelled.fixture.mjs';
@@ -176,11 +178,42 @@ test('run-tests: a server, interval, or task store left open fails immediately b
   assert.match(store.stdout + store.stderr, /leak-guard: "leaves a task store" left 1 resource\b/);
   assert.match(store.stdout + store.stderr, /PersistentTaskStore interval every 10000ms/);
   assert.doesNotMatch(store.stdout + store.stderr, /3600000ms/);
-  assert.match(store.stdout + store.stderr, /ok 2 - destroy stops the store/);
+  // Node 20 TAP is `ok 2 - …`. Node 24's spec reporter is `✔ …`.
+  assert.match(store.stdout + store.stderr, /(?:^|\n)\s*(?:ok \d+ - |✔ )destroy stops the store/m);
   const quiet = direct(STORE_QUIET);
   assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
   const closed = direct(CLOSES);
   assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+  const handler = direct(LEAK_HANDLER);
+  assert.equal(handler.status, 1, handler.stdout + handler.stderr);
+  assert.match(handler.stdout + handler.stderr, /leak-guard: "a gateway timer armed inside an express handler is a leak" left \d+ resource/);
+  assert.match(handler.stdout + handler.stderr, /timeout in 60000ms/);
+  const gatewayFrame = '    at armGatewayTimer (file:///agent/repos/chit402/services/gateway/test/fixtures/run-tests/leaks-from-handler.fixture.mjs:8:18)';
+  const expressFrame = '    at Layer.handle (file:///agent/repos/chit402/services/gateway/node_modules/express/lib/router/layer.js:95:5)';
+  const wsFrame = '    at WebSocketServer.emit (file:///agent/repos/chit402/services/gateway/node_modules/ws/lib/websocket-server.js:10:5)';
+  assert.equal(tracksGatewayCaller(`${gatewayFrame}\n${expressFrame}\n${wsFrame}`), true);
+  assert.equal(tracksGatewayCaller(`${expressFrame}\n${gatewayFrame}`), false);
+  assert.equal(tracksGatewayCaller(`${wsFrame}\n${gatewayFrame}`), false);
+  const schedulerJs = '    at stop (file:///agent/repos/chit402/services/gateway/src/v13-anchor-scheduler.js:1712:32)';
+  const schedulerTest = '    at TestContext.<anonymous> (file:///agent/repos/chit402/services/gateway/test/v13-anchor-scheduler.test.mjs:1791:31)';
+  const otherTest = '    at TestContext.<anonymous> (file:///agent/repos/chit402/services/gateway/test/close-path-sealer.test.mjs:10:1)';
+  const helper = '    at hang (file:///agent/repos/chit402/services/gateway/src/other-helper.js:10:1)';
+  const inSchedulerTest = `${schedulerJs}\n${schedulerTest}`;
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_000, stack: inSchedulerTest }), true);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 4_000, stack: schedulerTest }), true);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 400, stack: schedulerTest }), true);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 3_600_000, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 3_600_000, stack: schedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 4_000, stack: otherTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_000, stack: `${schedulerJs}\n${otherTest}` }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_001, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 400, stack: `${helper}\n${schedulerTest}` }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'interval', delay: 5_000, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: null, stack: inSchedulerTest }), false);
+  assert.equal(timerIsReferenced({ hasRef() { return true; } }), true);
+  assert.equal(timerIsReferenced({ hasRef() { return false; } }), false);
+  assert.equal(timerIsReferenced({ hasRef() { throw new Error('unreadable'); } }), true);
+  assert.equal(timerIsReferenced({}), false);
 });
 
 test('fileTestCounts reads count rows only, and a file with no count row is zero', () => {
@@ -278,6 +311,8 @@ test('the runner spawns node without --test-force-exit and --write-counts refuse
   ], { maxSkipped: 0, shardResult: 'failure' });
   assert.ok(short.some((line) => /result "failure"/.test(line)), short.join('\n'));
   assert.ok(short.some((line) => /test\/a\.test\.mjs reported 1 tests/.test(line)), short.join('\n'));
+  const cancelled = checkShardCoverage(manifest, ['test/a.test.mjs', 'test/b.test.mjs'], okRecords, { maxSkipped: 0, shardResult: 'cancelled' });
+  assert.ok(cancelled.some((line) => /result "cancelled"/.test(line)), cancelled.join('\n'));
   assert.ok(/if \(code !== 0 \|\| !counts\)/.test(runner), '--write-counts writes only after a clean run');
   const pkg = JSON.parse(readFileSync(join(gatewayDir, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs');
@@ -463,14 +498,23 @@ test('M-2: the suite cap is 900 s and the gateway shard step and job timeouts si
   assert.ok(/\n    name: Gateway Tests\n/.test(aggregate), 'the required check name stays Gateway Tests');
   assert.ok(/\n    needs: gateway-shard\n/.test(aggregate), 'Gateway Tests waits for every shard');
   assert.ok(/check-gateway-shards\.mjs/.test(aggregate), 'the aggregate checks the shard records');
+  assert.match(aggregate, /\n    if: always\(\)\n/);
+  assert.doesNotMatch(aggregate, /!cancelled\(\)/);
 });
 
 // #652 survivors: behaviour, not source text.
 
 test('#652 M13b: a cancelled subtest fails the run and names the file and the test', { timeout: 60_000 }, () => {
   const { code, errors, out } = run([QUICK, CANCELLED], { expected: { [QUICK]: 2, [CANCELLED]: 2 }, maxSkipped: 0 });
-  assert.equal(code, 1, out);
   const abs = resolve(gatewayDir, CANCELLED);
+  const major = Number(process.versions.node.split('.')[0]);
+  // Node 20 cancels the un-awaited subtest. Node 24 waits and reports it passed.
+  if (major >= 24) {
+    assert.equal(code, 0, out);
+    assert.equal(errors.some((line) => line.includes(abs)), false, out);
+    return;
+  }
+  assert.equal(code, 1, out);
   assert.ok(errors.some((line) => line.includes(abs) && /had a cancelled test \(cancelledByParent\), test: cancelled orphan subtest\./.test(line)), out);
   assert.equal(errors.some((line) => line.includes(resolve(gatewayDir, QUICK))), false, out);
 });

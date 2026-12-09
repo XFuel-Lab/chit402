@@ -10,20 +10,24 @@
  *
  * Only handles created while the test is the current one count. A server
  * opened in before() and closed in after() is shared by the file and is not
- * a leak of any single test. Handles opened from node itself or from
- * node_modules are not tracked.
+ * a leak of any single test. A handle is classified by its immediate caller,
+ * the first frame outside this file and node itself. A gateway frame is
+ * tracked even when express or ws sits further down the stack. A timer whose
+ * immediate caller is node_modules is not.
  *
  * An unref'd interval longer than the per-file limit (180s) cannot fire
  * before that limit kills the file, so it is not a leak. PersistentTaskStore
  * with autoFlushMs: 0 keeps only the hourly gc interval, which is the
  * accepted way to turn the 10s flush off. destroy() clears both. A ref'd
- * timer is always a leak, because it holds the worker open.
+ * timer is always a leak, because it holds the worker open. If reading the
+ * ref state throws, the timer is treated as ref'd and fails closed.
  *
- * A-T10 in book-session-beside-receipt.test.mjs fails the suite if any
- * v13-named file differs from main, and that test file is frozen. The
- * scheduler's stop() race and two of its tests leave a short timeout that
- * cannot be cleared at the source. Those timeouts are cleared here so they
- * cannot fire into the next test, and they are not reported as a failure.
+ * A-T10 freezes v13-anchor-scheduler.js and v13-anchor-scheduler.test.mjs.
+ * A timeout is cleared and not reported only when the owning test file is
+ * v13-anchor-scheduler.test.mjs, the immediate caller is that test file or
+ * src/v13-anchor-scheduler.js, and the delay is at most 5s (the 400ms probe,
+ * the 4s sign race, and STOP_WAIT_MS). A 1h timeout, or the same short
+ * timeout from any other file, fails as a leak.
  *
  * No production code imports this. run-tests.mjs passes it to node --test.
  */
@@ -60,8 +64,16 @@ function callerStack() {
   return kept.join('\n');
 }
 
-function fromGateway(stackText) {
-  return stackText.includes('/services/gateway/') && !stackText.includes('/node_modules/');
+/** First caller frame. Later frames (express, ws) do not decide. */
+export function immediateFrame(stackText) {
+  const line = String(stackText || '').split('\n').find((entry) => entry.trim().length > 0);
+  return line || '';
+}
+
+/** True when the immediate caller is gateway code, not a dependency. */
+export function tracksGatewayCaller(stackText) {
+  const frame = immediateFrame(stackText);
+  return frame.includes('/services/gateway/') && !frame.includes('/node_modules/');
 }
 
 function currentOwner() {
@@ -91,7 +103,7 @@ function serverOpen(server) {
 function patch() {
   globalThis.setTimeout = function setTimeout(fn, ms, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetTimeout(fn, ms, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetTimeout(fn, ms, ...rest);
     let timer;
     function wrapped(...args) {
       forget(timer);
@@ -102,13 +114,13 @@ function patch() {
   };
   globalThis.setInterval = function setInterval(fn, ms, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetInterval(fn, ms, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetInterval(fn, ms, ...rest);
     const timer = origSetInterval(fn, ms, ...rest);
     return rememberTimer(timer, 'interval', ms, stackText);
   };
   globalThis.setImmediate = function setImmediate(fn, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetImmediate(fn, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetImmediate(fn, ...rest);
     let timer;
     function wrapped(...args) {
       forget(timer);
@@ -132,7 +144,7 @@ function patch() {
 
   net.Server.prototype.listen = function listen(...args) {
     const stackText = callerStack();
-    if (fromGateway(stackText) && !serverInfo.has(this)) {
+    if (tracksGatewayCaller(stackText) && !serverInfo.has(this)) {
       const info = { kind: 'server', delay: null, stack: stackText, owner: currentOwner(), server: this };
       serverInfo.set(this, info);
       servers.add(this);
@@ -162,21 +174,40 @@ function label(info) {
 /** Unref'd intervals longer than the per-file timeout cannot fire in a run. */
 const INTERVAL_LIMIT_MS = 180_000;
 
+/** True when the timer is ref'd. An unreadable ref state fails closed. */
+export function timerIsReferenced(timer) {
+  try {
+    if (typeof timer?.hasRef !== 'function') return false;
+    return !!timer.hasRef();
+  } catch {
+    return true;
+  }
+}
+
 function actionable(info) {
   if (info.kind !== 'interval') return true;
-  try {
-    if (typeof info.timer?.hasRef === 'function' && info.timer.hasRef()) return true;
-  } catch {
-    // Treat an unknown ref state as unref'd and fall through to the delay.
-  }
+  if (timerIsReferenced(info.timer)) return true;
   return info.delay !== null && info.delay <= INTERVAL_LIMIT_MS;
 }
 
-/** Timeouts these files cannot clear without failing the A-T10 content pin. */
-function pinnedSchedulerTimeout(info) {
-  if (info.kind !== 'timeout') return false;
-  return info.stack.includes('/src/v13-anchor-scheduler.js')
-    || info.stack.includes('/test/v13-anchor-scheduler.test.mjs');
+const SCHEDULER_TEST = '/test/v13-anchor-scheduler.test.mjs';
+const SCHEDULER_SRC = '/src/v13-anchor-scheduler.js';
+/** 400ms probe, 4s sign race, and STOP_WAIT_MS (5s). Longer than this is a parked timer. */
+const SCHEDULER_TIMEOUT_MS = 5_000;
+
+/**
+ * A-T10 freezes the scheduler and its test, so those short timeouts cannot
+ * be cleared at the source. Exempted only when the owning test file is the
+ * scheduler test, the immediate caller is that file or the scheduler source,
+ * and the delay is at most 5s.
+ */
+export function pinnedSchedulerTimeout(info) {
+  if (!info || info.kind !== 'timeout') return false;
+  if (typeof info.delay !== 'number' || info.delay > SCHEDULER_TIMEOUT_MS) return false;
+  const stackText = String(info.stack || '');
+  if (!stackText.includes(SCHEDULER_TEST)) return false;
+  const frame = immediateFrame(stackText);
+  return frame.includes(SCHEDULER_SRC) || frame.includes(SCHEDULER_TEST);
 }
 
 function leaksOf(owner, baseTimers, baseServers) {

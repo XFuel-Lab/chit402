@@ -4,6 +4,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { PersistentTaskStore, createTaskStore } from '../src/task-store.js';
+import AIListener from '../src/ai-listener.js';
+import config from '../src/config.js';
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'xfuel-taskstore-'));
@@ -53,6 +55,35 @@ test('receipt survives a restart: a fresh store over the same dir rehydrates fro
   assert.equal(rehydrated.sp1Proof.nullifier, '0xnull');
   b.destroy();
   fs.rmSync(dir, { recursive: true, force: true });
+
+  // An in-place edit is not on disk until flush. stopListening must flush
+  // before it destroys the timers, or the pending status dies with the process.
+  const pendingDir = tmpDir();
+  const saved = {
+    dir: config.taskStore.dir,
+    persist: config.taskStore.persist,
+    autoFlushMs: config.taskStore.autoFlushMs,
+  };
+  config.taskStore.dir = pendingDir;
+  config.taskStore.persist = true;
+  let listener;
+  try {
+    listener = new AIListener();
+    const pending = sampleTask('task-stop', { status: 'pending' });
+    listener.activeTasks.set(pending.taskId, pending);
+    pending.status = 'fee_collected';
+    listener.stopListening();
+    listener = null;
+    const afterStop = new PersistentTaskStore({ dir: pendingDir, autoFlushMs: 0 });
+    assert.equal(afterStop.get('task-stop').status, 'fee_collected');
+    afterStop.destroy();
+  } finally {
+    if (listener) listener.stopListening();
+    config.taskStore.dir = saved.dir;
+    config.taskStore.persist = saved.persist;
+    config.taskStore.autoFlushMs = saved.autoFlushMs;
+    fs.rmSync(pendingDir, { recursive: true, force: true });
+  }
 });
 
 test('delete evicts from the hot map but RETAINS the durable snapshot (verify_url still resolves)', () => {
