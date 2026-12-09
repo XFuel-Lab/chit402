@@ -130,8 +130,8 @@ export function createPublicAttestationWorker(deps) {
   const abandoned = new Set();
   let timer = null;
   let interval = null;
-  // A kick whose timer fires during a tick. The running tick arms exactly one
-  // follow-up on the way out. The callback itself does not re-arm.
+  // Set only by the kick timer when it fires during a tick. The running tick
+  // arms exactly one follow-up on the way out. A direct tick() does not.
   let followUp = false;
   let stopped = false;
 
@@ -242,12 +242,10 @@ export function createPublicAttestationWorker(deps) {
   }
 
   async function tick() {
-    // A tick that returns early must leave a kick queued for the next turn.
-    // The same flag covers a kick timer that fires while this tick is running.
-    if (running) {
-      followUp = true;
-      return;
-    }
+    // A direct call while a tick is running returns and schedules nothing.
+    // It also leaves a kick timer queued for the next turn. Only that timer's
+    // callback may ask for a follow-up.
+    if (running) return;
     if (timer) {
       clearTimeout(timer);
       timer = null;
