@@ -66,7 +66,7 @@ TRANSPORT
   --port <n>              HTTP port (default 3033; http only)
 
 CHIT402 API
-  --api-url <url>         API base URL (default: https://api.chit402.com). https required; http only for localhost or 127.0.0.1.
+  --api-url <url>         API base URL (default: https://api.chit402.com). https required; http only for localhost, 127.0.0.1, or ::1.
   --api-key <key>         Partner API key / X-API-Key (optional; omit to pay with x402)
 
 MISC
