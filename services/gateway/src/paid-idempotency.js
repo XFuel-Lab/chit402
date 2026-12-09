@@ -36,7 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import logger from './logger.js';
-import { clientRequestForRefusal } from './request-binding.js';
+import { clientRequestForRefusal, suppliedIdempotencyKey } from './request-binding.js';
 import { testSwitchesOn } from './test-switch.js';
 import { decodePaymentHeader, payerFromPaymentHeader, paymentHeaderNetwork } from './x402-facilitator.js';
 
@@ -144,15 +144,25 @@ function boundedString(value, max) {
   return value;
 }
 
+const AUTHORIZATION_NONCE = /^0x[0-9a-fA-F]{64}$/;
+const HELD_NETWORKS = new Map([
+  ['base', 'base'],
+  ['eip155:8453', 'base'],
+  ['base-sepolia', 'base-sepolia'],
+  ['eip155:84532', 'base-sepolia'],
+]);
+
 function paymentFacts(req) {
   const header = paymentHeaderOf(req);
   const decoded = decodePaymentHeader(header);
   const nonce = decoded?.payload?.authorization?.nonce
     ?? decoded?.authorization?.message?.nonce
     ?? null;
+  const network = paymentHeaderNetwork(header);
+  const canonical = typeof network === 'string' ? HELD_NETWORKS.get(network.toLowerCase()) : null;
   return {
-    authorizationNonce: boundedString(nonce, 80),
-    network: boundedString(paymentHeaderNetwork(header), 80),
+    authorizationNonce: typeof nonce === 'string' && AUTHORIZATION_NONCE.test(nonce) ? nonce : null,
+    network: canonical || null,
   };
 }
 
@@ -168,18 +178,9 @@ function requestStamp(req) {
   return typeof token === 'string' && token.length > 0 ? token : null;
 }
 
-function rawSuppliedKey(req) {
-  const headers = req?.headers || {};
-  if (Object.prototype.hasOwnProperty.call(headers, 'idempotency-key')) return headers['idempotency-key'];
-  if (Object.prototype.hasOwnProperty.call(headers, 'x-idempotency-key')) return headers['x-idempotency-key'];
-  const body = req?.body && typeof req.body === 'object' ? req.body : null;
-  if (body && Object.prototype.hasOwnProperty.call(body, 'idempotency_key')) return body.idempotency_key;
-  return undefined;
-}
-
 const INVALID_KEY_BODY = {
   error: {
-    message: 'Idempotency-Key must be 1 to 200 characters of printable ASCII.',
+    message: 'Idempotency-Key must be a string of 1 to 200 characters of printable ASCII.',
     type: 'invalid_request_error',
     code: 'invalid_idempotency_key',
   },
@@ -187,15 +188,17 @@ const INVALID_KEY_BODY = {
 };
 
 /**
- * A key the client actually sent. Null when the key is absent (the call
- * stays unguarded) or when it is 1-200 chars of printable ASCII (0x21-0x7e).
- * Otherwise 400, before the 402.
+ * A key the client actually sent. The source is the same first non-empty
+ * value the slot uses. Null when that value is absent (the call stays
+ * unguarded) or when it is 1-200 chars of printable ASCII (0x21-0x7e).
+ * A non-string, including a JSON number, is 400 and is not stringified
+ * into a slot key. Otherwise 400, before the 402.
  */
 export function malformedIdempotencyKey(req) {
-  const raw = rawSuppliedKey(req);
-  if (raw === undefined) return null;
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  const key = value == null ? '' : String(value).trim();
+  const raw = suppliedIdempotencyKey(req);
+  if (raw == null) return null;
+  if (typeof raw !== 'string') return { status: 400, body: cloneBody(INVALID_KEY_BODY) };
+  const key = raw.trim();
   if (key.length >= 1 && key.length <= KEY_MAX && /^[\x21-\x7e]+$/.test(key)) return null;
   return { status: 400, body: cloneBody(INVALID_KEY_BODY) };
 }

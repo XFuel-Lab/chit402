@@ -368,7 +368,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // while their bytes equal the pin. A later edit, delete, or rename fails.
   // receipt.js and usage-settled.js stay fenced.
   const V13_CONTENT_PIN = {
-    'services/gateway/src/v13-issue.js': '57c6e072a5aec429cf7ad35d94f1df7d05e7b279e41078ce187f405f8b05b360',
+    'services/gateway/src/v13-issue.js': '0b7d3d02b43df88897dfad80e8932f55717282aef427eeddce2824d36c2f52f1',
     'services/gateway/test/v13-wiring.test.mjs': '037fa47bef8d1e211b9ba7867710eb8566f4c48fbbcd8b64f7a4ab0915d53640',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));

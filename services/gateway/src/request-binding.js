@@ -337,10 +337,32 @@ export function captureRawRequestBody(req, _res, buf) {
  * @param {object} req
  * @param {string} path
  */
+/**
+ * First non-empty Idempotency-Key, X-Idempotency-Key, or body idempotency_key.
+ * An empty string is skipped. A non-string (a JSON number) is returned as-is
+ * so the caller can refuse it instead of stringifying it into a slot key.
+ * @param {object} req
+ * @returns {string|number|boolean|null}
+ */
+export function suppliedIdempotencyKey(req) {
+  const headers = req?.headers || {};
+  const body = req?.body && typeof req.body === 'object' ? req.body : {};
+  const sources = [headers['idempotency-key'], headers['x-idempotency-key'], body.idempotency_key];
+  for (const source of sources) {
+    const values = Array.isArray(source) ? source : [source];
+    for (const value of values) {
+      if (value == null) continue;
+      if (typeof value === 'string' && value.length === 0) continue;
+      return value;
+    }
+  }
+  return null;
+}
+
 export function clientRequestForRefusal(req, path) {
   const headers = req?.headers || {};
   const body = req?.body && typeof req.body === 'object' ? req.body : {};
-  const idem = headers['idempotency-key'] || headers['x-idempotency-key'] || body.idempotency_key || null;
+  const idem = suppliedIdempotencyKey(req);
   const nonce = headers['x-xfuel-nonce'] || (body.nonce != null && body.nonce !== '' ? body.nonce : null);
   const intent = headers['x-xfuel-intent'] || body.intent_id || body.intent || null;
   const sessionPayer = req?.session?.payer_wallet || req?.boundSession?.payer_wallet || null;
@@ -349,7 +371,7 @@ export function clientRequestForRefusal(req, path) {
     method: req?.method || 'POST',
     path: path && String(path).startsWith('/') ? String(path) : '/v1/chat/completions',
     body: req?.rawBody != null ? req.rawBody : JSON.stringify(req?.body ?? {}),
-    idempotency_key: idem ? String(idem) : null,
+    idempotency_key: typeof idem === 'string' && idem.length > 0 ? idem : null,
     nonce: nonce != null ? String(nonce) : null,
     intent_id: intent ? String(intent).trim() : null,
     intent_supplied: !!(intent && String(intent).trim()),

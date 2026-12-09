@@ -980,10 +980,10 @@ function awaitingReplayMiss() {
       error: {
         code: 'intake_not_booked',
         type: 'server_error',
-        message: 'Payment collected. Resend the same payment header to collect the receipt. Do not pay again.',
+        message: 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again.',
       },
       code: 'intake_not_booked',
-      message: 'Payment collected. Resend the same payment header to collect the receipt. Do not pay again.',
+      message: 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again.',
       retryable: false,
       paid: true,
     },

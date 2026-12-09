@@ -1058,14 +1058,17 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'the same body returns that result for 120 seconds and does not settle another payment. After 120 seconds, or '
       + 'if the outcome was never recorded, the retry is 409 payment_outcome_held and still does not settle. A different '
       + 'body is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result. '
-      + 'A supplied key must be 1 to 200 characters of printable ASCII (0x21-0x7e). Anything else is 400 '
-      + 'invalid_idempotency_key and is not settled. An absent key stays unguarded.',
+      + 'The first non-empty value of Idempotency-Key, X-Idempotency-Key, or body idempotency_key is used. '
+      + 'An empty value is skipped. A supplied key must be a string of 1 to 200 characters of printable ASCII '
+      + '(0x21-0x7e). A non-string, including a JSON number, is 400 invalid_idempotency_key and is not settled. '
+      + 'An absent key stays unguarded.',
     schema: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[\\x21-\\x7E]+$' },
   };
   const paidHoldResponses = {
     400: {
       description:
-        'Idempotency-Key was supplied and is not 1 to 200 characters of printable ASCII (0x21-0x7e). '
+        'Idempotency-Key, X-Idempotency-Key, or body idempotency_key was supplied and is not a string of '
+        + '1 to 200 characters of printable ASCII (0x21-0x7e). A JSON number is refused. '
         + 'code is invalid_idempotency_key. No payment is settled.',
     },
     202: {
@@ -1085,8 +1088,9 @@ export function buildOpenApiSpec(baseUrl = '') {
     503: {
       description:
         'After payment: intake_not_booked, intake_unavailable, or inference_failed when payment_ref is set. '
-        + 'retryable is false. x-should-retry is false. inference_failed says '
-        + '"Payment collected; refund owed. Do not pay again." '
+        + 'retryable is false. x-should-retry is false. intake_not_booked says '
+        + '"Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again." '
+        + 'inference_failed says "Payment collected; refund owed. Do not pay again." '
         + 'A retry with the same Idempotency-Key does not settle again.',
     },
   };
