@@ -10,8 +10,10 @@
  *
  * Only handles created while the test is the current one count. A server
  * opened in before() and closed in after() is shared by the file and is not
- * a leak of any single test. Handles opened from node itself or from
- * node_modules are not tracked.
+ * a leak of any single test. A handle is classified by its immediate caller,
+ * the first frame outside this file and node itself. A gateway frame is
+ * tracked even when express or ws sits further down the stack. A timer whose
+ * immediate caller is node_modules is not.
  *
  * An unref'd interval longer than the per-file limit (180s) cannot fire
  * before that limit kills the file, so it is not a leak. PersistentTaskStore
@@ -19,11 +21,12 @@
  * accepted way to turn the 10s flush off. destroy() clears both. A ref'd
  * timer is always a leak, because it holds the worker open.
  *
- * A-T10 in book-session-beside-receipt.test.mjs fails the suite if any
- * v13-named file differs from main, and that test file is frozen. The
- * scheduler's stop() race and two of its tests leave a short timeout that
- * cannot be cleared at the source. Those timeouts are cleared here so they
- * cannot fire into the next test, and they are not reported as a failure.
+ * A-T10 freezes v13-anchor-scheduler.js and fails if that file differs from
+ * main. stop() there leaves a short timeout. That timeout is cleared and not
+ * reported only when its immediate caller is v13-anchor-scheduler.js, the
+ * stack also includes v13-anchor-scheduler.test.mjs, and the delay is at most
+ * the 180s per-file cap. Any other handle, including a timeout created in the
+ * test file itself, fails as a leak.
  *
  * No production code imports this. run-tests.mjs passes it to node --test.
  */
@@ -60,8 +63,16 @@ function callerStack() {
   return kept.join('\n');
 }
 
-function fromGateway(stackText) {
-  return stackText.includes('/services/gateway/') && !stackText.includes('/node_modules/');
+/** First caller frame. Later frames (express, ws) do not decide. */
+export function immediateFrame(stackText) {
+  const line = String(stackText || '').split('\n').find((entry) => entry.trim().length > 0);
+  return line || '';
+}
+
+/** True when the immediate caller is gateway code, not a dependency. */
+export function tracksGatewayCaller(stackText) {
+  const frame = immediateFrame(stackText);
+  return frame.includes('/services/gateway/') && !frame.includes('/node_modules/');
 }
 
 function currentOwner() {
@@ -91,7 +102,7 @@ function serverOpen(server) {
 function patch() {
   globalThis.setTimeout = function setTimeout(fn, ms, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetTimeout(fn, ms, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetTimeout(fn, ms, ...rest);
     let timer;
     function wrapped(...args) {
       forget(timer);
@@ -102,13 +113,13 @@ function patch() {
   };
   globalThis.setInterval = function setInterval(fn, ms, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetInterval(fn, ms, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetInterval(fn, ms, ...rest);
     const timer = origSetInterval(fn, ms, ...rest);
     return rememberTimer(timer, 'interval', ms, stackText);
   };
   globalThis.setImmediate = function setImmediate(fn, ...rest) {
     const stackText = callerStack();
-    if (!fromGateway(stackText) || typeof fn !== 'function') return origSetImmediate(fn, ...rest);
+    if (!tracksGatewayCaller(stackText) || typeof fn !== 'function') return origSetImmediate(fn, ...rest);
     let timer;
     function wrapped(...args) {
       forget(timer);
@@ -132,7 +143,7 @@ function patch() {
 
   net.Server.prototype.listen = function listen(...args) {
     const stackText = callerStack();
-    if (fromGateway(stackText) && !serverInfo.has(this)) {
+    if (tracksGatewayCaller(stackText) && !serverInfo.has(this)) {
       const info = { kind: 'server', delay: null, stack: stackText, owner: currentOwner(), server: this };
       serverInfo.set(this, info);
       servers.add(this);
@@ -172,11 +183,17 @@ function actionable(info) {
   return info.delay !== null && info.delay <= INTERVAL_LIMIT_MS;
 }
 
-/** Timeouts these files cannot clear without failing the A-T10 content pin. */
-function pinnedSchedulerTimeout(info) {
-  if (info.kind !== 'timeout') return false;
-  return info.stack.includes('/src/v13-anchor-scheduler.js')
-    || info.stack.includes('/test/v13-anchor-scheduler.test.mjs');
+/**
+ * The one timeout A-T10 will not let us clear at the source: created by
+ * v13-anchor-scheduler.js, while that scheduler's own test file is on the
+ * stack, and short enough to be the stop() race rather than a parked timer.
+ */
+export function pinnedSchedulerTimeout(info) {
+  if (!info || info.kind !== 'timeout') return false;
+  if (typeof info.delay !== 'number' || info.delay > INTERVAL_LIMIT_MS) return false;
+  const stackText = String(info.stack || '');
+  if (!immediateFrame(stackText).includes('/src/v13-anchor-scheduler.js')) return false;
+  return stackText.includes('/test/v13-anchor-scheduler.test.mjs');
 }
 
 function leaksOf(owner, baseTimers, baseServers) {

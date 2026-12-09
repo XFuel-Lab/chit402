@@ -140,8 +140,10 @@ jobs:
   # serial (--test-concurrency=1) and still refuses test filters. The job
   # named "Gateway Tests" is the required check: it fails unless every shard
   # succeeded and the records together match test/test-counts.json exactly
-  # once. Branch protection that requires "Tests / Gateway Tests" keeps that
-  # name; the shard jobs are "Tests / Gateway shard N of 4".
+  # once. always() runs it after a cancelled shard too, so the check fails
+  # instead of being skipped. Branch protection that requires
+  # "Tests / Gateway Tests" keeps that name; the shard jobs are
+  # "Tests / Gateway shard N of 4".
   gateway-shard:
     name: Gateway shard ${{ matrix.shard }} of 4
     runs-on: ubuntu-latest
@@ -194,7 +196,7 @@ jobs:
   gateway:
     name: Gateway Tests
     needs: gateway-shard
-    if: ${{ !cancelled() }}
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
