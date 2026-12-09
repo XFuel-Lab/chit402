@@ -115,6 +115,7 @@ function runOne(cli, file) {
   const text = `${result.stderr || ''}\n${result.stdout || ''}`;
   if (result.error && result.error.code === 'ETIMEDOUT') return 'timeout';
   if (typeof result.status !== 'number') return 'not_loaded';
+  if (/ERR_PACKAGE_PATH_NOT_EXPORTED/.test(text) && result.status !== 0) return 'ERR_PACKAGE_PATH_NOT_EXPORTED';
   if (/Cannot find module|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_FILE_EXTENSION/.test(text) && result.status !== 0) {
     return 'not_loaded';
   }

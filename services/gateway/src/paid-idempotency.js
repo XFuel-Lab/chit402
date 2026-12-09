@@ -320,9 +320,10 @@ const FULL_BODY = {
 function capBody(which) {
   if (pendingStatementEnabled() !== true) return FULL_BODY;
   const limit = which === 'payer' ? limits.maxPerPayer : limits.maxEntries;
+  const noun = limit === 1 ? 'paid call' : 'paid calls';
   const who = which === 'payer'
-    ? `This wallet already has ${limit} paid calls waiting on this list.`
-    : `This list already holds ${limit} paid calls.`;
+    ? `This wallet already has ${limit} ${noun} waiting on this list.`
+    : `This list already holds ${limit} ${noun}.`;
   return {
     error: {
       message: `${who} The oldest slot frees 24 hours after it started. This call was not charged. Do not pay again for a key that is already on the list.`,
@@ -582,7 +583,10 @@ export function beginPaidIdempotency(req) {
   return null;
 }
 
-/** Drop a stored handle. A 200 body applied onto that slot must not keep it. */
+/**
+ * A stored handle stays. A 200 that goes out without keepSlot must not
+ * delete it, or a new authorization could settle twice.
+ */
 export function forgetPaidHandle(req) {
   ensureLoaded();
   const ctx = contextOf(req);
@@ -590,6 +594,7 @@ export function forgetPaidHandle(req) {
   const slot = slots.get(ctx.id);
   if (!slot || slot.outcome?.kind !== 'handle') return false;
   if (!slot.stamp || slot.stamp !== requestStamp(req)) return false;
+  if (slot.outcome.kind === 'handle') return false;
   slots.delete(ctx.id);
   persist();
   return true;

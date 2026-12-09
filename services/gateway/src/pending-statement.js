@@ -17,6 +17,7 @@ import {
 import { committedReceiptForLine, readStoreMaps } from '../../chit-store/store.js';
 import { currentIssuerHistory, issuerKeyWindow } from './issuer-history.js';
 import { getIssuerKid, signJwsAsync } from './issuer-key.js';
+import { getIssuerSigner } from './issuer-signer.js';
 import { testSwitchesOn } from './test-switch.js';
 import { readClosedFlag } from './v13-flags.js';
 import { withLock } from './v13-issue.js';
@@ -30,7 +31,7 @@ export const ENVELOPE_KEYS = Object.freeze([
   'schema', 'pending_id', 'state', 'anchor_deadline', 'verify_url', 'jws',
 ]);
 
-const SIGN_TIMEOUT_MS = 1500;
+const SIGN_TIMEOUT_MS = 2000;
 const FORBIDDEN_PAYLOAD_KEYS = Object.freeze([
   'v', 'payload_version', 'task_id', 'receipt_id', 'epoch', 'root',
   'anchor_status', 'payment_finality', 'from', 'log_head',
@@ -216,8 +217,15 @@ async function signPendingEnvelope(row, verifyUrl) {
     iat,
   };
   if (!payloadAllowed(payload)) throw refused('statement_refused');
+  let typ = PENDING_TYP;
+  if (testSwitchesOn()) {
+    try {
+      const signer = getIssuerSigner();
+      if (typeof signer?.statementTyp === 'string' && signer.statementTyp.length > 0) typ = signer.statementTyp;
+    } catch { /* the boot signer is the one that signs */ }
+  }
   const signed = await withSignTimeout(signJwsAsync(payload, {
-    typ: PENDING_TYP,
+    typ,
     kid,
     jku: null,
     capKind: null,
@@ -354,8 +362,9 @@ function refundMutationAllowed(dir, row) {
 }
 
 /**
- * Operator-only, one-way move to refund_owed. No HTTP route.
- * Runs inside the payment lock. A sealed row is refused.
+ * Operator-only, one-way move to refund_owed. No HTTP route and no
+ * external caller. Gateway process only: one process, the payment lock,
+ * then the intake file lock. A sealed row is refused.
  */
 export async function operatorMarkRefundOwed(dir, paymentRef) {
   if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'refused' };

@@ -2289,7 +2289,8 @@ async function sendPendingCompletion(res, req, metering, envelope, completion) {
   };
   try {
     rememberPaidHandle(req, handle);
-  } catch { /* money already moved; the 200 still goes out */ }
+  } catch { /* the keyed call falls back to the 202 hold below */ }
+  // A handle-write failure on a keyed call falls back to the 202 hold, which is money-safe.
   if (paidIdempotencyArmed(req) && paidHandleStored(req) !== true) return false;
   try {
     if (metering?.payment?.ref) {

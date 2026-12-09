@@ -43,6 +43,11 @@ const { _resetIssuerKey } = await fromRoot('services/gateway/src/issuer-key.js')
 const { _setIssuerSignerForTest } = await fromRoot('services/gateway/src/issuer-signer.js');
 const { openStore } = await fromRoot('services/chit-store/store.js');
 const { readIntakeLeaves, updateLeaf } = await fromRoot('services/chit-store/intake.js');
+const { publicHealthBody, healthIsDegraded } = await fromRoot('services/gateway/src/public-metrics.js');
+const { anchorStallStatus, legacyUnreleasedEpochs, v13AnchorHealth } = await fromRoot('services/gateway/src/v13-anchor-scheduler.js');
+const { receiptFailureCount } = await fromRoot('services/gateway/src/receipt-failures.js');
+const { getReceiptMerkleTree } = await fromRoot('services/gateway/src/receipt-merkle.js');
+const { issuanceCapHealth } = await fromRoot('services/gateway/src/issuance-cap.js');
 const {
   resetPaidIdempotencyForTests,
   setPaidIdempotencyLimitsForTests,
@@ -236,6 +241,27 @@ async function bootGateway(box) {
     authenticate: (_req, _res, next) => next(),
     isAuthorised: () => false,
   });
+  app.get('/health', (_req, res) => {
+    try {
+      const log = getReceiptMerkleTree().bundleStatus();
+      const quarantinedCount = Number(log?.quarantined_heads?.count) || 0;
+      return res.json(publicHealthBody({
+        degraded: healthIsDegraded(log),
+        lastAnchoredRoot: log?.last_anchored_root ?? null,
+        lastAnchoredTx: log?.last_anchored_tx ?? null,
+        quarantinedHeads: quarantinedCount > 0 ? log.quarantined_heads : null,
+        anchorLagS: log?.anchor_lag_s ?? 0,
+        unanchoredLeaves: log?.unanchored_leaves ?? 0,
+        receiptFailures: receiptFailureCount(),
+        issuanceCap: issuanceCapHealth(),
+        anchorStall: anchorStallStatus(),
+        legacyUnreleased: legacyUnreleasedEpochs(),
+        v13Anchor: v13AnchorHealth(),
+      }));
+    } catch {
+      return res.status(503).json({ error: 'internal', code: 'health_failed' });
+    }
+  });
   app.get('/receipt/:taskId', (req, res) => {
     const housePending = serveHousePending({
       receiptId: req.params.taskId,
@@ -319,18 +345,35 @@ try {
   cases.house_replay = { status: replay.status, headers: replay.headers, body: replay.body };
   const keyed = await pay(gate.base, 'keyed', { key: 'same-key' });
   cases.keyed_first = { status: keyed.status, headers: keyed.headers, body: keyed.body };
+  const keyedSame = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
+  cases.keyed_same_pending = { status: keyedSame.status, headers: keyedSame.headers, body: keyedSame.body };
   const keyedReplay = await pay(gate.base, 'keyed-new', { key: 'same-key' });
   cases.keyed_replay = { status: keyedReplay.status, headers: keyedReplay.headers, body: keyedReplay.body };
   const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === keyed.pendingId);
   setState(box.store.dir, row.paymentRef, { state: 'reorged' });
+  const sameReorg = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
+  cases.keyed_same_reorged = { status: sameReorg.status, headers: sameReorg.headers, body: sameReorg.body };
   const afterReorg = await pay(gate.base, 'keyed-reorg', { key: 'same-key' });
   cases.keyed_reorged = { status: afterReorg.status, headers: afterReorg.headers, body: afterReorg.body };
   setState(box.store.dir, row.paymentRef, { state: 'refund_owed' });
+  const sameRefund = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
+  cases.keyed_same_refund_owed = { status: sameRefund.status, headers: sameRefund.headers, body: sameRefund.body };
   const afterRefund = await pay(gate.base, 'keyed-refund', { key: 'same-key' });
   cases.keyed_refund_owed = { status: afterRefund.status, headers: afterRefund.headers, body: afterRefund.body };
   setState(box.store.dir, row.paymentRef, { state: 'pending_anchor', receiptId: 'ab'.repeat(16), epoch: 1 });
+  const sameReleased = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
+  cases.keyed_same_released = { status: sameReleased.status, headers: sameReleased.headers, body: sameReleased.body };
   const afterReleased = await pay(gate.base, 'keyed-released', { key: 'same-key' });
   cases.keyed_released = { status: afterReleased.status, headers: afterReleased.headers, body: afterReleased.body };
+  setState(box.store.dir, row.paymentRef, { state: 'pending_anchor', anchorOverdue: true });
+  updateLeaf(box.store.dir, row.paymentRef, (target) => {
+    delete target.receiptId;
+    delete target.epoch;
+  });
+  const sameOverdue = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
+  cases.keyed_same_overdue = { status: sameOverdue.status, headers: sameOverdue.headers, body: sameOverdue.body };
+  const afterOverdue = await pay(gate.base, 'keyed-overdue', { key: 'same-key' });
+  cases.keyed_anchor_overdue = { status: afterOverdue.status, headers: afterOverdue.headers, body: afterOverdue.body };
   const responses = await pay(gate.base, 'responses', { path: '/v1/responses' });
   cases.responses = { status: responses.status, headers: responses.headers, body: responses.body };
   const stream = await pay(gate.base, 'stream', { stream: true });
@@ -339,12 +382,20 @@ try {
   cases.stream_text = { status: streamText.status, headers: streamText.headers, body: streamText.body };
   const outsider = await pay(gate.base, 'outsider', { payer: OUTSIDER });
   cases.outsider = { status: outsider.status, headers: outsider.headers, body: outsider.body };
+  const outsiderReplay = await pay(gate.base, 'outsider', { payer: OUTSIDER, header: outsider.payment, challengeNonce: outsider.nonce });
+  cases.outsider_replay = { status: outsiderReplay.status, headers: outsiderReplay.headers, body: outsiderReplay.body };
   const pub = await fetch(`${gate.base}/receipt/${first.pendingId}`, { headers: { accept: 'application/json' } });
   cases.public_get = { status: pub.status, headers: relevantHeaders(pub.headers), body: normalizePaid(await pub.json()) };
   const other = await fetch(`${gate.base}/receipt/${first.pendingId}`, {
     headers: { accept: 'application/json', 'x-payment': paymentHeader('other', OUTSIDER) },
   });
   cases.public_get_other = { status: other.status, headers: relevantHeaders(other.headers), body: normalizePaid(await other.json()) };
+  const held = await fetch(`${gate.base}/receipt/${first.pendingId}`, {
+    headers: { accept: 'application/json', 'x-payment': first.payment },
+  });
+  cases.holder_get = { status: held.status, headers: relevantHeaders(held.headers), body: normalizePaid(await held.json()) };
+  const health = await fetch(`${gate.base}/health`);
+  cases.health = { status: health.status, headers: relevantHeaders(health.headers), body: normalizePaid(await health.json()) };
 } finally {
   await gate.close();
 }
@@ -360,6 +411,19 @@ try {
   setPaidIdempotencyLimitsForTests(null);
 } finally {
   await cap.close();
+}
+
+const totalBox = freshBox();
+const total = await bootGateway(totalBox);
+try {
+  setPaidIdempotencyLimitsForTests({ maxEntries: 1 });
+  const totalFirst = await pay(total.base, 'total-a', { key: 'total-1' });
+  cases.cap_total_first = { status: totalFirst.status, headers: totalFirst.headers, body: totalFirst.body };
+  const totalSecond = await pay(total.base, 'total-b', { key: 'total-2', payer: OUTSIDER });
+  cases.cap_total = { status: totalSecond.status, headers: totalSecond.headers, body: totalSecond.body };
+  setPaidIdempotencyLimitsForTests(null);
+} finally {
+  await total.close();
 }
 
 const outPath = process.argv[3];
