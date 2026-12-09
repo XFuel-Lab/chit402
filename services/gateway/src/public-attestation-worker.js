@@ -238,11 +238,12 @@ export function createPublicAttestationWorker(deps) {
   }
 
   async function tick() {
+    // A tick that returns early must leave a kick queued for the next turn.
+    if (running) return;
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
-    if (running) return;
     running = true;
     try {
       refill();

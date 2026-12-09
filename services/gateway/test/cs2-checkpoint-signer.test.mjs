@@ -22,5 +22,6 @@ test('cs2 checkpoint signer suites (gateway CI hook)', () => {
   ], { cwd: repo, encoding: 'utf8', env, timeout: 120_000 });
   const out = `${run.stdout || ''}\n${run.stderr || ''}`;
   assert.equal(run.status, 0, out.slice(-4000));
-  assert.match(out, /# pass 40/);
+  // Node 20 prints TAP (`# pass`). Node 24's default spec reporter prints `ℹ pass`.
+  assert.match(out, /(?:# |ℹ )pass 40\b/);
 });

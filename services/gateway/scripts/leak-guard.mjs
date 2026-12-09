@@ -19,14 +19,15 @@
  * before that limit kills the file, so it is not a leak. PersistentTaskStore
  * with autoFlushMs: 0 keeps only the hourly gc interval, which is the
  * accepted way to turn the 10s flush off. destroy() clears both. A ref'd
- * timer is always a leak, because it holds the worker open.
+ * timer is always a leak, because it holds the worker open. If reading the
+ * ref state throws, the timer is treated as ref'd and fails closed.
  *
- * A-T10 freezes v13-anchor-scheduler.js and fails if that file differs from
- * main. stop() there leaves a short timeout. That timeout is cleared and not
- * reported only when its immediate caller is v13-anchor-scheduler.js, the
- * stack also includes v13-anchor-scheduler.test.mjs, and the delay is at most
- * the 180s per-file cap. Any other handle, including a timeout created in the
- * test file itself, fails as a leak.
+ * A-T10 freezes v13-anchor-scheduler.js and v13-anchor-scheduler.test.mjs.
+ * A timeout is cleared and not reported only when the owning test file is
+ * v13-anchor-scheduler.test.mjs, the immediate caller is that test file or
+ * src/v13-anchor-scheduler.js, and the delay is at most 5s (the 400ms probe,
+ * the 4s sign race, and STOP_WAIT_MS). A 1h timeout, or the same short
+ * timeout from any other file, fails as a leak.
  *
  * No production code imports this. run-tests.mjs passes it to node --test.
  */
@@ -173,27 +174,40 @@ function label(info) {
 /** Unref'd intervals longer than the per-file timeout cannot fire in a run. */
 const INTERVAL_LIMIT_MS = 180_000;
 
+/** True when the timer is ref'd. An unreadable ref state fails closed. */
+export function timerIsReferenced(timer) {
+  try {
+    if (typeof timer?.hasRef !== 'function') return false;
+    return !!timer.hasRef();
+  } catch {
+    return true;
+  }
+}
+
 function actionable(info) {
   if (info.kind !== 'interval') return true;
-  try {
-    if (typeof info.timer?.hasRef === 'function' && info.timer.hasRef()) return true;
-  } catch {
-    // Treat an unknown ref state as unref'd and fall through to the delay.
-  }
+  if (timerIsReferenced(info.timer)) return true;
   return info.delay !== null && info.delay <= INTERVAL_LIMIT_MS;
 }
 
+const SCHEDULER_TEST = '/test/v13-anchor-scheduler.test.mjs';
+const SCHEDULER_SRC = '/src/v13-anchor-scheduler.js';
+/** 400ms probe, 4s sign race, and STOP_WAIT_MS (5s). Longer than this is a parked timer. */
+const SCHEDULER_TIMEOUT_MS = 5_000;
+
 /**
- * The one timeout A-T10 will not let us clear at the source: created by
- * v13-anchor-scheduler.js, while that scheduler's own test file is on the
- * stack, and short enough to be the stop() race rather than a parked timer.
+ * A-T10 freezes the scheduler and its test, so those short timeouts cannot
+ * be cleared at the source. Exempted only when the owning test file is the
+ * scheduler test, the immediate caller is that file or the scheduler source,
+ * and the delay is at most 5s.
  */
 export function pinnedSchedulerTimeout(info) {
   if (!info || info.kind !== 'timeout') return false;
-  if (typeof info.delay !== 'number' || info.delay > INTERVAL_LIMIT_MS) return false;
+  if (typeof info.delay !== 'number' || info.delay > SCHEDULER_TIMEOUT_MS) return false;
   const stackText = String(info.stack || '');
-  if (!immediateFrame(stackText).includes('/src/v13-anchor-scheduler.js')) return false;
-  return stackText.includes('/test/v13-anchor-scheduler.test.mjs');
+  if (!stackText.includes(SCHEDULER_TEST)) return false;
+  const frame = immediateFrame(stackText);
+  return frame.includes(SCHEDULER_SRC) || frame.includes(SCHEDULER_TEST);
 }
 
 function leaksOf(owner, baseTimers, baseServers) {

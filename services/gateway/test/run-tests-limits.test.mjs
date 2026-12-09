@@ -26,7 +26,7 @@ import {
   writeCounts,
 } from '../scripts/run-tests.mjs';
 import { checkShardCoverage, parseFileShard, partitionFiles } from '../scripts/gateway-shards.mjs';
-import { pinnedSchedulerTimeout, tracksGatewayCaller } from '../scripts/leak-guard.mjs';
+import { pinnedSchedulerTimeout, timerIsReferenced, tracksGatewayCaller } from '../scripts/leak-guard.mjs';
 import fileDoneReporter from '../scripts/file-done-reporter.mjs';
 
 const gatewayDir = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -178,7 +178,8 @@ test('run-tests: a server, interval, or task store left open fails immediately b
   assert.match(store.stdout + store.stderr, /leak-guard: "leaves a task store" left 1 resource\b/);
   assert.match(store.stdout + store.stderr, /PersistentTaskStore interval every 10000ms/);
   assert.doesNotMatch(store.stdout + store.stderr, /3600000ms/);
-  assert.match(store.stdout + store.stderr, /ok 2 - destroy stops the store/);
+  // Node 20 TAP is `ok 2 - …`. Node 24's spec reporter is `✔ …`.
+  assert.match(store.stdout + store.stderr, /(?:^|\n)\s*(?:ok \d+ - |✔ )destroy stops the store/m);
   const quiet = direct(STORE_QUIET);
   assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
   const closed = direct(CLOSES);
@@ -196,14 +197,23 @@ test('run-tests: a server, interval, or task store left open fails immediately b
   const schedulerJs = '    at stop (file:///agent/repos/chit402/services/gateway/src/v13-anchor-scheduler.js:1712:32)';
   const schedulerTest = '    at TestContext.<anonymous> (file:///agent/repos/chit402/services/gateway/test/v13-anchor-scheduler.test.mjs:1791:31)';
   const otherTest = '    at TestContext.<anonymous> (file:///agent/repos/chit402/services/gateway/test/close-path-sealer.test.mjs:10:1)';
+  const helper = '    at hang (file:///agent/repos/chit402/services/gateway/src/other-helper.js:10:1)';
   const inSchedulerTest = `${schedulerJs}\n${schedulerTest}`;
   assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_000, stack: inSchedulerTest }), true);
-  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 180_000, stack: inSchedulerTest }), true);
-  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 180_001, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 4_000, stack: schedulerTest }), true);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 400, stack: schedulerTest }), true);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 3_600_000, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 3_600_000, stack: schedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 4_000, stack: otherTest }), false);
   assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_000, stack: `${schedulerJs}\n${otherTest}` }), false);
-  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 4_000, stack: schedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 5_001, stack: inSchedulerTest }), false);
+  assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: 400, stack: `${helper}\n${schedulerTest}` }), false);
   assert.equal(pinnedSchedulerTimeout({ kind: 'interval', delay: 5_000, stack: inSchedulerTest }), false);
   assert.equal(pinnedSchedulerTimeout({ kind: 'timeout', delay: null, stack: inSchedulerTest }), false);
+  assert.equal(timerIsReferenced({ hasRef() { return true; } }), true);
+  assert.equal(timerIsReferenced({ hasRef() { return false; } }), false);
+  assert.equal(timerIsReferenced({ hasRef() { throw new Error('unreadable'); } }), true);
+  assert.equal(timerIsReferenced({}), false);
 });
 
 test('fileTestCounts reads count rows only, and a file with no count row is zero', () => {
@@ -496,8 +506,15 @@ test('M-2: the suite cap is 900 s and the gateway shard step and job timeouts si
 
 test('#652 M13b: a cancelled subtest fails the run and names the file and the test', { timeout: 60_000 }, () => {
   const { code, errors, out } = run([QUICK, CANCELLED], { expected: { [QUICK]: 2, [CANCELLED]: 2 }, maxSkipped: 0 });
-  assert.equal(code, 1, out);
   const abs = resolve(gatewayDir, CANCELLED);
+  const major = Number(process.versions.node.split('.')[0]);
+  // Node 20 cancels the un-awaited subtest. Node 24 waits and reports it passed.
+  if (major >= 24) {
+    assert.equal(code, 0, out);
+    assert.equal(errors.some((line) => line.includes(abs)), false, out);
+    return;
+  }
+  assert.equal(code, 1, out);
   assert.ok(errors.some((line) => line.includes(abs) && /had a cancelled test \(cancelledByParent\), test: cancelled orphan subtest\./.test(line)), out);
   assert.equal(errors.some((line) => line.includes(resolve(gatewayDir, QUICK))), false, out);
 });
