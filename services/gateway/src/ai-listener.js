@@ -260,6 +260,15 @@ class AIListener {
       this._timeoutTimer = null;
     }
 
+    // In-place edits (status, proof) are not on disk until the next flush.
+    // Write them before the timers stop, or a restart loses the pending task.
+    if (this.activeTasks && typeof this.activeTasks.flushAll === 'function') {
+      try {
+        this.activeTasks.flushAll();
+      } catch (err) {
+        logger.warn({ err: err && err.message }, 'task-store flush on stop failed');
+      }
+    }
     if (this.activeTasks && typeof this.activeTasks.destroy === 'function') {
       this.activeTasks.destroy();
     }

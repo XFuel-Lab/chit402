@@ -308,6 +308,48 @@ test('M7 rate cap and one sign at a time', async () => {
   assert.equal(store.counts().pending, 3);
   assert.equal(maxInFlight, 1);
   assert.ok(worker.stats().throttled >= 1);
+
+  // An interval tick that returns early must not cancel a kick queued behind a sign.
+  const held = ['xfuel-aaaaaaaa-4e5f-4a6b-8c7d-9e0f1a2b3c40', 'xfuel-bbbbbbbb-4e5f-4a6b-8c7d-9e0f1a2b3c41'];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let signs = 0;
+  const hanging = async (payload) => {
+    signs += 1;
+    if (signs === 1) await gate;
+    const signer = fakeSigner(issuer);
+    const b = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const input = `${b({ alg: 'ES256', typ: pa.PUBLIC_RECEIPT_TYP, kid: issuer.kid })}.${Buffer.from(payload).toString('base64url')}`;
+    return { jws: `${input}.${(await signer.sign(Buffer.from(input))).toString('base64url')}`, kid: issuer.kid };
+  };
+  const heldStore = new storeMod.PublicAttestationStore();
+  const heldTrees = new Map(held.map((id, i) => [id, i + 1]));
+  const refFor = (id) => `base:0x${String(heldTrees.get(id)).repeat(64)}`;
+  const heldWorker = createPublicAttestationWorker({
+    store: heldStore,
+    tree: () => ({
+      _locate: (id) => (heldTrees.has(id) ? { epoch: 1, byTask: new Map([[id, 0]]), leaves: [Buffer.from(pa.leafHashOf(id, ROW), 'hex')] } : null),
+    }),
+    findEntry: (id) => entryFor({ task_id: id, payment_ref: refFor(id) }),
+    holderJws: (id) => holderJwsFor(issuer, { task_id: id, payment: { ...JSON.parse(Buffer.from(holderJwsFor(issuer).split('.')[1], 'base64url')).payment, ref: refFor(id) } }),
+    now: () => Date.parse('2026-10-17T18:30:12.000Z'),
+    sign: hanging,
+  });
+  openWorkers.push(heldWorker);
+  const clock = Date.parse('2026-10-17T18:30:12.000Z');
+  await heldStore.enqueue({ taskId: held[0], ref: refFor(held[0]), now: clock });
+  const first = heldWorker.tick();
+  for (let i = 0; i < 20 && signs < 1; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(signs, 1);
+  await heldWorker.enqueue(entryFor({ task_id: held[1], payment_ref: refFor(held[1]) }));
+  const early = heldWorker.tick();
+  release();
+  await first;
+  await early;
+  const deadline = Date.now() + 1000;
+  while (signs < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signs, 2, 'a kick scheduled during a running tick still runs');
+  assert.equal(heldStore.counts().signed, 2);
 });
 
 test('M7 attestation signing never consumes or waits on the receipt issuance cap', async () => {
