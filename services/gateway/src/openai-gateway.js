@@ -2808,7 +2808,7 @@ export function v13PaidHookFailure(err, payment) {
     return { status: 202, body, retryAfter: 30 };
   }
   if (raw === 'intake_not_booked') {
-    const collect = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again.';
+    const collect = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.';
     const body = {
       error: { code: 'intake_not_booked', type: 'server_error', message: collect },
       code: 'intake_not_booked',

@@ -1089,7 +1089,7 @@ export function buildOpenApiSpec(baseUrl = '') {
       description:
         'After payment: intake_not_booked, intake_unavailable, or inference_failed when payment_ref is set. '
         + 'retryable is false. x-should-retry is false. intake_not_booked says '
-        + '"Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again." '
+        + '"Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again." '
         + 'inference_failed says "Payment collected; refund owed. Do not pay again." '
         + 'A retry with the same Idempotency-Key does not settle again.',
     },

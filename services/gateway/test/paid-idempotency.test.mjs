@@ -46,7 +46,7 @@ const PAYER_A = `0x${'5b'.repeat(20)}`;
 const PAYER_B = `0x${'6c'.repeat(20)}`;
 const PAYER_C = `0x${'7d'.repeat(20)}`;
 const HOLD = 'Payment accepted. Receipt pending anchor. Do not pay again.';
-const COLLECT = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again.';
+const COLLECT = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.';
 
 function payHeader(from, extra = {}) {
   return Buffer.from(JSON.stringify({
@@ -459,15 +459,181 @@ test('an empty Idempotency-Key falls through to X-Idempotency-Key and a number i
       headers: { 'x-payment': payHeader(PAYER_A) },
       body: { ...body, idempotency_key: 12345 },
     };
-    const refused = malformedIdempotencyKey(numeric);
+    let refused;
+    assert.doesNotThrow(() => { refused = malformedIdempotencyKey(numeric); });
+    assert.ok(refused);
     assert.equal(refused.status, 400);
     assert.equal(refused.body.code, 'invalid_idempotency_key');
+    assert.equal(refused.body.error.code, 'invalid_idempotency_key');
     assert.equal(beginPaidIdempotency(numeric), null);
     assert.equal(paidIdempotencySlotsForTests().length, 1);
   } finally {
     resetPaidIdempotencyForTests();
     delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
   }
+});
+
+test('the first non-empty key wins and the validator matches the slot', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-order-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  try {
+    const body = { messages: [{ role: 'user', content: 'order' }], idempotency_key: 'from-body' };
+    const ranked = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'idempotency-key': 'from-header',
+        'x-idempotency-key': 'from-x',
+        'x-payment': payHeader(PAYER_A),
+      },
+      body,
+    };
+    assert.equal(malformedIdempotencyKey(ranked), null);
+    assert.equal(beginPaidIdempotency(ranked), null);
+    assert.equal(rememberPaidFailure(ranked, failure('ref-header')), true);
+    const byHeader = replayPaidIdempotency({
+      ...ranked,
+      headers: { 'idempotency-key': 'from-header', 'x-payment': payHeader(PAYER_A) },
+    });
+    assert.ok(byHeader);
+    assert.equal(byHeader.body.payment_ref, 'ref-header');
+    assert.equal(replayPaidIdempotency({
+      ...ranked,
+      headers: { 'x-idempotency-key': 'from-x', 'x-payment': payHeader(PAYER_A) },
+    }), null);
+
+    const xBody = { messages: [{ role: 'user', content: 'order-x' }], idempotency_key: 'from-body-2' };
+    const xFirst = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'idempotency-key': '',
+        'x-idempotency-key': 'from-x-2',
+        'x-payment': payHeader(PAYER_A),
+      },
+      body: xBody,
+    };
+    assert.equal(malformedIdempotencyKey(xFirst), null);
+    assert.equal(beginPaidIdempotency(xFirst), null);
+    assert.equal(rememberPaidFailure(xFirst, failure('ref-x-2')), true);
+    const byX = replayPaidIdempotency({
+      ...xFirst,
+      headers: { 'x-idempotency-key': 'from-x-2', 'x-payment': payHeader(PAYER_A) },
+    });
+    assert.ok(byX);
+    assert.equal(byX.body.payment_ref, 'ref-x-2');
+    assert.equal(replayPaidIdempotency({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'x-payment': payHeader(PAYER_A) },
+      body: xBody,
+    }), null);
+
+    const onlyBody = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'x-payment': payHeader(PAYER_A) },
+      body: { messages: [{ role: 'user', content: 'only-body' }], idempotency_key: 'only-body' },
+    };
+    assert.equal(malformedIdempotencyKey(onlyBody), null);
+    assert.equal(beginPaidIdempotency(onlyBody), null);
+    assert.equal(rememberPaidFailure(onlyBody, failure('ref-only-body')), true);
+    const bodyReplay = replayPaidIdempotency(onlyBody);
+    assert.ok(bodyReplay);
+    assert.equal(bodyReplay.body.payment_ref, 'ref-only-body');
+
+    const hidden = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'idempotency-key': '   ',
+        'x-idempotency-key': 'visible-x',
+        'x-payment': payHeader(PAYER_A),
+      },
+      body: { messages: [{ role: 'user', content: 'spaces' }] },
+    };
+    let hiddenDecision;
+    assert.doesNotThrow(() => { hiddenDecision = malformedIdempotencyKey(hidden); });
+    assert.ok(hiddenDecision);
+    assert.equal(hiddenDecision.status, 400);
+    assert.equal(hiddenDecision.body.code, 'invalid_idempotency_key');
+    const visible = chatReq(PAYER_A, 'visible-x', hidden.body, 'x-idempotency-key');
+    assert.equal(beginPaidIdempotency(visible), null);
+    assert.equal(rememberPaidFailure(visible, failure('ref-visible')), true);
+    assert.equal(beginPaidIdempotency(hidden), null);
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+  }
+});
+
+test('a held nonce is 0x plus 64 hex and the network is Base', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-facts-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  const payment = (nonce, network) => Buffer.from(JSON.stringify({
+    payload: { authorization: { from: PAYER_A, ...(nonce !== undefined ? { nonce } : {}) } },
+    ...(network !== undefined ? { accepted: { network } } : {}),
+  })).toString('base64');
+  const call = (key, nonce, network) => ({
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'idempotency-key': key, 'x-payment': payment(nonce, network) },
+    body: { messages: [{ role: 'user', content: 'facts' }] },
+  });
+  const accept = (key, nonce, network, echoedNonce, echoedNetwork) => {
+    const req = call(key, nonce, network);
+    assert.equal(beginPaidIdempotency(req), null);
+    const held = replayPaidIdempotency(req);
+    assert.ok(held);
+    assert.equal(held.body.authorization_nonce, echoedNonce);
+    assert.equal(held.body.network, echoedNetwork);
+    const stored = readFileSync(file, 'utf8');
+    assert.equal(stored.includes(echoedNonce), true);
+    assert.equal(stored.includes(`"network":"${echoedNetwork}"`), true);
+  };
+  const reject = (key, nonce, network) => {
+    const req = call(key, nonce, network);
+    assert.equal(beginPaidIdempotency(req), null);
+    const held = replayPaidIdempotency(req);
+    assert.ok(held);
+    assert.equal(held.body.authorization_nonce, undefined);
+    assert.equal(held.body.network, undefined);
+    const stored = readFileSync(file, 'utf8');
+    if (typeof nonce === 'string' && nonce.length > 0) assert.equal(stored.includes(nonce), false);
+    if (typeof network === 'string' && network.length > 0) assert.equal(stored.includes(network), false);
+  };
+  try {
+    const lower = `0x${'ab'.repeat(32)}`;
+    const upper = `0x${'AB'.repeat(32)}`;
+    accept('nonce-lower', lower, 'base', lower, 'base');
+    accept('nonce-upper', upper, 'base-sepolia', upper, 'base-sepolia');
+    accept('nonce-caip', lower, 'eip155:8453', lower, 'base');
+    accept('nonce-caip-sep', upper, 'eip155:84532', upper, 'base-sepolia');
+    accept('nonce-case', lower, 'BASE', lower, 'base');
+    reject('nonce-63', `0x${'1'.repeat(63)}`, 'solana');
+    reject('nonce-65', `0x${'2'.repeat(65)}`, 'ethereum');
+    reject('nonce-noprefix', '3'.repeat(64), 'base ');
+    reject('nonce-0X', `0X${'4'.repeat(64)}`, 'base-goerli');
+    reject('nonce-nonhex', `0x${'g'.repeat(64)}`, 'eip155:1');
+    const stored = readFileSync(file, 'utf8');
+    assert.equal(stored.includes('eip155:8453'), false);
+    assert.equal(stored.includes('eip155:84532'), false);
+    assert.equal(stored.includes('solana'), false);
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+  }
+});
+
+test('the intake sentences stay exact and do not mention payment_ref', () => {
+  const v13 = readFileSync(new URL('../src/v13-issue.js', import.meta.url), 'utf8');
+  const settle = readFileSync(new URL('../src/x402-settle.js', import.meta.url), 'utf8');
+  assert.equal(v13.includes(COLLECT), true);
+  assert.equal(v13.includes('Keep payment_ref'), false);
+  assert.equal(settle.split(COLLECT).length - 1, 2);
+  assert.equal(settle.includes('Keep payment_ref'), false);
 });
 
 test('a 200 with payment_ref is not stored and the refund message needs payment_ref', () => {

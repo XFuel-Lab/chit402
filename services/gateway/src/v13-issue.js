@@ -314,7 +314,7 @@ function delayMs(ms) {
   });
 }
 
-const INTAKE_COLLECT_MESSAGE = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Keep payment_ref. Do not pay again.';
+const INTAKE_COLLECT_MESSAGE = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.';
 
 function intakeBusy(input) {
   note(input, 'intake_not_booked');
