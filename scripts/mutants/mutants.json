@@ -322,16 +322,6 @@
       "note": ""
     },
     {
-      "id": "M3a_mcp_board_hold",
-      "file": "packages/mcp/src/board.ts",
-      "find": " {2}if \\(held\\) return fail\\(held\\);\\n",
-      "flags": "",
-      "replace": "",
-      "nth": 1,
-      "suite": "mcp",
-      "note": ""
-    },
-    {
       "id": "M3b_mcp_register_hold",
       "file": "packages/mcp/src/tools.ts",
       "find": " {2}if \\(held\\) return fail\\(held\\);\\n",

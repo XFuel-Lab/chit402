@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { XFuelClient } from 'xfuel-sdk';
+import { XFuelApiError, type XFuelClient } from 'xfuel-sdk';
 import type { McpConfig } from '../config.js';
 import { SERVER_NAME, SERVER_VERSION } from '../config.js';
 import { registerTools } from '../tools.js';
@@ -331,6 +331,36 @@ test('register_agent POSTs agentWallet and refuses redirects when an API key is 
     assert.equal(seen!.redirect, 'error');
     assert.equal(seen!.apiKey, 'dummy-partner-key');
     assert.doesNotMatch(res.content[0].text, /dummy-partner-key/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('chat_completions on 402 says payment was not accepted', async () => {
+  const { handlers } = captureTools({}, {
+    chatCompletions: async () => {
+      throw new XFuelApiError('payment required', 402, 'payment_required');
+    },
+  });
+  const res = await handlers.get('chat_completions')!({
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /No payment was accepted; check the quote and your caps before paying/);
+  assert.doesNotMatch(res.content[0].text, /balance|top up|retry/i);
+});
+
+test('register_agent refuses redirects even when no API key is set', async () => {
+  const originalFetch = globalThis.fetch;
+  let redirect: RequestRedirect | undefined;
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    redirect = init?.redirect;
+    return new Response(JSON.stringify({ agent_id: 1, agentWallet: '0x' + '11'.repeat(20) }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const { handlers } = captureTools({ apiKey: '' });
+    await handlers.get('register_agent')!({ agent_wallet: '0x' + '11'.repeat(20) });
+    assert.equal(redirect, 'error');
   } finally {
     globalThis.fetch = originalFetch;
   }

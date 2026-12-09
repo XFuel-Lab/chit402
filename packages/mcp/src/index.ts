@@ -10,10 +10,15 @@
  * stderr (console.error). Do not console.log on stdio. Never log API keys
  * or book sessions.
  */
+import { timingSafeEqual } from 'node:crypto';
+import type { Server } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
+  isAllowedHttpHost,
+  isAllowedOrigin,
   parseArgs,
   helpText,
   publicApiUrl,
@@ -24,6 +29,19 @@ import {
 } from './config.js';
 import { buildServer } from './server.js';
 import { buildServerCard } from './server-card.js';
+
+/** Constant-time bearer compare. Different lengths never call timingSafeEqual. */
+export function bearerMatches(presented: string, expected: string): boolean {
+  const left = Buffer.from(presented);
+  const right = Buffer.from(expected);
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+function headerString(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
 
 function jsonRpcError(res: Response, status: number, code: number, message: string): void {
   res.status(status).json({
@@ -48,19 +66,40 @@ async function runStdio(config: McpConfig): Promise<void> {
 }
 
 /** Remote / shared integration over streamable HTTP (stateless per request). */
-async function runHttp(config: McpConfig): Promise<void> {
+export async function runHttp(config: McpConfig): Promise<Server> {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
 
   const requireAuth = (req: Request, res: Response): boolean => {
     if (!config.httpAuthToken) return true;
     const header = req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-    if (token !== config.httpAuthToken) {
+    if (!bearerMatches(token, config.httpAuthToken)) {
       jsonRpcError(res, 401, -32001, 'Unauthorized: missing or invalid bearer token');
       return false;
     }
     return true;
+  };
+
+  // Host and Origin before any body parsing, so a rebinding probe never
+  // reaches the JSON parser or the bearer compare's error path with a body.
+  app.use((req: Request, res: Response, next) => {
+    const host = headerString(req.headers.host);
+    const origin = headerString(req.headers.origin);
+    if (!isAllowedHttpHost(host, config.host) || !isAllowedOrigin(origin, config.host)) {
+      jsonRpcError(res, 403, -32003, 'Forbidden host');
+      return;
+    }
+    next();
+  });
+
+  const parseJsonBody = (req: Request, res: Response, next: () => void): void => {
+    express.json({ limit: '1mb' })(req, res, (err: unknown) => {
+      if (err) {
+        jsonRpcError(res, 400, -32700, 'Invalid JSON');
+        return;
+      }
+      next();
+    });
   };
 
   app.get(['/', '/health'], (_req, res) => {
@@ -77,13 +116,22 @@ async function runHttp(config: McpConfig): Promise<void> {
   // Static MCP server card. Public, no auth, no secrets.
   app.get('/.well-known/mcp/server-card.json', (req: Request, res: Response) => {
     const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol;
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    const forwarded = headerString(req.headers['x-forwarded-host']);
+    const host = forwarded && isAllowedHttpHost(forwarded, config.host)
+      ? forwarded
+      : req.headers.host;
     const mcpEndpoint = host ? `${proto}://${host}/mcp` : '/mcp';
     res.json(buildServerCard(config, mcpEndpoint));
   });
 
-  app.post('/mcp', async (req: Request, res: Response) => {
+  app.post('/mcp', (req: Request, res: Response) => {
     if (!requireAuth(req, res)) return;
+    parseJsonBody(req, res, () => {
+      void handleMcp(req, res);
+    });
+  });
+
+  async function handleMcp(req: Request, res: Response): Promise<void> {
     const server = buildServer(config);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -100,18 +148,18 @@ async function runHttp(config: McpConfig): Promise<void> {
       logError(config, 'request error', err);
       if (!res.headersSent) jsonRpcError(res, 500, -32603, 'Internal server error');
     }
-  });
+  }
 
   app.get('/mcp', (_req, res) => jsonRpcError(res, 405, -32000, 'Method not allowed (stateless server; use POST /mcp)'));
   app.delete('/mcp', (_req, res) => jsonRpcError(res, 405, -32000, 'Method not allowed'));
 
-  await new Promise<void>((resolve, reject) => {
+  return await new Promise<Server>((resolve, reject) => {
     const listener = app.listen(config.port, config.host, () => {
       console.error(
         `[${SERVER_NAME}] streamable HTTP ready on http://${config.host}:${config.port}/mcp -> ${publicApiUrl(config.apiUrl)}` +
           (config.httpAuthToken ? ' (bearer auth ON)' : ''),
       );
-      resolve();
+      resolve(listener);
     });
     listener.on('error', reject);
   });
@@ -144,4 +192,16 @@ async function main(): Promise<void> {
   }
 }
 
-main();
+function invokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  void main();
+}

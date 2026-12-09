@@ -1,8 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { XFuelClient } from 'xfuel-sdk';
-import { DEFAULT_BASE_URL } from 'xfuel-sdk';
+import { buildServer } from '../server.js';
 import {
+  DEFAULT_API_URL,
+  isAllowedHttpHost,
+  isAllowedOrigin,
+  isLoopbackHost,
   parseArgs,
   redactSecrets,
   refuseCredentialedRedirects,
@@ -63,7 +70,8 @@ test('defaults to stdio, loopback, and the hosted gateway when nothing is set', 
     assert.equal(config.transport, 'stdio');
     assert.equal(config.port, 3033);
     assert.equal(config.host, '127.0.0.1');
-    assert.equal(config.apiUrl, DEFAULT_BASE_URL);
+    assert.equal(config.apiUrl, DEFAULT_API_URL);
+    assert.equal(config.apiUrl, 'https://api.chit402.com');
     assert.equal(config.apiKey, '');
     assert.equal(config.httpAuthToken, undefined);
     assert.equal('rpcUrl' in config, false);
@@ -125,10 +133,12 @@ test('CLI flags take precedence over environment variables', () => {
 
 test('environment variables are used when no CLI flag is given', () => {
   withCleanEnv(() => {
+    process.env.XFUEL_API_URL = 'https://api.xfuel.app';
     process.env.XFUEL_API_KEY = 'sk_env_key';
     process.env.XFUEL_MCP_AUTH_TOKEN = 'bearer-token';
     process.env.XFUEL_MCP_HOST = '127.0.0.1';
     const { config } = parseArgs([]);
+    assert.equal(config.apiUrl, 'https://api.xfuel.app');
     assert.equal(config.apiKey, 'sk_env_key');
     assert.equal(config.httpAuthToken, 'bearer-token');
     assert.equal(config.host, '127.0.0.1');
@@ -237,12 +247,12 @@ test('stdio does not require a token even if host is non-loopback', () => {
   });
 });
 
-test('credentialed requests refuse redirects', () => {
+test('outbound calls refuse redirects with or without a key', () => {
   const plain = withCredentialRedirect({ apiKey: '' }, { method: 'GET' });
-  assert.equal(plain.redirect, undefined);
+  assert.equal(plain.redirect, 'error');
   const keyed = withCredentialRedirect({ apiKey: 'dummy-key' }, { method: 'POST' });
   assert.equal(keyed.redirect, 'error');
-  const session = withCredentialRedirect({ apiKey: '' }, { method: 'POST' }, { session: 'book-session' });
+  const session = withCredentialRedirect({}, { method: 'POST' }, { session: 'book-session' });
   assert.equal(session.redirect, 'error');
 
   const withKey = new XFuelClient({ baseUrl: 'https://api.chit402.com', apiKey: 'dummy-key' });
@@ -252,10 +262,28 @@ test('credentialed requests refuse redirects', () => {
   assert.notEqual(before, 0);
 
   const open = new XFuelClient({ baseUrl: 'https://api.chit402.com' });
-  const openBefore = httpOf(open).defaults.maxRedirects;
   refuseCredentialedRedirects(open as unknown as RedirectLockableClient, '');
-  assert.equal(httpOf(open).defaults.maxRedirects, openBefore);
-  assert.notEqual(openBefore, 0);
+  assert.equal(httpOf(open).defaults.maxRedirects, 0);
+});
+
+test('buildServer wires refuseCredentialedRedirects onto the SDK client', () => {
+  let seen: XFuelClient | undefined;
+  buildServer(
+    {
+      apiUrl: 'https://api.chit402.com',
+      apiKey: '',
+      transport: 'stdio',
+      port: 3033,
+      host: '127.0.0.1',
+    },
+    (cfg) => {
+      seen = new XFuelClient({ baseUrl: cfg.apiUrl, apiKey: cfg.apiKey });
+      return seen;
+    },
+  );
+  assert.ok(seen);
+  assert.equal(httpOf(seen!).defaults.maxRedirects, 0);
+  assert.equal(seen!.baseUrl, 'https://api.chit402.com');
 });
 
 test('redactSecrets strips keys and sessions from log text', () => {
@@ -266,6 +294,136 @@ test('redactSecrets strips keys and sessions from log text', () => {
   assert.equal(text, 'failed key=[redacted] session=[redacted]');
   assert.doesNotMatch(text, /dummy-partner-key/);
   assert.doesNotMatch(text, /book-session-value/);
+});
+
+test('the default API URL is owned by config.ts, not the SDK', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(join(here, '../config.ts'), 'utf8');
+  assert.equal(DEFAULT_API_URL, 'https://api.chit402.com');
+  assert.doesNotMatch(source, /from 'xfuel-sdk'/);
+  assert.doesNotMatch(source, /DEFAULT_BASE_URL/);
+  withCleanEnv(() => {
+    assert.equal(parseArgs([]).config.apiUrl, 'https://api.chit402.com');
+  });
+});
+
+test('localhost.evil.com is not loopback and http to it is refused', () => {
+  assert.equal(isLoopbackHost('localhost.evil.com'), false);
+  assert.equal(isLoopbackHost('localhost.evil.com.'), false);
+  assert.equal(isAllowedHttpHost('localhost.evil.com', '127.0.0.1'), false);
+  withCleanEnv(() => {
+    assert.throws(() => parseArgs(['--api-url', 'http://localhost.evil.com']), /https/);
+    assert.throws(() => parseArgs(['--api-url', 'http://localhost.evil.com.']), /https/);
+  });
+});
+
+test('userinfo in the API URL is refused, including a password with an empty username', () => {
+  withCleanEnv(() => {
+    assert.throws(() => parseArgs(['--api-url', 'https://:pw@api.chit402.com']), /credentials/);
+    assert.throws(() => parseArgs(['--api-url', 'https://user@api.chit402.com']), /credentials/);
+    assert.throws(() => parseArgs(['--api-url', 'https://user:pw@api.chit402.com']), /credentials/);
+  });
+});
+
+test('a whitespace-only env value is unset', () => {
+  withCleanEnv(() => {
+    process.env.CHIT402_API_URL = '   ';
+    process.env.CHIT402_API_KEY = '\n\t';
+    process.env.XFUEL_API_URL = '   ';
+    process.env.XFUEL_API_KEY = '   ';
+    process.env.CHIT402_MCP_HOST = '  ';
+    const { config } = parseArgs([]);
+    assert.equal(config.apiUrl, 'https://api.chit402.com');
+    assert.equal(config.apiKey, '');
+    assert.equal(config.host, '127.0.0.1');
+  });
+});
+
+test('whitespace-only CHIT402 URL falls through, and the key stays paired with that URL', () => {
+  withCleanEnv(() => {
+    process.env.CHIT402_API_URL = '   ';
+    process.env.CHIT402_API_KEY = 'chit-key-should-not-send';
+    process.env.XFUEL_API_URL = 'https://api.xfuel.app';
+    process.env.XFUEL_API_KEY = 'xfuel-key-ok';
+    const { config } = parseArgs([]);
+    assert.equal(config.apiUrl, 'https://api.xfuel.app');
+    assert.equal(config.apiKey, 'xfuel-key-ok');
+    assert.doesNotMatch(config.apiKey, /chit-key/);
+  });
+});
+
+test('a CHIT402 key is not sent to an XFUEL_API_URL host', () => {
+  withCleanEnv(() => {
+    process.env.CHIT402_API_URL = 'https://api.chit402.com';
+    process.env.XFUEL_API_URL = 'https://api.xfuel.app';
+    process.env.CHIT402_API_KEY = 'chit-key';
+    process.env.XFUEL_API_KEY = 'xfuel-key';
+    const paired = parseArgs([]);
+    assert.equal(paired.config.apiUrl, 'https://api.chit402.com');
+    assert.equal(paired.config.apiKey, 'chit-key');
+
+    delete process.env.CHIT402_API_URL;
+    delete process.env.CHIT_API_URL;
+    const xfuelOnly = parseArgs([]);
+    assert.equal(xfuelOnly.config.apiUrl, 'https://api.xfuel.app');
+    assert.equal(xfuelOnly.config.apiKey, 'xfuel-key');
+
+    process.env.CHIT402_API_URL = 'https://api.chit402.com';
+    const cliXfuel = parseArgs(['--api-url', 'https://api.xfuel.app']);
+    assert.equal(cliXfuel.config.apiUrl, 'https://api.xfuel.app');
+    assert.equal(cliXfuel.config.apiKey, 'xfuel-key');
+
+    delete process.env.XFUEL_API_URL;
+    process.env.CHIT402_API_URL = 'https://api.xfuel.app';
+    const chitNameOnXfuelHost = parseArgs([]);
+    assert.equal(chitNameOnXfuelHost.config.apiUrl, 'https://api.xfuel.app');
+    assert.equal(chitNameOnXfuelHost.config.apiKey, 'xfuel-key');
+    assert.doesNotMatch(chitNameOnXfuelHost.config.apiKey, /chit-key/);
+
+    delete process.env.CHIT402_API_URL;
+    delete process.env.XFUEL_API_URL;
+    delete process.env.CHIT402_API_KEY;
+    const bare = parseArgs([]);
+    assert.equal(bare.config.apiUrl, 'https://api.chit402.com');
+    assert.equal(bare.config.apiKey, '');
+  });
+});
+
+test('the default host does not pick up an XFUEL key', () => {
+  withCleanEnv(() => {
+    process.env.XFUEL_API_KEY = 'xfuel-key-only';
+    const { config } = parseArgs([]);
+    assert.equal(config.apiUrl, 'https://api.chit402.com');
+    assert.equal(config.apiKey, '');
+  });
+});
+
+test('HTTP allowlist rejects lookalike hosts and accepts loopback plus the bind host', () => {
+  assert.equal(isAllowedHttpHost('127.0.0.1:3033', '127.0.0.1'), true);
+  assert.equal(isAllowedHttpHost('[::1]:3033', '127.0.0.1'), true);
+  assert.equal(isAllowedHttpHost('localhost', '0.0.0.0'), true);
+  assert.equal(isAllowedHttpHost('evil.example', '127.0.0.1'), false);
+  assert.equal(isAllowedHttpHost('localhost.evil.com', '127.0.0.1'), false);
+  assert.equal(isAllowedHttpHost(undefined, '127.0.0.1'), false);
+  assert.equal(isAllowedOrigin(undefined, '127.0.0.1'), true);
+  assert.equal(isAllowedOrigin('http://127.0.0.1:3033', '127.0.0.1'), true);
+  assert.equal(isAllowedOrigin('http://evil.example', '127.0.0.1'), false);
+  assert.equal(isAllowedOrigin('http://localhost.evil.com', '127.0.0.1'), false);
+  assert.equal(isAllowedOrigin('not a url', '127.0.0.1'), false);
+});
+
+test('redactSecrets replaces every match and ignores secrets shorter than 4 characters', () => {
+  const secret = 'dummy-secret-value';
+  const text = redactSecrets(`${secret} and ${secret} again`, [secret, 'abc', '']);
+  assert.equal(text, '[redacted] and [redacted] again');
+  assert.equal(redactSecrets('abc abc', ['abc']), 'abc abc');
+});
+
+test('server.json description stays within the registry limit', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const card = JSON.parse(readFileSync(join(here, '../../server.json'), 'utf8')) as { description: string };
+  assert.equal(card.description.length <= 100, true);
+  assert.ok(card.description.length >= 1);
 });
 
 test('unknown flags are ignored rather than crashing', () => {

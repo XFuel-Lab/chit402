@@ -18,8 +18,11 @@ All notable changes to the Chit402 MCP server are documented here. This project 
 - The server reports itself as `chit402-mcp`.
 - The API base URL must be https. http is allowed only for localhost, 127.0.0.1, or ::1.
 - `CHIT402_*` environment names win over `CHIT_*`, which win over `XFUEL_*`.
-- Requests that send an API key or a book session do not follow redirects. Keys and sessions are not logged.
-- `--http` binds 127.0.0.1 unless a host is set. Binding any other host requires `CHIT402_MCP_AUTH_TOKEN` or `XFUEL_MCP_AUTH_TOKEN`.
+- Every outbound API call refuses redirects, keyed or not. Keys and sessions are not logged.
+- The API key and the API URL are a pair. `CHIT402_API_KEY` goes only with a Chit402 URL or the default. An `XFUEL_API_KEY` goes only with `XFUEL_API_URL`. A Chit402 key is never sent to an XFUEL host.
+- The default API URL is `https://api.chit402.com`, owned by `src/config.ts`. It does not read the SDK default. `xfuel-sdk` is ^0.6.1.
+- `--http` binds 127.0.0.1 unless a host is set. Binding any other host requires `CHIT402_MCP_AUTH_TOKEN` or `XFUEL_MCP_AUTH_TOKEN`. The bearer is compared in constant time. Host and Origin must be loopback or the configured host. Auth runs before the body is parsed.
+- Publish order, when these versions are released: `xfuel-sdk` 0.6.1, then `xfuel-mcp` 0.6.0, then `chit402-mcp` 0.6.0.
 - `packages/mcp/server.json` is the registry manifest for `io.github.XFuel-Lab/chit402-mcp` version 0.6.0, repo `XFuel-Lab/chit402`, npm package `chit402-mcp`.
 - The `chit402-mcp` alias is 0.6.0 and depends on `xfuel-mcp` ^0.6.0.
 - This changelog entry is the source change only. It does not publish to npm or the MCP registry.

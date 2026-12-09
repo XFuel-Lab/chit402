@@ -5,7 +5,11 @@
  * then CHIT_* aliases, then XFUEL_* aliases, then defaults.
  * Default API is the hosted gateway. There is no default API key.
  */
-import { DEFAULT_BASE_URL } from 'xfuel-sdk';
+/**
+ * Owned here. Do not import the SDK default: the npm package named xfuel-sdk
+ * at 0.6.0 is a different, deprecated build whose default host is api.xfuel.app.
+ */
+export const DEFAULT_API_URL = 'https://api.chit402.com';
 
 export const SERVER_NAME = 'chit402-mcp';
 // Keep in lockstep with package.json / server.json so the version reported
@@ -132,27 +136,60 @@ export function assertHttpBind(config: McpConfig): void {
 }
 
 /**
- * fetch() init for a call that may carry an API key or a book session.
- * Those calls use redirect: 'error' so a redirect cannot forward the secret.
+ * Every outbound API call refuses redirects. A 307 or 308 would forward an
+ * API key, a book session, a wallet signature, or message text.
  */
 export function withCredentialRedirect(
-  config: { apiKey?: string },
+  _config: { apiKey?: string },
   init: RequestInit,
-  extra?: { session?: string },
+  _extra?: { session?: string },
 ): RequestInit {
-  if (config.apiKey || extra?.session) {
-    return { ...init, redirect: 'error' };
-  }
-  return init;
+  return { ...init, redirect: 'error' };
 }
 
 /**
- * The SDK uses axios. When the client was constructed with an API key,
- * refuse redirects (maxRedirects 0) so the key is not forwarded.
+ * The SDK uses axios. maxRedirects 0 refuses redirects whether or not an
+ * API key is configured.
  */
-export function refuseCredentialedRedirects(client: RedirectLockableClient, apiKey: string): void {
-  if (!apiKey) return;
+export function refuseCredentialedRedirects(client: RedirectLockableClient, _apiKey?: string): void {
   if (client.http?.defaults) client.http.defaults.maxRedirects = 0;
+}
+
+/** Hostname from a Host header or URL host, without the port. */
+export function hostnameOf(authority: string): string {
+  const value = authority.trim().toLowerCase();
+  if (!value) return '';
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    return end === -1 ? value : value.slice(1, end);
+  }
+  const firstColon = value.indexOf(':');
+  const lastColon = value.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon === lastColon) return value.slice(0, firstColon);
+  return value;
+}
+
+/**
+ * DNS-rebinding allowlist: loopback names, plus the host this process bound.
+ * `localhost.evil.com` is not loopback.
+ */
+export function isAllowedHttpHost(hostHeader: string | undefined, configuredHost: string): boolean {
+  if (!hostHeader || !hostHeader.trim()) return false;
+  const name = hostnameOf(hostHeader);
+  if (isLoopbackHost(name)) return true;
+  return name !== '' && name === hostnameOf(configuredHost);
+}
+
+/** Missing Origin is allowed (curl, agents). A present Origin must be on the allowlist. */
+export function isAllowedOrigin(origin: string | undefined, configuredHost: string): boolean {
+  if (origin == null || origin.trim() === '') return true;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return isAllowedHttpHost(url.host, configuredHost);
 }
 
 /** Replace known secrets before anything is written to stderr. */
@@ -177,11 +214,13 @@ export function publicApiUrl(apiUrl: string): string {
   }
 }
 
-/** First set, non-blank env var. Earlier names win. */
+/** First set env var. Whitespace-only is unset. Earlier names win. The value is trimmed. */
 function firstEnv(names: readonly string[]): string | undefined {
   for (const name of names) {
     const value = process.env[name];
-    if (typeof value === 'string' && value.trim() !== '') return value;
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (trimmed !== '') return trimmed;
   }
   return undefined;
 }
@@ -191,12 +230,62 @@ function envTransport(): TransportKind | undefined {
   return t === 'http' || t === 'stdio' ? t : undefined;
 }
 
-function envApiUrl(): string | undefined {
-  return firstEnv(['CHIT402_API_URL', 'CHIT_API_URL', 'XFUEL_API_URL']);
+type UrlSource = 'cli' | 'chit' | 'xfuel' | 'default';
+
+function hostnameOfUrl(apiUrl: string): string {
+  try {
+    return new URL(apiUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
 }
 
-function envApiKey(): string | undefined {
-  return firstEnv(['CHIT402_API_KEY', 'CHIT_API_KEY', 'XFUEL_API_KEY']);
+/**
+ * A CHIT402 key is only sent with a Chit402 URL (or the default).
+ * An XFUEL key is only sent with the XFUEL_API_URL host, or api.xfuel.app.
+ */
+function pairsWithXfuelKey(apiUrl: string, source: UrlSource, xfuelUrl: string | undefined): boolean {
+  if (source === 'xfuel') return true;
+  const host = hostnameOfUrl(apiUrl);
+  if (host === 'api.xfuel.app') return true;
+  if (source === 'cli' && xfuelUrl && host !== '' && host === hostnameOfUrl(xfuelUrl)) return true;
+  return false;
+}
+
+/**
+ * URL and key are chosen as a pair. Whitespace-only env values are unset.
+ * CLI --api-key, when set, is explicit. Otherwise the key family follows the URL.
+ */
+export function resolveApiTarget(cliUrl?: string, cliKey?: string): { apiUrl: string; apiKey: string } {
+  const chitUrl = firstEnv(['CHIT402_API_URL', 'CHIT_API_URL']);
+  const xfuelUrl = firstEnv(['XFUEL_API_URL']);
+  const chitKey = firstEnv(['CHIT402_API_KEY', 'CHIT_API_KEY']) ?? '';
+  const xfuelKey = firstEnv(['XFUEL_API_KEY']) ?? '';
+  const explicitUrl = cliUrl?.trim() ? cliUrl.trim() : undefined;
+
+  let apiUrl: string;
+  let source: UrlSource;
+  if (explicitUrl) {
+    apiUrl = explicitUrl;
+    source = 'cli';
+  } else if (chitUrl) {
+    apiUrl = chitUrl;
+    source = 'chit';
+  } else if (xfuelUrl) {
+    apiUrl = xfuelUrl;
+    source = 'xfuel';
+  } else {
+    apiUrl = DEFAULT_API_URL;
+    source = 'default';
+  }
+
+  if (cliKey != null && cliKey.trim() !== '') {
+    return { apiUrl, apiKey: cliKey };
+  }
+  if (pairsWithXfuelKey(apiUrl, source, xfuelUrl)) {
+    return { apiUrl, apiKey: xfuelKey };
+  }
+  return { apiUrl, apiKey: chitKey };
 }
 
 function envHost(): string | undefined {
@@ -223,8 +312,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let transport: TransportKind = envTransport() ?? 'stdio';
   let port = envPort() ?? 3033;
   let host = (envHost() ?? '127.0.0.1').trim();
-  let apiUrl = (envApiUrl() || DEFAULT_BASE_URL).trim();
-  let apiKey = envApiKey() || '';
+  let cliUrl: string | undefined;
+  let cliKey: string | undefined;
   let action: 'help' | 'version' | undefined;
 
   for (let i = 0; i < argv.length; i++) {
@@ -243,10 +332,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
         host = (argv[++i] ?? host).trim();
         break;
       case '--api-url':
-        apiUrl = (argv[++i] ?? apiUrl).trim();
+        cliUrl = argv[++i] ?? cliUrl;
         break;
       case '--api-key':
-        apiKey = argv[++i] ?? apiKey;
+        cliKey = argv[++i] ?? cliKey;
         break;
       case '-h':
       case '--help':
@@ -262,9 +351,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
   }
 
+  const target = resolveApiTarget(cliUrl, cliKey);
   const config: McpConfig = {
-    apiUrl,
-    apiKey,
+    apiUrl: target.apiUrl,
+    apiKey: target.apiKey,
     transport,
     port,
     host: host || '127.0.0.1',

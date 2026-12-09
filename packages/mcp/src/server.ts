@@ -16,7 +16,9 @@ import {
 } from './config.js';
 import { registerTools } from './tools.js';
 
-export function buildServer(config: McpConfig): McpServer {
+export type ClientFactory = (config: McpConfig) => XFuelClient;
+
+export function buildServer(config: McpConfig, createClient?: ClientFactory): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -25,10 +27,12 @@ export function buildServer(config: McpConfig): McpServer {
     { instructions: SERVER_INSTRUCTIONS },
   );
 
-  const client = new XFuelClient({
-    baseUrl: config.apiUrl,
-    apiKey: config.apiKey,
-  });
+  const client = createClient
+    ? createClient(config)
+    : new XFuelClient({
+      baseUrl: config.apiUrl,
+      apiKey: config.apiKey,
+    });
   refuseCredentialedRedirects(client as unknown as RedirectLockableClient, config.apiKey);
 
   registerTools(server, { client, config });

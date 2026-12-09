@@ -96,7 +96,15 @@ npm run smoke
 
 ## Publish (maintainers)
 
-Not part of the 0.6.0 code change. Publish **xfuel-sdk** and **chit402-verify** first, then `xfuel-mcp`, then the `chit402-mcp` alias. Do not publish from this cleanup by itself.
+Publish in this order, and not before the packages exist on npm:
+
+1. `xfuel-sdk` 0.6.1
+2. `xfuel-mcp` 0.6.0
+3. `chit402-mcp` 0.6.0
+
+`xfuel-mcp` depends on `xfuel-sdk` ^0.6.1. A clean install of ^0.6.0 resolves a different, deprecated `xfuel-sdk` 0.6.0 whose default host is `https://api.xfuel.app`. The MCP default is `https://api.chit402.com` inside `src/config.ts`. It does not read the SDK default. Do not publish from this cleanup by itself.
+
+A `CHIT402_API_KEY` is sent only with a Chit402 URL or the default. An `XFUEL_API_KEY` is sent only with the `XFUEL_API_URL` host (or `api.xfuel.app`). A Chit402 key is never attached to an XFUEL URL.
 
 ```powershell
 cd packages/mcp

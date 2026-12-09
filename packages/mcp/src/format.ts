@@ -85,7 +85,7 @@ export function describeError(err: unknown): string {
     });
     if (held) return `${base}${details}. ${held}`;
     if (err.status === 402 || err.code === 'payment_rejected') {
-      return `${base}${details}. USDC/x402 payment was rejected; check the payer wallet balance, network, and that the server has x402 enabled.`;
+      return `${base}${details}. No payment was accepted; check the quote and your caps before paying.`;
     }
     // Transport-level failures surface as status 0 / network_error in the SDK.
     if (err.status === 0 || err.code === 'network_error') {
