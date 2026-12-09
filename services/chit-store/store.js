@@ -12,7 +12,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { INTAKE_FILE, bookBoundLeaf, openIntake, readOwnedPending, sealIntakeLines } from './intake.js';
+import { INTAKE_FILE, bookBoundLeaf, commitStateIsPendingAnchor, openIntake, readOwnedPending, sealIntakeLines } from './intake.js';
 
 export const STORE_STATUS = 404;
 
@@ -338,7 +338,7 @@ export function reconcileCommittedIntake(store) {
   const pairs = [];
   for (let i = 0; i < intake.leaves.length; i += 1) {
     const row = intake.leaves[i];
-    if (!row || row.state !== 'pending_anchor' || row.receiptId != null) continue;
+    if (!commitStateIsPendingAnchor(row) || row.receiptId != null) continue;
     if (typeof row.line !== 'string' || typeof row.paymentRef !== 'string') continue;
     const match = byLine.get(row.line.toLowerCase());
     if (!match) continue;

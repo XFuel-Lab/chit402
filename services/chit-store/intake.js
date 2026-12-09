@@ -954,6 +954,83 @@ export function readPendingLines(dir, io = fs) {
   return { ok: true, lines };
 }
 
+/** Commit-time gate. A refund_owed row is not sealed. */
+export function commitStateIsPendingAnchor(row) {
+  return !!(row && row.state === 'pending_anchor');
+}
+
+/**
+ * Mark one booked row before a statement is signed. A second call does not
+ * clear a statement that is already stored.
+ */
+export function reservePendingStatement(dir, paymentRef) {
+  let reason = 'statement_refused';
+  const wrote = updateLeaf(dir, paymentRef, (row) => {
+    if (!row) {
+      reason = 'statement_refused';
+      return;
+    }
+    if (typeof row.pendingStatement === 'string' && row.pendingStatement.length > 0) {
+      reason = 'statement_exists';
+      return;
+    }
+    if (row.statementReserved === true) {
+      reason = 'statement_reserved';
+      return;
+    }
+    if (row.state !== 'pending_anchor' || row.receiptId != null) {
+      reason = 'statement_refused';
+      return;
+    }
+    if (typeof row.line !== 'string' || !/^[0-9a-f]+$/.test(row.line)) {
+      reason = 'statement_refused';
+      return;
+    }
+    row.statementReserved = true;
+    reason = 'reserved';
+  });
+  if (!wrote || wrote.ok !== true) return { ok: false, reason: wrote?.reason || 'intake_unavailable' };
+  return { ok: reason === 'reserved' || reason === 'statement_exists', reason, row: wrote.row };
+}
+
+let failStatementStore = false;
+
+/** Test-only. The next store returns unavailable and does not write bytes. */
+export function failNextStatementStoreForTests() {
+  if (process.env.NODE_ENV !== 'test') return;
+  failStatementStore = true;
+}
+
+/** Persist the exact envelope bytes. Refuses a second statement. */
+export function storePendingStatement(dir, paymentRef, bytes) {
+  if (failStatementStore) {
+    failStatementStore = false;
+    return { ok: false, reason: 'intake_unavailable' };
+  }
+  if (typeof bytes !== 'string' || bytes.length === 0 || bytes.length > 8192) {
+    return { ok: false, reason: 'statement_refused' };
+  }
+  let reason = 'statement_refused';
+  const wrote = updateLeaf(dir, paymentRef, (row) => {
+    if (!row || row.statementReserved !== true) {
+      reason = 'statement_refused';
+      return;
+    }
+    if (typeof row.pendingStatement === 'string' && row.pendingStatement.length > 0) {
+      reason = 'statement_exists';
+      return;
+    }
+    if (row.state !== 'pending_anchor' || row.receiptId != null) {
+      reason = 'statement_refused';
+      return;
+    }
+    row.pendingStatement = bytes;
+    reason = 'stored';
+  });
+  if (!wrote || wrote.ok !== true) return { ok: false, reason: wrote?.reason || 'intake_unavailable' };
+  return { ok: reason === 'stored', reason, row: wrote.row };
+}
+
 /**
  * The sealer included these leaves. They are not booked again.
  */
@@ -969,7 +1046,7 @@ function sealIntakeBody(intake, pairs) {
   for (let i = 0; i < pairs.length; i += 1) {
     const pair = pairs[i];
     const row = findRef(intake, pair.paymentRef);
-    if (!row || row.state !== 'pending_anchor') continue;
+    if (!commitStateIsPendingAnchor(row)) continue;
     if (row.receiptId != null && row.receiptId !== pair.receiptId) {
       return { ok: false, reason: 'intake_conflict' };
     }
