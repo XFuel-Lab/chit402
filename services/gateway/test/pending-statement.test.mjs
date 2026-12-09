@@ -34,6 +34,7 @@ import {
   loadPendingStatementFlag,
   createPendingStatement,
   operatorMarkRefundOwed,
+  prepareHousePendingCompletion,
   pendingStatementEnabled,
   resetDeadlineSecondsForTests,
   resetPendingStatementFlagForTests,
@@ -437,6 +438,8 @@ test('T26 flag off matches main bytes for the paid paths', async () => {
     const first = await pay(gate.base, 'house');
     got.house_first = shot(first);
     got.house_replay = shot(await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce }));
+    clearReplayMemory();
+    got.house_same_header_after_stored = shot(await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce }));
     const keyed = await pay(gate.base, 'keyed', { key: 'same-key' });
     got.keyed_first = shot(keyed);
     got.keyed_same_pending = shot(await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce }));
@@ -524,9 +527,13 @@ test('T26 flag off matches main bytes for the paid paths', async () => {
     setPaidIdempotencyLimitsForTests(null);
     await total.close();
   }
+  assert.deepStrictEqual(Object.keys(got).sort(), Object.keys(flagOffGolden.cases).sort());
   for (const name of Object.keys(flagOffGolden.cases)) {
-    assert.deepEqual(got[name], flagOffGolden.cases[name], name);
+    assert.equal(JSON.stringify(got[name]), JSON.stringify(flagOffGolden.cases[name]), name);
   }
+  assert.deepStrictEqual(Object.keys(got.health.body.v13_anchor), [
+    'epoch', 'hour_start', 'size', 'released', 'pending_leaves',
+  ]);
 });
 
 test('T2 flipping a signed field breaks the statement signature', async () => {
@@ -1739,7 +1746,29 @@ test('a seal asked to stamp a refund_owed row writes nothing', async () => {
   }
 });
 
-test('a reorged row can be marked refund_owed', async () => {
+test('a reorged row without a confirmed transfer stays reorged', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 'reorg-refuse');
+    assert.equal(out.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const deadline = payloadOf(JSON.parse(row.pendingStatement).jws).anchor_deadline;
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    setRefundClockForTests(() => deadline + 1);
+    const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
+    assert.equal(marked.ok, false);
+    assert.equal(marked.reason, 'reorg_unconfirmed');
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(after.state, 'reorged');
+    assert.equal(after.receiptId, null);
+  } finally {
+    setRefundClockForTests(null);
+    await gate.close();
+  }
+});
+
+test('a reorged row can be marked refund_owed after the transfer is confirmed', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: true });
   try {
@@ -1747,7 +1776,10 @@ test('a reorged row can be marked refund_owed', async () => {
     assert.equal(out.status, 200);
     const row = readIntakeLeaves(box.store.dir).leaves[0];
     const deadline = payloadOf(JSON.parse(row.pendingStatement).jws).anchor_deadline;
-    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    updateLeaf(box.store.dir, row.paymentRef, (target) => {
+      target.state = 'reorged';
+      target.transferConfirmed = true;
+    });
     setRefundClockForTests(() => deadline + 1);
     const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
     assert.equal(marked.ok, true);
@@ -1756,6 +1788,30 @@ test('a reorged row can be marked refund_owed', async () => {
     assert.equal(after.receiptId, null);
   } finally {
     setRefundClockForTests(null);
+    await gate.close();
+  }
+});
+
+test('a replayed booking does not sign another statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 'replay-sign');
+    assert.equal(out.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => {
+      delete target.pendingStatement;
+      delete target.statementReserved;
+    });
+    const fresh = readIntakeLeaves(box.store.dir).leaves[0];
+    const signed = await prepareHousePendingCompletion({
+      req: { body: {} },
+      err: { replay: true, pending_id: fresh.pendingId, verify_url: `http://127.0.0.1/receipt/${fresh.pendingId}` },
+      failure: { status: 202, body: { code: 'pending_anchor', state: 'pending_anchor' } },
+    });
+    assert.equal(signed, null);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].pendingStatement, undefined);
+  } finally {
     await gate.close();
   }
 });

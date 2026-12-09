@@ -416,6 +416,23 @@ function atomicWrite(io, dir, file, text) {
   }
 }
 
+/**
+ * Hold the intake file lock, re-read the leaves, then run.
+ * The lock is still held when run returns.
+ */
+export function withIntakeLock(dir, io, run) {
+  if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'intake_unreadable' };
+  const intake = { dir, file: path.join(dir, INTAKE_FILE), io: io || fs, leaves: [] };
+  try {
+    return locked(intake, 'throw', () => run(intake));
+  } catch (err) {
+    if (err && (err.code === 'intake_not_booked' || err.code === 'intake_unreadable')) {
+      return { ok: false, reason: err.code, permanent: !!err.permanent };
+    }
+    throw err;
+  }
+}
+
 function locked(intake, style, run) {
   let releaseLock;
   try {

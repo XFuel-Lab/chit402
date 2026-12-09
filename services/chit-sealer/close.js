@@ -45,7 +45,7 @@ import {
   openAnchorIntentLog,
 } from './kms-secp256k1.js';
 import { buildAnchorCalldata } from './calldata.js';
-import { readIntakeLeaves, readPendingLines, sealIntakeLines } from '../chit-store/intake.js';
+import { readIntakeLeaves, readPendingLines, sealIntakeLines, withIntakeLock } from '../chit-store/intake.js';
 import { committedReceiptForLine, reconcileCommittedIntake } from '../chit-store/store.js';
 import { openJournal } from './journal.js';
 import { acceptCoreLine } from './lines.js';
@@ -425,24 +425,62 @@ function epochSlotKey(sealer) {
   return key.bytes;
 }
 
+function recordHoldsRefundOwed(intake, record) {
+  const receipts = record && record.receipts;
+  if (!intake || !Array.isArray(intake.leaves) || !Array.isArray(receipts)) return false;
+  for (let i = 0; i < receipts.length; i += 1) {
+    const line = receipts[i] && receipts[i].line;
+    if (typeof line !== 'string') continue;
+    const row = intake.leaves.find((item) => item && item.line === line);
+    if (row && row.state === 'refund_owed') return true;
+  }
+  return false;
+}
+
 function commitBeforeBroadcast(sealer, record) {
   const pub = publicRecord(record);
   if (typeof sealer.store.acceptEpoch === 'function') {
     const gate = sealer.store.acceptEpoch(pub);
     if (!gate.ok) return { ok: false, reason: gate.reason, broadcast: false };
   }
-  const saved = saveCommit(sealer, record);
-  if (!saved.ok) return saved;
-  const stored = sealer.store.commitEpoch(pub);
-  if (!stored.ok) {
-    const named = stored.reason === 'epoch_house_conflict'
-      || stored.reason === 'epoch_not_next'
-      || stored.reason === 'store_conflict'
-      ? stored.reason
-      : 'store_not_committed';
-    return { ok: false, reason: named, broadcast: false };
+  const write = () => {
+    const saved = saveCommit(sealer, record);
+    if (!saved.ok) return saved;
+    const stored = sealer.store.commitEpoch(pub);
+    if (!stored.ok) {
+      const named = stored.reason === 'epoch_house_conflict'
+        || stored.reason === 'epoch_not_next'
+        || stored.reason === 'store_conflict'
+        ? stored.reason
+        : 'store_not_committed';
+      return { ok: false, reason: named, broadcast: false };
+    }
+    return { ok: true };
+  };
+  const dir = sealer.store && typeof sealer.store.dir === 'string' ? sealer.store.dir : '';
+  if (dir === '') return write();
+  let held;
+  try {
+    held = withIntakeLock(dir, sealer.store.io, (intake) => {
+      if (recordHoldsRefundOwed(intake, record)) {
+        return { ok: false, reason: 'refund_owed', broadcast: false };
+      }
+      return write();
+    });
+  } catch (err) {
+    if (sealer.store.hasCommitted && sealer.store.hasCommitted(record)) {
+      return { ok: false, reason: 'store_not_committed', broadcast: false, committed: true };
+    }
+    throw err;
   }
-  return { ok: true };
+  if (!held || held.ok !== true) {
+    return {
+      ok: false,
+      reason: held && held.reason ? held.reason : 'store_not_committed',
+      broadcast: false,
+    };
+  }
+  return held;
 }
 
 function publicRecord(record) {
@@ -703,7 +741,9 @@ function blockHashMatches(point, leaf) {
  * A reorged row is not sealable. Every remaining row is checked against F.
  * Refund marking is not done here. It is gateway-process-only: one process,
  * no external caller, under the intake file lock. A refund_owed row is not
- * a candidate. The intake seal fails closed if it is asked to stamp one.
+ * a candidate. The close re-checks under the intake lock before commitEpoch
+ * and does not commit an epoch that holds one. recover does not broadcast it.
+ * The intake seal fails closed if it is asked to stamp one, and stamps nothing.
  */
 export function sealCandidates(leaves, point) {
   const out = [];
@@ -852,7 +892,28 @@ export async function recover(sealer, input) {
   const sent = [];
   for (let i = 0; i < pending.length; i += 1) {
     const record = pending[i];
-    if (!sealer.store.hasCommitted(record)) {
+    const dir = sealer.store && typeof sealer.store.dir === 'string' ? sealer.store.dir : '';
+    const held = dir === ''
+      ? { ok: true, owed: false }
+      : withIntakeLock(dir, sealer.store.io, (intake) => {
+        if (recordHoldsRefundOwed(intake, record)) return { ok: true, owed: true };
+        if (sealer.store.hasCommitted(record)) return { ok: true, owed: false };
+        const stored = sealer.store.commitEpoch(publicRecord(record));
+        if (stored.reason === 'store_conflict'
+          || stored.reason === 'epoch_house_conflict'
+          || stored.reason === 'epoch_not_next') {
+          return { ok: false, reason: stored.reason, broadcast: false };
+        }
+        if (!stored.ok || !sealer.store.hasCommitted(record)) {
+          return { ok: false, reason: 'store_not_committed', broadcast: false };
+        }
+        return { ok: true, owed: false };
+      });
+    if (!held || held.ok !== true) {
+      return { ok: false, reason: (held && held.reason) || 'store_not_committed', broadcast: false };
+    }
+    if (held.owed === true) return { ok: false, reason: 'refund_owed', broadcast: false };
+    if (dir === '' && !sealer.store.hasCommitted(record)) {
       const stored = sealer.store.commitEpoch(publicRecord(record));
       if (stored.reason === 'store_conflict'
         || stored.reason === 'epoch_house_conflict'

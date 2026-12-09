@@ -28,6 +28,7 @@ import { answerStoredHouseRow, houseAuthorizationKey, houseRowRetired, readV13Ru
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
 import { legacyReason, retireLegacyRows } from './v13-retire.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled, v13Flags } from './v13-flags.js';
+import { pendingStatementEnabled } from './pending-statement.js';
 import { recordReceiptFailure, refusalNetworkName, refusalSubReason } from './receipt-failures.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
 import { challengeStoreFailed, getActiveChallengeStore } from './x402-durable-store.js';
@@ -1074,7 +1075,7 @@ async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) 
       }
     }
   }
-  if (row.state === 'pending_anchor' && typeof row.line === 'string') {
+  if (pendingStatementEnabled() === true && row.state === 'pending_anchor' && typeof row.line === 'string') {
     const fresh = await rereadBaseObservation(challenge, cfg || {});
     const ready = fresh && fresh.blockNumber != null && fresh.blockHash && fresh.blockTime != null
       && fresh.txIndex != null && fresh.localLogIndex != null;

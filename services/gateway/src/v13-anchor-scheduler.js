@@ -813,7 +813,11 @@ function markHashMismatches(session, point, leaves) {
     const got = point.blocks && point.blocks.get(leaf.blockNumber.toString());
     if (!got || got.length === 0) continue;
     if (got.some((hash) => hash !== leaf.blockHash)) {
-      updateLeaf(dir, row.paymentRef, (target) => { target.state = 'reorged'; }, io);
+      updateLeaf(dir, row.paymentRef, (target) => {
+        if (!target || target.state !== 'pending_anchor' || target.receiptId != null) return;
+        if (target.finality === 'final') return;
+        target.state = 'reorged';
+      }, io);
     }
   }
 }
@@ -844,7 +848,13 @@ async function reconcileReorged(session, leaves) {
         const h = String(item.blockHash || '').toLowerCase().replace(/^0x/, '');
         return n === blockNumber && h === blockHash && h !== '';
       });
-      if (!agreed || !blockHash || blockHash === leaf.blockHash || !Number.isSafeInteger(blockNumber)) continue;
+      if (!agreed || !blockHash || !Number.isSafeInteger(blockNumber)) continue;
+      const noted = updateLeaf(dir, row.paymentRef, (target) => {
+        if (!target || target.state !== 'reorged' || target.receiptId != null) return;
+        target.transferConfirmed = true;
+      }, io);
+      if (!noted || noted.ok !== true || !noted.row || noted.row.state !== 'reorged') continue;
+      if (blockHash === leaf.blockHash) continue;
       const txIndex = present[0].transactionIndex != null ? Number(BigInt(present[0].transactionIndex)) : null;
       const localLogIndex = localTransferIndex(present[0].logs, {
         token: leaf.token,
@@ -921,8 +931,13 @@ async function reconcileReorged(session, leaves) {
       timeoutMs: session.rpc && session.rpc.timeoutMs,
     });
     if (gone && cleared) {
-      updateLeaf(dir, row.paymentRef, (target) => { target.state = 'not_settled'; }, io);
-      releaseChallengeForTx(leaf.txHash);
+      const clearedRow = updateLeaf(dir, row.paymentRef, (target) => {
+        if (!target || target.state !== 'reorged' || target.receiptId != null) return;
+        target.state = 'not_settled';
+      }, io);
+      if (clearedRow && clearedRow.row && clearedRow.row.state === 'not_settled') {
+        releaseChallengeForTx(leaf.txHash);
+      }
     }
   }
 }
