@@ -139,6 +139,9 @@ test('chat_completions is described as the paid door', () => {
   assert.match(description, /demo key pays/i);
   assert.doesNotMatch(description, /unmetered/i);
   assert.doesNotMatch(description, /does not spend USDC/i);
+  assert.doesNotMatch(description, /spends USDC/);
+  assert.match(description, /x402 payment header/);
+  assert.match(description, /does not sign a payment/);
   assert.doesNotMatch(description, /\u2014/);
 });
 

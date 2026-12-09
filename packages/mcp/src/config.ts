@@ -71,7 +71,7 @@ TRANSPORT
 
 CHIT402 API
   --api-url <url>         API base URL (default: https://api.chit402.com). https required; http only for localhost, 127.0.0.1, or ::1.
-  --api-key <key>         Partner API key / X-API-Key (optional; omit to pay with x402)
+  --api-key <key>         Partner API key / X-API-Key (optional; omit to pay with x402). Sent only to api.chit402.com, a *.chit402.com host, or loopback.
 
 MISC
   -h, --help              Show this help
@@ -152,7 +152,10 @@ export function withCredentialRedirect(
  * API key is configured.
  */
 export function refuseCredentialedRedirects(client: RedirectLockableClient, _apiKey?: string): void {
-  if (client.http?.defaults) client.http.defaults.maxRedirects = 0;
+  if (!client.http?.defaults) {
+    throw new Error('Refusing to run: the SDK client has no HTTP redirect lock.');
+  }
+  client.http.defaults.maxRedirects = 0;
 }
 
 /** Hostname from a Host header or URL host, without the port. */
@@ -180,9 +183,13 @@ export function isAllowedHttpHost(hostHeader: string | undefined, configuredHost
   return name !== '' && name === hostnameOf(configuredHost);
 }
 
-/** Missing Origin is allowed (curl, agents). A present Origin must be on the allowlist. */
+/**
+ * A missing Origin is allowed (curl, agents). The opaque origin "null" is not.
+ * Any other present Origin must be on the allowlist.
+ */
 export function isAllowedOrigin(origin: string | undefined, configuredHost: string): boolean {
   if (origin == null || origin.trim() === '') return true;
+  if (origin.trim().toLowerCase() === 'null') return false;
   let url: URL;
   try {
     url = new URL(origin);
@@ -230,8 +237,6 @@ function envTransport(): TransportKind | undefined {
   return t === 'http' || t === 'stdio' ? t : undefined;
 }
 
-type UrlSource = 'cli' | 'chit' | 'xfuel' | 'default';
-
 function hostnameOfUrl(apiUrl: string): string {
   try {
     return new URL(apiUrl).hostname.toLowerCase();
@@ -241,20 +246,24 @@ function hostnameOfUrl(apiUrl: string): string {
 }
 
 /**
- * A CHIT402 key is only sent with a Chit402 URL (or the default).
- * An XFUEL key is only sent with the XFUEL_API_URL host, or api.xfuel.app.
+ * CHIT402 and CHIT keys travel only to api.chit402.com, a *.chit402.com host,
+ * or loopback. Every other https host gets no key.
  */
-function pairsWithXfuelKey(apiUrl: string, source: UrlSource, xfuelUrl: string | undefined): boolean {
-  if (source === 'xfuel') return true;
-  const host = hostnameOfUrl(apiUrl);
-  if (host === 'api.xfuel.app') return true;
-  if (source === 'cli' && xfuelUrl && host !== '' && host === hostnameOfUrl(xfuelUrl)) return true;
-  return false;
+export function hostAcceptsApiKey(apiUrl: string): boolean {
+  let host = '';
+  try {
+    host = new URL(apiUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (isLoopbackHost(host)) return true;
+  return host === 'api.chit402.com' || host.endsWith('.chit402.com');
 }
 
 /**
- * URL and key are chosen as a pair. Whitespace-only env values are unset.
- * CLI --api-key, when set, is explicit. Otherwise the key family follows the URL.
+ * URL and key are chosen together. Whitespace-only env values are unset.
+ * CHIT402_API_KEY wins over CHIT_API_KEY. An XFUEL_API_URL does not receive
+ * a CHIT key. A key for any other https host is dropped, with one stderr line.
  */
 export function resolveApiTarget(cliUrl?: string, cliKey?: string): { apiUrl: string; apiKey: string } {
   const chitUrl = firstEnv(['CHIT402_API_URL', 'CHIT_API_URL']);
@@ -262,30 +271,29 @@ export function resolveApiTarget(cliUrl?: string, cliKey?: string): { apiUrl: st
   const chitKey = firstEnv(['CHIT402_API_KEY', 'CHIT_API_KEY']) ?? '';
   const xfuelKey = firstEnv(['XFUEL_API_KEY']) ?? '';
   const explicitUrl = cliUrl?.trim() ? cliUrl.trim() : undefined;
+  const explicitKey = cliKey != null && cliKey.trim() !== '' ? cliKey.trim() : '';
 
   let apiUrl: string;
-  let source: UrlSource;
-  if (explicitUrl) {
-    apiUrl = explicitUrl;
-    source = 'cli';
-  } else if (chitUrl) {
-    apiUrl = chitUrl;
-    source = 'chit';
-  } else if (xfuelUrl) {
-    apiUrl = xfuelUrl;
-    source = 'xfuel';
-  } else {
-    apiUrl = DEFAULT_API_URL;
-    source = 'default';
-  }
+  if (explicitUrl) apiUrl = explicitUrl;
+  else if (chitUrl) apiUrl = chitUrl;
+  else if (xfuelUrl) apiUrl = xfuelUrl;
+  else apiUrl = DEFAULT_API_URL;
 
-  if (cliKey != null && cliKey.trim() !== '') {
-    return { apiUrl, apiKey: cliKey };
+  // CHIT402_API_KEY wins over CHIT_API_KEY. An XFUEL key is not sent.
+  // A non-Chit402, non-loopback host, including XFUEL_API_URL, gets no key.
+  let key = explicitKey;
+  if (!key) key = chitKey;
+
+  if (hostAcceptsApiKey(apiUrl)) {
+    return { apiUrl, apiKey: key };
   }
-  if (pairsWithXfuelKey(apiUrl, source, xfuelUrl)) {
-    return { apiUrl, apiKey: xfuelKey };
+  if (explicitKey || chitKey || xfuelKey) {
+    const host = hostnameOfUrl(apiUrl) || 'that host';
+    console.error(
+      `[${SERVER_NAME}] not sending the API key to ${host}. Only api.chit402.com, a *.chit402.com host, or loopback receive one.`,
+    );
   }
-  return { apiUrl, apiKey: chitKey };
+  return { apiUrl, apiKey: '' };
 }
 
 function envHost(): string | undefined {

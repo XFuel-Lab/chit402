@@ -19,7 +19,7 @@ All notable changes to the Chit402 MCP server are documented here. This project 
 - The API base URL must be https. http is allowed only for localhost, 127.0.0.1, or ::1.
 - `CHIT402_*` environment names win over `CHIT_*`, which win over `XFUEL_*`.
 - Every outbound API call refuses redirects, keyed or not. Keys and sessions are not logged.
-- The API key and the API URL are a pair. `CHIT402_API_KEY` goes only with a Chit402 URL or the default. An `XFUEL_API_KEY` goes only with `XFUEL_API_URL`. A Chit402 key is never sent to an XFUEL host.
+- `CHIT402_API_KEY` and `CHIT_API_KEY` are sent only to `api.chit402.com`, a `*.chit402.com` host, or loopback. Any other https host gets no key and one stderr line. A Chit402 key is never sent to an `XFUEL_API_URL` host. `CHIT402_API_KEY` wins over `CHIT_API_KEY`.
 - The default API URL is `https://api.chit402.com`, owned by `src/config.ts`. It does not read the SDK default. `xfuel-sdk` is ^0.6.1.
 - `--http` binds 127.0.0.1 unless a host is set. Binding any other host requires `CHIT402_MCP_AUTH_TOKEN` or `XFUEL_MCP_AUTH_TOKEN`. The bearer is compared in constant time. Host and Origin must be loopback or the configured host. Auth runs before the body is parsed.
 - Publish order, when these versions are released: `xfuel-sdk` 0.6.1, then `xfuel-mcp` 0.6.0, then `chit402-mcp` 0.6.0.

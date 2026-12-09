@@ -107,7 +107,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       title: 'Chat completions (paid $0.002)',
       description: `Generate text via Chit402 POST /v1/chat/completions.
 This is the paid door. Every call is x402 USDC on Base or Solana, with a $0.002 floor.
-The demo key pays the same way as a caller with no API key. This tool spends USDC.
+The demo key pays the same way as a caller with no API key.
+The MCP does not sign a payment. The caller supplies the x402 payment header.
 
 Args:
   - messages (required): OpenAI chat messages, e.g. [{role:"user", content:"Say hello"}]

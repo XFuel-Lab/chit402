@@ -104,7 +104,7 @@ Publish in this order, and not before the packages exist on npm:
 
 `xfuel-mcp` depends on `xfuel-sdk` ^0.6.1. A clean install of ^0.6.0 resolves a different, deprecated `xfuel-sdk` 0.6.0 whose default host is `https://api.xfuel.app`. The MCP default is `https://api.chit402.com` inside `src/config.ts`. It does not read the SDK default. Do not publish from this cleanup by itself.
 
-A `CHIT402_API_KEY` is sent only with a Chit402 URL or the default. An `XFUEL_API_KEY` is sent only with the `XFUEL_API_URL` host (or `api.xfuel.app`). A Chit402 key is never attached to an XFUEL URL.
+A `CHIT402_API_KEY` or `CHIT_API_KEY` is sent only when the resolved host is `api.chit402.com`, a `*.chit402.com` host, or loopback. Any other https host gets no key, and the process writes one stderr line. A Chit402 key is never attached to an `XFUEL_API_URL` host.
 
 ```powershell
 cd packages/mcp

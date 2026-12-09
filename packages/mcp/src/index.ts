@@ -10,9 +10,10 @@
  * stderr (console.error). Do not console.log on stdio. Never log API keys
  * or book sessions.
  */
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import type { Server } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -30,11 +31,13 @@ import {
 import { buildServer } from './server.js';
 import { buildServerCard } from './server-card.js';
 
-/** Constant-time bearer compare. Different lengths never call timingSafeEqual. */
+/**
+ * Constant-time bearer compare. Both sides are hashed to sha256 first, so a
+ * length mismatch does not return early and the compare is not case-folded.
+ */
 export function bearerMatches(presented: string, expected: string): boolean {
-  const left = Buffer.from(presented);
-  const right = Buffer.from(expected);
-  if (left.length !== right.length) return false;
+  const left = createHash('sha256').update(presented).digest();
+  const right = createHash('sha256').update(expected).digest();
   return timingSafeEqual(left, right);
 }
 
@@ -196,7 +199,8 @@ function invokedDirectly(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
-    return import.meta.url === pathToFileURL(entry).href;
+    // import.meta.url is realpath'd. argv[1] through an npm bin symlink is not.
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }
