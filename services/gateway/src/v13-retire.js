@@ -39,6 +39,7 @@ export async function retireLegacyRows(input = {}) {
   for (let i = 0; i < leaves.length; i += 1) {
     const row = leaves[i];
     if (!row || row.state === 'retired') continue;
+    if (typeof row.pendingStatement === 'string' && row.pendingStatement.length > 0) continue;
     const sealed = row.receiptId != null;
     if (!sealed && !OPEN.has(row.state)) continue;
     if (!row.txHash || typeof lookup !== 'function') {

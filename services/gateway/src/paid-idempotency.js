@@ -14,7 +14,9 @@
  * for 120 seconds. A pending_anchor or reorged 202 is replayed for the whole
  * tombstone (24 hours), including the same pending_id. After the replay
  * window, and until the tombstone expires, the answer is payment_outcome_held
- * and still not a second settle. That code means no refund row was written.
+ * and still not a second settle. A pending-statement handle uses the same
+ * code for 24 hours and tells the buyer the completion was already issued.
+ * It is not a statement that no refund row was written.
  *
  * rememberPaidFailure only fills a slot this request's begin created, and
  * only when the request carries the stamp begin wrote. A pre-verify refusal
@@ -26,7 +28,8 @@
  * directory 0700), resolved from this file, not from the process cwd. Or
  * CHIT_PAID_IDEMPOTENCY_FILE. It is skipped only while test switches are on.
  * A corrupt journal is renamed aside and keyed settles are refused until
- * that file is removed. A completed 200 does not keep the key.
+ * that file is removed. A completed 200 does not keep the completion.
+ * A pending-statement 200 keeps a three-field handle on the same slot.
  *
  * Re-presenting the same signed payment header is still the free retry.
  * This store is the additional guard for a new authorization.
@@ -39,6 +42,7 @@ import logger from './logger.js';
 import { clientRequestForRefusal, suppliedIdempotencyKey } from './request-binding.js';
 import { testSwitchesOn } from './test-switch.js';
 import { decodePaymentHeader, payerFromPaymentHeader, paymentHeaderNetwork } from './x402-facilitator.js';
+import { liveStateWord, pendingStatementEnabled } from './pending-statement.js';
 
 const TTL_MS = 120_000;
 const TOMBSTONE_MS = 24 * 60 * 60 * 1000;
@@ -62,6 +66,11 @@ export const GUARDED_PAID_CODES = new Set([
 ]);
 
 const HOLD_CODES = new Set(['pending_anchor', 'reorged']);
+const LIVE_STATES = new Set(['pending_anchor', 'anchor_overdue', 'refund_owed', 'released']);
+
+export const PAID_CAP_PER_PAYER = MAX_PER_PAYER;
+export const PAID_CAP_ENTRIES = MAX_ENTRIES;
+export const PAID_HANDLE_MESSAGE = 'This payment was already received for this key. Do not pay again. This response is not the completion. Fetch the statement from verify_url with the original payment header.';
 
 const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REQUEST_STAMPS = new WeakMap();
@@ -72,6 +81,9 @@ let loaded = false;
 let skipOutcome = false;
 let journalCorrupt = false;
 let limits = defaultLimits();
+let failPersistCount = 0;
+let skipPersistCount = 0;
+let failHandlePersist = false;
 
 function defaultLimits() {
   return {
@@ -260,10 +272,16 @@ function codeOf(body) {
   return null;
 }
 
-/** A body worth replaying. payment_ref means money moved, including inference_failed. */
-export function storesPaidOutcome(body) {
+/**
+ * Allowlist by kind. A 2xx is stored only when it is a 202 hold code.
+ * A handle is not stored here. A completion is never stored.
+ */
+export function storesPaidOutcome(body, status = null) {
   const code = codeOf(body);
   if (!code || !body || typeof body !== 'object') return false;
+  const numeric = Number(status);
+  const twoXx = Number.isInteger(numeric) && numeric >= 200 && numeric < 300;
+  if (twoXx) return numeric === 202 && HOLD_CODES.has(code);
   if (GUARDED_PAID_CODES.has(code) || HOLD_CODES.has(code)) return true;
   return typeof body.payment_ref === 'string' && body.payment_ref.length > 0;
 }
@@ -298,6 +316,24 @@ const FULL_BODY = {
   code: 'idempotency_unavailable',
   retryable: false,
 };
+
+function capBody(which) {
+  if (pendingStatementEnabled() !== true) return FULL_BODY;
+  const limit = which === 'payer' ? limits.maxPerPayer : limits.maxEntries;
+  const noun = limit === 1 ? 'paid call' : 'paid calls';
+  const who = which === 'payer'
+    ? `This wallet already has ${limit} ${noun} waiting on this list.`
+    : `This list already holds ${limit} ${noun}.`;
+  return {
+    error: {
+      message: `${who} The oldest slot frees 24 hours after it started. This call was not charged. Do not pay again for a key that is already on the list.`,
+      type: 'server_error',
+      code: 'idempotency_unavailable',
+    },
+    code: 'idempotency_unavailable',
+    retryable: false,
+  };
+}
 
 const UNAVAILABLE_BODY = {
   error: {
@@ -357,6 +393,12 @@ function ensureLoaded() {
 }
 
 function persist() {
+  if (skipPersistCount > 0) {
+    skipPersistCount -= 1;
+  } else if (failPersistCount > 0) {
+    failPersistCount -= 1;
+    return false;
+  }
   const file = journalFile();
   if (!file) return true;
   if (journalCorrupt) return false;
@@ -404,9 +446,29 @@ function payerCount(payer) {
 }
 
 function roomFor(payer) {
-  if (payerCount(payer) >= limits.maxPerPayer) return false;
-  if (slots.size >= limits.maxEntries) return false;
-  return true;
+  if (payerCount(payer) >= limits.maxPerPayer) return 'payer';
+  if (slots.size >= limits.maxEntries) return 'total';
+  return null;
+}
+
+function liveWord(paymentRef) {
+  if (pendingStatementEnabled() !== true) return null;
+  try {
+    const word = liveStateWord(paymentRef);
+    if (word === 'reorged' || LIVE_STATES.has(word)) return word;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function applyLiveWord(body, status) {
+  if (body?.state === 'reorged') return;
+  const live = liveWord(body?.payment_ref);
+  if (!live) return;
+  const code = codeOf(body);
+  if (Number(status) === 202 && code === 'pending_anchor' && live === 'released') return;
+  body.state = live;
 }
 
 function copyHandle(body, from) {
@@ -427,14 +489,44 @@ function heldDecision(slot) {
   return paidDecision(409, body);
 }
 
+function handleDecision(slot) {
+  const stored = slot?.outcome?.body;
+  const pendingId = boundedString(stored?.pending_id, 80);
+  const verifyUrl = boundedString(stored?.verify_url, 300);
+  const paymentRef = boundedString(stored?.payment_ref, 200);
+  const body = {
+    error: {
+      message: PAID_HANDLE_MESSAGE,
+      type: 'payment_outcome_held',
+      code: 'payment_outcome_held',
+    },
+    code: 'payment_outcome_held',
+    retryable: false,
+    paid: true,
+    message: PAID_HANDLE_MESSAGE,
+  };
+  if (pendingId) body.pending_id = pendingId;
+  if (verifyUrl) body.verify_url = verifyUrl;
+  if (paymentRef) body.payment_ref = paymentRef;
+  const live = paymentRef ? liveWord(paymentRef) : null;
+  if (live) body.state = live;
+  if (typeof slot?.authorizationNonce === 'string') body.authorization_nonce = slot.authorizationNonce;
+  if (typeof slot?.network === 'string') body.network = slot.network;
+  return paidDecision(409, body);
+}
+
 function decisionFor(slot, digest) {
   if (digest !== slot.digest) return paidDecision(409, CONFLICT_BODY);
   const now = clock();
   const outcome = slot.outcome;
+  if (outcome && outcome.kind === 'handle') return handleDecision(slot);
   if (outcome && outcome.body) {
     const age = now - Number(outcome.at);
-    if (HOLD_CODES.has(codeOf(outcome.body)) || age <= limits.ttlMs) {
-      return paidDecision(Number(outcome.status) || 409, outcome.body, outcome.retryAfter ?? null);
+    const code = codeOf(outcome.body);
+    if (HOLD_CODES.has(code) || age <= limits.ttlMs) {
+      const body = cloneBody(outcome.body);
+      if (HOLD_CODES.has(code)) applyLiveWord(body, outcome.status);
+      return paidDecision(Number(outcome.status) || 409, body, outcome.retryAfter ?? null);
     }
   }
   return heldDecision(slot);
@@ -472,7 +564,8 @@ export function beginPaidIdempotency(req) {
     if (slot.payer !== ctx.payer) return null;
     return decisionFor(slot, ctx.digest);
   }
-  if (!roomFor(ctx.payer)) return paidDecision(503, FULL_BODY);
+  const blocked = roomFor(ctx.payer);
+  if (blocked) return paidDecision(503, capBody(blocked));
   const facts = paymentFacts(req);
   slots.set(ctx.id, {
     payer: ctx.payer,
@@ -488,6 +581,23 @@ export function beginPaidIdempotency(req) {
     return paidDecision(503, UNAVAILABLE_BODY);
   }
   return null;
+}
+
+/**
+ * A stored handle stays. A 200 that goes out without keepSlot must not
+ * delete it, or a new authorization could settle twice.
+ */
+export function forgetPaidHandle(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  const slot = slots.get(ctx.id);
+  if (!slot || slot.outcome?.kind !== 'handle') return false;
+  if (!slot.stamp || slot.stamp !== requestStamp(req)) return false;
+  if (slot.outcome.kind === 'handle') return false;
+  slots.delete(ctx.id);
+  persist();
+  return true;
 }
 
 /** Drop a slot whose outcome was never recorded. A recorded failure stays. */
@@ -514,7 +624,7 @@ export function rememberPaidFailure(req, failure) {
   if (journalCorrupt) return false;
   const ctx = contextOf(req);
   const body = failure?.body;
-  if (!ctx || !storesPaidOutcome(body)) return false;
+  if (!ctx || !storesPaidOutcome(body, failure?.status)) return false;
   if (skipOutcome) return false;
   let encoded;
   try {
@@ -542,6 +652,44 @@ export function rememberPaidFailure(req, failure) {
   return true;
 }
 
+/**
+ * Three-field handle on the slot begin created. The object is built from
+ * the three checked fields. A failed persist leaves the slot outcome-null.
+ */
+export function rememberPaidHandle(req, handle) {
+  ensureLoaded();
+  if (journalCorrupt) return false;
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  const pendingId = boundedString(handle?.pending_id, 80);
+  const verifyUrl = boundedString(handle?.verify_url, 300);
+  const paymentRef = boundedString(handle?.payment_ref, 200);
+  if (!pendingId || !verifyUrl || !paymentRef) return false;
+  if (!/^[0-9a-f]{32}$/.test(pendingId)) return false;
+  const body = { pending_id: pendingId, verify_url: verifyUrl, payment_ref: paymentRef };
+  if (Object.keys(body).length !== 3) return false;
+  const prev = slots.get(ctx.id);
+  if (!prev || prev.outcome || prev.digest !== ctx.digest || prev.payer !== ctx.payer) return false;
+  if (!prev.stamp || prev.stamp !== requestStamp(req)) return false;
+  prev.outcome = {
+    status: 409,
+    kind: 'handle',
+    body,
+    retryAfter: null,
+    at: clock(),
+  };
+  if (failHandlePersist) {
+    failHandlePersist = false;
+    prev.outcome = null;
+    return false;
+  }
+  if (!persist()) {
+    prev.outcome = null;
+    return false;
+  }
+  return true;
+}
+
 /** x-should-retry: false on a stored after-payment result, and remember it. */
 export function guardPaidFailure(req, res, failure) {
   if (!storesPaidOutcome(failure?.body)) return;
@@ -556,6 +704,9 @@ export function resetPaidIdempotencyForTests() {
   loaded = false;
   journalCorrupt = false;
   limits = defaultLimits();
+  failPersistCount = 0;
+  skipPersistCount = 0;
+  failHandlePersist = false;
   const file = journalFile();
   if (!file) return;
   const dir = path.dirname(file);
@@ -573,6 +724,39 @@ export function setPaidIdempotencyClockForTests(fn) {
 
 export function setSkipPaidOutcomeForTests(on) {
   skipOutcome = !!on;
+}
+
+export function failNextPaidPersistsForTests(count = 1) {
+  if (!testSwitchesOn()) return;
+  failPersistCount = count;
+}
+
+/** Let the next persists succeed, then failNextPaidPersistsForTests applies. */
+export function skipNextPaidPersistsForTests(count = 1) {
+  if (!testSwitchesOn()) return;
+  skipPersistCount = count;
+}
+
+/** True when this request opened an idempotency slot that must hold a handle. */
+export function paidIdempotencyArmed(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  return slots.has(ctx.id);
+}
+
+/** True when this request's slot holds a pending-statement handle. */
+export function paidHandleStored(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  const slot = slots.get(ctx.id);
+  return slot?.outcome?.kind === 'handle';
+}
+
+export function failNextHandlePersistForTests() {
+  if (!testSwitchesOn()) return;
+  failHandlePersist = true;
 }
 
 export function setPaidIdempotencyLimitsForTests(next = null) {

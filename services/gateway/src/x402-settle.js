@@ -1448,6 +1448,12 @@ export async function settleBoundPayment({
   // serves the stored response only when it opted in and the bytes are still here.
   if (spent) {
     const prior = await settlementReplay(challenge, resourceHave, cfg);
+    if (serveStoredResponse === true && replayBytesReady(nonce)) {
+      const replay = decideReplay(req, prior, {
+        resourceHave, issued, paymentHeader, nonce, serveStoredResponse,
+      });
+      if (replay) return replay;
+    }
     const housed = await houseIntakeReplay(challenge, paymentHeader, cfg, baseUrl);
     if (housed) return housed;
     if (isSolanaNetwork(challenge.network) && typeof active.findHoldHandleByKey === 'function') {

@@ -58,7 +58,8 @@ import {
   takeServedReceipt,
 } from './paid-response-replay.js';
 import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
-import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, storesPaidOutcome } from './paid-idempotency.js';
+import { abortUnfinishedPaidIdempotency, forgetPaidHandle, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, paidHandleStored, paidIdempotencyArmed, rememberPaidHandle, storesPaidOutcome } from './paid-idempotency.js';
+import { loadPendingStatementFlag, prepareHousePendingCompletion } from './pending-statement.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
 import { lateVerifyUrl } from './late-issue.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
@@ -1892,6 +1893,7 @@ export async function buildReceipt({
     err.code = issued?.body?.code || issued?.body?.state || 'verify_failed';
     err.state = issued?.body?.state || null;
     err.finality = issued?.body?.finality || null;
+    err.replay = issued?.replay === true;
     if (issued?.body?.pending_id) {
       err.pending_id = issued.body.pending_id;
       err.verify_url = issued.body.verify_url;
@@ -2254,12 +2256,15 @@ export function applyPaidBodyIdempotency(req, res, status, body) {
   }
   const owed = status !== 200 && storesPaidOutcome(body);
   if (owed) guardPaidFailure(req, res, { status, body, retryAfter: null });
-  else if (req) abortUnfinishedPaidIdempotency(req);
+  else if (req) {
+    if (!abortUnfinishedPaidIdempotency(req)) forgetPaidHandle(req);
+  }
   return owed;
 }
 
-function finishPaidBody(res, req, status, body, receipt) {
-  applyPaidBodyIdempotency(req, res, status, body);
+function finishPaidBody(res, req, status, body, receipt, opts = null) {
+  const keepSlot = opts != null && opts.keepSlot === true;
+  if (!keepSlot) applyPaidBodyIdempotency(req, res, status, body);
   const bytes = Buffer.from(JSON.stringify(body));
   const nonce = req ? extractPaymentNonce(req) : null;
   if (nonce) {
@@ -2274,6 +2279,29 @@ function finishPaidBody(res, req, status, body, receipt) {
   res.status(status);
   res.setHeader('content-type', 'application/json; charset=utf-8');
   return res.end(bytes);
+}
+
+async function sendPendingCompletion(res, req, metering, envelope, completion) {
+  const handle = {
+    pending_id: envelope?.pending_id,
+    verify_url: envelope?.verify_url,
+    payment_ref: metering?.payment?.ref,
+  };
+  try {
+    rememberPaidHandle(req, handle);
+  } catch { /* the keyed call falls back to the 202 hold below */ }
+  // A handle-write failure on a keyed call falls back to the 202 hold, which is money-safe.
+  if (paidIdempotencyArmed(req) && paidHandleStored(req) !== true) return false;
+  try {
+    if (metering?.payment?.ref) {
+      await setX402PaymentResponseHeaders(res, {
+        ref: metering.payment.ref,
+        network: metering.payment.network,
+        payer: null,
+      });
+    }
+  } catch { /* the body still goes out; no receipt headers are set */ }
+  return finishPaidBody(res, req, 200, { ...completion, chit402_pending: envelope }, null, { keepSlot: true });
 }
 
 async function setReceiptHeaders(res, receipt, resourceUrl = null) {
@@ -2852,6 +2880,7 @@ export function registerOpenAIRoutes(app, {
   rateLimit, authenticate, isAuthorised, ledger = null, registry = null,
   sessionStore = null, bookPolicy = null, spendHolds = null,
 } = {}) {
+  loadPendingStatementFlag(process.env);
   // Base middleware chain for all /v1 routes (no auth — that's route-specific)
   const baseChain = [openAiErrorShape, bearerToApiKey, rateLimit].filter(Boolean);
   // Routes that require authentication use the full chain
@@ -2925,23 +2954,29 @@ export function registerOpenAIRoutes(app, {
           return null;
         }
       }
-      const code = failure.body && failure.body.code;
-      if (
-        code === 'pending_anchor'
-        || code === 'not_settled'
-        || code === 'refund_owed'
-        || code === 'intake_not_booked'
-        || code === 'intake_unavailable'
-        || failure.status === 202
-        || failure.status === 409
-      ) {
-        abortServedReceipt(extractPaymentNonce(req));
-      }
-      setPaidRetryAfter(res, failure);
-      guardPaidFailure(req, res, failure);
-      res.status(failure.status).json(failure.body);
-      return null;
+      const pending = await prepareHousePendingCompletion({ req, err, failure });
+      if (pending && pending.envelope) return { chit402Pending: pending.envelope, pendingHold: failure };
+      return sendHouseHold(res, req, failure);
     }
+  }
+
+  function sendHouseHold(res, req, failure) {
+    const code = failure.body && failure.body.code;
+    if (
+      code === 'pending_anchor'
+      || code === 'not_settled'
+      || code === 'refund_owed'
+      || code === 'intake_not_booked'
+      || code === 'intake_unavailable'
+      || failure.status === 202
+      || failure.status === 409
+    ) {
+      abortServedReceipt(extractPaymentNonce(req));
+    }
+    setPaidRetryAfter(res, failure);
+    guardPaidFailure(req, res, failure);
+    res.status(failure.status).json(failure.body);
+    return null;
   }
 
   async function plainReceipt(res, build) {
@@ -3475,6 +3510,27 @@ export function registerOpenAIRoutes(app, {
       reqHost,
     }));
     if (!receipt) return undefined;
+    if (receipt.chit402Pending) {
+      const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
+        id,
+        object: 'chat.completion',
+        created,
+        model: catalogModel,
+        choices: [
+          {
+            index: 0,
+            message: toolCalls
+              ? { role: 'assistant', content: content || null, tool_calls: toolCalls }
+              : { role: 'assistant', content },
+            finish_reason: toolCalls ? 'tool_calls' : 'stop',
+          },
+        ],
+        usage,
+        chit: chitDisclosure(requestedModel, echoModel),
+      });
+      if (sent === false) return sendHouseHold(res, req, receipt.pendingHold);
+      return sent;
+    }
     stampLegacySolana(res, metering.payment);
 
     await setReceiptHeaders(res, receipt, paidResourceUrl(baseUrl, resourcePath));
@@ -3950,6 +4006,22 @@ export function registerOpenAIRoutes(app, {
       reqHost,
     }));
     if (!receipt) return undefined;
+    if (receipt.chit402Pending) {
+      const shaped = toResponsesOutput(content, toolCalls);
+      const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
+        id,
+        object: 'response',
+        created_at: created,
+        model: echoModel,
+        status: 'completed',
+        output: shaped.output,
+        output_text: shaped.output_text,
+        usage,
+        chit: chitDisclosure(requestedModel, echoModel),
+      });
+      if (sent === false) return sendHouseHold(res, req, receipt.pendingHold);
+      return sent;
+    }
     stampLegacySolana(res, metering.payment);
 
     await setReceiptHeaders(res, receipt, paidResourceUrl(baseUrl, '/v1/responses'));

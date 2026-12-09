@@ -1,4 +1,5 @@
 import config from './config.js';
+import { pendingStatementEnabled } from './pending-statement.js';
 import { isX402Enabled, defaultRail, toCaip2Network, usdcFor, BAZAAR_DISCOVERY_TAGS } from './x402-adapter.js';
 import { buildIconUrl } from './xfuel-icon.js';
 import { LISTING_VARIANT_A, LISTING_VARIANT_B } from './listing-copy.js';
@@ -1035,11 +1036,55 @@ export function buildX402Manifest(baseUrl = '') {
  *
  * @param {string} baseUrl  resolved public base URL; '' → omit `servers`
  */
+const CHAT_PENDING_SCHEMA = {
+  type: 'object',
+  description:
+    'Served only when PENDING_STATEMENT_ENABLED is on and the booked line is not yet anchored. '
+    + 'A signed statement envelope (schema chit402.cs2.pending.v1), not a receipt. '
+    + 'Keys: schema, pending_id, state, anchor_deadline, verify_url, jws.',
+  properties: {
+    schema: { type: 'string', enum: ['chit402.cs2.pending.v1'] },
+    pending_id: { type: 'string' },
+    state: { type: 'string', enum: ['pending_anchor'] },
+    anchor_deadline: { type: 'integer' },
+    verify_url: { type: 'string' },
+    jws: { type: 'string' },
+  },
+};
+
+const RESPONSES_PENDING_SCHEMA = {
+  type: 'object',
+  description:
+    'Served only when PENDING_STATEMENT_ENABLED is on and the booked line is not yet anchored. '
+    + 'Same envelope as POST /v1/chat/completions. Not a receipt.',
+};
+
+function schemaWithPending(base, pending) {
+  if (pendingStatementEnabled() !== true) return base;
+  return {
+    ...base,
+    properties: {
+      ...base.properties,
+      xfuel: {
+        ...base.properties.xfuel,
+        description: `${base.properties.xfuel.description}. Omitted on a pending-statement 200, which has no released receipt yet.`,
+      },
+      chit402_pending: pending,
+    },
+  };
+}
+
+function whenPending(extra) {
+  return pendingStatementEnabled() === true ? extra : '';
+}
+
 export function buildOpenApiSpec(baseUrl = '') {
   const base = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
   const x = config.x402;
   const solanaEnabled = x.solana?.enabled && x.solana?.payTo;
   const ownershipProofs = [x.payTo, solanaEnabled ? x.solana.payTo : null].filter(Boolean);
+  const chatSchema = schemaWithPending(CHAT_COMPLETIONS_OUTPUT_SCHEMA, CHAT_PENDING_SCHEMA);
+  const responsesSchema = schemaWithPending(RESPONSES_OUTPUT_SCHEMA, RESPONSES_PENDING_SCHEMA);
 
   const paymentInfo = {
     price: { mode: 'fixed', currency: 'USD', amount: '0.002' },
@@ -1061,7 +1106,14 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'The first non-empty value of Idempotency-Key, X-Idempotency-Key, or body idempotency_key is used. '
       + 'An empty value is skipped. A supplied key must be a string of 1 to 200 characters of printable ASCII '
       + '(0x21-0x7e). A non-string, including a JSON number, is 400 invalid_idempotency_key and is not settled. '
-      + 'An absent key stays unguarded.',
+      + 'An absent key stays unguarded.'
+      + whenPending(
+        ' A pending-statement 200 keeps a three-field handle (pending_id, verify_url, payment_ref) on that same slot. '
+        + 'A later new authorization with the same key is 409 payment_outcome_held for 24 hours and does not settle again. '
+        + 'Each wallet holds at most 16 keyed slots. The list holds at most 256. The next keyed call is 503 idempotency_unavailable before settle. '
+        + 'While the flag is on, that message names the limit and says a slot frees 24 hours after the oldest call started, and that this call was not charged. '
+        + 'While the flag is off, a full list says "Idempotency store is full. Do not pay again for a key that already settled."',
+      ),
     schema: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[\\x21-\\x7E]+$' },
   };
   const paidHoldResponses = {
@@ -1077,13 +1129,26 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'and the message is "Payment accepted. Receipt pending anchor. Do not pay again." '
         + 'pending_id, verify_url, and Retry-After 30 stay. Resending the same payment header is free. '
         + 'A new authorization with the same Idempotency-Key returns this same 202, including the same pending_id, '
-        + 'for 24 hours and does not settle again.',
+        + 'for 24 hours and does not settle again.'
+        + whenPending(
+          ' This 202 is also the response for a row still awaiting a block, for a truthy stream, and when signing or storing a pending statement fails. '
+          + 'A keyed replay of a stored 202 can report pending_anchor, anchor_overdue, refund_owed, or reorged. '
+          + 'It does not put released inside a 202 pending_anchor. '
+          + 'A pending-statement 200 is the exception: a later new authorization is the handle 409, not this 202.',
+        ),
     },
     409: {
       description:
         'After payment: refund_owed, not_settled, payment_replayed, or payment_outcome_held. retryable is false. '
         + 'x-should-retry is false. A retry with the same Idempotency-Key does not settle again. '
-        + 'payment_outcome_held means the outcome was not stored or its 120 second copy expired, and no refund row was written.',
+        + 'payment_outcome_held means the outcome was not stored or its 120 second copy expired, and no refund row was written.'
+        + whenPending(
+          ' A pending-statement handle is the other use of this code. Its body carries pending_id, verify_url, payment_ref, a live state word, authorization_nonce, and network. '
+          + 'The message says this key already received a payment, not to pay again, and that this response is not the completion. '
+          + 'Fetch the statement from verify_url with the original payment header. A new authorization cannot read the statement. '
+          + 'The same payment header can still return the completion. '
+          + 'It does not include the completion, the statement, or a payer address. It does not mean that no refund row was written.',
+        ),
     },
     503: {
       description:
@@ -1091,7 +1156,11 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'retryable is false. x-should-retry is false. intake_not_booked says '
         + '"Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again." '
         + 'inference_failed says "Payment collected; refund owed. Do not pay again." '
-        + 'A retry with the same Idempotency-Key does not settle again.',
+        + 'A retry with the same Idempotency-Key does not settle again.'
+        + whenPending(
+          ' Before settle, the 17th keyed call from one wallet, or the 257th across wallets, is 503 idempotency_unavailable. '
+          + 'While the flag is on, the message says this wallet already has 16 paid calls waiting, or the list already holds 256, that the oldest slot frees 24 hours after it started, and that this call was not charged.',
+        ),
     },
   };
 
@@ -1115,10 +1184,15 @@ export function buildOpenApiSpec(baseUrl = '') {
       },
     },
     responses: {
-      200: {
-        description: 'Chat completion with Chit receipt',
+        200: {
+        description: 'Chat completion with Chit receipt'
+          + whenPending(
+            '. When PENDING_STATEMENT_ENABLED is on and the line is booked but not yet anchored, '
+            + 'the body is the completion plus chit402_pending and does not include a released xfuel receipt. '
+            + 'That 200 is served only when the feature is enabled.',
+          ),
         content: {
-          'application/json': { schema: CHAT_COMPLETIONS_OUTPUT_SCHEMA },
+          'application/json': { schema: chatSchema },
         },
       },
       402: { description: 'Payment Required' },
@@ -1146,9 +1220,13 @@ export function buildOpenApiSpec(baseUrl = '') {
     },
     responses: {
       200: {
-        description: 'Chat completion with Chit receipt (same shape as /v1)',
+        description: 'Chat completion with Chit receipt (same shape as /v1)'
+          + whenPending(
+            '. When PENDING_STATEMENT_ENABLED is on, '
+            + 'a booked line that is not yet anchored includes chit402_pending. Served only when the feature is enabled.',
+          ),
         content: {
-          'application/json': { schema: CHAT_COMPLETIONS_OUTPUT_SCHEMA },
+          'application/json': { schema: chatSchema },
         },
       },
       402: { description: 'Payment Required' },
@@ -1201,9 +1279,13 @@ export function buildOpenApiSpec(baseUrl = '') {
     },
     responses: {
       200: {
-        description: 'Responses output with Chit receipt',
+        description: 'Responses output with Chit receipt'
+          + whenPending(
+            '. When PENDING_STATEMENT_ENABLED is on and the line is booked but not yet anchored, '
+            + 'the body also includes chit402_pending. Served only when the feature is enabled.',
+          ),
         content: {
-          'application/json': { schema: RESPONSES_OUTPUT_SCHEMA },
+          'application/json': { schema: responsesSchema },
         },
       },
       402: { description: 'Payment Required' },

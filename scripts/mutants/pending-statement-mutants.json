@@ -1,0 +1,219 @@
+{
+  "about": "Pending-statement mutants. Run with scripts/mutants/run-mutants.mjs --list this file.",
+  "timeoutSec": 180,
+  "suites": {
+    "ps": {
+      "cwd": "services/gateway",
+      "argv": ["node", "--test", "--test-concurrency=1", "--test-force-exit", "test/pending-statement.test.mjs"],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "ISSUER_KEY_NOT_BEFORE": "2020-01-01T00:00:00.000Z",
+        "HUB_CATALOG_OFFLINE": "true"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "M1_drop_leaf_prefix",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const hashed = leafHash\\(lineBytes\\);",
+      "replace": "const hashed = { ok: true, hash: (await import('node:crypto')).createHash('sha256').update(lineBytes).digest() };",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M2_recompute_line",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const hex = typeof row\\.line === 'string' \\? row\\.line : '';",
+      "replace": "const hex = 'ab'.repeat(((typeof row.line === 'string' ? row.line.length : 2) / 2));",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M3_sign_on_get",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "export function serveHousePending\\(\\{ receiptId, paymentHeader \\} = \\{\\}\\) \\{",
+      "replace": "export function serveHousePending({ receiptId, paymentHeader } = {}) {\n  void signJwsAsync;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M4_typ_jwt",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "export const PENDING_TYP = 'chit402-pending-anchor\\+jwt';",
+      "replace": "export const PENDING_TYP = 'JWT';",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M5_payload_from",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "finality,\\n    cs2_leaf_hash:",
+      "replace": "from: '0x' + '11'.repeat(20),\n    finality,\n    cs2_leaf_hash:",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M6_payload_task_id",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "schema: PENDING_SCHEMA,\\n    state: 'pending_anchor',",
+      "replace": "schema: PENDING_SCHEMA,\n    v: 13,\n    task_id: 'task',\n    state: 'pending_anchor',",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M7_flag_check_removed",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(pendingStatementEnabled\\(\\) !== true\\) return null;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M8_invalid_flag_accepted",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "\\} catch \\{\\n    const refused = new Error\\(`\\$\\{PENDING_STATEMENT_FLAG\\} is invalid`\\);\\n    refused\\.code = 'pending_statement_flag_invalid';\\n    throw refused;\\n  \\}",
+      "replace": "} catch {\n    on = true;\n  }",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M9_allowlist_removed",
+      "file": "services/gateway/src/paid-idempotency.js",
+      "find": "if \\(twoXx\\) return numeric === 202 && HOLD_CODES\\.has\\(code\\);",
+      "replace": "if (twoXx) return typeof body.payment_ref === 'string' && body.payment_ref.length > 0;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M10_handle_fourth_key",
+      "file": "services/gateway/src/paid-idempotency.js",
+      "find": "const body = \\{ pending_id: pendingId, verify_url: verifyUrl, payment_ref: paymentRef \\};\\n  if \\(Object\\.keys\\(body\\)\\.length !== 3\\) return false;",
+      "replace": "const body = { pending_id: pendingId, verify_url: verifyUrl, payment_ref: paymentRef, extra: 'x' };\n  if (Object.keys(body).length !== 4) return false;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M11_handle_after_200",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "try \\{\\n    rememberPaidHandle\\(req, handle\\);\\n  \\} catch \\{ /\\* the keyed call falls back to the 202 hold below \\*/ \\}",
+      "replace": "try {\n    const ended = finishPaidBody(res, req, 200, { ...completion, chit402_pending: envelope }, null, { keepSlot: true });\n    rememberPaidHandle(req, handle);\n    return ended;\n  } catch { /* money already moved; the 200 still goes out */ }",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M12_abort_drops_slot",
+      "file": "services/gateway/src/paid-idempotency.js",
+      "find": "if \\(slot\\.outcome\\.kind === 'handle'\\) return false;\\n  slots\\.delete\\(ctx\\.id\\);",
+      "replace": "slots.delete(ctx.id);",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M13_replay_returns_completion",
+      "file": "services/gateway/src/paid-idempotency.js",
+      "find": "if \\(outcome && outcome\\.kind === 'handle'\\) return handleDecision\\(slot\\);",
+      "replace": "if (outcome && outcome.kind === 'handle') return paidDecision(200, { choices: [{ message: { content: 'x' } }], chit402_pending: { jws: 'x' } });",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M14_sign_failure_returns_200",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "\\} catch \\{\\n    return null;\\n  \\}\\n\\}\\n\\nfunction normTx",
+      "replace": "} catch {\n    return { envelope: { schema: 'chit402.cs2.pending.v1', pending_id: pendingId, state: 'pending_anchor', anchor_deadline: 1, verify_url: verifyUrl, jws: 'x' } };\n  }\n}\n\nfunction normTx",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M15_stream_returns_200",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(req\\?\\.body\\?\\.stream\\) return null;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M16_cap_removed",
+      "file": "services/gateway/src/paid-idempotency.js",
+      "find": "if \\(blocked\\) return paidDecision\\(503, capBody\\(blocked\\)\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M17_watcher_ignores_stored_deadline",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "function signedAnchorDeadline\\(row\\) \\{\\n  if \\(!row \\|\\| typeof row\\.pendingStatement !== 'string' \\|\\| row\\.pendingStatement\\.length === 0\\) return null;",
+      "replace": "function signedAnchorDeadline(row) {\n  return 0;\n  if (!row || typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) return null;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M18_seal_skips_state_check",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(!commitStateIsPendingAnchor\\(row\\)\\) continue;",
+      "replace": "if (!row) continue;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M19_retire_does_not_skip",
+      "file": "services/gateway/src/v13-retire.js",
+      "find": "if \\(typeof row\\.pendingStatement === 'string' && row\\.pendingStatement\\.length > 0\\) continue;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M20_floor_removed",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "seconds < DEADLINE_FLOOR_SECONDS",
+      "replace": "seconds < 0",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M21_public_get_gains_a_key",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "const body = attachStage\\(\\{ state, finality, pending_id: row\\.pendingId \\}, row\\);",
+      "replace": "const body = attachStage({ state, finality, pending_id: row.pendingId, leaked: true }, row);",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M22_persist_call_removed",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const stored = storePendingStatement\\(dir, row\\.paymentRef, bytes\\);",
+      "replace": "const stored = { ok: false, reason: 'statement_not_stored' };",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M23_handle_write_removed",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "rememberPaidHandle\\(req, handle\\);",
+      "replace": "void handle;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M24_hour_start_ceil",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const hourStart = Math\\.floor\\(blockTime / 3600\\) \\* 3600;",
+      "replace": "const hourStart = Math.ceil(blockTime / 3600) * 3600;",
+      "nth": 1,
+      "suite": "ps"
+    },
+    {
+      "id": "M25_second_statement_on_replay",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "const row = intakeRowForHeader\\(paymentHeader, challenge\\);\\n  if \\(!row\\) return null;",
+      "replace": "const row = intakeRowForHeader(paymentHeader, challenge);\n  if (!row) return null;\n  if (typeof row.pendingStatement === 'string') { try { const { signJwsAsync, getIssuerKid } = await import('./issuer-key.js'); await signJwsAsync({ schema: 'chit402.cs2.pending.v1', state: 'pending_anchor' }, { typ: 'chit402-pending-anchor+jwt', kid: getIssuerKid(), jku: null, capKind: null }); } catch { /* a second signature */ } }",
+      "nth": 1,
+      "suite": "ps"
+    }
+  ]
+}

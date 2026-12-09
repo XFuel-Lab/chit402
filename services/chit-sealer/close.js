@@ -701,6 +701,8 @@ function blockHashMatches(point, leaf) {
 /**
  * Base leaves that may enter this close. A missing finality field is pending.
  * A reorged row is not sealable. Every remaining row is checked against F.
+ * Refund marking is not done here. It is gateway-process-only: one process,
+ * no external caller, under the intake file lock.
  */
 export function sealCandidates(leaves, point) {
   const out = [];
