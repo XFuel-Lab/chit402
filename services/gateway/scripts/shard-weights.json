@@ -134,6 +134,7 @@
   "test/payment-binding-hardening.test.mjs": 2142,
   "test/payment-binding.test.mjs": 196,
   "test/payment-response-header.test.mjs": 884,
+  "test/pending-statement.test.mjs": 2800,
   "test/persist-webhook-ownerkey.test.mjs": 23555,
   "test/post-anchor-cleanup.test.mjs": 11722,
   "test/post-settle-hold.test.mjs": 932,
