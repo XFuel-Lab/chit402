@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import logger from './logger.js';
 import { verifyPayment, settlePayment, challengeStore as defaultStore } from './x402-adapter.js';
 import { decodePaymentHeader, isSolanaNetwork, toCaip2Network, toPaymentPayload } from './x402-facilitator.js';
+import { abortUnfinishedPaidIdempotency, beginPaidIdempotency } from './paid-idempotency.js';
 import {
   assertX402Boot,
   bindingEnforced,
@@ -976,9 +977,14 @@ function awaitingReplayMiss() {
     status: 503,
     retryAfter: 1,
     body: {
-      error: { code: 'intake_not_booked', type: 'server_error' },
+      error: {
+        code: 'intake_not_booked',
+        type: 'server_error',
+        message: 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.',
+      },
       code: 'intake_not_booked',
-      retryable: true,
+      message: 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.',
+      retryable: false,
       paid: true,
     },
   };
@@ -1840,6 +1846,19 @@ export async function settleBoundPayment({
     try { active.markSubmitted(nonce); } catch { /* store */ }
   }
 
+  // The slot is fsynced before /settle. A failed write refuses the settle.
+  // A crash after the transfer and before the outcome is filled fail-closes
+  // to payment_outcome_held. The stored result is served only after verify.
+  const claimed = beginPaidIdempotency(req);
+  if (claimed) {
+    if (lateRow) {
+      try { active.abortLate(lateRow.pending_id); } catch { /* store */ }
+    }
+    try { active.revertSubmitted(nonce, owner); } catch { /* store */ }
+    release();
+    lateRow = null;
+    return claimed;
+  }
   let settled;
   try {
     settled = await settlePayment(paymentHeader, gwOpts);
@@ -1848,6 +1867,7 @@ export async function settleBoundPayment({
     return await hold('transport', 'settle_failed');
   }
   if (!settled?.sent) {
+    abortUnfinishedPaidIdempotency(req);
     if (lateRow) {
       try { active.abortLate(lateRow.pending_id); } catch { /* store */ }
     }

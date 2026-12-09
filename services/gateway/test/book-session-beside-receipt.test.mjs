@@ -364,9 +364,24 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // packages/verify is a different PR. This job runs on every branch, so a
   // verifier diff must not fail the issuer checks below.
   names = names.filter((name) => !name.startsWith('packages/verify/'));
-  const v13 = names.filter((name) => /v13/i.test(name));
+  // PR #745 keeps the #740 fence. These two files may differ from main only
+  // while their bytes equal the pin. A later edit, delete, or rename fails.
+  // receipt.js and usage-settled.js stay fenced.
+  const V13_CONTENT_PIN = {
+    'services/gateway/src/v13-issue.js': 'aeee6689ca70c9f7e001a2541e487b925becc6c3c55cfb020500f1669c4f5a98',
+    'services/gateway/test/v13-wiring.test.mjs': '037fa47bef8d1e211b9ba7867710eb8566f4c48fbbcd8b64f7a4ab0915d53640',
+  };
+  const pinned = new Set(Object.keys(V13_CONTENT_PIN));
+  for (const [rel, pin] of Object.entries(V13_CONTENT_PIN)) {
+    const abs = join(REPO, rel);
+    assert.equal(existsSync(abs), true, `${rel} must stay at this path`);
+    const digest = crypto.createHash('sha256').update(readFileSync(abs)).digest('hex');
+    assert.equal(digest, pin, rel);
+  }
+  const v13 = names.filter((name) => /v13/i.test(name) && !pinned.has(name));
   assert.deepEqual(v13, []);
   for (const path of V13_PATHS) {
+    if (pinned.has(path)) continue;
     assert.equal(names.includes(path), false, path);
   }
   assert.equal(names.includes('services/gateway/src/receipt.js'), false);

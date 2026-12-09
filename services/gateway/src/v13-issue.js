@@ -314,12 +314,19 @@ function delayMs(ms) {
   });
 }
 
+const INTAKE_COLLECT_MESSAGE = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.';
+
 function intakeBusy(input) {
   note(input, 'intake_not_booked');
   const body = {
-    error: { code: 'intake_not_booked', type: 'server_error' },
+    error: {
+      code: 'intake_not_booked',
+      type: 'server_error',
+      message: INTAKE_COLLECT_MESSAGE,
+    },
     code: 'intake_not_booked',
-    retryable: true,
+    message: INTAKE_COLLECT_MESSAGE,
+    retryable: false,
     paid: true,
   };
   return {

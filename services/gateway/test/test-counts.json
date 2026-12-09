@@ -1,6 +1,6 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 3253,
+  "total": 3266,
   "skipped": 3,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
@@ -131,6 +131,7 @@
     "test/owner-store-durable.test.mjs": 2,
     "test/owner-view-audience.test.mjs": 2,
     "test/owner-view.test.mjs": 16,
+    "test/paid-idempotency.test.mjs": 12,
     "test/paid-route-binding.test.mjs": 15,
     "test/paid-route-replay.test.mjs": 8,
     "test/payer-binding-eip712.test.mjs": 28,
@@ -138,7 +139,7 @@
     "test/payment-binding.test.mjs": 10,
     "test/payment-response-header.test.mjs": 5,
     "test/persist-webhook-ownerkey.test.mjs": 17,
-    "test/post-anchor-cleanup.test.mjs": 97,
+    "test/post-anchor-cleanup.test.mjs": 98,
     "test/post-settle-hold.test.mjs": 45,
     "test/post-settle-stamp-http.test.mjs": 4,
     "test/pr520-mustfix.test.mjs": 7,

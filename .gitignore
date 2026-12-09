@@ -24,6 +24,7 @@ backend/ibc/transactions.json
 # Durable task/receipt store (PersistentTaskStore snapshots)
 services/gateway/.data/
 .data/
+**/data/paid-idempotency.json*
 
 node_modules
 dist
