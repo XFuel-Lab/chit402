@@ -21,7 +21,7 @@ import {
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
-import { healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { handleHouse, healUnbookedSettlements, houseAuthorizationKey, issueHouseReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
 import { bindLegacyFinders, legacyForPayment, lookupLegacyPayment, receiptGetAction, setLegacyLookup, txLookupKey } from '../src/legacy-for-payment.js';import { renderHoldPage } from '../src/receipt-shell.js';
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
@@ -1287,9 +1287,11 @@ test('H2-3 pendingId and v13VerifyUrl are set by production code', async () => {
 test('H2-4 both fields survive a task-store reload', async () => {
   const box = world([PAYER]);
   const storeDir = mkdtempSync(join(tmpdir(), 'post-anchor-tasks-'));
+  let tasks = null;
+  let again = null;
   try {
     const root = 'https://allow.example.test';
-    const tasks = new PersistentTaskStore({ dir: storeDir, persist: true });
+    tasks = new PersistentTaskStore({ dir: storeDir, persist: true });
     const task = await markedTask(box, 'task-h2-4');
     tasks.set(task.taskId, task);
     let thrown = null;
@@ -1307,12 +1309,17 @@ test('H2-4 both fields survive a task-store reload', async () => {
       thrown = err;
     }
     assert.ok(thrown);
-    const again = new PersistentTaskStore({ dir: storeDir, persist: true });
+    again = new PersistentTaskStore({ dir: storeDir, persist: true });
     const loaded = again.get(task.taskId);
     assert.equal(loaded.meta.pendingId, task.meta.pendingId);
     assert.equal(loaded.meta.v13VerifyUrl, task.meta.v13VerifyUrl);
     assert.equal(loaded.meta.receiptTrack, 'v13');
   } finally {
+    for (const store of [tasks, again]) {
+      if (!store) continue;
+      try { store.flushAll(); } catch { /* the set already wrote the snapshot */ }
+      store.destroy();
+    }
     rmSync(box.root, { recursive: true, force: true });
     rmSync(storeDir, { recursive: true, force: true });
   }
@@ -2274,6 +2281,93 @@ test('PR3 a long hold on the awaiting path is intake_not_booked and writes no re
     hold.release();
     try { hold.child.kill(); } catch { /* already exited */ }
     rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+const INTAKE_SENTENCE = 'Payment collected; the receipt is not ready yet. Resending the same payment header may return it for a short time and never charges again. Do not pay again.';
+
+function eioIntakeIo() {
+  return {
+    ...fs,
+    openSync(p, flags, mode) {
+      if (String(p).endsWith('.tmp')) {
+        const err = new Error('eio');
+        err.code = 'EIO';
+        throw err;
+      }
+      return fs.openSync(p, flags, mode);
+    },
+  };
+}
+
+async function postHouse(issue) {
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', async () => {
+      let sent = {};
+      try { sent = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { sent = {}; }
+      try {
+        const out = await handleHouse({
+          method: 'POST',
+          body: sent,
+          caller: issue.caller,
+        }, issue);
+        res.writeHead(out.status || 500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(out.body || {}));
+      } catch (err) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: err && err.code ? err.code : 'error' }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        payment: issue.payment,
+        observation: issue.observation,
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  } finally {
+    await new Promise((done) => {
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      server.close(done);
+    });
+  }
+}
+
+test('the intake sentence is the HTTP body on both v13 issue paths', async () => {
+  const awaiting = world([PAYER]);
+  const awaitingIssue = paidIssue(awaiting, '91'.repeat(32), false);
+  awaitingIssue.intakeIo = eioIntakeIo();
+  const ready = world([PAYER]);
+  const hold = holdIntake(ready.dir);
+  try {
+    const parked = await postHouse(awaitingIssue);
+    assert.equal(parked.status, 503, JSON.stringify(parked.body));
+    assert.equal(parked.body.code, 'intake_not_booked');
+    assert.equal(parked.body.message, INTAKE_SENTENCE);
+    assert.equal(parked.body.error.message, INTAKE_SENTENCE);
+    assert.equal(parked.body.retryable, false);
+    assert.equal(parked.body.paid, true);
+
+    await hold.ready;
+    const booked = await postHouse(paidIssue(ready, '92'.repeat(32), true));
+    assert.equal(booked.status, 503, JSON.stringify(booked.body));
+    assert.equal(booked.body.code, 'intake_not_booked');
+    assert.equal(booked.body.message, INTAKE_SENTENCE);
+    assert.equal(booked.body.error.message, INTAKE_SENTENCE);
+    assert.equal(booked.body.retryable, false);
+    assert.equal(booked.body.paid, true);
+  } finally {
+    hold.release();
+    try { hold.child.kill(); } catch { /* already exited */ }
+    rmSync(awaiting.root, { recursive: true, force: true });
+    rmSync(ready.root, { recursive: true, force: true });
   }
 });
 

@@ -627,15 +627,6 @@ test('a held nonce is 0x plus 64 hex and the network is Base', () => {
   }
 });
 
-test('the intake sentences stay exact and do not mention payment_ref', () => {
-  const v13 = readFileSync(new URL('../src/v13-issue.js', import.meta.url), 'utf8');
-  const settle = readFileSync(new URL('../src/x402-settle.js', import.meta.url), 'utf8');
-  assert.equal(v13.includes(COLLECT), true);
-  assert.equal(v13.includes('Keep payment_ref'), false);
-  assert.equal(settle.split(COLLECT).length - 1, 2);
-  assert.equal(settle.includes('Keep payment_ref'), false);
-});
-
 test('a 200 with payment_ref is not stored and the refund message needs payment_ref', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'paid-id-body-')), 'journal.json');
   process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
@@ -811,6 +802,7 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
   let settles = 0;
   let quoted = '2000';
   let spendChallengeOnVerify = false;
+  let hideReceipt = false;
   const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
   const topicAddr = (addr) => `0x${addr.toLowerCase().replace(/^0x/, '').padStart(64, '0')}`;
   const hex256 = (dec) => `0x${BigInt(dec).toString(16).padStart(64, '0')}`;
@@ -870,7 +862,9 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
           logIndex: '0x0',
         }],
       };
-      const result = parsed.method === 'eth_getTransactionReceipt' ? receipt : block;
+      const result = parsed.method === 'eth_getTransactionReceipt'
+        ? (hideReceipt ? null : receipt)
+        : block;
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id || 1, result }));
     });
@@ -1004,6 +998,20 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(typeof held.body.verify_url, 'string');
     assert.equal(held.retryAfter, '30');
     assert.equal(held.retry, 'false');
+    assert.equal(settles, 1);
+
+    hideReceipt = true;
+    const parkedMiss = await post(chat, {
+      'x-payment': held.payment,
+      'x-payment-nonce': held.nonce,
+    });
+    hideReceipt = false;
+    assert.equal(parkedMiss.status, 503, JSON.stringify(parkedMiss.body));
+    assert.equal(parkedMiss.body.code, 'intake_not_booked');
+    assert.equal(parkedMiss.body.message, COLLECT);
+    assert.equal(parkedMiss.body.error.message, COLLECT);
+    assert.equal(parkedMiss.body.retryable, false);
+    assert.equal(parkedMiss.body.paid, true);
     assert.equal(settles, 1);
 
     const same = await pay(chat, payerA, 'hold-key', { nonce: held.nonce, payment: held.payment });
