@@ -130,6 +130,10 @@ export function createPublicAttestationWorker(deps) {
   const abandoned = new Set();
   let timer = null;
   let interval = null;
+  // A kick whose timer fires during a tick. The running tick arms exactly one
+  // follow-up on the way out. The callback itself does not re-arm.
+  let followUp = false;
+  let stopped = false;
 
   function refill() {
     const t = now();
@@ -239,7 +243,11 @@ export function createPublicAttestationWorker(deps) {
 
   async function tick() {
     // A tick that returns early must leave a kick queued for the next turn.
-    if (running) return;
+    // The same flag covers a kick timer that fires while this tick is running.
+    if (running) {
+      followUp = true;
+      return;
+    }
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -284,13 +292,25 @@ export function createPublicAttestationWorker(deps) {
       }
     } finally {
       running = false;
+      if (followUp && !stopped) {
+        followUp = false;
+        kick();
+      } else {
+        followUp = false;
+      }
     }
   }
 
   function kick() {
-    if (timer) return;
+    if (stopped || timer) return;
     timer = setTimeout(() => {
       timer = null;
+      if (stopped) return;
+      if (running) {
+        // One later tick. Re-arming here would spin for every turn the sign is open.
+        followUp = true;
+        return;
+      }
       tick().catch((err) => logger.warn({ err: err.message }, 'public attestation tick failed'));
     }, 0);
     timer.unref?.();
@@ -316,6 +336,7 @@ export function createPublicAttestationWorker(deps) {
     kick,
     start() {
       if (interval) return;
+      stopped = false;
       interval = setInterval(() => {
         tick().catch((err) => logger.warn({ err: err.message }, 'public attestation tick failed'));
       }, cfg.tickMs);
@@ -323,6 +344,8 @@ export function createPublicAttestationWorker(deps) {
       kick();
     },
     stop() {
+      stopped = true;
+      followUp = false;
       if (interval) clearInterval(interval);
       if (timer) clearTimeout(timer);
       interval = null;
