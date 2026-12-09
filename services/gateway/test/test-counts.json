@@ -1,6 +1,6 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 3266,
+  "total": 3267,
   "skipped": 3,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
@@ -155,7 +155,7 @@
     "test/provider-health.test.mjs": 13,
     "test/provider-rates.test.mjs": 14,
     "test/public-402-solana.test.mjs": 5,
-    "test/public-attestation-046.test.mjs": 18,
+    "test/public-attestation-046.test.mjs": 19,
     "test/public-attestation-s1s7.test.mjs": 11,
     "test/public-attestation-signer-lock.test.mjs": 6,
     "test/publish-append-race.test.mjs": 1,

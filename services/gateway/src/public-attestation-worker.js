@@ -130,6 +130,10 @@ export function createPublicAttestationWorker(deps) {
   const abandoned = new Set();
   let timer = null;
   let interval = null;
+  // Set only by the kick timer when it fires during a tick. The running tick
+  // arms exactly one follow-up on the way out. A direct tick() does not.
+  let followUp = false;
+  let stopped = false;
 
   function refill() {
     const t = now();
@@ -238,7 +242,9 @@ export function createPublicAttestationWorker(deps) {
   }
 
   async function tick() {
-    // A tick that returns early must leave a kick queued for the next turn.
+    // A direct call while a tick is running returns and schedules nothing.
+    // It also leaves a kick timer queued for the next turn. Only that timer's
+    // callback may ask for a follow-up.
     if (running) return;
     if (timer) {
       clearTimeout(timer);
@@ -284,13 +290,25 @@ export function createPublicAttestationWorker(deps) {
       }
     } finally {
       running = false;
+      if (followUp && !stopped) {
+        followUp = false;
+        kick();
+      } else {
+        followUp = false;
+      }
     }
   }
 
   function kick() {
-    if (timer) return;
+    if (stopped || timer) return;
     timer = setTimeout(() => {
       timer = null;
+      if (stopped) return;
+      if (running) {
+        // One later tick. Re-arming here would spin for every turn the sign is open.
+        followUp = true;
+        return;
+      }
       tick().catch((err) => logger.warn({ err: err.message }, 'public attestation tick failed'));
     }, 0);
     timer.unref?.();
@@ -316,6 +334,7 @@ export function createPublicAttestationWorker(deps) {
     kick,
     start() {
       if (interval) return;
+      stopped = false;
       interval = setInterval(() => {
         tick().catch((err) => logger.warn({ err: err.message }, 'public attestation tick failed'));
       }, cfg.tickMs);
@@ -323,6 +342,8 @@ export function createPublicAttestationWorker(deps) {
       kick();
     },
     stop() {
+      stopped = true;
+      followUp = false;
       if (interval) clearInterval(interval);
       if (timer) clearTimeout(timer);
       interval = null;
