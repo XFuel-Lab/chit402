@@ -352,6 +352,123 @@ test('M7 rate cap and one sign at a time', async () => {
   assert.equal(heldStore.counts().signed, 2);
 });
 
+test('a kick timer that fires during a tick runs exactly one later tick', async () => {
+  const ids = ['xfuel-cccccccc-4e5f-4a6b-8c7d-9e0f1a2b3c40', 'xfuel-dddddddd-4e5f-4a6b-8c7d-9e0f1a2b3c41'];
+  const clock0 = Date.parse('2026-10-17T18:30:12.000Z');
+  let clock = clock0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let signs = 0;
+  let firstDone = false;
+  const sign = async (payload) => {
+    signs += 1;
+    if (signs === 1) await gate;
+    else assert.equal(firstDone, true, 'the second sign belongs to a later tick');
+    const signer = fakeSigner(issuer);
+    const b = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const input = `${b({ alg: 'ES256', typ: pa.PUBLIC_RECEIPT_TYP, kid: issuer.kid })}.${Buffer.from(payload).toString('base64url')}`;
+    return { jws: `${input}.${(await signer.sign(Buffer.from(input))).toString('base64url')}`, kid: issuer.kid };
+  };
+  const store = new storeMod.PublicAttestationStore();
+  let duePolls = 0;
+  const hasDue = store.hasDue.bind(store);
+  store.hasDue = (t) => {
+    duePolls += 1;
+    return hasDue(t);
+  };
+  const trees = new Map(ids.map((id, i) => [id, i + 3]));
+  const refFor = (id) => `base:0x${String(trees.get(id)).repeat(64)}`;
+  const worker = createPublicAttestationWorker({
+    store,
+    tree: () => ({
+      _locate: (id) => (trees.has(id) ? { epoch: 1, byTask: new Map([[id, 0]]), leaves: [Buffer.from(pa.leafHashOf(id, ROW), 'hex')] } : null),
+    }),
+    findEntry: (id) => entryFor({ task_id: id, payment_ref: refFor(id) }),
+    holderJws: (id) => holderJwsFor(issuer, { task_id: id, payment: { ...JSON.parse(Buffer.from(holderJwsFor(issuer).split('.')[1], 'base64url')).payment, ref: refFor(id) } }),
+    now: () => clock,
+    env: { PUBLIC_ATTESTATION_SIGNS_PER_MIN: '1' },
+    sign,
+  });
+  openWorkers.push(worker);
+  await store.enqueue({ taskId: ids[0], ref: refFor(ids[0]), now: clock0 });
+  await store.enqueue({ taskId: ids[1], ref: refFor(ids[1]), now: clock0 });
+  const first = worker.tick();
+  for (let i = 0; i < 20 && signs < 1; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(signs, 1);
+  worker.kick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(signs, 1, 'the kick timer must not start a second sign while the first tick is running');
+  clock = clock0 + 60_000;
+  release();
+  await first;
+  firstDone = true;
+  assert.equal(signs, 1, 'the running tick stops at the rate cap and leaves the second row');
+  assert.equal(duePolls, 2);
+  const deadline = Date.now() + 1000;
+  while (signs < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(signs, 2, 'the kick that fired mid-run runs one later tick');
+  await new Promise((r) => setTimeout(r, 30));
+  const settled = duePolls;
+  assert.equal(settled, 4, 'one follow-up tick polls the store and then stops');
+  assert.equal(store.counts().signed, 2);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(signs, 2, 'the follow-up does not arm another tick');
+  assert.equal(duePolls, settled);
+
+  // A direct tick during a run schedules nothing and leaves no timer.
+  const directIds = ['xfuel-eeeeeeee-4e5f-4a6b-8c7d-9e0f1a2b3c40', 'xfuel-ffffffff-4e5f-4a6b-8c7d-9e0f1a2b3c41'];
+  const directClock0 = Date.parse('2026-10-17T18:30:12.000Z');
+  let directClock = directClock0;
+  let directRelease;
+  const directGate = new Promise((resolve) => { directRelease = resolve; });
+  let directSigns = 0;
+  const directSign = async (payload) => {
+    directSigns += 1;
+    if (directSigns === 1) await directGate;
+    const signer = fakeSigner(issuer);
+    const b = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const input = `${b({ alg: 'ES256', typ: pa.PUBLIC_RECEIPT_TYP, kid: issuer.kid })}.${Buffer.from(payload).toString('base64url')}`;
+    return { jws: `${input}.${(await signer.sign(Buffer.from(input))).toString('base64url')}`, kid: issuer.kid };
+  };
+  const directStore = new storeMod.PublicAttestationStore();
+  let directPolls = 0;
+  const directHasDue = directStore.hasDue.bind(directStore);
+  directStore.hasDue = (t) => {
+    directPolls += 1;
+    return directHasDue(t);
+  };
+  const directTrees = new Map(directIds.map((id, i) => [id, i + 5]));
+  const directRef = (id) => `base:0x${String(directTrees.get(id)).repeat(64)}`;
+  const directWorker = createPublicAttestationWorker({
+    store: directStore,
+    tree: () => ({
+      _locate: (id) => (directTrees.has(id) ? { epoch: 1, byTask: new Map([[id, 0]]), leaves: [Buffer.from(pa.leafHashOf(id, ROW), 'hex')] } : null),
+    }),
+    findEntry: (id) => entryFor({ task_id: id, payment_ref: directRef(id) }),
+    holderJws: (id) => holderJwsFor(issuer, { task_id: id, payment: { ...JSON.parse(Buffer.from(holderJwsFor(issuer).split('.')[1], 'base64url')).payment, ref: directRef(id) } }),
+    now: () => directClock,
+    env: { PUBLIC_ATTESTATION_SIGNS_PER_MIN: '1' },
+    sign: directSign,
+  });
+  openWorkers.push(directWorker);
+  await directStore.enqueue({ taskId: directIds[0], ref: directRef(directIds[0]), now: directClock0 });
+  await directStore.enqueue({ taskId: directIds[1], ref: directRef(directIds[1]), now: directClock0 });
+  const directFirst = directWorker.tick();
+  for (let i = 0; i < 20 && directSigns < 1; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(directSigns, 1);
+  await directWorker.tick();
+  await new Promise((r) => setTimeout(r, 30));
+  const pollsWhileHung = directPolls;
+  directClock = directClock0 + 60_000;
+  directRelease();
+  await directFirst;
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(directSigns, 1, 'a direct tick mid-run schedules nothing');
+  assert.equal(directPolls, pollsWhileHung + 1, 'a direct tick mid-run leaves no timer behind');
+  assert.equal(directStore.counts().signed, 1);
+  assert.equal(directStore.counts().pending, 1);
+});
+
 test('M7 attestation signing never consumes or waits on the receipt issuance cap', async () => {
   const saved = { h: process.env.ISSUER_CAP_RECEIPTS_PER_HOUR, d: process.env.ISSUER_CAP_RECEIPTS_PER_DAY };
   process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = '1';
