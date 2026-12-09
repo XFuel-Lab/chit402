@@ -64,3 +64,7 @@ secrets/
 /data/x402-challenges.json.lock
 /data/x402-challenges.json.lock.dead.*
 /data/x402-challenges.json.*.tmp
+
+# Paid idempotency journal (default path data/paid-idempotency.json) and
+# the .corrupt-* aside left when a parse fails. Never commit these.
+/data/paid-idempotency.json*

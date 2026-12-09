@@ -58,7 +58,7 @@ import {
   takeServedReceipt,
 } from './paid-response-replay.js';
 import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
-import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES, storesPaidOutcome } from './paid-idempotency.js';
+import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, storesPaidOutcome } from './paid-idempotency.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
 import { lateVerifyUrl } from './late-issue.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
@@ -2241,16 +2241,25 @@ async function maybeServePaidReplay(req, res, metering) {
   return true;
 }
 
-function finishPaidBody(res, req, status, body, receipt) {
+export const PAID_REFUND_MESSAGE = 'Payment collected; refund owed. Do not pay again.';
+
+/** Remember a non-200 paid body, or drop the slot. A 200 is never stored. */
+export function applyPaidBodyIdempotency(req, res, status, body) {
   const code = body?.code || body?.error?.code;
-  const owed = status !== 200 && storesPaidOutcome(body);
-  if (owed && typeof body?.payment_ref === 'string' && body.payment_ref && body.error
+  const moved = typeof body?.payment_ref === 'string' && body.payment_ref.length > 0;
+  if (status !== 200 && moved && body?.error
     && !GUARDED_PAID_CODES.has(code) && code !== 'pending_anchor' && code !== 'reorged') {
     body.retryable = false;
-    body.error.message = 'Payment collected; refund owed. Do not pay again.';
+    body.error.message = PAID_REFUND_MESSAGE;
   }
+  const owed = status !== 200 && storesPaidOutcome(body);
   if (owed) guardPaidFailure(req, res, { status, body, retryAfter: null });
   else if (req) abortUnfinishedPaidIdempotency(req);
+  return owed;
+}
+
+function finishPaidBody(res, req, status, body, receipt) {
+  applyPaidBodyIdempotency(req, res, status, body);
   const bytes = Buffer.from(JSON.stringify(body));
   const nonce = req ? extractPaymentNonce(req) : null;
   if (nonce) {
@@ -2799,9 +2808,11 @@ export function v13PaidHookFailure(err, payment) {
     return { status: 202, body, retryAfter: 30 };
   }
   if (raw === 'intake_not_booked') {
+    const collect = 'Payment collected. Resend the same payment header to collect the receipt. Do not pay again.';
     const body = {
-      error: { code: 'intake_not_booked', type: 'server_error' },
+      error: { code: 'intake_not_booked', type: 'server_error', message: collect },
       code: 'intake_not_booked',
+      message: collect,
       retryable: false,
       paid: true,
     };
@@ -2994,6 +3005,11 @@ export function registerOpenAIRoutes(app, {
   app.get('/v1/models/:id', async (req, res) => await getModelById(req, res, req.params.id));
 
   async function maybeMeterUnauthChat(req, res, resourcePath = '/v1/chat/completions') {
+    const badKey = malformedIdempotencyKey(req);
+    if (badKey) {
+      res.status(badKey.status).json(badKey.body);
+      return { halted: true };
+    }
     const { header: paymentHeader } = extractPaymentHeader(req);
     const taskId = `xfuel-${crypto.randomUUID()}`;
     let metering = { halted: false, payment: null };

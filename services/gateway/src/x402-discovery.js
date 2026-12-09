@@ -1057,10 +1057,17 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'once payment_ref is set, or 409 refund_owed, not_settled, or payment_replayed, a retry with the same key and '
       + 'the same body returns that result for 120 seconds and does not settle another payment. After 120 seconds, or '
       + 'if the outcome was never recorded, the retry is 409 payment_outcome_held and still does not settle. A different '
-      + 'body is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result.',
-    schema: { type: 'string', maxLength: 200 },
+      + 'body is 409 idempotency_conflict. A different wallet reusing the key does not receive the first result. '
+      + 'A supplied key must be 1 to 200 characters of printable ASCII (0x21-0x7e). Anything else is 400 '
+      + 'invalid_idempotency_key and is not settled. An absent key stays unguarded.',
+    schema: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[\\x21-\\x7E]+$' },
   };
   const paidHoldResponses = {
+    400: {
+      description:
+        'Idempotency-Key was supplied and is not 1 to 200 characters of printable ASCII (0x21-0x7e). '
+        + 'code is invalid_idempotency_key. No payment is settled.',
+    },
     202: {
       description:
         'Payment accepted. Receipt pending anchor. error.type and code are pending_anchor, retryable is false, '

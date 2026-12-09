@@ -314,11 +314,18 @@ function delayMs(ms) {
   });
 }
 
+const INTAKE_COLLECT_MESSAGE = 'Payment collected. Resend the same payment header to collect the receipt. Do not pay again.';
+
 function intakeBusy(input) {
   note(input, 'intake_not_booked');
   const body = {
-    error: { code: 'intake_not_booked', type: 'server_error' },
+    error: {
+      code: 'intake_not_booked',
+      type: 'server_error',
+      message: INTAKE_COLLECT_MESSAGE,
+    },
     code: 'intake_not_booked',
+    message: INTAKE_COLLECT_MESSAGE,
     retryable: false,
     paid: true,
   };

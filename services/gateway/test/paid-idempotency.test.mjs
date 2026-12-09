@@ -4,13 +4,13 @@
  */
 import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import {
+import fs, {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -21,13 +21,15 @@ process.env.TASK_STORE_PERSIST = 'false';
 const { openStore } = await import('../../chit-store/store.js');
 const { MAINNET_CHECKPOINT } = await import('../../chit-sealer/mainnet-pin.js');
 const { setV13Runtime, readV13Runtime, resetHouseState } = await import('../src/v13-issue.js');
-const { openAiFailurePayload, registerOpenAIRoutes, setChatInferenceForTests } = await import('../src/openai-gateway.js');
+const { applyPaidBodyIdempotency, openAiFailurePayload, PAID_REFUND_MESSAGE, registerOpenAIRoutes, setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { challengeStore } = await import('../src/x402-adapter.js');
 const { getActiveChallengeStore } = await import('../src/x402-durable-store.js');
 const {
   abortUnfinishedPaidIdempotency,
   beginPaidIdempotency,
+  defaultJournalPath,
   guardPaidFailure,
+  malformedIdempotencyKey,
   paidIdempotencySlotsForTests,
   rememberPaidFailure,
   replayPaidIdempotency,
@@ -44,10 +46,12 @@ const PAYER_A = `0x${'5b'.repeat(20)}`;
 const PAYER_B = `0x${'6c'.repeat(20)}`;
 const PAYER_C = `0x${'7d'.repeat(20)}`;
 const HOLD = 'Payment accepted. Receipt pending anchor. Do not pay again.';
+const COLLECT = 'Payment collected. Resend the same payment header to collect the receipt. Do not pay again.';
 
-function payHeader(from) {
+function payHeader(from, extra = {}) {
   return Buffer.from(JSON.stringify({
-    payload: { authorization: { from } },
+    payload: { authorization: { from, ...(extra.nonce ? { nonce: extra.nonce } : {}) } },
+    ...(extra.network ? { accepted: { network: extra.network } } : {}),
   })).toString('base64');
 }
 
@@ -135,6 +139,7 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     assert.ok(closed);
     assert.equal(closed.status, 409);
     assert.equal(closed.body.code, 'payment_outcome_held');
+    assert.equal(closed.body.error.code, 'payment_outcome_held');
     assert.equal(closed.body.paid, true);
     assert.equal(JSON.stringify(closed.body).includes('ref-crash'), false);
 
@@ -144,7 +149,9 @@ test('a different payer, body, or expired copy does not replay or settle twice',
     assert.ok(stale);
     assert.equal(stale.status, 409);
     assert.equal(stale.body.code, 'payment_outcome_held');
-    assert.equal(JSON.stringify(stale.body).includes('ref-a'), false);
+    assert.equal(stale.body.error.code, 'payment_outcome_held');
+    assert.equal(stale.body.payment_ref, 'ref-a');
+    assert.equal(JSON.stringify(stale.body).toLowerCase().includes(PAYER_A.toLowerCase()), false);
     setPaidIdempotencyClockForTests(() => started);
     reloadPaidIdempotencyForTests();
     assert.equal(replayPaidIdempotency(a).body.payment_ref, 'ref-a');
@@ -189,6 +196,7 @@ test('paid idempotency slots fail closed, stay payer-scoped, and do not open fro
     assert.ok(crashed);
     assert.equal(crashed.status, 409);
     assert.equal(crashed.body.code, 'payment_outcome_held');
+    assert.equal(crashed.body.error.code, 'payment_outcome_held');
 
     resetPaidIdempotencyForTests();
     const race = chatReq(PAYER_A, 'race-key', body);
@@ -197,6 +205,7 @@ test('paid idempotency slots fail closed, stay payer-scoped, and do not open fro
     assert.ok(second);
     assert.equal(second.status, 409);
     assert.equal(second.body.code, 'payment_outcome_held');
+    assert.equal(second.body.error.code, 'payment_outcome_held');
     assert.equal(paidIdempotencySlotsForTests().length, 1);
 
     resetPaidIdempotencyForTests();
@@ -268,11 +277,13 @@ test('paid idempotency slots fail closed, stay payer-scoped, and do not open fro
         error: { code: 'intake_not_booked', type: 'server_error' },
         code: 'intake_not_booked',
         blob: 'x'.repeat(400),
+        retryable: true,
       },
     }), true);
     const cappedReplay = replayPaidIdempotency(capped);
     assert.ok(cappedReplay);
     assert.equal(cappedReplay.body.code, 'intake_not_booked');
+    assert.equal(cappedReplay.body.retryable, false);
     assert.equal(JSON.stringify(cappedReplay.body).includes('xxx'), false);
 
     resetPaidIdempotencyForTests();
@@ -313,6 +324,11 @@ test('paid idempotency slots fail closed, stay payer-scoped, and do not open fro
     assert.equal(typeof aside, 'string');
     assert.equal(readFileSync(join(dir, aside), 'utf8'), '{');
     assert.equal(existsSync(file), false);
+    reloadPaidIdempotencyForTests();
+    const stillCorrupt = beginPaidIdempotency(chatReq(PAYER_A, 'corrupt-again', body));
+    assert.ok(stillCorrupt);
+    assert.equal(stillCorrupt.status, 503);
+    assert.equal(stillCorrupt.body.code, 'idempotency_unavailable');
     unlinkSync(join(dir, aside));
     reloadPaidIdempotencyForTests();
     assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'corrupt-key', body)), null);
@@ -337,6 +353,168 @@ test('openAiFailurePayload marks a guarded payment failure retryable false', () 
   const payload = openAiFailurePayload({ code: 'payment_replayed', reason: 'payment_replayed' });
   assert.equal(payload.body.retryable, false);
   assert.equal(payload.body.error.code, 'payment_replayed');
+});
+
+test('a forged request cannot fill or drop another payer in-flight slot', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-stamp-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  try {
+    const body = { messages: [{ role: 'user', content: 'stamp' }] };
+    const victim = chatReq(PAYER_A, 'stamp-key', body);
+    assert.equal(beginPaidIdempotency(victim), null);
+    const forged = chatReq(PAYER_A, 'stamp-key', body);
+    assert.equal(rememberPaidFailure(forged, {
+      status: 409,
+      body: { error: { code: 'payment_replayed', type: 'payment_required' }, code: 'payment_replayed' },
+    }), false);
+    assert.equal(abortUnfinishedPaidIdempotency(forged), false);
+    assert.equal(rememberPaidFailure(victim, failure('ref-real')), true);
+    const stored = replayPaidIdempotency(victim);
+    assert.ok(stored);
+    assert.equal(stored.body.payment_ref, 'ref-real');
+    assert.equal(abortUnfinishedPaidIdempotency(victim), false);
+    assert.equal(replayPaidIdempotency(victim).body.payment_ref, 'ref-real');
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+  }
+});
+
+test('a held replay carries the authorization nonce and not the payer', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-nonce-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  try {
+    const nonce = `0x${'ab'.repeat(32)}`;
+    const body = { messages: [{ role: 'user', content: 'nonce' }] };
+    const req = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'idempotency-key': 'nonce-key',
+        'x-payment': payHeader(PAYER_A, { nonce, network: 'base' }),
+      },
+      body,
+    };
+    assert.equal(beginPaidIdempotency(req), null);
+    reloadPaidIdempotencyForTests();
+    const held = replayPaidIdempotency(req);
+    assert.ok(held);
+    assert.equal(held.status, 409);
+    assert.equal(held.body.code, 'payment_outcome_held');
+    assert.equal(held.body.error.code, 'payment_outcome_held');
+    assert.equal(held.body.authorization_nonce, nonce);
+    assert.equal(held.body.network, 'base');
+    assert.equal(JSON.stringify(held.body).toLowerCase().includes(PAYER_A.toLowerCase()), false);
+    assert.equal(malformedIdempotencyKey({ headers: {}, body: {} }), null);
+    assert.equal(malformedIdempotencyKey({ headers: { 'idempotency-key': 'ok-key' }, body: {} }), null);
+    const bad = malformedIdempotencyKey({ headers: { 'idempotency-key': 'bad key' }, body: {} });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.code, 'invalid_idempotency_key');
+    assert.equal(bad.body.error.code, 'invalid_idempotency_key');
+    const long = malformedIdempotencyKey({ headers: {}, body: { idempotency_key: 'k'.repeat(201) } });
+    assert.equal(long.status, 400);
+    assert.equal(long.body.code, 'invalid_idempotency_key');
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+  }
+});
+
+test('a 200 with payment_ref is not stored and the refund message needs payment_ref', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-body-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  const res = { set() {} };
+  try {
+    const chat = { messages: [{ role: 'user', content: 'body' }] };
+    const done = chatReq(PAYER_A, 'done-key', chat);
+    assert.equal(beginPaidIdempotency(done), null);
+    const okBody = {
+      payment_ref: 'ref-200',
+      error: { code: 'inference_failed', message: 'done' },
+      code: 'inference_failed',
+    };
+    applyPaidBodyIdempotency(done, res, 200, okBody);
+    assert.equal(okBody.error.message, 'done');
+    assert.equal(replayPaidIdempotency(done), null);
+
+    const bare = chatReq(PAYER_A, 'bare-key', chat);
+    assert.equal(beginPaidIdempotency(bare), null);
+    const bareBody = {
+      error: { code: 'inference_failed', message: 'keep me' },
+      code: 'inference_failed',
+    };
+    applyPaidBodyIdempotency(bare, res, 503, bareBody);
+    assert.equal(bareBody.error.message, 'keep me');
+    assert.equal(replayPaidIdempotency(bare), null);
+
+    const owed = chatReq(PAYER_A, 'owed-msg', chat);
+    assert.equal(beginPaidIdempotency(owed), null);
+    const owedBody = {
+      payment_ref: 'ref-owed',
+      error: { code: 'inference_failed', message: 'old' },
+      code: 'inference_failed',
+    };
+    applyPaidBodyIdempotency(owed, res, 503, owedBody);
+    assert.equal(owedBody.error.message, PAID_REFUND_MESSAGE);
+    assert.equal(owedBody.retryable, false);
+    assert.equal(replayPaidIdempotency(owed).body.payment_ref, 'ref-owed');
+  } finally {
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+  }
+});
+
+test('the journal file is fsynced before rename and the directory is the gateway data dir', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paid-id-fsync-')), 'journal.json');
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = file;
+  resetPaidIdempotencyForTests();
+  const order = [];
+  const origFsync = fs.fsyncSync;
+  const origRename = fs.renameSync;
+  fs.fsyncSync = (fd) => {
+    let name = '';
+    try { name = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { name = ''; }
+    order.push(String(name).endsWith('.tmp') ? 'fsync-tmp' : 'fsync-other');
+    return origFsync(fd);
+  };
+  fs.renameSync = (from, to) => {
+    order.push(String(from).endsWith('.tmp') ? 'rename-tmp' : 'rename-other');
+    return origRename(from, to);
+  };
+  const away = mkdtempSync(join(tmpdir(), 'paid-cwd-'));
+  const prevCwd = process.cwd();
+  try {
+    const body = { messages: [{ role: 'user', content: 'fsync' }] };
+    assert.equal(beginPaidIdempotency(chatReq(PAYER_A, 'fsync-key', body)), null);
+    const fileFsync = order.indexOf('fsync-tmp');
+    const rename = order.indexOf('rename-tmp');
+    assert.equal(fileFsync >= 0, true);
+    assert.equal(rename > fileFsync, true);
+    process.chdir(away);
+    assert.equal(
+      defaultJournalPath(),
+      resolve(fileURLToPath(new URL('..', import.meta.url)), 'data', 'paid-idempotency.json'),
+    );
+  } finally {
+    fs.fsyncSync = origFsync;
+    fs.renameSync = origRename;
+    process.chdir(prevCwd);
+    resetPaidIdempotencyForTests();
+    delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+    rmSync(away, { recursive: true, force: true });
+  }
+});
+
+test('the gateway journal and a corrupt aside are gitignored', () => {
+  const repo = join(fileURLToPath(new URL('.', import.meta.url)), '../../..');
+  const result = spawnSync('git', ['check-ignore', '-v',
+    'services/gateway/data/paid-idempotency.json',
+    'services/gateway/data/paid-idempotency.json.corrupt-1',
+  ], { cwd: repo, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
 function listenLocal(handler) {
@@ -592,6 +770,14 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     const models = await fetch(`${base}/v1/models`);
     assert.equal(models.status, 200);
     assert.equal(settles, beforeModels);
+    const badKey = await post(chat, { 'idempotency-key': 'bad key', 'x-payment': 'not-a-payment' });
+    assert.equal(badKey.status, 400, JSON.stringify(badKey.body));
+    assert.equal(badKey.body.code, 'invalid_idempotency_key');
+    assert.equal(badKey.body.error.code, 'invalid_idempotency_key');
+    const longKey = await post(chat, { 'idempotency-key': 'k'.repeat(201) });
+    assert.equal(longKey.status, 400, JSON.stringify(longKey.body));
+    assert.equal(longKey.body.code, 'invalid_idempotency_key');
+    assert.equal(settles, beforeModels);
 
     const held = await pay(chat, payerA, 'hold-key');
     assert.equal(held.status, 202, JSON.stringify(held.body));
@@ -631,6 +817,10 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(freshAuth.body.error.message, HOLD);
     assert.equal(freshAuth.retry, 'false');
     assert.equal(settles, 1);
+    const freshLate = [getActiveChallengeStore(), challengeStore].some((store) => (
+      store && typeof store.findLate === 'function' && store.findLate({ nonce: freshAuth.nonce })
+    ));
+    assert.equal(freshLate, false);
     const agedAt = Date.now();
     setPaidIdempotencyClockForTests(() => agedAt + 121_000);
     const agedHold = await pay(chat, payerA, 'hold-key');
@@ -652,6 +842,8 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     await lock.release();
     assert.equal(busy.status, 503, JSON.stringify(busy.body));
     assert.equal(busy.body.code, 'intake_not_booked');
+    assert.equal(busy.body.message, COLLECT);
+    assert.equal(busy.body.error.message, COLLECT);
     assert.equal(busy.body.retryable, false);
     assert.equal(busy.body.paid, true);
     assert.equal(busy.retry, 'false');
@@ -662,6 +854,10 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     assert.equal(busyRetry.body.payment_ref, busy.body.payment_ref);
     assert.equal(busyRetry.retry, 'false');
     assert.equal(settles, 2);
+    const lateLeft = [getActiveChallengeStore(), challengeStore].some((store) => (
+      store && typeof store.findLate === 'function' && store.findLate({ nonce: busyRetry.nonce })
+    ));
+    assert.equal(lateLeft, false);
     const resent = await pay(bookedChat, payerA, 'busy-key', { nonce: busyRetry.nonce, payment: busyRetry.payment });
     assert.equal(resent.status, 503, JSON.stringify(resent.body));
     assert.equal(resent.body.code || resent.body.error?.code, 'intake_not_booked');
@@ -719,7 +915,11 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     }, payerA, 'crash-key');
     assert.equal(closed.status, 409, JSON.stringify(closed.body));
     assert.equal(closed.body.code, 'payment_outcome_held');
+    assert.equal(closed.body.error.code, 'payment_outcome_held');
     assert.equal(closed.body.retryable, false);
+    const crashedAuth = JSON.parse(Buffer.from(crashed.payment, 'base64').toString('utf8'));
+    assert.equal(closed.body.authorization_nonce, crashedAuth.payload.authorization.nonce);
+    assert.equal(JSON.stringify(closed.body).toLowerCase().includes(payerA.toLowerCase()), false);
     assert.equal(settles, crashSettles);
 
     const windowLock = holdIntake(store.dir);
@@ -743,6 +943,8 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     }, payerA, 'window-key');
     assert.equal(aged.status, 409, JSON.stringify(aged.body));
     assert.equal(aged.body.code, 'payment_outcome_held');
+    assert.equal(aged.body.error.code, 'payment_outcome_held');
+    assert.equal(aged.body.payment_ref, windowed.body.payment_ref);
     assert.equal(settles, windowSettles);
     setPaidIdempotencyClockForTests(() => marked);
     reloadPaidIdempotencyForTests();

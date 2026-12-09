@@ -16,11 +16,14 @@
  * window, and until the tombstone expires, the answer is payment_outcome_held
  * and still not a second settle. That code means no refund row was written.
  *
- * rememberPaidFailure only fills a slot this request's begin created. A
- * pre-verify refusal does not create one. The cap is per payer, then global,
- * and expired tombstones are dropped before either cap is applied.
+ * rememberPaidFailure only fills a slot this request's begin created, and
+ * only when the request carries the stamp begin wrote. A pre-verify refusal
+ * does not create a slot and cannot overwrite another payer's in-flight one.
+ * The cap is per payer, then global, and expired tombstones are dropped
+ * before either cap is applied.
  *
- * The journal is data/paid-idempotency.json (mode 0600, directory 0700), or
+ * The journal is services/gateway/data/paid-idempotency.json (mode 0600,
+ * directory 0700), resolved from this file, not from the process cwd. Or
  * CHIT_PAID_IDEMPOTENCY_FILE. It is skipped only while test switches are on.
  * A corrupt journal is renamed aside and keyed settles are refused until
  * that file is removed. A completed 200 does not keep the key.
@@ -31,10 +34,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import logger from './logger.js';
 import { clientRequestForRefusal } from './request-binding.js';
 import { testSwitchesOn } from './test-switch.js';
-import { payerFromPaymentHeader } from './x402-facilitator.js';
+import { decodePaymentHeader, payerFromPaymentHeader, paymentHeaderNetwork } from './x402-facilitator.js';
 
 const TTL_MS = 120_000;
 const TOMBSTONE_MS = 24 * 60 * 60 * 1000;
@@ -58,6 +62,9 @@ export const GUARDED_PAID_CODES = new Set([
 ]);
 
 const HOLD_CODES = new Set(['pending_anchor', 'reorged']);
+
+const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const REQUEST_STAMPS = new WeakMap();
 
 const slots = new Map();
 let clock = () => Date.now();
@@ -99,10 +106,15 @@ function chatRoute(req) {
   return CHAT_ROUTES.has(pathOnly) ? pathOnly : null;
 }
 
+/** Absolute journal path under the gateway package. Never process.cwd(). */
+export function defaultJournalPath() {
+  return path.join(GATEWAY_ROOT, 'data', 'paid-idempotency.json');
+}
+
 export function journalFile() {
   if (process.env.CHIT_PAID_IDEMPOTENCY_FILE) return process.env.CHIT_PAID_IDEMPOTENCY_FILE;
   if (testSwitchesOn()) return null;
-  return path.join(process.cwd(), 'data', 'paid-idempotency.json');
+  return defaultJournalPath();
 }
 
 function idempotencyKeyOf(req) {
@@ -125,6 +137,67 @@ function paymentHeaderOf(req) {
   const v2 = req?.headers?.['payment-signature'];
   if (typeof v2 === 'string' && v2) return v2;
   return null;
+}
+
+function boundedString(value, max) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > max) return null;
+  return value;
+}
+
+function paymentFacts(req) {
+  const header = paymentHeaderOf(req);
+  const decoded = decodePaymentHeader(header);
+  const nonce = decoded?.payload?.authorization?.nonce
+    ?? decoded?.authorization?.message?.nonce
+    ?? null;
+  return {
+    authorizationNonce: boundedString(nonce, 80),
+    network: boundedString(paymentHeaderNetwork(header), 80),
+  };
+}
+
+function stampRequest(req) {
+  const token = crypto.randomBytes(16).toString('hex');
+  if (req && typeof req === 'object') REQUEST_STAMPS.set(req, token);
+  return token;
+}
+
+function requestStamp(req) {
+  if (!req || typeof req !== 'object') return null;
+  const token = REQUEST_STAMPS.get(req);
+  return typeof token === 'string' && token.length > 0 ? token : null;
+}
+
+function rawSuppliedKey(req) {
+  const headers = req?.headers || {};
+  if (Object.prototype.hasOwnProperty.call(headers, 'idempotency-key')) return headers['idempotency-key'];
+  if (Object.prototype.hasOwnProperty.call(headers, 'x-idempotency-key')) return headers['x-idempotency-key'];
+  const body = req?.body && typeof req.body === 'object' ? req.body : null;
+  if (body && Object.prototype.hasOwnProperty.call(body, 'idempotency_key')) return body.idempotency_key;
+  return undefined;
+}
+
+const INVALID_KEY_BODY = {
+  error: {
+    message: 'Idempotency-Key must be 1 to 200 characters of printable ASCII.',
+    type: 'invalid_request_error',
+    code: 'invalid_idempotency_key',
+  },
+  code: 'invalid_idempotency_key',
+};
+
+/**
+ * A key the client actually sent. Null when the key is absent (the call
+ * stays unguarded) or when it is 1-200 chars of printable ASCII (0x21-0x7e).
+ * Otherwise 400, before the 402.
+ */
+export function malformedIdempotencyKey(req) {
+  const raw = rawSuppliedKey(req);
+  if (raw === undefined) return null;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  const key = value == null ? '' : String(value).trim();
+  if (key.length >= 1 && key.length <= KEY_MAX && /^[\x21-\x7e]+$/.test(key)) return null;
+  return { status: 400, body: cloneBody(INVALID_KEY_BODY) };
 }
 
 function payerOf(req) {
@@ -284,7 +357,7 @@ function persist() {
   const file = journalFile();
   if (!file) return true;
   if (journalCorrupt) return false;
-  const dir = path.dirname(file);
+  const dir = path.resolve(path.dirname(file));
   const tmp = `${file}.${process.pid}.tmp`;
   let fd = null;
   try {
@@ -333,6 +406,24 @@ function roomFor(payer) {
   return true;
 }
 
+function copyHandle(body, from) {
+  if (!from || typeof from !== 'object') return;
+  const paymentRef = boundedString(from.payment_ref, 200);
+  const pendingId = boundedString(from.pending_id, 80);
+  const verifyUrl = boundedString(from.verify_url, 300);
+  if (paymentRef) body.payment_ref = paymentRef;
+  if (pendingId) body.pending_id = pendingId;
+  if (verifyUrl) body.verify_url = verifyUrl;
+}
+
+function heldDecision(slot) {
+  const body = cloneBody(HELD_BODY);
+  copyHandle(body, slot?.outcome?.body);
+  if (typeof slot?.authorizationNonce === 'string') body.authorization_nonce = slot.authorizationNonce;
+  if (typeof slot?.network === 'string') body.network = slot.network;
+  return paidDecision(409, body);
+}
+
 function decisionFor(slot, digest) {
   if (digest !== slot.digest) return paidDecision(409, CONFLICT_BODY);
   const now = clock();
@@ -343,7 +434,7 @@ function decisionFor(slot, digest) {
       return paidDecision(Number(outcome.status) || 409, outcome.body, outcome.retryAfter ?? null);
     }
   }
-  return paidDecision(409, HELD_BODY);
+  return heldDecision(slot);
 }
 
 /**
@@ -379,11 +470,15 @@ export function beginPaidIdempotency(req) {
     return decisionFor(slot, ctx.digest);
   }
   if (!roomFor(ctx.payer)) return paidDecision(503, FULL_BODY);
+  const facts = paymentFacts(req);
   slots.set(ctx.id, {
     payer: ctx.payer,
     digest: ctx.digest,
     begunAt: now,
     outcome: null,
+    stamp: stampRequest(req),
+    authorizationNonce: facts.authorizationNonce,
+    network: facts.network,
   });
   if (!persist()) {
     slots.delete(ctx.id);
@@ -399,6 +494,7 @@ export function abortUnfinishedPaidIdempotency(req) {
   if (!ctx) return false;
   const slot = slots.get(ctx.id);
   if (!slot || slot.outcome) return false;
+  if (!slot.stamp || slot.stamp !== requestStamp(req)) return false;
   slots.delete(ctx.id);
   persist();
   return true;
@@ -406,7 +502,9 @@ export function abortUnfinishedPaidIdempotency(req) {
 
 /**
  * Fill the slot beginPaidIdempotency created for this request. Does not
- * create a slot, so a pre-verify refusal cannot fill the cap.
+ * create a slot, and ignores a request that does not carry this slot's
+ * stamp, so a pre-verify refusal cannot fill the cap or overwrite an
+ * in-flight payer.
  */
 export function rememberPaidFailure(req, failure) {
   ensureLoaded();
@@ -429,6 +527,7 @@ export function rememberPaidFailure(req, failure) {
   sweep(now);
   const prev = slots.get(ctx.id);
   if (!prev || prev.outcome || prev.digest !== ctx.digest || prev.payer !== ctx.payer) return false;
+  if (!prev.stamp || prev.stamp !== requestStamp(req)) return false;
   const retryAfter = Number.isInteger(failure.retryAfter) ? failure.retryAfter : null;
   prev.outcome = {
     status: Number(failure.status) || 409,
