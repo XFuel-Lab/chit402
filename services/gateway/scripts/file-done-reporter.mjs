@@ -48,6 +48,8 @@ export default async function* fileDoneReporter(source) {
     }
     const passed = event.type === 'test:complete' ? d.details?.passed !== false : false;
     const row = problem ? { file: d.file, passed, problem, test: String(d.name) } : { file: d.file, passed };
+    const ms = d.details?.duration_ms;
+    if (Number.isFinite(ms)) row.ms = ms;
     yield `${JSON.stringify(row)}\n`;
   }
   for (const [file, tests] of counts) yield `${JSON.stringify({ file, tests, skipped: skips.get(file) || 0 })}\n`;

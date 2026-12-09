@@ -30,6 +30,11 @@ import {
   resetReceiptFailuresForTests,
 } from '../src/receipt-failures.js';
 import { SCENARIOS, attempt, RESOURCE, PAYER, OTHER } from './fixtures/refusal-scenarios.mjs';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
+});
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GATEWAY = path.resolve(HERE, '..');

@@ -2,7 +2,7 @@
  * 0.4.6 public receipt attestation: issuance, store, worker, serve flag.
  * Throwaway P-256 key behind a fake signer. No KMS, no network, no prod.
  */
-import { test, before, after } from 'node:test';
+import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -103,6 +103,8 @@ function historyFor(key) {
   };
 }
 
+const openWorkers = [];
+
 function setup({ tree, entry = entryFor(), holder, now, env = {}, sign, alerts = [], extra = {} } = {}) {
   const store = new storeMod.PublicAttestationStore({ alert: (e) => alerts.push(e) });
   const worker = createPublicAttestationWorker({
@@ -116,8 +118,13 @@ function setup({ tree, entry = entryFor(), holder, now, env = {}, sign, alerts =
     ...(sign ? { sign } : {}),
     ...extra,
   });
+  openWorkers.push(worker);
   return { store, worker, alerts };
 }
+
+afterEach(() => {
+  while (openWorkers.length) openWorkers.pop().stop();
+});
 
 const issuer = keypair();
 const signLog = [];

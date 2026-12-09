@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { ChallengeStore } from '../src/x402-adapter.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { settleBoundPayment, sweepSolanaHolds } from '../src/x402-settle.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
 import { encodeBase58, decodeBase58 } from '../src/payment-ref.js';
@@ -86,6 +87,10 @@ function listen() {
 
 test.beforeEach(() => {
   clearChainReaderForTests();
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('DOC-R3 a same-header Solana retry after a finality hold re-reads the chain', async () => {

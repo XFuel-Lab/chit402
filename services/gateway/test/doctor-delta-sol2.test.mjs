@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChallengeStore } from '../src/x402-adapter.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { DurableChallengeStore } from '../src/x402-durable-store.js';
 import {
   settleBoundPayment,
@@ -114,6 +115,10 @@ function rpcFinalTx() {
 test.beforeEach(() => {
   clearChainReaderForTests();
   stopSolanaHoldSweep();
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('DOC-D1b a real getTransaction shape with no confirmationStatus settles', async () => {

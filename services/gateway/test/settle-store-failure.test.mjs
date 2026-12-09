@@ -24,6 +24,11 @@ import { settleBoundPayment } from '../src/x402-settle.js';
 import { confirmEvmReceipt, readEvmAuthorization, clearChainReaderForTests } from '../src/x402-chain.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { paymentFailureBody, paymentFailureStatus } from '../src/x402-flags.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
+});
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SETTLE_SRC = fs.readFileSync(path.join(HERE, '..', 'src', 'x402-settle.js'), 'utf8');

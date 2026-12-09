@@ -11,6 +11,7 @@ import {
   fileTestCounts,
   filesWithoutCompletion,
   problemMessages,
+  fileDurations,
   fileSkipCounts,
   readCountManifest,
   readManifest,
@@ -24,6 +25,7 @@ import {
   testFilterArgs,
   writeCounts,
 } from '../scripts/run-tests.mjs';
+import { checkShardCoverage, parseFileShard, partitionFiles } from '../scripts/gateway-shards.mjs';
 import fileDoneReporter from '../scripts/file-done-reporter.mjs';
 
 const gatewayDir = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,6 +33,10 @@ const SLOW = 'test/fixtures/run-tests/slow.fixture.mjs';
 const QUICK = 'test/fixtures/run-tests/quick.fixture.mjs';
 const EARLY = 'test/fixtures/run-tests/exits-early.fixture.mjs';
 const LEAK = 'test/fixtures/run-tests/leaks-handle.fixture.mjs';
+const LEAK_INTERVAL = 'test/fixtures/run-tests/leaks-interval.fixture.mjs';
+const LEAK_STORE = 'test/fixtures/run-tests/leaks-store.fixture.mjs';
+const STORE_QUIET = 'test/fixtures/run-tests/store-no-flush.fixture.mjs';
+const CLOSES = 'test/fixtures/run-tests/closes-handles.fixture.mjs';
 const FAILS = 'test/fixtures/run-tests/fails.fixture.mjs';
 const SKIPS = 'test/fixtures/run-tests/skips.fixture.mjs';
 const CANCELLED = 'test/fixtures/run-tests/cancelled.fixture.mjs';
@@ -96,7 +102,8 @@ test('fileProblems reads timeout and cancelled rows, dedupes, and problem rows a
 
 test('run-tests main passes its own argv through and the reporter records problems', () => {
   const runner = readFileSync(join(gatewayDir, 'scripts/run-tests.mjs'), 'utf8');
-  assert.ok(/runTestFiles\(files, \{ nodeArgs: args, expected, maxSkipped: skipCap\.cap, skipCapSource: skipCap\.source \}\)/.test(runner), 'main forwards node args and checks the manifest and the skip cap');
+  assert.ok(/nodeArgs,\s*\n\s*expected,\s*\n\s*maxSkipped: skipCap\.cap,\s*\n\s*skipCapSource: skipCap\.source,/.test(runner), 'main forwards node args and checks the manifest and the skip cap');
+  assert.ok(/parseFileShard\(args\)/.test(runner), 'main strips --file-shard before node sees argv');
   assert.ok(/const args = process\.argv\.slice\(2\);/.test(runner), 'args are the runner argv');
   const reporter = readFileSync(join(gatewayDir, 'scripts/file-done-reporter.mjs'), 'utf8');
   assert.ok(/'testTimeoutFailure', 'cancelledByParent'/.test(reporter), 'reporter records timeouts and cancellations');
@@ -145,11 +152,35 @@ test('run-tests: a matching manifest passes and reports per-file counts', { time
   assert.deepEqual(counts, { [QUICK]: 2 });
 });
 
-test('run-tests: a server left open with no after() hangs the file and fails the run by name', { timeout: 60_000 }, () => {
-  const { code, errors, out } = run([QUICK, LEAK], { timeoutMs: 3000, expected: { [QUICK]: 2, [LEAK]: 1 } });
+test('run-tests: a server, interval, or task store left open fails immediately by name', { timeout: 60_000 }, () => {
+  const started = Date.now();
+  const { code, errors, out } = run([QUICK, LEAK], { timeoutMs: 30_000, expected: { [QUICK]: 2, [LEAK]: 1 } });
   assert.equal(code, 1, out);
-  const leakAbs = resolve(gatewayDir, LEAK);
-  assert.ok(errors.some((line) => line.includes(leakAbs) && /testTimeoutFailure/.test(line)), out);
+  assert.ok(Date.now() - started < 15_000, `leak failure took ${Date.now() - started}ms`);
+  assert.equal(errors.some((line) => /testTimeoutFailure/.test(line)), false, out);
+  const guard = join(gatewayDir, 'scripts/leak-guard.mjs');
+  const env = childEnv();
+  const direct = (file) => spawnSync(process.execPath, ['--import', guard, '--test', '--test-concurrency=1', file], {
+    cwd: gatewayDir, encoding: 'utf8', timeout: 30_000, env,
+  });
+  const server = direct(LEAK);
+  assert.equal(server.status, 1, server.stdout + server.stderr);
+  assert.match(server.stdout + server.stderr, /leak-guard: "opens a server and leaves it open" left \d+ resource/);
+  assert.match(server.stdout + server.stderr, /open server/);
+  const interval = direct(LEAK_INTERVAL);
+  assert.equal(interval.status, 1, interval.stdout + interval.stderr);
+  assert.match(interval.stdout + interval.stderr, /leak-guard: "leaves an interval" left \d+ resource/);
+  assert.match(interval.stdout + interval.stderr, /interval every 60000ms/);
+  const store = direct(LEAK_STORE);
+  assert.equal(store.status, 1, store.stdout + store.stderr);
+  assert.match(store.stdout + store.stderr, /leak-guard: "leaves a task store" left 1 resource\b/);
+  assert.match(store.stdout + store.stderr, /PersistentTaskStore interval every 10000ms/);
+  assert.doesNotMatch(store.stdout + store.stderr, /3600000ms/);
+  assert.match(store.stdout + store.stderr, /ok 2 - destroy stops the store/);
+  const quiet = direct(STORE_QUIET);
+  assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
+  const closed = direct(CLOSES);
+  assert.equal(closed.status, 0, closed.stdout + closed.stderr);
 });
 
 test('fileTestCounts reads count rows only, and a file with no count row is zero', () => {
@@ -163,6 +194,9 @@ test('fileTestCounts reads count rows only, and a file with no count row is zero
   ].map((row) => JSON.stringify(row)).join('\n') + '\n{"file":"' + b + '","tes';
   const counts = fileTestCounts(records);
   assert.deepEqual([...counts], [[a, 5]]);
+  const withDuration = `${records}\n${JSON.stringify({ file: a, passed: true, ms: 12.5 })}\n`;
+  assert.equal(fileDurations(withDuration).get(a), 12.5);
+  assert.equal(fileDurations(records).has(a), false);
   const lines = countMismatches(counts, ['test/a.test.mjs', 'test/b.test.mjs'], { 'test/a.test.mjs': 5, 'test/b.test.mjs': 3 }, gatewayDir);
   assert.equal(lines.length, 1, lines.join('\n'));
   assert.ok(/FAIL test\/b\.test\.mjs reported no test count, so 0 of 3 expected tests are confirmed\. The file exited before any test finished, or the reporter's stream was cut/.test(lines[0]), lines[0]);
@@ -202,7 +236,48 @@ test('the runner spawns node without --test-force-exit and --write-counts refuse
   const spawnArgs = runner.slice(runner.indexOf('spawnSync(\n    process.execPath,'), runner.indexOf('      ...files,\n'));
   assert.ok(/'--test-concurrency=1',/.test(spawnArgs), 'found the spawn arguments');
   assert.ok(!/--test-force-exit/.test(spawnArgs), 'no force-exit in the spawn arguments');
+  assert.ok(/'--import', leakGuard/.test(spawnArgs), 'the leak guard is preloaded');
   assert.ok(/if \(args\.length !== 1\)/.test(runner), '--write-counts takes no other arguments');
+  assert.ok(/--write-counts cannot be combined with --file-shard/.test(runner), '--write-counts refuses a shard');
+  const manifestFiles = Object.keys(readManifest(join(gatewayDir, 'test/test-counts.json')).files).sort();
+  const parts = [1, 2, 3, 4].map((index) => partitionFiles(manifestFiles, index, 4));
+  assert.deepEqual(parts.flat().sort(), manifestFiles, 'four shards cover every manifest file once');
+  assert.equal(new Set(parts.flat()).size, manifestFiles.length);
+  const recorded = JSON.parse(readFileSync(join(gatewayDir, 'scripts/shard-weights.json'), 'utf8'));
+  const byDuration = [1, 2, 3, 4].map((index) => partitionFiles(manifestFiles, index, 4, recorded));
+  assert.deepEqual(byDuration.flat().sort(), manifestFiles, 'the duration map still assigns every manifest file once');
+  assert.equal(new Set(byDuration.flat()).size, manifestFiles.length);
+  const weighted = [1, 2, 3, 4].map((index) => partitionFiles(['a', 'b', 'c', 'd'], index, 4, { a: 10, b: 1, c: 1, d: 1 }));
+  assert.deepEqual(weighted.map((bin) => bin.slice().sort()), [['a'], ['b'], ['c'], ['d']]);
+  assert.deepEqual(partitionFiles(['a', 'b', 'c', 'd', 'e'], 1, 4), ['a', 'e']);
+  assert.throws(() => parseFileShard(['--file-shard=0/4']), /out of range/);
+  assert.throws(() => parseFileShard(['--file-shard=5/4']), /out of range/);
+  assert.deepEqual(parseFileShard(['--file-shard=2/4', '--trace-warnings']), { shard: { index: 2, count: 4 }, args: ['--trace-warnings'] });
+  assert.deepEqual(parseFileShard(['--file_shard', '1/4']), { shard: { index: 1, count: 4 }, args: [] });
+  const badShard = spawnSync(process.execPath, ['scripts/run-tests.mjs', '--file-shard=9/4'], { cwd: gatewayDir, encoding: 'utf8', timeout: 30_000, env: childEnv() });
+  assert.equal(badShard.status, 1, badShard.stderr);
+  assert.match(badShard.stderr, /--file-shard=9\/4 is out of range/);
+  assert.doesNotMatch(badShard.stdout, /^TAP version/m);
+  const manifest = { total: 3, skipped: 0, files: { 'test/a.test.mjs': 2, 'test/b.test.mjs': 1 } };
+  const okRecords = [
+    { shard: '1/2', files: ['test/a.test.mjs'], counts: { 'test/a.test.mjs': 2 }, skipped: { 'test/a.test.mjs': 0 }, exitCode: 0 },
+    { shard: '2/2', files: ['test/b.test.mjs'], counts: { 'test/b.test.mjs': 1 }, skipped: { 'test/b.test.mjs': 0 }, exitCode: 0 },
+  ];
+  assert.deepEqual(checkShardCoverage(manifest, ['test/a.test.mjs', 'test/b.test.mjs'], okRecords, { maxSkipped: 0, shardResult: 'success' }), []);
+  const doubled = checkShardCoverage(manifest, ['test/a.test.mjs', 'test/b.test.mjs'], [
+    okRecords[0],
+    { shard: '2/2', files: ['test/a.test.mjs', 'test/b.test.mjs'], counts: { 'test/a.test.mjs': 2, 'test/b.test.mjs': 1 }, skipped: {}, exitCode: 0 },
+  ], { maxSkipped: 0, shardResult: 'success' });
+  assert.ok(doubled.some((line) => /test\/a\.test\.mjs ran in shard 1\/2 and again in shard 2\/2/.test(line)), doubled.join('\n'));
+  const missing = checkShardCoverage(manifest, ['test/a.test.mjs', 'test/b.test.mjs'], [okRecords[0]], { maxSkipped: 0, shardResult: 'success' });
+  assert.ok(missing.some((line) => /shard 2\/2 did not upload a record/.test(line)), missing.join('\n'));
+  assert.ok(missing.some((line) => /test\/b\.test\.mjs did not run in any shard/.test(line)), missing.join('\n'));
+  const short = checkShardCoverage(manifest, ['test/a.test.mjs', 'test/b.test.mjs'], [
+    { shard: '1/2', files: ['test/a.test.mjs'], counts: { 'test/a.test.mjs': 1 }, skipped: {}, exitCode: 0 },
+    okRecords[1],
+  ], { maxSkipped: 0, shardResult: 'failure' });
+  assert.ok(short.some((line) => /result "failure"/.test(line)), short.join('\n'));
+  assert.ok(short.some((line) => /test\/a\.test\.mjs reported 1 tests/.test(line)), short.join('\n'));
   assert.ok(/if \(code !== 0 \|\| !counts\)/.test(runner), '--write-counts writes only after a clean run');
   const pkg = JSON.parse(readFileSync(join(gatewayDir, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs');
@@ -369,21 +444,25 @@ test('M-2: the whole-suite cap fails the run and names the file still running', 
   assert.equal(errors.some((line) => /unfinished.*quick\.fixture/.test(line)), false, out);
 });
 
-test('M-2: the suite cap is 900 s and the gateway step and job timeouts sit above it, in order', () => {
+test('M-2: the suite cap is 900 s and the gateway shard step and job timeouts sit above it, in order', () => {
   const runner = readFileSync(join(gatewayDir, 'scripts/run-tests.mjs'), 'utf8');
   const capMatch = /export const SUITE_TIMEOUT_MS = (\d+) \* 60 \* 1000;/.exec(runner);
   assert.ok(capMatch, 'SUITE_TIMEOUT_MS is parsed');
   const cap = Number(capMatch[1]);
   assert.ok(/timeout: suiteTimeoutMs,/.test(runner), 'spawnSync uses the suite cap');
   const yml = readFileSync(join(gatewayDir, '../../.github/workflows/test.yml'), 'utf8');
-  const job = yml.slice(yml.indexOf('\n  gateway:'), yml.indexOf('\n  cdp-spend-store:'));
-  const jobMatch = /\n    timeout-minutes: (\d+)\n/.exec(job);
-  assert.ok(jobMatch, 'gateway job sets timeout-minutes');
+  const shard = yml.slice(yml.indexOf('\n  gateway-shard:'), yml.indexOf('\n  gateway:'));
+  const jobMatch = /\n    timeout-minutes: (\d+)\n/.exec(shard);
+  assert.ok(jobMatch, 'gateway shard job sets timeout-minutes');
   const jobMinutes = Number(jobMatch[1]);
-  const step = /- name: Gateway tests[^\n]*\n(?:        [^\n]*\n)*?        timeout-minutes: (\d+)\n/.exec(job);
-  assert.ok(step, 'gateway step sets timeout-minutes');
+  const step = /- name: Gateway tests[^\n]*\n(?:        [^\n]*\n)*?        timeout-minutes: (\d+)\n/.exec(shard);
+  assert.ok(step, 'gateway shard step sets timeout-minutes');
   const stepMinutes = Number(step[1]);
   assert.ok(cap < stepMinutes && stepMinutes < jobMinutes, `cap ${cap} step ${stepMinutes} job ${jobMinutes}`);
+  const aggregate = yml.slice(yml.indexOf('\n  gateway:'), yml.indexOf('\n  cdp-spend-store:'));
+  assert.ok(/\n    name: Gateway Tests\n/.test(aggregate), 'the required check name stays Gateway Tests');
+  assert.ok(/\n    needs: gateway-shard\n/.test(aggregate), 'Gateway Tests waits for every shard');
+  assert.ok(/check-gateway-shards\.mjs/.test(aggregate), 'the aggregate checks the shard records');
 });
 
 // #652 survivors: behaviour, not source text.
@@ -487,10 +566,14 @@ test('S-A: the runner refuses an override above the manifest before running anyt
 test('S-A: main applies the resolved cap, and the gateway CI step sets it to 0', () => {
   const runner = readFileSync(join(gatewayDir, 'scripts/run-tests.mjs'), 'utf8');
   assert.ok(/const skipCap = resolveSkipCap\(maxSkipped\);/.test(runner), 'main resolves the cap');
-  assert.ok(/maxSkipped: skipCap\.cap, skipCapSource: skipCap\.source/.test(runner), 'main runs with the resolved cap');
+  assert.ok(/maxSkipped: skipCap\.cap,\n\s*skipCapSource: skipCap\.source/.test(runner), 'main runs with the resolved cap');
   const yml = readFileSync(join(gatewayDir, '../../.github/workflows/test.yml'), 'utf8');
-  const job = yml.slice(yml.indexOf('\n  gateway:'), yml.indexOf('\n  cdp-spend-store:'));
-  const step = job.slice(job.indexOf('- name: Gateway tests'));
-  const stepBody = step.slice(0, step.indexOf('run: npm test'));
-  assert.ok(/\n        env:\n          RUN_TESTS_MAX_SKIPPED: '0'\n/.test(stepBody), 'the npm test step sets RUN_TESTS_MAX_SKIPPED to 0');
+  const shard = yml.slice(yml.indexOf('\n  gateway-shard:'), yml.indexOf('\n  gateway:'));
+  const step = shard.slice(shard.indexOf('- name: Gateway tests'));
+  const stepBody = step.slice(0, step.indexOf('\n        run:'));
+  assert.ok(/\n        env:\n          RUN_TESTS_MAX_SKIPPED: '0'\n/.test(stepBody), 'the shard step sets RUN_TESTS_MAX_SKIPPED to 0');
+  assert.ok(/run: node scripts\/run-tests\.mjs --file-shard=\$\{\{ matrix\.shard \}\}\/4\n/.test(step), 'the shard step passes --file-shard and not a node test filter');
+  const aggregate = yml.slice(yml.indexOf('\n  gateway:'), yml.indexOf('\n  cdp-spend-store:'));
+  assert.ok(/SHARD_RESULT: \$\{\{ needs\.gateway-shard\.result \}\}/.test(aggregate), 'the aggregate sees the shard result');
+  assert.ok(/RUN_TESTS_MAX_SKIPPED: '0'/.test(aggregate), 'the aggregate also caps skips at 0');
 });

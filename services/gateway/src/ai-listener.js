@@ -13,6 +13,7 @@ import {
 } from './settlement-proof-flag.js';
 import { proveGatedReason } from './prove-gate.js';
 import { createTaskStore } from './task-store.js';
+import { testSwitchesOn } from './test-switch.js';
 import { getFloatManager, normalizeProviderId } from './provider-float.js';
 import { inferAkashML, akashmlApiKey } from './akashml-infer.js';
 import { inferEdgeCloud, chatInputFromMessages, extractTextOutput } from './edgecloud-infer.js';
@@ -115,7 +116,13 @@ class AIListener {
     // Durable, restart-safe task store (drop-in Map). Persists a public-safe snapshot
     // so the public verify_url receipt survives restarts + the ~1h terminal GC below.
     // Set TASK_STORE_PERSIST=false for a purely in-memory store. See task-store.js.
-    this.activeTasks = createTaskStore(config.taskStore); // taskId → task data
+    // The 10s flush is a production durability timer. testSwitchesOn() turns it
+    // off: a file that outlives those 10s used to fail only when the interval
+    // fired after the test had already deleted its temp dir. destroy() still
+    // clears the hourly gc timer.
+    const taskStoreOpts = { ...config.taskStore };
+    if (testSwitchesOn()) taskStoreOpts.autoFlushMs = 0;
+    this.activeTasks = createTaskStore(taskStoreOpts); // taskId → task data
     this.taskNonce = 0;
     this.lastBlockHeights = { osmosis: 0, akash: 0 };
 
@@ -251,6 +258,10 @@ class AIListener {
     if (this._timeoutTimer) {
       clearInterval(this._timeoutTimer);
       this._timeoutTimer = null;
+    }
+
+    if (this.activeTasks && typeof this.activeTasks.destroy === 'function') {
+      this.activeTasks.destroy();
     }
 
     logger.info({
