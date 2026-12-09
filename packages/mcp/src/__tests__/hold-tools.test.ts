@@ -1,8 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeBoard } from '../board.js';
-import { registerToolResult } from '../tools.js';
+import type { XFuelClient } from 'xfuel-sdk';
+import type { McpConfig } from '../config.js';
+import { registerTools, registerToolResult } from '../tools.js';
 import { describeHold } from '../format.js';
+
+const CORE_TOOLS = [
+  'chat_completions',
+  'list_models',
+  'quote_task',
+  'verify_receipt',
+  'register_agent',
+  'get_agent_book',
+  'get_health',
+];
 
 const pending = {
   error: 'settle_pending',
@@ -29,34 +40,25 @@ test('describeHold names the handles and does not say rejected', () => {
   assert.equal(describeHold({ message: 'Do not pay again.' }), 'Do not pay again.');
 });
 
-test('writeBoard returns a hold as an error, not ok', async () => {
-  const original = globalThis.fetch;
-  const config = { apiUrl: 'http://127.0.0.1:9', apiKey: undefined, transport: 'stdio' } as never;
-  try {
-    globalThis.fetch = (async () => ({
-      ok: true,
-      status: 202,
-      text: async () => JSON.stringify(pending),
-    })) as typeof fetch;
-    const held = await writeBoard(config, '/v1/board/posts', {}, 'create_board_post');
-    assert.equal(held.isError, true);
-    assert.match(held.content[0].text, /Do not pay again/);
-    assert.match(held.content[0].text, /pending_id/);
-    assert.doesNotMatch(held.content[0].text, /create_board_post ok/);
-
-    globalThis.fetch = (async () => ({
-      ok: false,
-      status: 409,
-      text: async () => JSON.stringify(owed),
-    })) as typeof fetch;
-    const refund = await writeBoard(config, '/v1/board/jobs/job_1/pay', {}, 'pay_board_job');
-    assert.equal(refund.isError, true);
-    assert.match(refund.content[0].text, /Refund owed/);
-    assert.match(refund.content[0].text, /(?:cd){16}/);
-    assert.doesNotMatch(refund.content[0].text, /HTTP 409/);
-  } finally {
-    globalThis.fetch = original;
-  }
+test('the seven tools are the whole surface; board tools are not registered', () => {
+  const names = new Set<string>();
+  const config: McpConfig = {
+    apiUrl: 'https://api.chit402.com',
+    apiKey: '',
+    transport: 'stdio',
+    port: 3033,
+    host: '127.0.0.1',
+  };
+  registerTools({
+    registerTool(name: string) {
+      names.add(name);
+    },
+  } as never, { client: {} as XFuelClient, config });
+  assert.deepEqual([...names].sort(), [...CORE_TOOLS].sort());
+  assert.equal(names.has('create_board_post'), false);
+  assert.equal(names.has('pay_board_job'), false);
+  assert.equal(names.has('get_proof'), false);
+  assert.equal(names.has('get_book'), false);
 });
 
 test('registerToolResult does not claim a registration for a hold', () => {

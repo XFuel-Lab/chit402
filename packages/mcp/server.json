@@ -1,57 +1,51 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.XFuel-Lab/xfuel-mcp",
-  "title": "XFuel",
-  "description": "Generate text via chat_completions (unmetered /v1), or pay per task in USDC on Base. Fetch/verify signed receipts.",
-  "version": "0.5.0",
-  "websiteUrl": "https://github.com/XFuel-Lab/xfuel-protocol/tree/main/xfuel-mcp#readme",
+  "name": "io.github.XFuel-Lab/chit402-mcp",
+  "title": "Chit402",
+  "description": "Paid x402 USDC chat completions with signed receipts and verify_url.",
+  "version": "0.6.0",
+  "websiteUrl": "https://github.com/XFuel-Lab/chit402/tree/main/packages/mcp#readme",
   "repository": {
-    "url": "https://github.com/XFuel-Lab/xfuel-protocol",
+    "url": "https://github.com/XFuel-Lab/chit402",
     "source": "github",
-    "subfolder": "xfuel-mcp"
+    "subfolder": "packages/mcp"
   },
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "xfuel-mcp",
-      "version": "0.5.0",
+      "identifier": "chit402-mcp",
+      "version": "0.6.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "XFUEL_API_URL",
-          "description": "XFuel API base URL. Defaults to the hosted public beta.",
+          "name": "CHIT402_API_URL",
+          "description": "Chit402 API base URL. Must be https, except http to localhost, 127.0.0.1, or ::1. Defaults to https://api.chit402.com. Wins over XFUEL_API_URL.",
           "isRequired": false,
           "format": "string",
           "default": "https://api.chit402.com"
         },
         {
-          "name": "XFUEL_API_KEY",
-          "description": "API key sent as X-API-Key. Defaults to the shared public demo key.",
+          "name": "CHIT402_API_KEY",
+          "description": "Optional partner API key sent as X-API-Key. Omit to pay with x402. The demo key pays the same as a caller with no key. Wins over XFUEL_API_KEY.",
           "isRequired": false,
           "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "CHIT402_MCP_HOST",
+          "description": "HTTP bind address when using --http. Defaults to 127.0.0.1. A non-loopback host requires CHIT402_MCP_AUTH_TOKEN or XFUEL_MCP_AUTH_TOKEN.",
+          "isRequired": false,
           "format": "string",
-          "default": "xfuel-demo"
+          "default": "127.0.0.1"
         },
         {
-          "name": "XFUEL_MCP_AUTH_TOKEN",
-          "description": "Optional bearer token required on the HTTP transport (Authorization: Bearer <token>).",
+          "name": "CHIT402_MCP_AUTH_TOKEN",
+          "description": "Bearer token for the HTTP transport (Authorization: Bearer). Required when binding to a non-loopback host. Wins over XFUEL_MCP_AUTH_TOKEN.",
           "isRequired": false,
           "isSecret": true,
-          "format": "string"
-        },
-        {
-          "name": "XFUEL_RPC_URL",
-          "description": "Theta RPC URL enabling verify_proof's optional on-chain nullifier read.",
-          "isRequired": false,
-          "format": "string"
-        },
-        {
-          "name": "ZK_VERIFIER_ADDRESS",
-          "description": "ZKVerifierSP1 contract address (paired with XFUEL_RPC_URL).",
-          "isRequired": false,
           "format": "string"
         }
       ]

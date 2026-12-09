@@ -1,7 +1,12 @@
-# Changelog — xfuel-sdk
+# Changelog: xfuel-sdk
 
 All notable changes to the Chit402 SDK are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
+
+## 0.6.1
+
+### Changed
+- Version bump so `xfuel-mcp` can depend on `xfuel-sdk` ^0.6.1. The package already published as `xfuel-sdk` 0.6.0 is a different build and is not this release. `DEFAULT_BASE_URL` stays `https://api.chit402.com`. The MCP server does not read that constant. Publish this before `xfuel-mcp` 0.6.0. Not published from this change.
 
 ## Unreleased: mock payer address
 

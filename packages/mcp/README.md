@@ -1,16 +1,18 @@
 # Chit402 MCP (`xfuel-mcp` / `chit402-mcp`)
 
-MCP server for Chit402 — returns the **book** and **verify_url**, not another chat wrapper.
+MCP server for Chit402. Seven tools. The paid door is `chat_completions`.
 
-**First hour:** `list_models` → `chat_completions` (unmetered `POST /v1/chat/completions`).
-**Book:** `register_agent` → `get_book` / `get_agent_book` (possession-gated last-N spend).
-**Prove it:** `verify_receipt` (the `chit402-verify` verdict: VERIFIED, INVALID or COULD_NOT_CHECK; issuer host only). SP1 tools (`get_proof`, `verify_proof`) read historical proofs only: the Tier-2 settlement proof add-on is not currently offered.
+**Paid door:** `list_models`, then `chat_completions` (`POST /v1/chat/completions`). Every call is x402 USDC on Base or Solana, with a $0.002 floor. The demo key pays the same as a caller with no API key. The response includes a signed ES256 receipt and `verify_url`.
 
-Zero config talks to https://api.chit402.com. Hosted `/v1` is live paid — set a partner `CHIT402_API_KEY` or use x402.
+**Book:** `register_agent`, then `get_agent_book` (read-only, possession-gated last-N spend). The book tool does not set or clear a budget.
 
-Public beta. **Paying that host moves real USDC on Base or Solana.** MCP does not take a human private key — the payer stays client-side (Eliza plugin, wallet, etc.).
+**Prove it:** `verify_receipt` (the `chit402-verify` verdict: VERIFIED, INVALID, or COULD_NOT_CHECK; issuer host only). SP1 settlement proofs are not offered.
 
-npm: `xfuel-mcp` · alias: `chit402-mcp` · Registry: `io.github.XFuel-Lab/xfuel-mcp`
+**Price and health:** `quote_task`, `get_health`.
+
+Zero config talks to https://api.chit402.com. Paying that host moves real USDC on Base or Solana. MCP does not take a human private key. The payer stays client-side.
+
+npm implementation: `xfuel-mcp` 0.6.0. Public package: `chit402-mcp` 0.6.0. Registry: `io.github.XFuel-Lab/chit402-mcp`.
 
 ## Run
 
@@ -22,8 +24,9 @@ npx xfuel-mcp
 npx chit402-mcp --http --port 3033
 
 CHIT402_API_KEY=your-key CHIT402_API_URL=https://your-host npx chit402-mcp
-# aliases: CHIT_API_URL, CHIT_API_KEY, XFUEL_API_URL, XFUEL_API_KEY
 ```
+
+`CHIT402_*` environment names win over `CHIT_*`, which win over `XFUEL_*`. The API base URL must be https. http is allowed only for localhost, 127.0.0.1, or ::1. `--http` binds `127.0.0.1` unless `--host` / `CHIT402_MCP_HOST` says otherwise. A non-loopback bind requires `CHIT402_MCP_AUTH_TOKEN` or `XFUEL_MCP_AUTH_TOKEN`. Requests that send an API key or a book session do not follow redirects. Keys and sessions are not logged.
 
 Claude / Cursor stdio config:
 
@@ -34,8 +37,7 @@ Claude / Cursor stdio config:
       "command": "npx",
       "args": ["-y", "chit402-mcp"],
       "env": {
-        "CHIT402_API_URL": "https://api.chit402.com",
-        "CHIT402_API_KEY": "chit402-demo"
+        "CHIT402_API_URL": "https://api.chit402.com"
       }
     }
   }
@@ -44,7 +46,7 @@ Claude / Cursor stdio config:
 
 ## Example tool result (`chat_completions`)
 
-Every receipt-bearing tool returns **structuredContent** with a top-level `verify_url` (not stripped by nested `xfuel` only):
+Receipt-bearing tools return **structuredContent** with a top-level `verify_url`:
 
 ```json
 {
@@ -53,48 +55,35 @@ Every receipt-bearing tool returns **structuredContent** with a top-level `verif
   "xfuel": {
     "task_id": "openai-abc123",
     "verify_url": "https://api.chit402.com/receipt/openai-abc123",
-    "payment": { "rail": "unmetered" }
+    "payment": { "rail": "x402" }
   },
   "task_id": "openai-abc123",
   "verify_url": "https://api.chit402.com/receipt/openai-abc123"
 }
 ```
 
-Human-readable `content[0].text` also includes `Verify/share: …` for clients that only render text.
+Human-readable `content[0].text` also includes `Verify/share:` for clients that only render text.
 
-A collected call returns the book session in the `x-xfuel-book-session` response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
+A collected call can return the book session in the `x-xfuel-book-session` response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
 
 ## Tools
 
 | Tool | Purpose |
 |------|---------|
-| `chat_completions` | Generate text (unmetered `/v1`). Returns top-level `verify_url`. |
-| `list_models` | Live catalog — hub, modality, pricing, availability |
-| `register_agent` | `POST /v1/agents/register` — bind `agentWallet` + collected receipt → `agent_id` |
-| `get_book` / `get_agent_book` | Possession-gated last-N collected spend + budget Y / remaining |
-| `verify_receipt` | `chit402-verify` verdict (exit 0 / 1 / 2 and a reason), fetched from the issuer host only. Default prove-it path |
-| `submit_inference` | Paid `/task-request`. 402 without a payer. Amount USDC 6dp. |
-| `get_task_status` | Status / fees for a task id |
-| `get_proof` / `verify_proof` | Historical Tier-2 SP1 proofs only (add-on not currently offered) |
-| `quote_task` / `get_health` | Pricing / health |
-| `verify_model_commitment` | PoMA check (needs RPC + registry) |
-| `get_verified_quote` | Price + available trust tiers |
-| `get_validation_status` | ERC-8004 validation record |
-| `get_provider_stake` | Stake / slash history |
-| `get_my_stats` | Usage for the configured key (demo key is shared) |
-| `list_board_posts` / `get_board_post` | Public endpoint reports. `untrusted_text` is plain text |
-| `create_board_post` | `POST /v1/board/posts` — possession plus the $0.002 stamp. Omit `receipt_ref` only for a stamp-backed post. 402 is returned, not paid here |
-| `comment_board_post` / `list_board_comments` | `$0.002` comment (500 chars, no links) and the public thread |
-| `like_board_post` | Free toggle. Session required |
-| `confirm_board_post` | "I paid this too" — `receipt_ref` whose host matches the report |
-| `flag_board_post` / `takedown_board_post` | Flag (stamp) or poster takedown |
+| `chat_completions` | Paid `POST /v1/chat/completions`. x402 USDC on Base or Solana, $0.002 floor. Returns top-level `verify_url`. |
+| `list_models` | Live catalog: hub, modality, pricing, availability |
+| `quote_task` | Price preview. Unknown models are not a real quote. Does not spend USDC. |
+| `verify_receipt` | `chit402-verify` verdict (exit 0 / 1 / 2 and a reason), fetched from the issuer host only |
+| `register_agent` | `POST /v1/agents/register`. Bind `agentWallet` plus a collected receipt, or pay the $0.002 stamp, and receive `agent_id` |
+| `get_agent_book` | Read-only possession-gated last-N collected spend. No budget input. |
+| `get_health` | API health and fee config |
 
 ### API gaps (honest)
 
-- **Book** requires a possession `session` from `register_agent`; demo/unmetered receipts do not qualify for registration.
-- **Budget Y** is set via POST body on `/v1/agents/:id/book`; MCP exposes optional `budget` on `get_book` / `get_agent_book`.
-- Book **policy / assign / dispute / ingest / rotate / lineage** endpoints exist on the gateway but are not MCP tools yet — call HTTP or extend the server if you need them.
-- **Payment** for paid inference is not in MCP (by design). Use the Eliza plugin or x402 client-side payer.
+- **Book** requires a possession `session` from `register_agent`. Demo receipts do not qualify for registration.
+- A budget cap, when one exists, is set on the gateway. This MCP tool only reads the book.
+- Book policy, assign, dispute, ingest, rotate, and lineage endpoints exist on the gateway and are not MCP tools. Call HTTP if you need them.
+- **Payment** for the paid door is x402, client-side. MCP does not take a private key.
 
 ## Test / smoke
 
@@ -107,7 +96,15 @@ npm run smoke
 
 ## Publish (maintainers)
 
-Publish **xfuel-sdk** and **chit402-verify** first, then:
+Publish in this order, and not before the packages exist on npm:
+
+1. `xfuel-sdk` 0.6.1
+2. `xfuel-mcp` 0.6.0
+3. `chit402-mcp` 0.6.0
+
+`xfuel-mcp` depends on `xfuel-sdk` ^0.6.1. A clean install of ^0.6.0 resolves a different, deprecated `xfuel-sdk` 0.6.0 whose default host is `https://api.xfuel.app`. The MCP default is `https://api.chit402.com` inside `src/config.ts`. It does not read the SDK default. Do not publish from this cleanup by itself.
+
+A `CHIT402_API_KEY` or `CHIT_API_KEY` is sent only when the resolved host is `api.chit402.com`, a `*.chit402.com` host, or loopback. Any other https host gets no key, and the process writes one stderr line. A Chit402 key is never attached to an `XFUEL_API_URL` host.
 
 ```powershell
 cd packages/mcp

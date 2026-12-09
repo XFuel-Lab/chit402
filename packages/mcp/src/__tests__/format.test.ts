@@ -69,8 +69,14 @@ test('describeError maps a polling timeout to a retry hint', () => {
 });
 
 test('describeError maps a 402 / payment_rejected to a payment hint', () => {
-  assert.match(describeError(new XFuelApiError('paid?', 402, 'payment_required')), /payment was rejected/);
-  assert.match(describeError(new XFuelApiError('nope', 0, 'payment_rejected')), /payment was rejected/);
+  for (const err of [
+    new XFuelApiError('paid?', 402, 'payment_required'),
+    new XFuelApiError('nope', 0, 'payment_rejected'),
+  ]) {
+    const msg = describeError(err);
+    assert.match(msg, /No payment was accepted; check the quote and your caps before paying/);
+    assert.doesNotMatch(msg, /balance|top up|retry/i);
+  }
 });
 
 test('describeError shows a pending hold and does not say rejected or wallet balance', () => {
