@@ -735,6 +735,7 @@ export function bookLeaf(intake, input) {
         existing.rebooked_from = input.rebookedFrom;
         existing.receiptId = null;
         existing.epoch = null;
+        delete existing.transferConfirmed;
         if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
         if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
         if (input.deferPersist === true) return { ok: true, replay: false, rebooked: true, row: existing };

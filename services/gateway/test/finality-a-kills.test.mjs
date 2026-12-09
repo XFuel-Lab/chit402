@@ -1448,6 +1448,43 @@ test('a reorged row is refundable only after the transfer is seen again', async 
   }
 });
 
+test('a rebooked row is reorg_unconfirmed after it is reorged again', async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 20, latest: 30, salt: 'rebook' });
+  const right = await startLagRpc({ lag: 20, latest: 30, salt: 'rebook' });
+  const clock = { now: 7200 };
+  try {
+    await book(box, 85, 10, 'ab'.repeat(32));
+    const tx = `0x${createHash('sha256').update('tx-85').digest('hex')}`;
+    const receipt = {
+      txHash: tx,
+      blockNumber: 12,
+      status: '0x1',
+      transactionIndex: '0x1',
+      logs: [transferLog('11'.repeat(20), '22'.repeat(20))],
+    };
+    left.putReceipt(receipt);
+    right.putReceipt(receipt);
+    const handle = await boot(box, left, right, clock);
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const rebooked = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(rebooked.state, 'pending_anchor', JSON.stringify({ state: rebooked.state, confirmed: rebooked.transferConfirmed }));
+    assert.notEqual(rebooked.transferConfirmed, true);
+    updateLeaf(box.store.dir, rebooked.paymentRef, (target) => { target.state = 'reorged'; });
+    const marked = await operatorMarkRefundOwed(box.store.dir, rebooked.paymentRef);
+    assert.equal(marked.ok, false);
+    assert.equal(marked.reason, 'reorg_unconfirmed');
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'reorged');
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
 test('an epoch holding a refund_owed line is not committed and is not broadcast', async () => {
   const { closeHour, openSealer, recover } = await import('../../chit-sealer/close.js');
   resetHouseState();

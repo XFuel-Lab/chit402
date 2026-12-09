@@ -15,13 +15,13 @@ import { publicPoint, signRawDigest } from '../../../packages/cs2-core/ecdsa/sig
 import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import { openStore } from '../../chit-store/store.js';
-import { readIntakeLeaves, sealIntakeLines, updateLeaf } from '../../chit-store/intake.js';
+import { INTAKE_FILE, readIntakeLeaves, sealIntakeLines, updateLeaf } from '../../chit-store/intake.js';
 import { reconcileCommittedIntake } from '../../chit-store/store.js';
 import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
 import { houseIssueCallsForTest, releasedReceipt, resetHouseState, resumeAwaitingHouse, serveHousePending, setV13Runtime, withLock } from '../src/v13-issue.js';
 import { wireV13Runtime } from '../src/v13-boot.js';
-import { clearChainReaderForTests, setChainReaderForTests } from '../src/x402-chain.js';
+import { clearChainReaderForTests, setChainReaderForTests, wrapErc6492 } from '../src/x402-chain.js';
 import { applyPaidBodyIdempotency, registerOpenAIRoutes, setChatInferenceForTests } from '../src/openai-gateway.js';
 import { resetIssuerHistoryStore } from '../src/issuer-history.js';
 import { _resetIssuerKey, getIssuerKid, getIssuerPublicKeyJwk } from '../src/issuer-key.js';
@@ -33,6 +33,7 @@ import {
   assertDeadlineFloor,
   loadPendingStatementFlag,
   createPendingStatement,
+  liveStateWord,
   operatorMarkRefundOwed,
   prepareHousePendingCompletion,
   pendingStatementEnabled,
@@ -59,6 +60,7 @@ import {
   skipNextPaidPersistsForTests,
 } from '../src/paid-idempotency.js';
 import { clearReplayMemory } from '../src/paid-response-replay.js';
+import { challengeStore } from '../src/x402-adapter.js';
 import { retireLegacyRows } from '../src/v13-retire.js';
 import { anchorStallStatus, intakeStall, legacyUnreleasedEpochs, v13AnchorHealth } from '../src/v13-anchor-scheduler.js';
 import { healthIsDegraded, publicHealthBody } from '../src/public-metrics.js';
@@ -170,13 +172,13 @@ function receiptFor(tx, nonce, blockNumber, payer) {
   };
 }
 
-function paymentHeader(label, payer = PAYER) {
+function paymentHeader(label, payer = PAYER, signature = null) {
   const nonce = `0x${createHash('sha256').update(label).digest('hex')}`;
   const body = {
     x402Version: 1,
     network: 'base',
     payload: {
-      signature: `0x${'11'.repeat(65)}`,
+      signature: signature || `0x${'11'.repeat(65)}`,
       authorization: {
         from: payer, to: PAY_TO, value: AMOUNT, validAfter: '0',
         validBefore: String(Math.floor(Date.now() / 1000) + 3600), nonce,
@@ -185,6 +187,23 @@ function paymentHeader(label, payer = PAYER) {
     accepted: { asset: USDC },
   };
   return Buffer.from(JSON.stringify(body)).toString('base64');
+}
+
+function headerWith(header, { signature = null, value = null } = {}) {
+  const body = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+  if (signature) body.payload.signature = signature;
+  if (value != null) body.payload.authorization.value = value;
+  return Buffer.from(JSON.stringify(body)).toString('base64');
+}
+
+function assertReplayRefusal(out) {
+  assert.equal(out.status, 409, JSON.stringify(out.body));
+  const code = out.body && (out.body.code || (out.body.error && out.body.error.code));
+  assert.equal(code, 'payment_replayed', JSON.stringify(out.body));
+  const text = JSON.stringify(out.body);
+  assert.equal(text.includes('pending_id'), false, text);
+  assert.equal(text.includes('verify_url'), false, text);
+  assert.equal(text.includes('receipt'), false, text);
 }
 
 async function bootGateway(box, { flag = false, holdBlock = false } = {}) {
@@ -439,7 +458,9 @@ test('T26 flag off matches main bytes for the paid paths', async () => {
     got.house_first = shot(first);
     got.house_replay = shot(await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce }));
     clearReplayMemory();
+    const issueCalls = houseIssueCallsForTest();
     got.house_same_header_after_stored = shot(await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce }));
+    assert.equal(houseIssueCallsForTest(), issueCalls);
     const keyed = await pay(gate.base, 'keyed', { key: 'same-key' });
     got.keyed_first = shot(keyed);
     got.keyed_same_pending = shot(await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce }));
@@ -1892,6 +1913,251 @@ test('the same payment header reaches issue again after booking and is a replay'
     assert.equal(replayed && replayed.replay, true, JSON.stringify(replayed && replayed.body));
     assert.notEqual(replayed.status, 200);
   } finally {
+    await gate.close();
+  }
+});
+
+test('house replay accepts only the original header', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const first = await pay(gate.base, 'original');
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    clearReplayMemory();
+    const again = await pay(gate.base, 'original', { header: first.payment, challengeNonce: first.nonce });
+    clearReplayMemory();
+    const same = await pay(gate.base, 'original', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(again.status, 202);
+    assert.equal(same.status, 202);
+    assert.equal(same.text, again.text);
+    const other = await pay(gate.base, 'original', {
+      header: headerWith(first.payment, { signature: `0x${'22'.repeat(65)}` }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(other);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('house replay returns the receipt only for the original header', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const first = await pay(gate.base, 'released-header');
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const committed = box.store.commitEpoch({
+      epoch: 1,
+      hourStart: Number.isSafeInteger(row.hourStart) ? row.hourStart : 0,
+      size: 1,
+      root: 'ab'.repeat(32),
+      stateRoot: 'cd'.repeat(32),
+      chainId: '8453',
+      contract: PAY_TO,
+      checkpoint: MAINNET_CHECKPOINT,
+      receipts: [{
+        id: 'cd'.repeat(16),
+        bookId: box.book.id,
+        epoch: 1,
+        index: 0,
+        line: row.line,
+        proof: ['ef'.repeat(32)],
+      }],
+    });
+    assert.equal(committed.ok, true, committed.reason);
+    box.store.epochs.get('1').released = true;
+    reconcileCommittedIntake(box.store);
+    assert.equal(typeof readIntakeLeaves(box.store.dir).leaves[0].receiptId, 'string');
+    clearReplayMemory();
+    const other = await pay(gate.base, 'released-header', {
+      header: headerWith(first.payment, { signature: `0x${'44'.repeat(65)}` }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(other);
+    const exact = await pay(gate.base, 'released-header', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(exact.status, 200, JSON.stringify(exact.body));
+    assert.equal(exact.body.schema, 'chit402.cs2.receipt.v1');
+  } finally {
+    await gate.close();
+  }
+});
+
+test('house replay books an awaiting row only for the original header', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  setChainReaderForTests(async ({ challenge, facilitator }) => ({
+    ok: true,
+    confirmed: true,
+    amount: AMOUNT,
+    payer: facilitator?.payer,
+    payTo: challenge.payTo,
+    transaction: facilitator?.transaction || facilitator?.txRef,
+    network: challenge.network,
+  }));
+  try {
+    const first = await pay(gate.base, 'awaiting-header');
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(row.state, 'awaiting_block');
+    assert.equal(row.line, null);
+    const before = readFileSync(join(box.store.dir, INTAKE_FILE));
+    const calls = houseIssueCallsForTest();
+    const auth = JSON.parse(Buffer.from(first.payment, 'base64').toString('utf8')).payload.authorization;
+    gate.land(auth.nonce);
+    const other = await pay(gate.base, 'awaiting-header', {
+      header: headerWith(first.payment, { signature: `0x${'55'.repeat(65)}`, value: '999999999999' }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(other);
+    assert.equal(houseIssueCallsForTest(), calls);
+    assert.deepEqual(readFileSync(join(box.store.dir, INTAKE_FILE)), before);
+    clearReplayMemory();
+    const exact = await pay(gate.base, 'awaiting-header', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(exact.status, 202, JSON.stringify(exact.body));
+    const leaves = readIntakeLeaves(box.store.dir).leaves;
+    assert.equal(leaves.length, 1);
+    assert.equal(typeof leaves[0].line, 'string');
+    const line = leaves[0].line;
+    clearReplayMemory();
+    const second = await pay(gate.base, 'awaiting-header', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(second.status, 202);
+    const after = readIntakeLeaves(box.store.dir).leaves;
+    assert.equal(after.length, 1);
+    assert.equal(after[0].line, line);
+  } finally {
+    setChainReaderForTests(null);
+    await gate.close();
+  }
+});
+
+test('house replay without a stored payment hash uses the settlement hash', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const first = await pay(gate.base, 'settlement-hash');
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { delete target.paymentHash; });
+    clearReplayMemory();
+    const other = await pay(gate.base, 'settlement-hash', {
+      header: headerWith(first.payment, { signature: `0x${'66'.repeat(65)}` }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(other);
+    const exact = await pay(gate.base, 'settlement-hash', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(exact.status, 202, JSON.stringify(exact.body));
+    assert.equal(exact.body.pending_id, first.body.pending_id);
+    const rec = challengeStore.replayRecord(first.nonce);
+    assert.equal(typeof rec?.settlement?.paymentHash, 'string');
+    delete rec.settlement.paymentHash;
+    clearReplayMemory();
+    const exactGone = await pay(gate.base, 'settlement-hash', { header: first.payment, challengeNonce: first.nonce });
+    const otherGone = await pay(gate.base, 'settlement-hash', {
+      header: headerWith(first.payment, { signature: `0x${'66'.repeat(65)}` }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(exactGone);
+    assertReplayRefusal(otherGone);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('house replay refuses a different header on a reorged or refund_owed row', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const first = await pay(gate.base, 'row-state');
+    assert.equal(first.status, 202);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const otherHeader = headerWith(first.payment, { signature: `0x${'77'.repeat(65)}` });
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    clearReplayMemory();
+    assertReplayRefusal(await pay(gate.base, 'row-state', { header: otherHeader, challengeNonce: first.nonce }));
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'refund_owed'; });
+    clearReplayMemory();
+    assertReplayRefusal(await pay(gate.base, 'row-state', { header: otherHeader, challengeNonce: first.nonce }));
+  } finally {
+    await gate.close();
+  }
+});
+
+test('house replay refuses a different header on a not_settled row', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const first = await pay(gate.base, 'not-settled-header');
+    assert.equal(first.status, 202);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'not_settled'; });
+    clearReplayMemory();
+    const other = await pay(gate.base, 'not-settled-header', {
+      header: headerWith(first.payment, { signature: `0x${'88'.repeat(65)}` }),
+      challengeNonce: first.nonce,
+    });
+    assertReplayRefusal(other);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('house replay accepts an ERC-6492 header and refuses a changed byte', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const signature = wrapErc6492({
+      factory: PAY_TO,
+      salt: `0x${'ab'.repeat(32)}`,
+      initCodeHash: `0x${'cd'.repeat(32)}`,
+    });
+    const header = paymentHeader('erc6492', PAYER, signature);
+    const first = await pay(gate.base, 'erc6492', { header });
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    clearReplayMemory();
+    const again = await pay(gate.base, 'erc6492', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(again.status, 202);
+    assert.equal(again.body.pending_id, first.body.pending_id);
+    const chars = signature.split('');
+    chars[20] = chars[20] === 'a' ? 'b' : 'a';
+    const changed = headerWith(first.payment, { signature: chars.join('') });
+    clearReplayMemory();
+    assertReplayRefusal(await pay(gate.base, 'erc6492', { header: changed, challengeNonce: first.nonce }));
+  } finally {
+    await gate.close();
+  }
+});
+
+test('a flag-on keyed 202 stays pending_anchor when the row is released', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  setChainReaderForTests(async ({ challenge, facilitator }) => ({
+    ok: true,
+    confirmed: true,
+    amount: AMOUNT,
+    payer: facilitator?.payer,
+    payTo: challenge.payTo,
+    transaction: facilitator?.transaction || facilitator?.txRef,
+    network: challenge.network,
+  }));
+  try {
+    const first = await pay(gate.base, 'keyed-released', { key: 'key-released' });
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    assert.equal(first.body.code, 'pending_anchor');
+    assert.equal(typeof first.body.payment_ref, 'string');
+    const tx = String(first.body.payment_ref).split(':').pop().replace(/^0x/, '');
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => {
+      target.txHash = tx;
+      target.receiptId = 'ab'.repeat(16);
+      target.epoch = 1;
+    });
+    assert.equal(liveStateWord(first.body.payment_ref), 'released');
+    const again = await pay(gate.base, 'keyed-released-next', { key: 'key-released', header: paymentHeader('keyed-released-next') });
+    assert.equal(again.status, 202, JSON.stringify(again.body));
+    assert.equal(again.body.state, 'pending_anchor');
+  } finally {
+    setChainReaderForTests(null);
     await gate.close();
   }
 });
