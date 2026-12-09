@@ -500,6 +500,32 @@ test('CHIT keys are sent only to Chit402 hosts and loopback', () => {
   });
 });
 
+test('CHIT402_API_KEY is not sent to a host that only shares the chit402.com suffix', () => {
+  withCleanEnv(() => {
+    process.env.CHIT402_API_KEY = 'chit402-key';
+    const evil = parseOk(['--api-url', 'https://evilchit402.com']);
+    assert.equal(evil.parsed.config.apiUrl, 'https://evilchit402.com');
+    assert.equal(evil.parsed.config.apiKey, '');
+    assert.notEqual(evil.parsed.config.apiKey, 'chit402-key');
+    assert.doesNotMatch(evil.stderr, /chit402-key/);
+
+    const nested = parseOk(['--api-url', 'https://chit402.com.evil.com']);
+    assert.equal(nested.parsed.config.apiUrl, 'https://chit402.com.evil.com');
+    assert.equal(nested.parsed.config.apiKey, '');
+    assert.notEqual(nested.parsed.config.apiKey, 'chit402-key');
+
+    const prefixed = parseOk(['--api-url', 'https://xchit402.com']);
+    assert.equal(prefixed.parsed.config.apiUrl, 'https://xchit402.com');
+    assert.equal(prefixed.parsed.config.apiKey, '');
+    assert.notEqual(prefixed.parsed.config.apiKey, 'chit402-key');
+
+    const real = parseOk(['--api-url', 'https://api.chit402.com']);
+    assert.equal(real.parsed.config.apiUrl, 'https://api.chit402.com');
+    assert.equal(real.parsed.config.apiKey, 'chit402-key');
+    assert.equal(real.stderr, '');
+  });
+});
+
 test('the default host does not pick up an XFUEL key', () => {
   withCleanEnv(() => {
     process.env.XFUEL_API_KEY = 'xfuel-key-only';
