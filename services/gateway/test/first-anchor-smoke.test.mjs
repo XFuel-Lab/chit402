@@ -873,7 +873,7 @@ test('H-7 pending_leaves counts only pending_anchor rows without a receiptId', a
   }
 });
 
-test('H-4 leak test: v13_anchor has five keys and no root, address, or hash', async () => {
+test('H-4 leak test: v13_anchor has six keys and no root, address, or hash', async () => {
   const world = fresh();
   try {
     const record = epochRecord(1, HOUR, 128, null);
@@ -892,7 +892,7 @@ test('H-4 leak test: v13_anchor has five keys and no root, address, or hash', as
     const res = await getJson('/health');
     const anchor = res.body.v13_anchor;
     const text = JSON.stringify(anchor);
-    assert.deepEqual(Object.keys(anchor).sort(), ['epoch', 'hour_start', 'pending_leaves', 'released', 'size']);
+    assert.deepEqual(Object.keys(anchor).sort(), ['anchor_overdue', 'epoch', 'hour_start', 'pending_leaves', 'released', 'size']);
     for (const value of Object.values(anchor)) {
       assert.equal(typeof value === 'number' || typeof value === 'boolean', true);
     }
@@ -968,6 +968,7 @@ test('H-9 a failed intake read or a bad top epoch drops v13_anchor', async () =>
       size: 128,
       released: false,
       pending_leaves: 1,
+      anchor_overdue: 0,
     });
     writeFileSync(join(world.storeDir, 'pending-intake.json'), '{');
     commit(world.store, epochRecord(2, HOUR, 256, null));

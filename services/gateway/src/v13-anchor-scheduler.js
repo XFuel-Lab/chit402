@@ -159,8 +159,8 @@ function safeAnchorCount(value) {
 
 /**
  * Latest v13 epoch this process has walked. Null until a tick publishes
- * one, and null again when a tick cannot. The object is the five public
- * fields only.
+ * one, and null again when a tick cannot. The object is the six public
+ * fields only. anchor_overdue is a count.
  */
 export function v13AnchorHealth() {
   if (!v13AnchorSeen) return null;
@@ -170,15 +170,17 @@ export function v13AnchorHealth() {
     size: v13AnchorSeen.size,
     released: v13AnchorSeen.released,
     pending_leaves: v13AnchorSeen.pending_leaves,
+    anchor_overdue: v13AnchorSeen.anchor_overdue,
   };
 }
 
-function rememberV13Anchor(epochs, pendingLeaves) {
+function rememberV13Anchor(epochs, pendingLeaves, anchorOverdue = 0) {
   const clear = () => {
     v13AnchorSeen = null;
   };
   if (!epochs || typeof epochs.values !== 'function') return clear();
   if (!safeAnchorCount(pendingLeaves)) return clear();
+  if (!safeAnchorCount(anchorOverdue)) return clear();
   let bestEpoch = null;
   let bestRow = null;
   let bestOk = false;
@@ -196,7 +198,51 @@ function rememberV13Anchor(epochs, pendingLeaves) {
     size: bestRow.size,
     released: bestRow.released === true,
     pending_leaves: pendingLeaves,
+    anchor_overdue: anchorOverdue,
   };
+}
+
+function signedAnchorDeadline(row) {
+  if (!row || typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) return null;
+  let envelope;
+  try { envelope = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (!envelope || typeof envelope.jws !== 'string') return null;
+  const parts = envelope.jws.split('.');
+  if (parts.length !== 3) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')); } catch { return null; }
+  const deadline = payload && payload.anchor_deadline;
+  if (!Number.isSafeInteger(deadline) || deadline < 0) return null;
+  return deadline;
+}
+
+function flagAnchorOverdueRows(session, now) {
+  const dir = session?.sealer?.store?.dir;
+  const io = session?.sealer?.store?.io;
+  if (!dir) return 0;
+  const loaded = readIntakeLeaves(dir, io);
+  if (!loaded.ok || !Array.isArray(loaded.leaves)) return 0;
+  let overdue = 0;
+  for (let i = 0; i < loaded.leaves.length; i += 1) {
+    const row = loaded.leaves[i];
+    if (!row || row.state !== 'pending_anchor' || row.receiptId != null) continue;
+    if (row.anchorOverdue === true) {
+      overdue += 1;
+      continue;
+    }
+    const deadline = signedAnchorDeadline(row);
+    if (deadline == null || now <= deadline) continue;
+    const wrote = updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target || target.state !== 'pending_anchor' || target.receiptId != null) return;
+      const again = signedAnchorDeadline(target);
+      if (again == null || now <= again) return;
+      target.anchorOverdue = true;
+    }, io);
+    if (wrote && wrote.ok && wrote.row && wrote.row.anchorOverdue === true && wrote.row.state === 'pending_anchor') {
+      overdue += 1;
+    }
+  }
+  return overdue;
 }
 
 function setAnchorStall(code) {
@@ -1492,7 +1538,13 @@ export function intakeStall(session) {
     }
   }
   legacyUnreleased = legacy;
-  rememberV13Anchor(epochs, pendingLeaves);
+  let anchorOverdue = 0;
+  try {
+    anchorOverdue = flagAnchorOverdueRows(session, now);
+  } catch {
+    anchorOverdue = 0;
+  }
+  rememberV13Anchor(epochs, pendingLeaves, anchorOverdue);
   if (parkedLate) return 'anchor_stalled';
   if (origin == null) return '';
   const elapsed = now - origin;

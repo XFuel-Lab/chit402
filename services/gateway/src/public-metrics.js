@@ -46,12 +46,14 @@ function v13AnchorFields(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   if (!safeAnchorCount(value.epoch) || !safeAnchorCount(value.hour_start) || !safeAnchorCount(value.size)) return null;
   if (!safeAnchorCount(value.pending_leaves) || typeof value.released !== 'boolean') return null;
+  const overdue = safeAnchorCount(value.anchor_overdue) ? value.anchor_overdue : 0;
   return {
     epoch: value.epoch,
     hour_start: value.hour_start,
     size: value.size,
     released: value.released,
     pending_leaves: value.pending_leaves,
+    anchor_overdue: overdue,
   };
 }
 
