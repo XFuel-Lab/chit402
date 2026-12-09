@@ -96,13 +96,28 @@ function cliOf(pkgDir) {
   return join(pkgDir, rel);
 }
 
+function installDeps(pkgDir) {
+  const result = spawnSync('npm', [
+    'install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund',
+  ], {
+    cwd: pkgDir,
+    encoding: 'utf8',
+    timeout: 180000,
+  });
+  return result.status === 0;
+}
+
 function runOne(cli, file) {
   const result = spawnSync('unshare', ['-rn', process.execPath, cli, file], {
     encoding: 'utf8',
     timeout: 20000,
   });
+  const text = `${result.stderr || ''}\n${result.stdout || ''}`;
   if (result.error && result.error.code === 'ETIMEDOUT') return 'timeout';
-  if (typeof result.status !== 'number') return 'error';
+  if (typeof result.status !== 'number') return 'not_loaded';
+  if (/Cannot find module|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_FILE_EXTENSION/.test(text) && result.status !== 0) {
+    return 'not_loaded';
+  }
   return result.status;
 }
 
@@ -124,7 +139,9 @@ for (const name of names) {
     const line = tarball.stdout.trim().split('\n').filter(Boolean).pop();
     const file = line.startsWith('/') ? line : join(work, 'packs', line);
     extract(file, unpacked);
-    const cli = cliOf(join(unpacked, 'package'));
+    const pkgDir = join(unpacked, 'package');
+    if (!installDeps(pkgDir)) die(`deps did not install for ${name}@${version}`);
+    const cli = cliOf(pkgDir);
     const envelope = runOne(cli, envelopePath);
     const bare = runOne(cli, barePath);
     rows.push({ name, version, envelope, bare });

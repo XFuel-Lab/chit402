@@ -130,7 +130,7 @@
     {
       "id": "M15_stream_returns_200",
       "file": "services/gateway/src/pending-statement.js",
-      "find": "if \\(req\\?\\.body\\?\\.stream === true\\) return null;\\n",
+      "find": "if \\(req\\?\\.body\\?\\.stream\\) return null;\\n",
       "replace": "",
       "nth": 1,
       "suite": "ps"
