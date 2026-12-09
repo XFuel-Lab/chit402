@@ -925,6 +925,29 @@ export function readHouse(input) {
   return { status: 200, body: row.receipt, bytes: Buffer.from(row.bytes, 'utf8') };
 }
 
+function storedPendingEnvelope(row) {
+  if (typeof row?.pendingStatement !== 'string' || row.pendingStatement.length === 0) return null;
+  let parsed;
+  try { parsed = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const keys = Object.keys(parsed);
+  const want = ['schema', 'pending_id', 'state', 'anchor_deadline', 'verify_url', 'jws'];
+  if (keys.length !== want.length || want.some((key) => !Object.prototype.hasOwnProperty.call(parsed, key))) return null;
+  if (parsed.schema !== 'chit402.cs2.pending.v1' || parsed.state !== 'pending_anchor') return null;
+  if (parsed.pending_id !== row.pendingId) return null;
+  if (typeof parsed.jws !== 'string' || parsed.jws.split('.').length !== 3) return null;
+  if (!Number.isSafeInteger(parsed.anchor_deadline)) return null;
+  if (typeof parsed.verify_url !== 'string') return null;
+  return {
+    schema: parsed.schema,
+    pending_id: parsed.pending_id,
+    state: parsed.state,
+    anchor_deadline: parsed.anchor_deadline,
+    verify_url: parsed.verify_url,
+    jws: parsed.jws,
+  };
+}
+
 function headerDigest(header) {
   if (typeof header !== 'string' || header.length === 0) return null;
   return createHash('sha256').update(header, 'utf8').digest('hex');
@@ -968,10 +991,15 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
     };
   }
   const state = row.state === 'reorged' ? 'reorged' : (row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor');
+  const body = attachStage({ state, finality, pending_id: row.pendingId }, row);
+  if (holder) {
+    const envelope = storedPendingEnvelope(row);
+    if (envelope) body.chit402_pending = envelope;
+  }
   return {
     status: state === 'refund_owed' ? 409 : 202,
     retryAfter: state === 'refund_owed' ? null : 30,
-    body: attachStage({ state, finality, pending_id: row.pendingId }, row),
+    body,
   };
 }
 
