@@ -1,0 +1,1015 @@
+/**
+ * Pending statement. Local servers, throwaway keys, no production host.
+ */
+import { createHash, createPublicKey, verify as verifySig } from 'node:crypto';
+import http from 'node:http';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ethers } from 'ethers';
+import { bytesToBig } from '../../../packages/cs2-core/ecdsa/bytes.js';
+import { SECP256K1 } from '../../../packages/cs2-core/ecdsa/index.js';
+import { publicPoint, signRawDigest } from '../../../packages/cs2-core/ecdsa/sign.js';
+import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
+import { acceptCoreLine } from '../../chit-sealer/lines.js';
+import { openStore } from '../../chit-store/store.js';
+import { readIntakeLeaves, sealIntakeLines } from '../../chit-store/intake.js';
+import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
+import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
+import { releasedReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { wireV13Runtime } from '../src/v13-boot.js';
+import { clearChainReaderForTests } from '../src/x402-chain.js';
+import { registerOpenAIRoutes, setChatInferenceForTests } from '../src/openai-gateway.js';
+import { resetIssuerHistoryStore } from '../src/issuer-history.js';
+import { _resetIssuerKey, getIssuerKid, getIssuerPublicKeyJwk } from '../src/issuer-key.js';
+import { _setIssuerSignerForTest, createEnvSigner } from '../src/issuer-signer.js';
+import {
+  DEADLINE_SECONDS,
+  PENDING_SCHEMA,
+  PENDING_TYP,
+  assertDeadlineFloor,
+  loadPendingStatementFlag,
+  operatorMarkRefundOwed,
+  resetDeadlineSecondsForTests,
+  resetPendingStatementFlagForTests,
+  setDeadlineSecondsForNewStatements,
+} from '../src/pending-statement.js';
+import { failNextStatementStoreForTests } from '../../chit-store/intake.js';
+import {
+  PAID_CAP_ENTRIES,
+  PAID_CAP_PER_PAYER,
+  PAID_HANDLE_MESSAGE,
+  beginPaidIdempotency,
+  failNextHandlePersistForTests,
+  paidIdempotencySlotsForTests,
+  rememberPaidFailure,
+  resetPaidIdempotencyForTests,
+  setPaidIdempotencyClockForTests,
+  setPaidIdempotencyLimitsForTests,
+} from '../src/paid-idempotency.js';
+import { clearReplayMemory } from '../src/paid-response-replay.js';
+import { retireLegacyRows } from '../src/v13-retire.js';
+import { intakeStall } from '../src/v13-anchor-scheduler.js';
+import golden from './fixtures/pending-statement-golden.json' with { type: 'json' };
+
+process.env.NODE_ENV = 'test';
+process.env.HUB_CATALOG_OFFLINE = 'true';
+process.env.TASK_STORE_PERSIST = 'false';
+process.env.ISSUER_TEST_KEY = '1';
+process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
+process.env.ISSUER_KEY_NOT_BEFORE = '2020-01-01T00:00:00.000Z';
+const USDC = ethers.getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913');
+const PAYER = ethers.getAddress(`0x${'5b'.repeat(20)}`);
+const OUTSIDER = ethers.getAddress(`0x${'11'.repeat(20)}`);
+const PAY_TO = ethers.getAddress('0x8453000000000000000000000000000000000001');
+const AMOUNT = '5000000';
+const TRANSFER = ethers.id('Transfer(address,address,uint256)');
+const AUTH_USED = ethers.id('AuthorizationUsed(address,bytes32)');
+const PAD = (addr) => ethers.zeroPadValue(addr, 32);
+const DUMMY_SECRET = 'dummy-secret-do-not-log';
+
+function flagsOn(extra = {}) {
+  return {
+    CHIT_V13_ISSUANCE: 'true',
+    CHIT_V13_MAINNET_SEALER: 'true',
+    CHIT_V13_STORE: 'true',
+    CHIT_CHECKPOINT_KMS_KEY_ID: 'alias/test-checkpoint',
+    CHIT_CHECKPOINT_KMS_REGION: 'us-east-2',
+    CHIT_CHECKPOINT_ADDRESS: MAINNET_CHECKPOINT,
+    CHIT_CHECKPOINT_MAX_FEE_PER_GAS: '100000000000',
+    CHIT_SEALER_CLOSE_MARGIN_SEC: '0',
+    CHIT_SEALER_STUCK_MS: '600000',
+    ...extra,
+  };
+}
+
+function mockKms() {
+  const d = 0xA11CEn;
+  const pub = publicPoint(d, SECP256K1);
+  return {
+    async send(command) {
+      if (command?.name === 'GetPublicKey') {
+        const jwk = {
+          kty: 'EC', crv: 'secp256k1',
+          x: Buffer.from(pub.subarray(1, 33)).toString('base64url'),
+          y: Buffer.from(pub.subarray(33)).toString('base64url'),
+        };
+        return {
+          KeySpec: 'ECC_SECG_P256K1',
+          KeyUsage: 'SIGN_VERIFY',
+          SigningAlgorithms: ['ECDSA_SHA_256'],
+          PublicKey: createPublicKey({ key: jwk, format: 'jwk' }).export({ type: 'spki', format: 'der' }),
+        };
+      }
+      const digest = new Uint8Array(command.input.Message);
+      let k = (bytesToBig(digest) % (SECP256K1.order - 3n)) + 2n;
+      let sig;
+      for (let i = 0; i < 8; i += 1) {
+        try { sig = signRawDigest(digest, d, k, SECP256K1); break; } catch (err) {
+          if (err.code !== 'bad_nonce') throw err;
+          k += 1n;
+        }
+      }
+      return { Signature: sig.der };
+    },
+  };
+}
+
+function freshBox() {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-house-'));
+  const book = {
+    id: 'aa'.repeat(32),
+    token: 'test-house-token-1',
+    bookPk: new Uint8Array(32).fill(7),
+    wallets: [PAYER],
+  };
+  const store = openStore(join(dir, 'store'), { books: [book] });
+  const bind = join(dir, 'bind');
+  mkdirSync(bind, { recursive: true, mode: 0o700 });
+  const secret = join(dir, 'secret');
+  mkdirSync(secret, { mode: 0o700 });
+  const file = join(secret, 'book.json');
+  writeFileSync(file, JSON.stringify({
+    v: 1, bookId: book.id, token: book.token, bookPk: Buffer.from(book.bookPk).toString('hex'),
+  }), { mode: 0o600 });
+  chmodSync(file, 0o600);
+  chmodSync(secret, 0o700);
+  chmodSync(bind, 0o700);
+  chmodSync(store.dir, 0o700);
+  return { root: dir, store, bind, book, file };
+}
+
+function receiptFor(tx, nonce, blockNumber, payer) {
+  return {
+    txHash: tx,
+    transactionIndex: '0x4',
+    blockNumber,
+    from: payer,
+    status: '0x1',
+    logs: [
+      { address: USDC, topics: [TRANSFER, PAD(payer), PAD(PAY_TO)], data: ethers.toBeHex(BigInt(AMOUNT), 32), logIndex: '0x0' },
+      { address: USDC, topics: [AUTH_USED, PAD(payer), PAD(nonce)], data: '0x', logIndex: '0x1' },
+    ],
+  };
+}
+
+function paymentHeader(label, payer = PAYER) {
+  const nonce = `0x${createHash('sha256').update(label).digest('hex')}`;
+  const body = {
+    x402Version: 1,
+    network: 'base',
+    payload: {
+      signature: `0x${'11'.repeat(65)}`,
+      authorization: {
+        from: payer, to: PAY_TO, value: AMOUNT, validAfter: '0',
+        validBefore: String(Math.floor(Date.now() / 1000) + 3600), nonce,
+      },
+    },
+    accepted: { asset: USDC },
+  };
+  return Buffer.from(JSON.stringify(body)).toString('base64');
+}
+
+async function bootGateway(box, { flag = false, holdBlock = false } = {}) {
+  resetHouseState();
+  resetIssuerHistoryStore();
+  _resetIssuerKey();
+  _setIssuerSignerForTest(null);
+  resetDeadlineSecondsForTests();
+  resetPendingStatementFlagForTests();
+  const journalDir = join(box.root, 'journal');
+  mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+  chmodSync(journalDir, 0o700);
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = join(journalDir, 'paid.json');
+  resetPaidIdempotencyForTests();
+  if (flag) process.env.PENDING_STATEMENT_ENABLED = 'true';
+  else delete process.env.PENDING_STATEMENT_ENABLED;
+  const lag = await startLagRpc({ lag: 450, latest: 1000, salt: 'ps' });
+  const { default: config } = await import('../src/config.js');
+  const express = (await import('express')).default;
+  const prev = { ...config.x402 };
+  config.x402.enabled = true;
+  config.x402.meterV1 = true;
+  config.x402.network = 'base';
+  config.x402.payTo = PAY_TO;
+  config.x402.asset = USDC;
+  config.x402.facilitatorProvider = 'zan';
+  config.x402.baseRpcUrl = lag.url;
+  config.x402.apiKey = 'testkey';
+  let settles = 0;
+  const fac = await new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
+        let auth = {};
+        if (typeof body.payment === 'string') {
+          try { auth = JSON.parse(Buffer.from(body.payment, 'base64').toString('utf8')).payload?.authorization || {}; } catch { auth = {}; }
+        }
+        const nonce = auth.nonce || `0x${'ab'.repeat(32)}`;
+        const payer = auth.from || PAYER;
+        const tx = `0x${createHash('sha256').update(`tx:${nonce}`).digest('hex')}`;
+        if (String(req.url || '').endsWith('/settle')) settles += 1;
+        if (!holdBlock && !String(req.url || '').endsWith('/verify')) lag.putReceipt(receiptFor(tx, nonce, lag.latest, payer));
+        const payload = String(req.url || '').endsWith('/verify')
+          ? { isValid: true, valid: true, payer }
+          : { success: true, settled: true, transaction: tx, txRef: tx, network: 'base', payer };
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(payload));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve({
+      url: `http://127.0.0.1:${server.address().port}`,
+      close: () => new Promise((done) => server.close(done)),
+    }));
+  });
+  config.x402.gatewayUrl = fac.url;
+  clearChainReaderForTests();
+  const env = flagsOn({
+    CHIT_V13_STORE_PATH: box.store.dir,
+    CHIT_V13_BIND_DIR: box.bind,
+    CHIT_V13_HOUSE_BOOK_ID: box.book.id,
+    CHIT_V13_HOUSE_TOKEN_FILE: box.file,
+  });
+  const saved = {};
+  for (const [name, value] of Object.entries(env)) {
+    saved[name] = process.env[name];
+    process.env[name] = value;
+  }
+  await wireV13Runtime(env, {
+    testInjection: true,
+    addressOf: () => MAINNET_CHECKPOINT,
+    client: mockKms(),
+    openStore: () => box.store,
+  });
+  setChatInferenceForTests(() => ({
+    content: DUMMY_SECRET,
+    provider: 'test',
+    mock: true,
+    resolvedModel: 'theta/qwen3',
+    raw: {},
+  }));
+  const app = express();
+  app.use(express.json());
+  registerOpenAIRoutes(app, {
+    rateLimit: (_req, _res, next) => next(),
+    authenticate: (_req, _res, next) => next(),
+    isAuthorised: () => false,
+  });
+  app.get('/receipt/:taskId', (req, res) => {
+    const housePending = serveHousePending({
+      receiptId: req.params.taskId,
+      paymentHeader: req.get('x-payment') || null,
+    });
+    if (!housePending) return res.status(404).json({ error: 'not_found' });
+    if (housePending.retryAfter != null) res.set('Retry-After', String(housePending.retryAfter));
+    return res.status(housePending.status).json(housePending.body);
+  });
+  const server = await new Promise((resolve) => {
+    const started = app.listen(0, '127.0.0.1', () => resolve(started));
+  });
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    settles: () => settles,
+    async close() {
+      setV13Runtime(null);
+      setChatInferenceForTests(null);
+      clearChainReaderForTests();
+      Object.assign(config.x402, prev);
+      for (const [name, value] of Object.entries(saved)) {
+        if (value == null) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await new Promise((resolve) => server.close(resolve));
+      await fac.close();
+      await lag.close();
+      rmSync(box.root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function pay(base, label, { payer = PAYER, key = null, stream = false, header = null, challengeNonce = null, path = '/v1/chat/completions' } = {}) {
+  const chat = { model: 'theta/qwen3', messages: [{ role: 'user', content: 'pending' }], max_tokens: 8 };
+  if (stream) chat.stream = true;
+  if (path === '/v1/responses') {
+    delete chat.messages;
+    chat.input = 'pending';
+  }
+  let nonce = challengeNonce;
+  if (!nonce) {
+    const challenge = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chat),
+    });
+    const offered = await challenge.json();
+    nonce = offered.accepts?.[0]?.extra?.nonce;
+  }
+  const headers = {
+    'content-type': 'application/json',
+    'x-payment': header || paymentHeader(label, payer),
+    'x-payment-nonce': nonce,
+  };
+  if (key) headers['idempotency-key'] = key;
+  const res = await fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(chat) });
+  const text = await res.text();
+  let body = {};
+  try { body = JSON.parse(text); } catch { body = {}; }
+  return { status: res.status, body, text, headers: res.headers, nonce, payment: headers['x-payment'] };
+}
+
+function payloadOf(jws) {
+  return JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString('utf8'));
+}
+
+function headerOf(jws) {
+  return JSON.parse(Buffer.from(jws.split('.')[0], 'base64url').toString('utf8'));
+}
+
+function signatureHolds(jws) {
+  const jwk = getIssuerPublicKeyJwk();
+  const key = createPublicKey({ key: jwk, format: 'jwk' });
+  const [h, p, s] = jws.split('.');
+  return verifySig('sha256', Buffer.from(`${h}.${p}`), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(s, 'base64url'));
+}
+
+test('T1 flag on booked house payment returns 200 with choices and a statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't1');
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    assert.ok(Array.isArray(out.body.choices));
+    assert.equal(out.body.choices.length, 1);
+    assert.equal(Object.hasOwn(out.body, 'chit402_pending'), true);
+    assert.equal(Object.hasOwn(out.body, 'xfuel'), false);
+    assert.equal(gate.settles(), 1);
+    const env = out.body.chit402_pending;
+    assert.deepEqual(Object.keys(env), ['schema', 'pending_id', 'state', 'anchor_deadline', 'verify_url', 'jws']);
+    assert.equal(env.schema, PENDING_SCHEMA);
+    assert.equal(env.state, 'pending_anchor');
+    const header = headerOf(env.jws);
+    assert.equal(header.typ, 'chit402-pending-anchor+jwt');
+    assert.equal(header.typ, PENDING_TYP);
+    assert.equal(header.alg, 'ES256');
+    const payload = payloadOf(env.jws);
+    assert.equal(payload.schema, PENDING_SCHEMA);
+    assert.equal(payload.state, 'pending_anchor');
+    assert.equal(payload.pending_id, env.pending_id);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const lineBytes = Uint8Array.from(Buffer.from(row.line, 'hex'));
+    const hashed = leafHash(lineBytes);
+    assert.equal(payload.cs2_leaf_hash, Buffer.from(hashed.hash).toString('hex'));
+    const accepted = acceptCoreLine(lineBytes);
+    assert.equal(accepted.ok, true);
+    const blockTime = Number(accepted.payment.blockTime);
+    assert.equal(payload.hour_start, Math.floor(blockTime / 3600) * 3600);
+    assert.notEqual(Math.floor(blockTime / 3600), Math.ceil(blockTime / 3600));
+    assert.equal(payload.anchor_deadline, payload.hour_start + DEADLINE_SECONDS);
+    assert.equal(payload.hour_start % 3600, 0);
+    for (const key of ['v', 'payload_version', 'task_id', 'receipt_id', 'epoch', 'root', 'anchor_status', 'payment_finality', 'from', 'log_head']) {
+      assert.equal(Object.hasOwn(payload, key), false, key);
+    }
+    assert.equal(Object.hasOwn(payload.payment, 'from'), false);
+    assert.equal(row.pendingStatement, JSON.stringify(env));
+    assert.equal(signatureHolds(env.jws), true);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T26 flag off house paid path matches the golden 202 hold', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false });
+  try {
+    const out = await pay(gate.base, 't26');
+    assert.equal(out.status, golden.house_202.status);
+    assert.equal(out.body.message, golden.house_202.body.message);
+    assert.equal(out.body.code, 'pending_anchor');
+    assert.deepEqual(Object.keys(out.body).sort(), golden.house_202.keys);
+    assert.equal(Object.hasOwn(out.body, 'chit402_pending'), false);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T2 flipping a signed field breaks the statement signature', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't2');
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    const jws = out.body.chit402_pending.jws;
+    assert.equal(signatureHolds(jws), true);
+    const [h, p, s] = jws.split('.');
+    const payload = payloadOf(jws);
+    for (const field of ['state', 'anchor_deadline', 'cs2_leaf_hash']) {
+      const flipped = { ...payload, [field]: field === 'state' ? 'released' : (field === 'anchor_deadline' ? payload.anchor_deadline + 1 : `${'ab'.repeat(32)}`) };
+      const next = Buffer.from(JSON.stringify(flipped)).toString('base64url');
+      assert.equal(signatureHolds(`${h}.${next}.${s}`), false, field);
+    }
+    void p;
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T18 persist failure returns the 202 hold and settle count stays 1', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    failNextStatementStoreForTests();
+    const out = await pay(gate.base, 't18');
+    assert.equal(out.status, 202, JSON.stringify(out.body));
+    assert.equal(out.body.code, 'pending_anchor');
+    assert.equal(out.body.retryable, false);
+    assert.equal(gate.settles(), 1);
+    assert.equal(Object.hasOwn(out.body, 'chit402_pending'), false);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T8 a keyed new authorization after the pending 200 is 409 and does not settle again', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const first = await pay(gate.base, 't8a', { key: 'key-t8' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(gate.settles(), 1);
+    const second = await pay(gate.base, 't8b', { key: 'key-t8' });
+    assert.equal(second.status, 409, JSON.stringify(second.body));
+    assert.equal(second.body.code, 'payment_outcome_held');
+    assert.equal(second.body.retryable, false);
+    assert.equal(second.body.paid, true);
+    assert.equal(second.headers.get('x-should-retry'), 'false');
+    assert.equal(second.body.pending_id, first.body.chit402_pending.pending_id);
+    assert.equal(second.body.state, 'pending_anchor');
+    assert.equal(Object.hasOwn(second.body, 'choices'), false);
+    assert.equal(Object.hasOwn(second.body, 'chit402_pending'), false);
+    assert.equal(JSON.stringify(second.body).toLowerCase().includes(PAYER.slice(2).toLowerCase()), false);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T9 the same header replays the same bytes and a fresh authorization is 409', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const first = await pay(gate.base, 't9a', { key: 'key-t9' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const same = await pay(gate.base, 't9a', {
+      key: 'key-t9', header: first.payment, challengeNonce: first.nonce,
+    });
+    assert.equal(same.status, 200);
+    assert.equal(same.text, first.text);
+    assert.equal(gate.settles(), 1);
+    const fresh = await pay(gate.base, 't9b', { key: 'key-t9' });
+    assert.equal(fresh.status, 409, JSON.stringify(fresh.body));
+    assert.equal(fresh.body.code, 'payment_outcome_held');
+    assert.equal(gate.settles(), 1);
+    const other = await pay(gate.base, 't9c', { key: 'key-t9-new' });
+    assert.equal(other.status, 200, JSON.stringify(other.body));
+    assert.equal(gate.settles(), 2);
+    assert.notEqual(other.body.chit402_pending.pending_id, first.body.chit402_pending.pending_id);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T11 a non-enrolled wallet keeps the golden completion shape', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't11', { payer: OUTSIDER });
+    assert.equal(out.status, golden.outsider.status);
+    assert.deepEqual(Object.keys(out.body).sort(), golden.outsider.keys);
+    assert.equal(out.body.xfuel.schema, golden.outsider.schema);
+    assert.equal(Object.hasOwn(out.body, 'chit402_pending'), false);
+    assert.deepEqual(Object.keys(out.body.xfuel).sort(), golden.outsider.xfuel_keys);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T12 no-header GET keeps the four public keys', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't12');
+    assert.equal(out.status, 200);
+    const id = out.body.chit402_pending.pending_id;
+    const pub = await fetch(`${gate.base}/receipt/${id}`, { headers: { accept: 'application/json' } });
+    const body = await pub.json();
+    assert.equal(pub.status, 202);
+    assert.deepEqual(Object.keys(body).sort(), golden.no_header_get.keys);
+    assert.equal(body.state, 'pending_anchor');
+    assert.equal(body.stage, 'awaiting_finality');
+    assert.equal(JSON.stringify(body).includes(DUMMY_SECRET), false);
+    assert.equal(JSON.stringify(body).includes('chit402_pending'), false);
+    const holder = await fetch(`${gate.base}/receipt/${id}`, {
+      headers: { accept: 'application/json', 'x-payment': out.payment },
+    });
+    const held = await holder.json();
+    assert.equal(holder.status, 202);
+    assert.equal(held.chit402_pending.jws, out.body.chit402_pending.jws);
+    const other = await fetch(`${gate.base}/receipt/${id}`, {
+      headers: { accept: 'application/json', 'x-payment': paymentHeader('other', OUTSIDER) },
+    });
+    const denied = await other.json();
+    assert.equal(Object.hasOwn(denied, 'chit402_pending'), false);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T30 a stream stays on the 202 hold and a2a carries the statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const streamed = await pay(gate.base, 't30s', { stream: true });
+    assert.equal(streamed.status, 202, JSON.stringify(streamed.body));
+    assert.equal(streamed.body.code, 'pending_anchor');
+    assert.equal(Object.hasOwn(streamed.body, 'chit402_pending'), false);
+    const a2a = await pay(gate.base, 't30a', { path: '/a2a-message' });
+    assert.equal(a2a.status, 200, JSON.stringify(a2a.body));
+    assert.equal(a2a.body.object, 'chat.completion');
+    assert.equal(Object.hasOwn(a2a.body, 'chit402_pending'), true);
+    assert.equal(gate.settles(), 2);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T7 a second contact does not replace the stored statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  const real = createEnvSigner();
+  let signs = 0;
+  _setIssuerSignerForTest({
+    ...real,
+    sign(buf, opts) {
+      const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
+      let typ = '';
+      try { typ = JSON.parse(Buffer.from(text.split('.')[0], 'base64url').toString('utf8')).typ; } catch { typ = ''; }
+      if (typ === 'chit402-pending-anchor+jwt') signs += 1;
+      return real.sign(buf, opts);
+    },
+  });
+  try {
+    const first = await pay(gate.base, 't7');
+    assert.equal(first.status, 200);
+    assert.equal(signs, 1);
+    const stored = readIntakeLeaves(box.store.dir).leaves[0].pendingStatement;
+    clearReplayMemory();
+    const again = await pay(gate.base, 't7', { header: first.payment, challengeNonce: first.nonce });
+    assert.equal(again.status, 202);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].pendingStatement, stored);
+    assert.equal(signs, 1);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    _setIssuerSignerForTest(null);
+    await gate.close();
+  }
+});
+
+test('T14 the released receipt keeps the golden 18 keys', () => {
+  const released = releasedReceipt({
+    epochs: { get: () => ({ released: true, epoch: 1, hourStart: 0, size: 1, root: 'ab', stateRoot: 'cd' }) },
+    receipts: { get: () => ({
+      id: 'r', bookId: 'b', index: 0, line: 'ee', proof: [], epochProof: [], paymentProof: [],
+      saltedBook: 's', slotKey: 'k', slotValue: 'v', slotProof: [],
+    }) },
+  }, { receiptId: 'r', epoch: 1 });
+  assert.deepEqual(Object.keys(released), golden.released_v13_keys);
+  assert.equal(Object.hasOwn(released, 'chit402_pending'), false);
+});
+
+test('T16 read handlers do not sign and two holder reads match', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't16');
+    const id = out.body.chit402_pending.pending_id;
+    const headers = { accept: 'application/json', 'x-payment': out.payment };
+    const a = await (await fetch(`${gate.base}/receipt/${id}`, { headers })).json();
+    const b = await (await fetch(`${gate.base}/receipt/${id}`, { headers })).json();
+    assert.equal(a.chit402_pending.jws, b.chit402_pending.jws);
+    assert.equal(a.chit402_pending.jws, out.body.chit402_pending.jws);
+  } finally {
+    await gate.close();
+  }
+  const src = readFileSync(new URL('../src/v13-issue.js', import.meta.url), 'utf8');
+  const start = src.indexOf('export function serveHousePending');
+  const end = src.indexOf('export function pendingOpen');
+  const body = src.slice(start, end);
+  assert.equal(body.includes('signJwsAsync'), false);
+  assert.equal(body.includes('createPendingStatement'), false);
+  assert.equal(body.includes('signPendingEnvelope'), false);
+});
+
+test('T17 the journal stores the handle and not the completion', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't17', { key: 'key-t17' });
+    assert.equal(out.status, 200);
+    const file = process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+    const text = readFileSync(file, 'utf8');
+    assert.equal(text.includes('choices'), false);
+    assert.equal(text.includes('"status":200'), false);
+    assert.equal(text.includes(DUMMY_SECRET), false);
+    const parsed = JSON.parse(text);
+    const slot = parsed.slots.map((row) => row[1]).find((item) => item.outcome && item.outcome.kind === 'handle');
+    assert.deepEqual(Object.keys(slot.outcome.body).sort(), ['payment_ref', 'pending_id', 'verify_url']);
+    const req = {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'idempotency-key': 'fat-key', 'x-payment': paymentHeader('fat') },
+      body: { model: 'theta/qwen3', messages: [{ role: 'user', content: 'x' }] },
+    };
+    assert.equal(beginPaidIdempotency(req), null);
+    const fat = { code: 'inference_failed', payment_ref: `base:0x${'ab'.repeat(32)}`, choices: [{ content: 'z'.repeat(9000) }], error: { code: 'inference_failed', message: 'z' } };
+    assert.equal(rememberPaidFailure(req, { status: 200, body: fat }), false);
+    assert.equal(readFileSync(file, 'utf8').includes('"status":200'), false);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T18b a throwing signer returns the 202 hold', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const kid = getIssuerKid();
+    const challenge = await fetch(`${gate.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'theta/qwen3', messages: [{ role: 'user', content: 'pending' }], max_tokens: 8 }),
+    });
+    const nonce = (await challenge.json()).accepts?.[0]?.extra?.nonce;
+    const real = createEnvSigner();
+    _setIssuerSignerForTest({ ...real, kid, async sign() { throw new Error('sign refused'); } });
+    const out = await pay(gate.base, 't18b', { key: 'key-t18b', challengeNonce: nonce });
+    assert.equal(out.status, 202, JSON.stringify(out.body));
+    assert.equal(out.body.code, 'pending_anchor');
+    assert.equal(out.body.retryable, false);
+    assert.equal(gate.settles(), 1);
+    _setIssuerSignerForTest(null);
+    const again = await pay(gate.base, 't18b2', { key: 'key-t18b' });
+    assert.equal(again.status, 202);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    _setIssuerSignerForTest(null);
+    await gate.close();
+  }
+});
+
+test('T18c a hung signer returns the 202 hold', { timeout: 10000 }, async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const kid = getIssuerKid();
+    const challenge = await fetch(`${gate.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'theta/qwen3', messages: [{ role: 'user', content: 'pending' }], max_tokens: 8 }),
+    });
+    const nonce = (await challenge.json()).accepts?.[0]?.extra?.nonce;
+    const real = createEnvSigner();
+    _setIssuerSignerForTest({
+      ...real,
+      kid,
+      sign(buf, opts) {
+        const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
+        const headerPart = text.split('.')[0] || '';
+        let typ = '';
+        try { typ = JSON.parse(Buffer.from(headerPart, 'base64url').toString('utf8')).typ; } catch { typ = ''; }
+        if (typ === 'chit402-pending-anchor+jwt') return new Promise(() => {});
+        return real.sign(buf, opts);
+      },
+    });
+    const out = await pay(gate.base, 't18c', { challengeNonce: nonce });
+    assert.equal(out.status, 202);
+    assert.equal(out.body.code, 'pending_anchor');
+    assert.equal(out.body.retryable, false);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    _setIssuerSignerForTest(null);
+    await gate.close();
+  }
+});
+
+test('T19 a refund_owed row is not sealed and a sealed row is not refunded', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't19');
+    assert.equal(out.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
+    assert.equal(marked.ok, true);
+    const sealed = sealIntakeLines(box.store.dir, [{ paymentRef: row.paymentRef, receiptId: 'ab'.repeat(16), epoch: 1 }]);
+    assert.equal(sealed.sealed, 0);
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(after.state, 'refund_owed');
+    assert.equal(after.receiptId, null);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T20 retire skips a row that has a statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't20');
+    assert.equal(out.status, 200);
+    const before = readIntakeLeaves(box.store.dir).leaves[0].state;
+    await retireLegacyRows({
+      dir: box.store.dir,
+      lookup: async () => ({ task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: {} }, ledgerRow: null }),
+    });
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(before, 'pending_anchor');
+    assert.equal(after.state, 'pending_anchor');
+    assert.equal(typeof after.pendingStatement, 'string');
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T23 awaiting a block stays 202 and the OpenAPI text names the statement', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true, holdBlock: true });
+  try {
+    const out = await pay(gate.base, 't23');
+    assert.equal(out.status, 202, JSON.stringify(out.body));
+    assert.equal(Object.hasOwn(out.body, 'chit402_pending'), false);
+  } finally {
+    await gate.close();
+  }
+  const { buildOpenApiSpec } = await import('../src/x402-discovery.js');
+  const spec = buildOpenApiSpec('http://127.0.0.1');
+  const text = JSON.stringify(spec);
+  assert.equal(text.includes('chit402_pending'), true);
+  assert.equal(text.includes('anchor_overdue'), true);
+  assert.equal(text.includes('PENDING_STATEMENT_ENABLED'), true);
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const again = JSON.stringify(buildOpenApiSpec('http://127.0.0.1'));
+  assert.equal(again, text);
+  delete process.env.PENDING_STATEMENT_ENABLED;
+  resetPendingStatementFlagForTests();
+});
+
+test('T27 the handle is on disk before the 200 leaves and a failed handle write still holds the slot', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  const orig = http.ServerResponse.prototype.end;
+  http.ServerResponse.prototype.end = function patched(chunk, ...rest) {
+    const raw = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+    if (raw.includes('chit402_pending')) {
+      const text = readFileSync(process.env.CHIT_PAID_IDEMPOTENCY_FILE, 'utf8');
+      assert.equal(text.includes('"kind":"handle"'), true);
+    }
+    return orig.call(this, chunk, ...rest);
+  };
+  try {
+    const out = await pay(gate.base, 't27a', { key: 'key-t27' });
+    assert.equal(out.status, 200);
+  } finally {
+    http.ServerResponse.prototype.end = orig;
+  }
+  failNextHandlePersistForTests();
+  try {
+    const out = await pay(gate.base, 't27b', { key: 'key-t27b' });
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    assert.equal(gate.settles(), 2);
+    const slots = paidIdempotencySlotsForTests();
+    assert.equal(slots.length >= 1, true);
+    const fresh = await pay(gate.base, 't27c', { key: 'key-t27b' });
+    assert.equal(fresh.status, 409, JSON.stringify(fresh.body));
+    assert.equal(fresh.body.code, 'payment_outcome_held');
+    assert.equal(gate.settles(), 2);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T28 the handle file is mode 0600 and a corrupt journal refuses keyed calls', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't28', { key: 'key-t28' });
+    assert.equal(out.status, 200);
+    const file = process.env.CHIT_PAID_IDEMPOTENCY_FILE;
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(file, '..')).mode & 0o777, 0o700);
+    writeFileSync(file, '{');
+    const { reloadPaidIdempotencyForTests } = await import('../src/paid-idempotency.js');
+    reloadPaidIdempotencyForTests();
+    const refused = await pay(gate.base, 't28b', { key: 'key-t28b' });
+    assert.equal(refused.status, 503, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, 'idempotency_unavailable');
+    assert.equal(gate.settles(), 1);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T29 an invalid flag refuses boot and does not print the value', () => {
+  resetPendingStatementFlagForTests();
+  const bad = 'not-a-boolean';
+  assert.throws(() => loadPendingStatementFlag({ PENDING_STATEMENT_ENABLED: bad }), (err) => {
+    assert.equal(err.code, 'pending_statement_flag_invalid');
+    assert.equal(String(err.message).includes('PENDING_STATEMENT_ENABLED'), true);
+    assert.equal(String(err.message).includes(bad), false);
+    return true;
+  });
+  resetPendingStatementFlagForTests();
+});
+
+test('T31 the 17th keyed slot is refused before settle', async () => {
+  assert.equal(PAID_CAP_PER_PAYER, 16);
+  assert.equal(PAID_CAP_ENTRIES, 256);
+  const capDir = mkdtempSync(join(tmpdir(), 'ps-cap-'));
+  process.env.CHIT_PAID_IDEMPOTENCY_FILE = join(capDir, 'paid.json');
+  resetPaidIdempotencyForTests();
+  const payerHeader = paymentHeader('cap');
+  for (let i = 0; i < 16; i += 1) {
+    const req = {
+      method: 'POST', path: '/v1/chat/completions',
+      headers: { 'idempotency-key': `cap-${i}`, 'x-payment': payerHeader },
+      body: { n: i },
+    };
+    assert.equal(beginPaidIdempotency(req), null, String(i));
+  }
+  const overflow = beginPaidIdempotency({
+    method: 'POST', path: '/v1/chat/completions',
+    headers: { 'idempotency-key': 'cap-16', 'x-payment': payerHeader },
+    body: { n: 16 },
+  });
+  assert.equal(overflow.status, 503);
+  assert.equal(overflow.body.code, 'idempotency_unavailable');
+  assert.equal(overflow.body.error.message.includes('16'), true);
+  assert.equal(overflow.body.error.message.includes('24 hours'), true);
+  assert.equal(overflow.body.error.message.includes('not charged'), true);
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    setPaidIdempotencyLimitsForTests({ maxPerPayer: 1 });
+    const first = await pay(gate.base, 't31a', { key: 'cap-http' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const second = await pay(gate.base, 't31b', { key: 'cap-http-2' });
+    assert.equal(second.status, 503, JSON.stringify(second.body));
+    assert.equal(second.body.error.message.includes('not charged'), true);
+    assert.equal(gate.settles(), 1);
+  } finally {
+    setPaidIdempotencyLimitsForTests(null);
+    await gate.close();
+  }
+});
+
+test('T32 and T34 the watcher uses the stored deadline and still runs with the flag off', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  let row;
+  try {
+    const out = await pay(gate.base, 't32');
+    assert.equal(out.status, 200);
+    row = readIntakeLeaves(box.store.dir).leaves[0];
+    const deadline = payloadOf(out.body.chit402_pending.jws).anchor_deadline;
+    setDeadlineSecondsForNewStatements(DEADLINE_SECONDS + 3600);
+    const session = {
+      dir: box.root,
+      env: process.env,
+      log: () => {},
+      sealer: { clock: () => deadline - 10, store: box.store, state: { commits: [] } },
+    };
+    intakeStall(session);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].anchorOverdue, undefined);
+    session.sealer.clock = () => deadline + 1;
+    intakeStall(session);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].anchorOverdue, true);
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'pending_anchor');
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    loadPendingStatementFlag(process.env);
+    await retireLegacyRows({
+      dir: box.store.dir,
+      lookup: async () => ({ task: { taskId: 'leg', issuerSignature: { jws: 'eyJ' }, meta: {} }, ledgerRow: null }),
+    });
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'pending_anchor');
+  } finally {
+    resetDeadlineSecondsForTests();
+    await gate.close();
+  }
+  void row;
+});
+
+test('T24 a keyed replay after overdue or refund_owed keeps the handle and the live word', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't24', { key: 'key-t24' });
+    assert.equal(out.status, 200);
+    const deadline = payloadOf(out.body.chit402_pending.jws).anchor_deadline;
+    intakeStall({
+      dir: box.root,
+      env: process.env,
+      log: () => {},
+      sealer: { clock: () => deadline + 1, store: box.store, state: { commits: [] } },
+    });
+    const overdue = await pay(gate.base, 't24b', { key: 'key-t24' });
+    assert.equal(overdue.status, 409);
+    assert.equal(overdue.body.state, 'anchor_overdue');
+    assert.equal(overdue.body.code, 'payment_outcome_held');
+    assert.equal(Object.hasOwn(overdue.body, 'choices'), false);
+    assert.equal(Object.hasOwn(overdue.body, 'chit402_pending'), false);
+    const second = await pay(gate.base, 't24c', { key: 'key-t24c' });
+    assert.equal(second.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === second.body.chit402_pending.pending_id);
+    const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
+    assert.equal(marked.ok, true);
+    const owed = await pay(gate.base, 't24d', { key: 'key-t24c' });
+    assert.equal(owed.status, 409);
+    assert.equal(owed.body.state, 'refund_owed');
+    assert.equal(Object.hasOwn(owed.body, 'choices'), false);
+    assert.equal(gate.settles(), 2);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T13 the statement is refused by the receipt, tree-head, public, and x402 slots', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const jwsMod = require('../../../packages/verify/dist/jws.js');
+  const pub = require('../../../packages/verify/dist/public-attestation.js');
+  const { signJwsAsync } = await import('../src/issuer-key.js');
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 't13');
+    assert.equal(out.status, 200);
+    const compact = out.body.chit402_pending.jws;
+    const jwk = getIssuerPublicKeyJwk();
+    for (const slot of ['receipt', 'treeHead', 'x402Receipt']) {
+      const checked = jwsMod.verifyIssuerJws(compact, jwk, { expectTyp: jwsMod.ISSUER_JWS_TYP[slot] });
+      assert.equal(checked.valid, false);
+      assert.equal(checked.reason, 'typ_mismatch');
+    }
+    const parsed = pub.parsePublicAttestation(compact);
+    assert.equal(parsed.ok, false);
+    assert.equal(String(parsed.detail || parsed.reason || '').includes('typ'), true);
+    const payload = payloadOf(compact);
+    const jwt = await signJwsAsync(payload, { typ: 'JWT', kid: getIssuerKid(), jku: null, capKind: null });
+    for (const slot of ['treeHead', 'x402Receipt']) {
+      const checked = jwsMod.verifyIssuerJws(jwt.jws, jwk, { expectTyp: jwsMod.ISSUER_JWS_TYP[slot] });
+      assert.equal(checked.reason, 'typ_mismatch');
+    }
+    const jwtPublic = pub.parsePublicAttestation(jwt.jws);
+    assert.equal(jwtPublic.ok, false);
+    const asReceipt = jwsMod.verifyIssuerJws(jwt.jws, jwk, { expectTyp: jwsMod.ISSUER_JWS_TYP.receipt });
+    if (asReceipt.valid === true) {
+      assert.equal(asReceipt.payload.schema, PENDING_SCHEMA);
+      assert.equal(asReceipt.payload.schema === 'chit402.receipt.v5', false);
+    } else {
+      assert.equal(asReceipt.valid, false);
+    }
+  } finally {
+    await gate.close();
+  }
+});
+
+test('T2b the deadline floor refuses 7199', () => {
+  assert.throws(() => assertDeadlineFloor(7199), (err) => err.code === 'pending_statement_deadline_floor');
+  assert.equal(assertDeadlineFloor(DEADLINE_SECONDS), undefined);
+});
+
+test('T8 message names the issued completion', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const first = await pay(gate.base, 'msg-a', { key: 'key-msg' });
+    assert.equal(first.status, 200);
+    const second = await pay(gate.base, 'msg-b', { key: 'key-msg' });
+    assert.equal(second.body.message, PAID_HANDLE_MESSAGE);
+    assert.equal(second.body.message.includes('Do not pay again'), true);
+    assert.equal(second.body.message.includes('Payment may already have moved'), false);
+  } finally {
+    await gate.close();
+  }
+});
+
+void setPaidIdempotencyClockForTests;
+void sealIntakeLines;
