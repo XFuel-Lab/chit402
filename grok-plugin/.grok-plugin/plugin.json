@@ -1,0 +1,10 @@
+{
+  "name": "chit402",
+  "version": "0.1.0",
+  "description": "Chit402 receipts for paid x402 calls. Pay an x402 call on Base or Solana through api.chit402.com, keep the signed receipt and its verify_url, and check it offline with chit402-verify.",
+  "author": { "name": "Chit402 by XFuel Lab LLC", "url": "https://www.chit402.com" },
+  "homepage": "https://www.chit402.com",
+  "repository": "https://github.com/XFuel-Lab/chit402",
+  "license": "Apache-2.0",
+  "keywords": ["chit402", "x402 receipt", "signed receipt", "agent spend"]
+}
