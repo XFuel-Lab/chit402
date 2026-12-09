@@ -595,9 +595,6 @@ export function forgetPaidHandle(req) {
   if (!slot || slot.outcome?.kind !== 'handle') return false;
   if (!slot.stamp || slot.stamp !== requestStamp(req)) return false;
   if (slot.outcome.kind === 'handle') return false;
-  slots.delete(ctx.id);
-  persist();
-  return true;
 }
 
 /** Drop a slot whose outcome was never recorded. A recorded failure stays. */

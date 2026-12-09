@@ -1074,6 +1074,33 @@ async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) 
       }
     }
   }
+  if (row.state === 'pending_anchor' && typeof row.line === 'string') {
+    const fresh = await rereadBaseObservation(challenge, cfg || {});
+    const ready = fresh && fresh.blockNumber != null && fresh.blockHash && fresh.blockTime != null
+      && fresh.txIndex != null && fresh.localLogIndex != null;
+    if (ready) {
+      let resumed = null;
+      try {
+        resumed = await resumeAwaitingHouse({
+          row,
+          observation: fresh,
+          paymentHeader,
+          challenge,
+          baseUrl,
+        });
+      } catch {
+        resumed = null;
+      }
+      if (resumed && resumed.replay === true) {
+        return {
+          kind: 'house_answer',
+          status: resumed.status,
+          body: resumed.body,
+          retryAfter: resumed.retryAfter ?? (resumed.status === 202 ? 30 : null),
+        };
+      }
+    }
+  }
   const answered = answerStoredHouseRow(row, baseUrl);
   if (!answered) return null;
   return {

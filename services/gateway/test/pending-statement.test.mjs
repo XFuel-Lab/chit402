@@ -19,7 +19,7 @@ import { readIntakeLeaves, sealIntakeLines, updateLeaf } from '../../chit-store/
 import { reconcileCommittedIntake } from '../../chit-store/store.js';
 import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
-import { releasedReceipt, resetHouseState, serveHousePending, setV13Runtime } from '../src/v13-issue.js';
+import { houseIssueCallsForTest, releasedReceipt, resetHouseState, resumeAwaitingHouse, serveHousePending, setV13Runtime, withLock } from '../src/v13-issue.js';
 import { wireV13Runtime } from '../src/v13-boot.js';
 import { clearChainReaderForTests, setChainReaderForTests } from '../src/x402-chain.js';
 import { applyPaidBodyIdempotency, registerOpenAIRoutes, setChatInferenceForTests } from '../src/openai-gateway.js';
@@ -479,6 +479,25 @@ test('T26 flag off matches main bytes for the paid paths', async () => {
       headers: { accept: 'application/json', 'x-payment': first.payment },
     });
     got.holder_get = { status: held.status, headers: relevantHeaders(held.headers), body: normalizePaid(await held.json()) };
+    // The golden compares normalizePaid bodies. hour_start above 1e9 becomes 0 there.
+    const committed = box.store.commitEpoch({
+      epoch: 1,
+      hourStart: 1_699_999_200,
+      size: 1,
+      root: 'ab'.repeat(32),
+      stateRoot: 'cd'.repeat(32),
+      chainId: '8453',
+      contract: PAY_TO,
+      checkpoint: MAINNET_CHECKPOINT,
+      receipts: [],
+    });
+    assert.equal(committed.ok, true, committed.reason);
+    intakeStall({
+      dir: box.root,
+      env: process.env,
+      log: () => {},
+      sealer: { clock: () => 1_700_000_000, store: box.store, state: { commits: [{ epoch: 1 }] } },
+    });
     const health = await fetch(`${gate.base}/health`);
     got.health = { status: health.status, headers: relevantHeaders(health.headers), body: normalizePaid(await health.json()) };
     assert.equal(gate.settles() > 0, true);
@@ -1627,7 +1646,7 @@ test('a same-header resend after the block lands does not return the completion'
   }
 });
 
-test('a corrupt store state refuses a refund', async () => {
+test('a store whose version is not 1 refuses a refund', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: true });
   try {
@@ -1636,7 +1655,7 @@ test('a corrupt store state refuses a refund', async () => {
     const row = readIntakeLeaves(box.store.dir).leaves[0];
     const deadline = payloadOf(JSON.parse(row.pendingStatement).jws).anchor_deadline;
     setRefundClockForTests(() => deadline + 1);
-    writeFileSync(join(box.store.dir, 'store-state.json'), '{', { mode: 0o600 });
+    writeFileSync(join(box.store.dir, 'store-state.json'), JSON.stringify({ v: 2, epochs: [], receipts: [] }), { mode: 0o600 });
     const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
     assert.equal(marked.ok, false);
     assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'pending_anchor');
@@ -1685,6 +1704,139 @@ test('a 200 without keepSlot does not delete a stored handle', () => {
     resetPaidIdempotencyForTests();
     delete process.env.CHIT_PAID_IDEMPOTENCY_FILE;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a seal asked to stamp a refund_owed row writes nothing', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const owedPay = await pay(gate.base, 'seal-owed');
+    const keptPay = await pay(gate.base, 'seal-kept');
+    assert.equal(owedPay.status, 200);
+    assert.equal(keptPay.status, 200);
+    const leaves = readIntakeLeaves(box.store.dir).leaves;
+    const owed = leaves.find((item) => item.pendingId === owedPay.body.chit402_pending.pending_id);
+    const kept = leaves.find((item) => item.pendingId === keptPay.body.chit402_pending.pending_id);
+    const deadline = payloadOf(JSON.parse(owed.pendingStatement).jws).anchor_deadline;
+    setRefundClockForTests(() => deadline + 1);
+    const marked = await operatorMarkRefundOwed(box.store.dir, owed.paymentRef);
+    assert.equal(marked.ok, true);
+    const sealed = sealIntakeLines(box.store.dir, [
+      { paymentRef: owed.paymentRef, receiptId: 'ab'.repeat(16), epoch: 1 },
+      { paymentRef: kept.paymentRef, receiptId: 'cd'.repeat(16), epoch: 1 },
+    ]);
+    assert.equal(sealed.ok, false);
+    assert.equal(sealed.sealed, 0);
+    const after = readIntakeLeaves(box.store.dir).leaves;
+    assert.equal(after.find((item) => item.paymentRef === owed.paymentRef).state, 'refund_owed');
+    assert.equal(after.find((item) => item.paymentRef === owed.paymentRef).receiptId, null);
+    assert.equal(after.find((item) => item.paymentRef === kept.paymentRef).receiptId, null);
+    assert.equal(after.find((item) => item.paymentRef === kept.paymentRef).state, 'pending_anchor');
+  } finally {
+    setRefundClockForTests(null);
+    await gate.close();
+  }
+});
+
+test('a reorged row can be marked refund_owed', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 'reorg-refund');
+    assert.equal(out.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const deadline = payloadOf(JSON.parse(row.pendingStatement).jws).anchor_deadline;
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    setRefundClockForTests(() => deadline + 1);
+    const marked = await operatorMarkRefundOwed(box.store.dir, row.paymentRef);
+    assert.equal(marked.ok, true);
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(after.state, 'refund_owed');
+    assert.equal(after.receiptId, null);
+  } finally {
+    setRefundClockForTests(null);
+    await gate.close();
+  }
+});
+
+test('two callers of the same payment lock do not overlap', async () => {
+  const key = 'ab'.repeat(80);
+  let depth = 0;
+  let max = 0;
+  const run = () => withLock(key, async () => {
+    depth += 1;
+    max = Math.max(max, depth);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    depth -= 1;
+  });
+  await Promise.all([run(), run(), run()]);
+  assert.equal(max, 1);
+  assert.equal(depth, 0);
+});
+
+test('a JWT typ on the signer is ignored when test switches are off', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  const prev = process.env.NODE_ENV;
+  try {
+    const out = await pay(gate.base, 'typ-off');
+    assert.equal(out.status, 200);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => {
+      delete target.pendingStatement;
+      delete target.statementReserved;
+    });
+    const fresh = readIntakeLeaves(box.store.dir).leaves[0];
+    _setIssuerSignerForTest({ ...createEnvSigner(), kid: getIssuerKid(), statementTyp: 'JWT' });
+    process.env.NODE_ENV = 'production';
+    const envelope = await createPendingStatement(fresh, `http://127.0.0.1/receipt/${fresh.pendingId}`);
+    assert.equal(headerOf(envelope.jws).typ, PENDING_TYP);
+  } finally {
+    process.env.NODE_ENV = prev;
+    _setIssuerSignerForTest(null);
+    await gate.close();
+  }
+});
+
+test('the same payment header reaches issue again after booking and is a replay', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const first = await pay(gate.base, 'issue-again');
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const calls = houseIssueCallsForTest();
+    clearReplayMemory();
+    const again = await pay(gate.base, 'issue-again', { header: first.payment, challengeNonce: first.nonce });
+    assert.ok(houseIssueCallsForTest() > calls);
+    assert.notEqual(again.status, 200, JSON.stringify(again.body));
+    assert.equal(Object.hasOwn(again.body, 'choices'), false);
+    assert.equal(Object.hasOwn(again.body, 'chit402_pending'), false);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const accepted = acceptCoreLine(Uint8Array.from(Buffer.from(row.line, 'hex')));
+    assert.equal(accepted.ok, true);
+    const payFields = accepted.payment;
+    const hex = (bytes) => Buffer.from(bytes).toString('hex');
+    const replayed = await resumeAwaitingHouse({
+      row,
+      observation: {
+        blockNumber: Number(payFields.blockNumber),
+        blockHash: hex(payFields.blockHash),
+        blockTime: Number(payFields.blockTime),
+        txIndex: Number(payFields.txIndex),
+        localLogIndex: Number(payFields.localLogIndex),
+        txHash: hex(payFields.txHash),
+        hourStart: Math.floor(Number(payFields.blockTime) / 3600) * 3600,
+        finalizedNumber: Number(payFields.blockNumber),
+      },
+      paymentHeader: first.payment,
+      challenge: { asset: USDC, payTo: PAY_TO, amount: AMOUNT },
+      baseUrl: gate.base,
+    });
+    assert.equal(replayed && replayed.replay, true, JSON.stringify(replayed && replayed.body));
+    assert.notEqual(replayed.status, 200);
+  } finally {
+    await gate.close();
   }
 });
 

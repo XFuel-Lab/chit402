@@ -1042,6 +1042,11 @@ export function sealIntakeLines(dir, pairs, io = fs) {
 }
 
 function sealIntakeBody(intake, pairs) {
+  for (let i = 0; i < pairs.length; i += 1) {
+    const asked = pairs[i];
+    const owed = findRef(intake, asked && asked.paymentRef);
+    if (owed && owed.state === 'refund_owed') return { ok: false, reason: 'refund_owed', sealed: 0 };
+  }
   let sealed = 0;
   for (let i = 0; i < pairs.length; i += 1) {
     const pair = pairs[i];

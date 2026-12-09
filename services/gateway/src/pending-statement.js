@@ -350,7 +350,7 @@ function signedAnchorDeadline(row) {
 function refundMutationAllowed(dir, row) {
   if (!row || row.receiptId != null) return false;
   if (row.state === 'refund_owed') return false;
-  if (row.state !== 'pending_anchor') return false;
+  if (row.state !== 'pending_anchor' && row.state !== 'reorged') return false;
   const maps = readStoreMaps(dir);
   if (!maps || maps.ok !== true) return false;
   if (typeof row.line === 'string' && committedReceiptForLine(maps, row.line)) return false;

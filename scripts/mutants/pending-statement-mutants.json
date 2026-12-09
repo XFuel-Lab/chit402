@@ -106,8 +106,8 @@
     {
       "id": "M12_abort_drops_slot",
       "file": "services/gateway/src/paid-idempotency.js",
-      "find": "if \\(slot\\.outcome\\.kind === 'handle'\\) return false;\\n  slots\\.delete\\(ctx\\.id\\);",
-      "replace": "slots.delete(ctx.id);",
+      "find": "if \\(slot\\.outcome\\.kind === 'handle'\\) return false;\\n\\}",
+      "replace": "slots.delete(ctx.id);\n  persist();\n  return true;\n}",
       "nth": 1,
       "suite": "ps"
     },

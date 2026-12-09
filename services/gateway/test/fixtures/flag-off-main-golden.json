@@ -807,6 +807,13 @@
             "day_used": 0,
             "state": "off"
           }
+        },
+        "v13_anchor": {
+          "epoch": 1,
+          "hour_start": 0,
+          "size": 1,
+          "released": false,
+          "pending_leaves": 5
         }
       }
     },
