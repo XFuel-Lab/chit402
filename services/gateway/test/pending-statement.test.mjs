@@ -1554,6 +1554,7 @@ test('a JWT typ header is the 202 hold and stores no statement', async () => {
 test('a signer that resolves after 3s is the 202 hold inside 2.5s', { timeout: 10000 }, async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: true });
+  let late = null;
   try {
     const kid = getIssuerKid();
     const real = createEnvSigner();
@@ -1565,7 +1566,11 @@ test('a signer that resolves after 3s is the 202 hold inside 2.5s', { timeout: 1
         const headerPart = text.split('.')[0] || '';
         let typ = '';
         try { typ = JSON.parse(Buffer.from(headerPart, 'base64url').toString('utf8')).typ; } catch { typ = ''; }
-        if (typ === 'chit402-pending-anchor+jwt') return new Promise((resolve) => setTimeout(() => resolve(real.sign(buf, opts)), 3000));
+        if (typ === 'chit402-pending-anchor+jwt') {
+          return new Promise((resolve) => {
+            late = setTimeout(() => resolve(real.sign(buf, opts)), 3000);
+          });
+        }
         return real.sign(buf, opts);
       },
     });
@@ -1578,6 +1583,7 @@ test('a signer that resolves after 3s is the 202 hold inside 2.5s', { timeout: 1
     const row = readIntakeLeaves(box.store.dir).leaves[0];
     assert.equal(typeof row.pendingStatement === 'string' && row.pendingStatement.length > 0, false);
   } finally {
+    if (late) clearTimeout(late);
     _setIssuerSignerForTest(null);
     await gate.close();
   }
