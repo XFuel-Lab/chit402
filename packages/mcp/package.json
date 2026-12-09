@@ -1,8 +1,8 @@
 {
   "name": "xfuel-mcp",
-  "version": "0.5.0",
-  "mcpName": "io.github.XFuel-Lab/xfuel-mcp",
-  "description": "Official MCP server for Chit402 \u2014 chat completions (unmetered /v1), paid task submit, quotes, and signed receipts. Runs over stdio or streamable HTTP.",
+  "version": "0.6.0",
+  "mcpName": "io.github.XFuel-Lab/chit402-mcp",
+  "description": "Official MCP server for Chit402. Paid chat completions (x402 USDC on Base or Solana, $0.002 floor), quotes, and signed receipts. Runs over stdio or streamable HTTP.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -38,8 +38,6 @@
     "model-context-protocol",
     "ai",
     "depin",
-    "zk",
-    "sp1",
     "inference",
     "agent-tools"
   ],
@@ -57,7 +55,6 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "chit402-verify": "^0.4.11",
-    "ethers": "^6.16.0",
     "express": "^5.2.1",
     "xfuel-sdk": "^0.6.0",
     "zod": "^4.4.3"

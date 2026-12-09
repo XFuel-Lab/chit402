@@ -1,13 +1,19 @@
 /**
- * Builds a fully-configured McpServer instance with all XFuel tools registered.
+ * Builds a fully-configured McpServer instance with the Chit402 tools registered.
  *
  * A factory (not a singleton) so the HTTP transport can create a fresh server
- * per request — the recommended stateless pattern that avoids request-id
- * collisions and cross-request state bleed.
+ * per request. That avoids request-id collisions and cross-request state bleed.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { XFuelClient } from 'xfuel-sdk';
-import { SERVER_NAME, SERVER_VERSION, SERVER_INSTRUCTIONS, type McpConfig } from './config.js';
+import {
+  refuseCredentialedRedirects,
+  SERVER_INSTRUCTIONS,
+  SERVER_NAME,
+  SERVER_VERSION,
+  type McpConfig,
+  type RedirectLockableClient,
+} from './config.js';
 import { registerTools } from './tools.js';
 
 export function buildServer(config: McpConfig): McpServer {
@@ -23,6 +29,7 @@ export function buildServer(config: McpConfig): McpServer {
     baseUrl: config.apiUrl,
     apiKey: config.apiKey,
   });
+  refuseCredentialedRedirects(client as unknown as RedirectLockableClient, config.apiKey);
 
   registerTools(server, { client, config });
   return server;

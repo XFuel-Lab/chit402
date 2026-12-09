@@ -4,30 +4,31 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { XFuelClient } from 'xfuel-sdk';
-import { PUBLIC_DEMO_API_KEY } from 'xfuel-sdk';
 import type { McpConfig } from '../config.js';
-import { SERVER_VERSION } from '../config.js';
+import { SERVER_NAME, SERVER_VERSION } from '../config.js';
 import { registerTools } from '../tools.js';
-import { endpointSummaries } from '../board.js';
 
 const CORE_TOOLS = [
   'chat_completions',
-  'submit_inference',
+  'list_models',
+  'quote_task',
+  'verify_receipt',
   'register_agent',
   'get_agent_book',
+  'get_health',
+] as const;
+
+const REMOVED_TOOLS = [
+  'submit_inference',
   'get_book',
-  'verify_receipt',
   'get_task_status',
   'get_proof',
   'verify_proof',
-  'quote_task',
-  'get_health',
-  'list_models',
+  'get_my_stats',
   'verify_model_commitment',
   'get_verified_quote',
   'get_validation_status',
   'get_provider_stake',
-  'get_my_stats',
   'list_board_posts',
   'get_board_post',
   'create_board_post',
@@ -47,68 +48,103 @@ const CORE_TOOLS = [
   'reveal_board_job',
 ] as const;
 
+const READ_ONLY = new Set([
+  'list_models',
+  'quote_task',
+  'verify_receipt',
+  'get_agent_book',
+  'get_health',
+]);
+
 type ToolHandler = (args: Record<string, unknown>) => Promise<{
   isError?: boolean;
   content: Array<{ type: string; text: string }>;
+  structuredContent?: Record<string, unknown>;
 }>;
+
+type ToolDef = {
+  title?: string;
+  description?: string;
+  inputSchema?: Record<string, { shape?: unknown } | undefined>;
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+};
 
 function captureTools(
   config: Partial<McpConfig>,
   client: Partial<XFuelClient> = {},
-): Map<string, ToolHandler> {
+): { handlers: Map<string, ToolHandler>; defs: Map<string, ToolDef> } {
   const handlers = new Map<string, ToolHandler>();
+  const defs = new Map<string, ToolDef>();
   const fakeServer = {
-    registerTool(name: string, _def: unknown, handler: ToolHandler) {
+    registerTool(name: string, def: ToolDef, handler: ToolHandler) {
       handlers.set(name, handler);
+      defs.set(name, def);
     },
   };
   const fullConfig: McpConfig = {
-    apiUrl: 'https://api.xfuel.app',
+    apiUrl: 'https://api.chit402.com',
     apiKey: 'chit402-demo',
     transport: 'stdio',
     port: 3033,
+    host: '127.0.0.1',
     ...config,
   };
   registerTools(fakeServer as never, { client: client as XFuelClient, config: fullConfig });
-  return handlers;
+  return { handlers, defs };
 }
 
-test('SERVER_VERSION matches package.json', () => {
+test('SERVER_VERSION matches package.json and the server name is chit402-mcp', () => {
   const pkgPath = join(dirname(fileURLToPath(import.meta.url)), '../../package.json');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version: string };
   assert.equal(SERVER_VERSION, pkg.version);
+  assert.equal(SERVER_NAME, 'chit402-mcp');
 });
 
-test('board endpoint totals are a payer count, not addresses', () => {
-  const wallet = `0x${'ab'.repeat(20)}`;
-  const rows = endpointSummaries([
-    {
-      endpoint_host: 'shop.example',
-      distinct_payer_wallets: [wallet],
-      total_paid: '9000',
-      report_count: 1,
-      warning_count: 1,
-    },
-    { endpoint_host: 'api.chit402.com', distinct_payers: 2, total_paid: '2000', report_count: 2 },
-  ]);
-  assert.equal(rows[0].distinct_payers, 1);
-  assert.equal(rows[1].distinct_payers, 2);
-  assert.equal(JSON.stringify(rows).includes(wallet), false);
-  assert.equal(JSON.stringify(rows).includes('distinct_payer_wallets'), false);
-});
-
-test('core tools include board engagement; pay_with_usdc is absent', () => {
-  const handlers = captureTools({});
+test('exactly the seven tools are registered; removed tools and pay_with_usdc are absent', () => {
+  const { handlers } = captureTools({});
   for (const name of CORE_TOOLS) {
     assert.ok(handlers.has(name), `missing tool: ${name}`);
   }
+  for (const name of REMOVED_TOOLS) {
+    assert.equal(handlers.has(name), false, `removed tool still registered: ${name}`);
+  }
   assert.equal(handlers.has('pay_with_usdc'), false);
   assert.equal(handlers.size, CORE_TOOLS.length);
+  assert.equal(REMOVED_TOOLS.length, 27);
+});
+
+test('tool annotations match read vs paid behavior', () => {
+  const { defs } = captureTools({});
+  for (const name of CORE_TOOLS) {
+    const ann = defs.get(name)?.annotations;
+    assert.ok(ann, `missing annotations: ${name}`);
+    assert.equal(ann!.openWorldHint, true, name);
+    assert.equal(ann!.destructiveHint, false, name);
+    assert.equal(ann!.readOnlyHint, READ_ONLY.has(name), name);
+    assert.equal(ann!.idempotentHint, READ_ONLY.has(name), name);
+  }
+});
+
+test('chat_completions is described as the paid door', () => {
+  const { defs } = captureTools({});
+  const description = defs.get('chat_completions')?.description ?? '';
+  assert.match(description, /\$0\.002/);
+  assert.match(description, /x402/);
+  assert.match(description, /Base or Solana/);
+  assert.match(description, /demo key pays/i);
+  assert.doesNotMatch(description, /unmetered/i);
+  assert.doesNotMatch(description, /does not spend USDC/i);
+  assert.doesNotMatch(description, /\u2014/);
 });
 
 test('a payer-key config field does not add pay_with_usdc', () => {
-  const handlers = captureTools({
-    // @ts-expect-error — payer-key path is removed
+  const { handlers } = captureTools({
+    // @ts-expect-error payer-key path is removed
     payerPrivateKey: '0x' + '11'.repeat(32),
   });
   assert.equal(handlers.has('pay_with_usdc'), false);
@@ -116,7 +152,7 @@ test('a payer-key config field does not add pay_with_usdc', () => {
 });
 
 test('chat_completions forwards messages and surfaces the receipt', async () => {
-  const handlers = captureTools(
+  const { handlers } = captureTools(
     {},
     {
       chatCompletions: async () =>
@@ -126,8 +162,8 @@ test('chat_completions forwards messages and surfaces the receipt', async () => 
           choices: [{ message: { role: 'assistant', content: 'Hello there friend today.' } }],
           xfuel: {
             task_id: 'openai-abc',
-            verify_url: 'https://api.xfuel.app/receipt/openai-abc',
-            payment: { rail: 'unmetered' },
+            verify_url: 'https://api.chit402.com/receipt/openai-abc',
+            payment: { rail: 'x402' },
           },
         }) as never,
     },
@@ -138,67 +174,37 @@ test('chat_completions forwards messages and surfaces the receipt', async () => 
   });
   assert.equal(res.isError, undefined);
   assert.match(res.content[0].text, /Hello there friend today/);
-  assert.match(res.content[0].text, /rail=unmetered/);
+  assert.match(res.content[0].text, /rail=x402/);
+  assert.doesNotMatch(res.content[0].text, /unmetered/);
   assert.match(res.content[0].text, /task_id=openai-abc/);
-  assert.match(res.content[0].text, /Verify\/share: https:\/\/api\.xfuel\.app\/receipt\/openai-abc/);
+  assert.match(res.content[0].text, /Verify\/share: https:\/\/api\.chit402\.com\/receipt\/openai-abc/);
   assert.equal(
     (res.structuredContent as { verify_url?: string }).verify_url,
-    'https://api.xfuel.app/receipt/openai-abc',
+    'https://api.chit402.com/receipt/openai-abc',
   );
 });
 
-test('get_validation_status without RPC + registry returns a clear "not configured" error', async () => {
-  const handlers = captureTools({});
-  const res = await handlers.get('get_validation_status')!({ request_hash: '0x' + '11'.repeat(32) });
-  assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /ERC8004_VALIDATION_REGISTRY/);
-});
-
-test('get_provider_stake without RPC + staking address returns a clear "not configured" error', async () => {
-  const handlers = captureTools({});
-  const res = await handlers.get('get_provider_stake')!({ provider: '0x' + '11'.repeat(20) });
-  assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /PROVIDER_STAKING_ADDRESS/);
-});
-
-test('get_verified_quote returns pricing + tiers (PoMA unknown without registry)', async () => {
-  const handlers = captureTools(
+test('chat_completions does not report a missing rail as unmetered', async () => {
+  const { handlers } = captureTools(
     {},
-    { quoteTask: async () => ({ recommended: 'usdc', default_rail: 'usdc', rails: {} }) as never },
+    {
+      chatCompletions: async () =>
+        ({
+          model: 'xfuel/auto',
+          choices: [{ message: { role: 'assistant', content: 'ok' } }],
+          xfuel: { task_id: 'openai-xyz', payment: { rail: 'unmetered' } },
+        }) as never,
+    },
   );
-  const res = await handlers.get('get_verified_quote')!({ model: 'llama-3-70b:q4_k_m' });
-  assert.equal(res.isError, undefined);
-  assert.match(res.content[0].text, /tiers=signed(;|$)/m);
-  assert.doesNotMatch(res.content[0].text, /tiers=[^;]*settlement/);
-});
-
-test('verify_model_commitment without RPC + registry returns a clear "not configured" error', async () => {
-  const handlers = captureTools({ rpcUrl: undefined, modelRegistryAddress: undefined });
-  const res = await handlers.get('verify_model_commitment')!({ model: 'llama-3-70b:q4_k_m' });
-  assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /MODEL_REGISTRY_ADDRESS/);
-});
-
-test('get_book is an alias of get_agent_book', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(JSON.stringify({
-      agent_id: 3,
-      entries: [],
-      totals: { count: 0, usdc_sum: '0', by_rail: {} },
-    }), { status: 200 })) as typeof fetch;
-  try {
-    const handlers = captureTools({});
-    const res = await handlers.get('get_book')!({ agent_id: 3, session: 'sess' });
-    assert.equal(res.isError, undefined);
-    assert.match(res.content[0].text, /agent_id=3/);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const res = await handlers.get('chat_completions')!({
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.match(res.content[0].text, /rail=x402/);
+  assert.doesNotMatch(res.content[0].text, /rail=unmetered/);
 });
 
 test('verify_receipt requires task_id or verify_url', async () => {
-  const handlers = captureTools({}, {});
+  const { handlers } = captureTools({}, {});
   const res = await handlers.get('verify_receipt')!({});
   assert.equal(res.isError, true);
   assert.match(res.content[0].text, /task_id or verify_url/);
@@ -206,7 +212,7 @@ test('verify_receipt requires task_id or verify_url', async () => {
 
 test('verify_receipt reads task_id from the issuer host, not the configured API', async () => {
   let clientCalled = false;
-  const handlers = captureTools(
+  const { handlers } = captureTools(
     { apiUrl: 'https://gateway.example' },
     {
       getReceipt: async () => {
@@ -236,11 +242,17 @@ test('verify_receipt reads task_id from the issuer host, not the configured API'
   }
 });
 
-test('get_agent_book POSTs session to /v1/agents/:id/book', async () => {
+test('get_agent_book has no budget input and does not send one', async () => {
+  const { defs, handlers } = captureTools({ apiKey: '' });
+  const schema = defs.get('get_agent_book')?.inputSchema ?? {};
+  assert.equal(schema.budget, undefined);
+  assert.equal(defs.get('get_agent_book')?.annotations?.readOnlyHint, true);
+  assert.doesNotMatch(defs.get('get_agent_book')?.description ?? '', /\$0\.01/);
+
   const originalFetch = globalThis.fetch;
-  let seen: { url: string; body: unknown } | null = null;
+  let seen: { url: string; body: unknown; redirect: RequestRedirect | undefined } | null = null;
   globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
-    seen = { url: String(url), body: JSON.parse(String(init?.body || '{}')) };
+    seen = { url: String(url), body: JSON.parse(String(init?.body || '{}')), redirect: init?.redirect };
     return new Response(JSON.stringify({
       agent_id: 7,
       limit: 50,
@@ -252,33 +264,58 @@ test('get_agent_book POSTs session to /v1/agents/:id/book', async () => {
     });
   }) as typeof fetch;
   try {
-    const handlers = captureTools({});
     const res = await handlers.get('get_agent_book')!({
       agent_id: 7,
       session: 'held-by-the-founder',
+      budget: '10000',
     });
     assert.equal(res.isError, undefined);
     assert.match(res.content[0].text, /agent_id=7/);
+    assert.doesNotMatch(res.content[0].text, /held-by-the-founder/);
     assert.ok(seen);
     assert.match(seen!.url, /\/v1\/agents\/7\/book$/);
     assert.deepEqual(seen!.body, { session: 'held-by-the-founder' });
+    assert.equal(seen!.redirect, 'error');
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('register_agent POSTs agentWallet + task_id', async () => {
+test('get_agent_book error text does not include the session', async () => {
   const originalFetch = globalThis.fetch;
-  let seen: { url: string; body: unknown } | null = null;
+  globalThis.fetch = (async () => new Response('', { status: 401 })) as typeof fetch;
+  try {
+    const { handlers } = captureTools({});
+    const res = await handlers.get('get_agent_book')!({
+      agent_id: 7,
+      session: 'session-secret-value',
+    });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /HTTP 401/);
+    assert.doesNotMatch(res.content[0].text, /session-secret-value/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('register_agent POSTs agentWallet and refuses redirects when an API key is set', async () => {
+  const originalFetch = globalThis.fetch;
+  let seen: { url: string; body: unknown; redirect: RequestRedirect | undefined; apiKey: string | null } | null = null;
   globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
-    seen = { url: String(url), body: JSON.parse(String(init?.body || '{}')) };
+    const headers = new Headers(init?.headers);
+    seen = {
+      url: String(url),
+      body: JSON.parse(String(init?.body || '{}')),
+      redirect: init?.redirect,
+      apiKey: headers.get('X-API-Key'),
+    };
     return new Response(JSON.stringify({ agent_id: 7, agentWallet: '0x' + '11'.repeat(20), validate_score: 100 }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   }) as typeof fetch;
   try {
-    const handlers = captureTools({});
+    const { handlers } = captureTools({ apiKey: 'dummy-partner-key' });
     const res = await handlers.get('register_agent')!({
       agent_wallet: '0x' + '11'.repeat(20),
       task_id: 'task-paid-1',
@@ -291,67 +328,30 @@ test('register_agent POSTs agentWallet + task_id', async () => {
       agentWallet: '0x' + '11'.repeat(20),
       task_id: 'task-paid-1',
     });
+    assert.equal(seen!.redirect, 'error');
+    assert.equal(seen!.apiKey, 'dummy-partner-key');
+    assert.doesNotMatch(res.content[0].text, /dummy-partner-key/);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('quote_task warns when priced_model is null', async () => {
-  const handlers = captureTools(
+test('quote_task warns when priced_model is null and does not mention a one-cent floor', async () => {
+  const { defs, handlers } = captureTools(
     {},
     {
       quoteTask: async () =>
         ({ recommended: 'usdc', default_rail: 'usdc', priced_model: null, rails: {} }) as never,
     },
   );
+  const description = defs.get('quote_task')?.description ?? '';
+  assert.doesNotMatch(description, /\$0\.01/);
+  assert.doesNotMatch(description, /TFUEL/);
+  assert.doesNotMatch(description, /\u2014/);
   const res = await handlers.get('quote_task')!({ model: 'definitely/not-a-real-model-xyz' });
   assert.equal(res.isError, undefined);
   assert.match(res.content[0].text, /priced_model=null/);
   assert.match(res.content[0].text, /not a real quote/);
-});
-
-test('get_my_stats warns that the demo key is shared', async () => {
-  const handlers = captureTools(
-    { apiKey: PUBLIC_DEMO_API_KEY },
-    { getMyStats: async () => ({ north_star: { paid_tasks_7d: 21, usdc_fees_7d: '50' } }) as never },
-  );
-  const res = await handlers.get('get_my_stats')!({});
-  assert.equal(res.isError, undefined);
-  assert.match(res.content[0].text, /SHARED demo key/);
-});
-
-test('submit_inference surfaces the server-provided verify_url in the summary', async () => {
-  const handlers = captureTools(
-    {},
-    {
-      submitInference: async () =>
-        ({
-          task_id: 'task-xyz',
-          status: 'accepted',
-          payment_rail: 'usdc',
-          verify_url: 'https://api.xfuel.app/receipt/task-xyz',
-        }) as never,
-    },
-  );
-  const res = await handlers.get('submit_inference')!({
-    model: 'llama-3-70b',
-    sender: '0xabc',
-    amount: '10000',
-    chain_id: 'theta',
-  });
-  assert.equal(res.isError, undefined);
-  assert.match(res.content[0].text, /Verify\/share: https:\/\/api\.xfuel\.app\/receipt\/task-xyz/);
-});
-
-test('get_task_status falls back to a client-side verify_url when the server omits it', async () => {
-  const handlers = captureTools(
-    { apiUrl: 'https://api.xfuel.app/' },
-    {
-      getTaskStatus: async () =>
-        ({ task_id: 'task-777', status: 'fee_collected', proof_outcome: 'regenerable' }) as never,
-    },
-  );
-  const res = await handlers.get('get_task_status')!({ task_id: 'task-777' });
-  assert.equal(res.isError, undefined);
-  assert.match(res.content[0].text, /Verify\/share: https:\/\/api\.xfuel\.app\/receipt\/task-777/);
+  assert.doesNotMatch(res.content[0].text, /\$0\.01/);
+  assert.doesNotMatch(res.content[0].text, /TFUEL/);
 });

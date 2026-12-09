@@ -1,15 +1,17 @@
 /**
- * Shared handler for possession-gated agent book reads (GET|POST /v1/agents/:id/book).
+ * Read-only possession-gated agent book (GET|POST /v1/agents/:id/book).
+ *
+ * The session is a possession secret. It is sent in the body and never logged.
+ * This tool does not set or clear a budget.
  */
 import type { McpConfig } from './config.js';
+import { withCredentialRedirect } from './config.js';
 import { ok, fail } from './format.js';
 
 export interface AgentBookArgs {
   agent_id: number;
   session: string;
   limit?: number;
-  /** USDC 6dp prepaid ceiling Y. Omit to read; pass null/"" to clear unlimited. */
-  budget?: string | null;
 }
 
 export async function fetchAgentBook(
@@ -21,21 +23,20 @@ export async function fetchAgentBook(
     session: args.session,
   };
   if (args.limit != null) body.limit = args.limit;
-  if (Object.prototype.hasOwnProperty.call(args, 'budget')) body.budget = args.budget;
 
-  const res = await fetch(url, {
+  const res = await fetch(url, withCredentialRedirect(config, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(config.apiKey ? { 'X-API-Key': config.apiKey } : {}),
     },
     body: JSON.stringify(body),
-  });
+  }, { session: args.session }));
   const text = await res.text();
   if (!res.ok) {
     const hint =
       res.status === 401 || res.status === 403
-        ? ' — wrong or missing session (possession proof)'
+        ? ' (wrong or missing session, possession proof)'
         : '';
     return fail(`get_agent_book HTTP ${res.status}${hint}`);
   }
@@ -44,7 +45,7 @@ export async function fetchAgentBook(
   const caps = data.caps as { remaining?: string | null; budget?: string | null } | undefined;
   const budgetLine =
     caps?.budget != null || caps?.remaining != null
-      ? ` budget=${String(caps?.budget ?? '—')} remaining=${String(caps?.remaining ?? '—')}`
+      ? ` budget=${String(caps?.budget ?? 'none')} remaining=${String(caps?.remaining ?? 'none')}`
       : '';
   return ok(
     data,
