@@ -364,7 +364,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // packages/verify is a different PR. This job runs on every branch, so a
   // verifier diff must not fail the issuer checks below.
   names = names.filter((name) => !name.startsWith('packages/verify/'));
-  // PR #745 keeps the #740 fence. These two files may differ from main only
+  // PR #745 keeps the #740 fence. These four pinned files may differ from main only
   // while their bytes equal the pin. A later edit, delete, or rename fails.
   // receipt.js and usage-settled.js stay fenced.
   const V13_CONTENT_PIN = {

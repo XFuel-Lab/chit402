@@ -1,0 +1,504 @@
+{
+  "source": "e00a568c35da4c6a1ad2eb906763dd5d3a88f2d0",
+  "cases": {
+    "house_first": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "house_replay": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": "pending_anchor",
+        "code": "pending_anchor",
+        "state": "pending_anchor",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>",
+        "finality": "pending",
+        "stage": "awaiting_finality"
+      }
+    },
+    "keyed_first": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "keyed_replay": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "keyed_reorged": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "keyed_refund_owed": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "keyed_released": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "responses": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "stream": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "stream_text": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "outsider": {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "id": "<id>",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "theta/qwen3",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "dummy-secret-do-not-log"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 2,
+          "completion_tokens": 6,
+          "total_tokens": 8,
+          "cached_prompt_tokens": null,
+          "reasoning_tokens": null,
+          "xfuel_source": "estimate"
+        },
+        "chit": {
+          "requested_model": "theta/qwen3",
+          "served_model": "theta/qwen3",
+          "substituted": false
+        },
+        "xfuel": {
+          "schema": "xfuel.receipt.v4",
+          "task_id": "<id>",
+          "status": "completed",
+          "proof_outcome": "not_applicable",
+          "verify_url": "http://<host>/receipt/xfuel-<id>",
+          "created_at": 0,
+          "updated_at": 0,
+          "verification": {
+            "source_of_truth": "issuer_signature.jws",
+            "jwks_uri": "http://<host>/.well-known/jwks.json",
+            "issuer_jwk_pin": "<b64>",
+            "offline_key_source": "issuer_signature.issuer_jwk"
+          },
+          "route_meta": {
+            "message_type": "inference_request",
+            "chain_id": "base",
+            "model_commitment": null,
+            "requested_model": "theta/qwen3",
+            "substituted": false
+          },
+          "payment_meta": {
+            "network": "base",
+            "explorer_url": "https://basescan.org/tx/0x<hex64>",
+            "tier2_proof": null,
+            "floor_applied": true,
+            "basis": "metered",
+            "collected": true,
+            "collects_on": "this_request"
+          },
+          "proof": {
+            "system": "sp1",
+            "tier": "signed",
+            "zkp_tier": "signed",
+            "outcome": "not_applicable",
+            "has_proof": false,
+            "nullifier": null,
+            "nullifier_enforced": false,
+            "proving_time_ms": null,
+            "attestation_scope": {
+              "settlement_metadata": false,
+              "output_hash_commitment": true,
+              "payment_binding": false,
+              "model_computation": false,
+              "on_chain_nullifier": false
+            },
+            "status": "skipped",
+            "links": {
+              "status": "/task-status?task_id=xfuel-<id>",
+              "proof": "/prove-result?task_id=xfuel-<id>",
+              "receipt": "http://<host>/receipt/xfuel-<id>"
+            }
+          },
+          "links": {
+            "self": "http://<host>/receipt/xfuel-<id>",
+            "json": "http://<host>/receipt/xfuel-<id>?format=json",
+            "status": "http://<host>/task-status?task_id=xfuel-<id>",
+            "proof": "http://<host>/prove-result?task_id=xfuel-<id>"
+          },
+          "issuer_signature": {
+            "alg": "ES256",
+            "payload_version": 10,
+            "jws": "<jws>",
+            "kid": "<b64>",
+            "issuer_jwk": {
+              "kty": "EC",
+              "crv": "P-256",
+              "x": "<b64>",
+              "y": "<b64>",
+              "kid": "<b64>",
+              "alg": "ES256",
+              "use": "sig"
+            },
+            "hash_alg": "sha256",
+            "payload_hash": "<hex64>",
+            "canonical_preimage": "{\"action\":null,\"agent_pubkey\":null,\"binding\":{\"expected_commitment\":null},\"caller_binding\":{\"agent_pubkey\":null,\"api_key_hash\":null,\"payer_wallet\":\"0x1111111111111111111111111111111111111111\"},\"claim_id\":null,\"delegation_hash\":null,\"dispute_window\":null,\"fulfillment\":{\"authorization\":{\"delegation_hash\":null,\"issuance_commitment\":null,\"payer_wallet\":\"0x1111111111111111111111111111111111111111\",\"payment_ref\":\"base:0x<hex64>\"},\"intent\":{\"attempt_index\":null,\"intent_id\":null,\"job_kind\":\"completions\",\"resource\":null},\"output_commitment\":{\"hash\":\"0x<hex64>\",\"kind\":\"keccak256\",\"omission_rule\":null,\"status\":\"committed\"}},\"iat\":0,\"iss\":\"chit402\",\"issuance_commitment\":null,\"issuer_history\":{\"hash\":\"<hex64>\",\"seq\":1,\"version\":1},\"kind\":null,\"output\":{\"hash\":\"0x<hex64>\"},\"parent_receipt_id\":null,\"payload_version\":10,\"payment\":{\"accounting\":{\"internal_breakdown\":{\"provider_cogs_amount\":\"0\",\"receipt_floor_amount\":\"5000000\",\"route_margin_amount\":\"0\",\"route_margin_bps\":100,\"tier2_proof_amount\":\"0\"},\"kind\":\"internal\",\"note\":\"Internal accounting inside the settled amount. Not an on-chain deduction; the payee received settled_amount in full.\",\"scope\":\"inside_settled_amount\"},\"asset\":\"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\",\"gross_amount\":\"5000000\",\"payee\":\"0x8453000000000000000000000000000000000001\",\"rail\":\"usdc\",\"ref\":\"base:0x<hex64>\",\"settled_amount\":\"5000000\"},\"provider_cogs\":{\"actual\":null,\"decimals\":6,\"unit\":\"atomic_usdc\"},\"route\":{\"model\":\"theta/qwen3\",\"model_commitment\":null,\"provider\":\"test\"},\"session\":null,\"session_act\":null,\"session_expiry\":null,\"settlement\":{\"kind\":\"settled\",\"parent_receipt_id\":null},\"target_agent\":null,\"task_id\":\"xfuel-<id>\",\"tolerance\":{\"base\":300,\"solana\":150},\"tree_head_hash\":null}"
+          },
+          "usage": {
+            "prompt_tokens": 2,
+            "completion_tokens": 6,
+            "total_tokens": 8,
+            "source": "estimate"
+          },
+          "output": {
+            "hash": "0x<hex64>",
+            "kind": "committed"
+          },
+          "fulfillment": {
+            "intent": {
+              "job_kind": "completions",
+              "resource": null,
+              "intent_id": null,
+              "attempt_index": null
+            },
+            "authorization": {
+              "payer_wallet": "0x1111111111111111111111111111111111111111",
+              "delegation_hash": null,
+              "payment_ref": "base:0x<hex64>",
+              "issuance_commitment": null
+            },
+            "output_commitment": {
+              "status": "committed",
+              "hash": "0x<hex64>",
+              "kind": "keccak256",
+              "omission_rule": null
+            }
+          },
+          "claim_id": null,
+          "tree_head_hash": null,
+          "tolerance": {
+            "base": 300,
+            "solana": 150
+          },
+          "surface": "openai-v1",
+          "compute": {
+            "provider": "test",
+            "real": false,
+            "note": "Response is a mock (compute.real=false). No DePIN provider configured — set a provider key to route real compute."
+          },
+          "payment": {
+            "rail": "usdc",
+            "ref": "base:0x<hex64>",
+            "network": "base",
+            "gross_amount": "5000000",
+            "settled_amount": "5000000",
+            "accounting": {
+              "kind": "internal",
+              "scope": "inside_settled_amount",
+              "note": "Internal accounting inside the settled amount. Not an on-chain deduction; the payee received settled_amount in full.",
+              "internal_breakdown": {
+                "route_margin_bps": 100,
+                "route_margin_amount": "0",
+                "receipt_floor_amount": "5000000",
+                "provider_cogs_amount": "0",
+                "tier2_proof_amount": "0"
+              }
+            },
+            "net_amount": null,
+            "fee_amount": null,
+            "fee_bps": null,
+            "protocol_fee_bps": null,
+            "platform_fee": null,
+            "platform_fee_bps": null,
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "payee": "0x8453000000000000000000000000000000000001",
+            "explorer_url": "https://basescan.org/tx/0x<hex64>",
+            "tier2_proof": null,
+            "floor_applied": true,
+            "basis": "metered",
+            "collected": true,
+            "collects_on": "this_request",
+            "note": "Settled over x402 before the request was served."
+          },
+          "route": {
+            "message_type": "inference_request",
+            "chain_id": "base",
+            "model": "theta/qwen3",
+            "requested": "theta/qwen3",
+            "requested_model": "theta/qwen3",
+            "substituted": false,
+            "provider": "test",
+            "model_commitment": null,
+            "resolved": "theta/qwen3"
+          },
+          "caller_binding": {
+            "payer_wallet": "0x1111111111111111111111111111111111111111",
+            "agent_pubkey": null,
+            "api_key_hash": null
+          },
+          "agent_pubkey": null,
+          "delegation_hash": null,
+          "session_expiry": null,
+          "parent_receipt_id": null,
+          "privacy": null
+        }
+      }
+    },
+    "public_get": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30"
+      },
+      "body": {
+        "state": "pending_anchor",
+        "finality": "pending",
+        "pending_id": "<hex32>",
+        "stage": "awaiting_finality"
+      }
+    },
+    "public_get_other": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30"
+      },
+      "body": {
+        "state": "pending_anchor",
+        "finality": "pending",
+        "pending_id": "<hex32>",
+        "stage": "awaiting_finality"
+      }
+    },
+    "cap_first": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "code": "pending_anchor",
+          "type": "pending_anchor",
+          "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+        },
+        "code": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+        "state": "pending_anchor",
+        "retryable": false,
+        "finality": "pending",
+        "payment_ref": "base:0x<hex64>",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>"
+      }
+    },
+    "cap_503": {
+      "status": 503,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": {
+          "message": "Idempotency store is full. Do not pay again for a key that already settled.",
+          "type": "server_error",
+          "code": "idempotency_unavailable"
+        },
+        "code": "idempotency_unavailable",
+        "retryable": false
+      }
+    }
+  }
+}
