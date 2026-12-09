@@ -136,13 +136,24 @@ jobs:
 
   # ── Gateway tests (always run on PRs) ──────────────────────
   # Receipt signing, JWKS, x402 adapter, HMAC validation.
-  gateway:
-    name: Gateway Tests
+  # Four shards run the sorted file list in parallel. Each shard is still
+  # serial (--test-concurrency=1) and still refuses test filters. The job
+  # named "Gateway Tests" is the required check: it fails unless every shard
+  # succeeded and the records together match test/test-counts.json exactly
+  # once. Branch protection that requires "Tests / Gateway Tests" keeps that
+  # name; the shard jobs are "Tests / Gateway shard N of 4".
+  gateway-shard:
+    name: Gateway shard ${{ matrix.shard }} of 4
     runs-on: ubuntu-latest
-    # Install and build take a few minutes; the suite can take more than 600 s
-    # loaded. run-tests.mjs caps the suite at 900 s and names the running file,
-    # so the step and job limits sit above that cap.
-    timeout-minutes: 25
+    # Install and build take a few minutes. run-tests.mjs caps one node
+    # --test process at 900 s and names the running file, so the step and
+    # job limits sit above that cap even though a balanced shard is much
+    # shorter than the full serial suite.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
 
@@ -168,7 +179,42 @@ jobs:
         # skip here fails. run-tests.mjs refuses a value above the manifest's.
         env:
           RUN_TESTS_MAX_SKIPPED: '0'
-        run: npm test
+          RUN_TESTS_SHARD_RECORD: ${{ runner.temp }}/gateway-shard-${{ matrix.shard }}.json
+        run: node scripts/run-tests.mjs --file-shard=${{ matrix.shard }}/4
+
+      - name: Upload shard record
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/gateway-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 5
+
+  gateway:
+    name: Gateway Tests
+    needs: gateway-shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gateway-shard-*
+          path: shard-records
+          merge-multiple: true
+
+      - name: Check shard coverage against the full suite
+        env:
+          SHARD_RESULT: ${{ needs.gateway-shard.result }}
+          RUN_TESTS_MAX_SKIPPED: '0'
+        run: node services/gateway/scripts/check-gateway-shards.mjs shard-records
 
   # ── CDP spend store (Linux + Windows) ──────────────────────
   # Two-process cap test uses node:child_process and node:path.

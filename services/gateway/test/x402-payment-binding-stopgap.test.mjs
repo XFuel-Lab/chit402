@@ -14,6 +14,11 @@ import { runX402Handshake } from '../src/x402-server.js';
 import logger from '../src/logger.js';
 import config from '../src/config.js';
 import { echoChainReader, installEchoChainReader, setChainReaderForTests } from '../src/x402-chain-hook.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
+});
 
 installEchoChainReader();
 

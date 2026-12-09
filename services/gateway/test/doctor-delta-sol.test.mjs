@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { ChallengeStore } from '../src/x402-adapter.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { settleBoundPayment, serveSolanaHold } from '../src/x402-settle.js';
 import {
   confirmSolanaTransaction,
@@ -123,6 +124,10 @@ function settle(cfg, store, nonce, header) {
 
 test.beforeEach(() => {
   clearChainReaderForTests();
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('DOC-D1 a Solana hold that finalizes later yields one receipt on a same-header retry', async () => {

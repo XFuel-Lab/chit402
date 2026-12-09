@@ -71,6 +71,7 @@ test('preimage shell bytes stay the snapshot and the response names commits_to n
   } finally {
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+    try { getAIListener().activeTasks.destroy(); } catch { /* listener was not started */ }
   }
 });
 

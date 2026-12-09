@@ -14,6 +14,7 @@ import { runX402Handshake } from '../src/x402-server.js';
 import { clearChainReaderForTests, readHeadBlock } from '../src/x402-chain.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { paymentFailureBody } from '../src/x402-flags.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { toPublicShell } from '../src/receipt-shell.js';
 import { UsageSettledLedger } from '../src/usage-settled.js';
 import { getIssuerKid } from '../src/issuer-key.js';
@@ -260,6 +261,7 @@ test.beforeEach(() => {
 
 test.afterEach(() => {
   stopLateIssueResolver();
+  resetStuckPaymentAlertsForTests();
 });
 
 test('a failed settle keeps the facilitator tx and a log search finds one', async () => {

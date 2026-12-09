@@ -142,16 +142,18 @@ async function refuse(extra) {
   const sockets = guardSockets();
   const started = Date.now();
   let err = null;
+  let hung = null;
   try {
     await Promise.race([
       initIssuerSigner(kmsEnv(extra)),
       new Promise((_, reject) => {
-        setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 800);
+        hung = setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 800);
       }),
     ]);
   } catch (caught) {
     err = caught;
   } finally {
+    if (hung) clearTimeout(hung);
     sockets.restore();
     logs.restore();
   }
@@ -211,6 +213,7 @@ test('kms init timeout bounds a send that ignores abort and logs only the code',
   const sockets = guardSockets();
   const started = Date.now();
   let err = null;
+  let hung = null;
   try {
     await Promise.race([
       initIssuerSigner(kmsEnv({
@@ -228,12 +231,13 @@ test('kms init timeout bounds a send that ignores abort and logs only the code',
         },
       }),
       new Promise((_, reject) => {
-        setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 2500);
+        hung = setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 2500);
       }),
     ]);
   } catch (caught) {
     err = caught;
   } finally {
+    if (hung) clearTimeout(hung);
     sockets.restore();
     logs.restore();
     restoreEnv();
@@ -265,6 +269,7 @@ test('kms init timeout bounds client construction before send', async () => {
   const sockets = guardSockets();
   const started = Date.now();
   let err = null;
+  let hung = null;
   try {
     await Promise.race([
       initIssuerSigner(kmsEnv({
@@ -277,12 +282,13 @@ test('kms init timeout bounds client construction before send', async () => {
         },
       }),
       new Promise((_, reject) => {
-        setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 2500);
+        hung = setTimeout(() => reject(Object.assign(new Error('init hung'), { code: 'hung' })), 2500);
       }),
     ]);
   } catch (caught) {
     err = caught;
   } finally {
+    if (hung) clearTimeout(hung);
     sockets.restore();
     logs.restore();
     fresh();

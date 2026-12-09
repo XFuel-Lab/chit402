@@ -1693,6 +1693,7 @@ describe('close-path sealer', { concurrency: false }, () => {
       assert.equal(row.retiredReason, 'legacy_receipt_exists');
     } finally {
       await ctx.close();
+      try { getAIListener().activeTasks.destroy(); } catch { /* listener was not started */ }
     }
   });
 

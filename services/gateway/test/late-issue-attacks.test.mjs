@@ -12,6 +12,7 @@ import { ChallengeStore } from '../src/x402-adapter.js';
 import { settleBoundPayment } from '../src/x402-settle.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
 import { setActiveChallengeStore } from '../src/x402-durable-store.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { encodeBase58, decodeBase58 } from '../src/payment-ref.js';
 import { assertV11Allowlist, V11_SIGNED_FIELDS, v11Commit, V11_LABEL_OUTPUT } from '../src/v11-seal.js';
 import logger from '../src/logger.js';
@@ -239,6 +240,10 @@ test.beforeEach(() => {
   setActiveChallengeStore(null);
   delete process.env.X402_LATE_ISSUE;
   delete process.env.X402_LATE_ISSUE_SHADOW;
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('LT1 Solana is not a late-issue network', async () => {

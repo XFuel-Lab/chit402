@@ -40,6 +40,11 @@ import { bindAgentWallet } from '../src/agent-wallet.js';
 import { Wallet } from 'ethers';
 import { canonicalRegisterPayMessage } from '../src/agent-registry.js';
 import { inflightHoldDecision, openAiFailurePayload } from '../src/openai-gateway.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
+});
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const SRC = join(DIR, '..', 'src');
@@ -936,6 +941,10 @@ test('GET /receipt on the app serves a hold and matches unknown ids', async () =
   } finally {
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     await new Promise((r) => server.close(r));
+    try {
+      const { getAIListener } = await import('../src/ai-listener.js');
+      getAIListener().activeTasks.destroy();
+    } catch { /* listener was not started */ }
   }
 });
 
