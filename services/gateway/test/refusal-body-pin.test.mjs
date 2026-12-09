@@ -15,6 +15,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { paymentErrorStatus, paymentFailureBody, paymentFailureStatus } from '../src/x402-flags.js';
 import { SCENARIOS } from './fixtures/refusal-scenarios.mjs';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
+});
 
 const DECISION_KEYS = 'kind,reason,code,preSettle,retryAfter,pendingId,verifyUrl';
 

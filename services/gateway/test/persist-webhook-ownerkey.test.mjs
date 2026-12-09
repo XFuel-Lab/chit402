@@ -76,7 +76,18 @@ after(() => {
 });
 
 function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  let timer = null;
+  const promise = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timer = null;
+      resolve();
+    }, ms);
+  });
+  promise.cancel = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+  return promise;
 }
 
 function dataDir() {
@@ -706,7 +717,12 @@ test('7 a late delivery does not resurrect a deleted or replaced hook', async ()
       events: ['inflow'],
     })).status, 200);
     await inflow(first.base, identity.agent_id, identity.session, `${spec.taskId}-slow`);
-    await Promise.race([seen, delay(4000).then(() => { throw new Error('slow hook was not called'); })]);
+    const slowCap = delay(4000);
+    try {
+      await Promise.race([seen, slowCap.then(() => { throw new Error('slow hook was not called'); })]);
+    } finally {
+      slowCap.cancel();
+    }
     const removed = await httpCall({
       method: 'DELETE',
       url: `${first.base}/v1/agents/${identity.agent_id}/book/webhook`,
@@ -746,7 +762,12 @@ test('7 a late delivery does not resurrect a deleted or replaced hook', async ()
         events: ['inflow'],
       })).status, 200);
       await inflow(first.base, identity.agent_id, identity.session, `${spec.taskId}-repl`);
-      await Promise.race([seen2, delay(4000).then(() => { throw new Error('replaced hook was not called'); })]);
+      const replacedCap = delay(4000);
+      try {
+        await Promise.race([seen2, replacedCap.then(() => { throw new Error('replaced hook was not called'); })]);
+      } finally {
+        replacedCap.cancel();
+      }
       const replaced = await putWebhook(first.base, identity.agent_id, identity.session, {
         url: 'http://127.0.0.1:9/replacement',
         secret: DUMMY_SECRET,

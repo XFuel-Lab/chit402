@@ -40,13 +40,47 @@
  *     --write-counts keeps the recorded number and fails a run over it.
  *     Raising it is a hand edit, visible in the diff. CI has none of those
  *     skips and sets RUN_TESTS_MAX_SKIPPED=0, which may only lower the cap.
+ *
+ * Shards. `--file-shard=1/4` runs one slice of the sorted file list. It is
+ * the runner's own flag and is not forwarded to node. `--test-shard` stays
+ * refused. A slice still checks each of its files against test-counts.json.
+ * It does not, by itself, prove the other slices ran. CI writes one record
+ * per slice (RUN_TESTS_SHARD_RECORD) and check-gateway-shards.mjs fails
+ * unless those records cover every file once and the counts still add up.
+ * scripts/shard-weights.json is a recorded per-file duration map. Shards use
+ * it to pack the long files apart. A file with no weight still runs, on the
+ * default weight. Without the map, slices are round-robin by sorted name.
+ *
+ * Leak guard. The spawned node --test process preloads scripts/leak-guard.mjs.
+ * A test that still has a gateway timer, interval, or listening server after
+ * its own after() hooks fails immediately, by name, instead of throwing later
+ * from a timer that outlived the test.
  */
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, resolve } from 'node:path';
+import { parseFileShard, partitionFiles } from './gateway-shards.mjs';
+
+const SHARD_WEIGHTS_PATH = join(dirname(fileURLToPath(import.meta.url)), 'shard-weights.json');
+
+/** Recorded per-file durations. No map means round-robin. A file missing from the map uses the default weight. */
+export function loadShardWeights(path = SHARD_WEIGHTS_PATH) {
+  let raw;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('run-tests: scripts/shard-weights.json must be an object of file to milliseconds.');
+  }
+  return parsed;
+}
 
 /**
  * Hard cap on the whole node --test process. The loaded full suite has grown
@@ -313,6 +347,27 @@ export function fileSkipCounts(records) {
 }
 
 /**
+ * Per-file duration in milliseconds, from the completion row's `ms` field
+ * (the file-level event's duration_ms). Files with no duration are absent.
+ * @param {string} records
+ * @returns {Map<string, number>}
+ */
+export function fileDurations(records) {
+  const durations = new Map();
+  for (const line of String(records || '').split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row && row.file && 'passed' in row && Number.isFinite(row.ms)) durations.set(row.file, row.ms);
+  }
+  return durations;
+}
+
+/**
  * Lines for a run that skipped more tests than the manifest allows.
  * @param {Map<string, number>} skips from fileSkipCounts
  * @param {number} maxSkipped the cap (manifest `skipped`, or RUN_TESTS_MAX_SKIPPED)
@@ -406,7 +461,9 @@ export function readManifest(path = COUNTS_PATH) {
  * `onCounts` is given, it receives the per-file counts (relative paths) and
  * the total skipped. When `maxSkipped` is given, a run that skips more fails.
  * `suiteTimeoutMs` is the hard cap on the whole node --test process.
- * @param {{ cwd?: string, timeoutMs?: number, suiteTimeoutMs?: number, stdio?: any, env?: NodeJS.ProcessEnv, nodeArgs?: string[], error?: (line: string) => void, expected?: Record<string, number>, maxSkipped?: number, skipCapSource?: string, onCounts?: (counts: Record<string, number>, skipped: number) => void }} [opts]
+ * `onResult` is called once, including when the run fails, with the per-file
+ * counts, skips, and durations that were actually recorded.
+ * @param {{ cwd?: string, timeoutMs?: number, suiteTimeoutMs?: number, stdio?: any, env?: NodeJS.ProcessEnv, nodeArgs?: string[], error?: (line: string) => void, expected?: Record<string, number>, maxSkipped?: number, skipCapSource?: string, onCounts?: (counts: Record<string, number>, skipped: number) => void, onResult?: (result: { files: string[], counts: Record<string, number>, skipped: Record<string, number>, durationsMs: Record<string, number>, exitCode: number, elapsedMs: number }) => void }} [opts]
  */
 export function runTestFiles(files, opts = {}) {
   const cwd = opts.cwd || gatewayDir;
@@ -416,11 +473,25 @@ export function runTestFiles(files, opts = {}) {
   const error = opts.error || ((line) => console.error(line));
   const baseEnv = opts.env || process.env;
   const suiteTimeoutMs = opts.suiteTimeoutMs || SUITE_TIMEOUT_MS;
+  const started = Date.now();
+  const emit = (code, maps = {}) => {
+    if (opts.onResult) {
+      opts.onResult({
+        files,
+        counts: maps.counts || {},
+        skipped: maps.skipped || {},
+        durationsMs: maps.durations || {},
+        exitCode: code,
+        elapsedMs: Date.now() - started,
+      });
+    }
+    return code;
+  };
 
   const filters = testFilterArgs(opts.nodeArgs);
   if (filters.length > 0) {
     error(`run-tests: refusing test option ${filters.join(' ')}. A test filter reports skipped tests as passing and can exit 0 with nothing executed; --test-force-exit and test isolation none break the per-file records. Run node --test on the file directly to debug.`);
-    return 1;
+    return emit(1);
   }
   const nodeOptions = stripTestFilters(baseEnv.NODE_OPTIONS);
   if (nodeOptions.removed.length > 0) {
@@ -438,9 +509,11 @@ export function runTestFiles(files, opts = {}) {
   // loop busy, but under load it also cut the tail of a file's event stream:
   // the file still wrote its completion row and the run exited 0 with tests
   // missing (3 of 15 loaded runs in an A/B, 0 of 15 without it). Every file
-  // now exits on its own. A file that leaves a server, socket, timer or child
-  // open never exits, hits the per-file limit, and fails the run by name as a
-  // testTimeoutFailure. Close handles in after() or t.after().
+  // now exits on its own. scripts/leak-guard.mjs fails a test that still has
+  // a gateway timer, interval, or listening server after its own after()
+  // hooks, then clears that handle so the file can continue. A handle the
+  // guard does not see (a child process or a socket) still holds the file
+  // open, hits the per-file limit, and fails as a testTimeoutFailure.
   //
   // Completion is a second reporter, not a TAP line. Node 20 and 22 do not
   // print `ok N - test/<file>` for a passing file. TAP streams to stdout.
@@ -449,9 +522,11 @@ export function runTestFiles(files, opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'run-tests-'));
   const recordFile = join(dir, 'files.jsonl');
   const reporter = join(gatewayDir, 'scripts', 'file-done-reporter.mjs');
+  const leakGuard = join(gatewayDir, 'scripts', 'leak-guard.mjs');
   const { status, error: spawnError, signal } = spawnSync(
     process.execPath,
     [
+      '--import', leakGuard,
       '--test',
       '--test-concurrency=1',
       `--test-timeout=${timeoutMs}`,
@@ -490,11 +565,25 @@ export function runTestFiles(files, opts = {}) {
   }
   rmSync(dir, { recursive: true, force: true });
 
+  const counts = fileTestCounts(records);
+  const skips = fileSkipCounts(records);
+  const durations = fileDurations(records);
+  const byFile = {};
+  const skippedByFile = {};
+  const durationByFile = {};
+  for (const file of files) {
+    const abs = resolve(cwd, file);
+    if (counts.has(abs)) byFile[file] = counts.get(abs);
+    skippedByFile[file] = skips.get(abs) || 0;
+    if (durations.has(abs)) durationByFile[file] = durations.get(abs);
+  }
+  const maps = { counts: byFile, skipped: skippedByFile, durations: durationByFile };
+
   // spawnSync reports the suite cap as an ETIMEDOUT error with signal SIGKILL.
   const capHit = (spawnError && spawnError.code === 'ETIMEDOUT') || signal === 'SIGKILL';
   if (spawnError && !capHit) {
     error(`run-tests: ${spawnError.message}`);
-    return 1;
+    return emit(1, maps);
   }
   if (signal || capHit) {
     error(`run-tests: test process killed (${signal || 'SIGKILL'})`);
@@ -506,40 +595,36 @@ export function runTestFiles(files, opts = {}) {
       const more = unfinished.length > 5 ? ` and ${unfinished.length - 5} more` : '';
       error(`run-tests: FAIL the whole-suite cap of ${Math.round(suiteTimeoutMs / 1000)} s hit with ${unfinished.length} file${unfinished.length === 1 ? '' : 's'} unfinished: ${shown}${more}. Look at those first; if the suite has simply grown, raise SUITE_TIMEOUT_MS in scripts/run-tests.mjs and timeout-minutes in .github/workflows/test.yml together.`);
     }
-    return 1;
+    return emit(1, maps);
   }
   const missing = filesWithoutCompletion(records, files.map((file) => resolve(cwd, file)));
   if (missing.length > 0) {
     error(`run-tests: these files did not finish: ${missing.join(', ')}`);
-    return 1;
+    return emit(1, maps);
   }
   const problems = fileProblems(records);
   if (problems.length > 0) {
     for (const line of problemMessages(problems)) error(line);
-    return 1;
+    return emit(1, maps);
   }
-  const counts = fileTestCounts(records);
   if (opts.expected) {
     const mismatches = countMismatches(counts, files, opts.expected, cwd);
     if (mismatches.length > 0) {
       for (const line of mismatches) error(line);
-      return 1;
+      return emit(1, maps);
     }
   }
-  const skips = fileSkipCounts(records);
   if (opts.maxSkipped !== undefined) {
     const over = skipCapLines(skips, opts.maxSkipped, cwd, opts.skipCapSource);
     if (over.length > 0) {
       for (const line of over) error(line);
-      return 1;
+      return emit(1, maps);
     }
   }
   if (opts.onCounts) {
-    const byFile = {};
-    for (const file of files) byFile[file] = counts.get(resolve(cwd, file)) || 0;
-    opts.onCounts(byFile, [...skips.values()].reduce((a, b) => a + b, 0));
+    opts.onCounts(Object.fromEntries(files.map((file) => [file, counts.get(resolve(cwd, file)) || 0])), [...skips.values()].reduce((a, b) => a + b, 0));
   }
-  return status ?? 1;
+  return emit(status ?? 1, maps);
 }
 
 function main() {
@@ -555,7 +640,21 @@ function main() {
     return;
   }
   const args = process.argv.slice(2);
+  let shard = null;
+  let nodeArgs = args;
+  try {
+    ({ shard, args: nodeArgs } = parseFileShard(args));
+  } catch (err) {
+    console.error(err.message);
+    process.exitCode = 1;
+    return;
+  }
   if (args.includes('--write-counts')) {
+    if (shard) {
+      console.error('run-tests: --write-counts cannot be combined with --file-shard, so a slice cannot write lower counts.');
+      process.exitCode = 1;
+      return;
+    }
     process.exitCode = writeCounts(files, args);
     return;
   }
@@ -581,7 +680,42 @@ function main() {
     process.exitCode = 1;
     return;
   }
-  process.exitCode = runTestFiles(files, { nodeArgs: args, expected, maxSkipped: skipCap.cap, skipCapSource: skipCap.source });
+  const selected = shard ? partitionFiles(files, shard.index, shard.count, loadShardWeights()) : files;
+  if (selected.length === 0) {
+    console.error(`run-tests: shard ${shard.index}/${shard.count} has no files. Refusing to report success.`);
+    process.exitCode = 1;
+    return;
+  }
+  let recorded = null;
+  const code = runTestFiles(selected, {
+    nodeArgs,
+    expected,
+    maxSkipped: skipCap.cap,
+    skipCapSource: skipCap.source,
+    onResult: (result) => { recorded = result; },
+  });
+  const recordPath = process.env.RUN_TESTS_SHARD_RECORD;
+  if (recordPath) {
+    const body = {
+      shard: shard ? `${shard.index}/${shard.count}` : `1/1`,
+      files: selected,
+      counts: recorded?.counts || {},
+      skipped: recorded?.skipped || {},
+      durationsMs: recorded?.durationsMs || {},
+      exitCode: code,
+    };
+    mkdirSync(dirname(recordPath), { recursive: true });
+    writeFileSync(recordPath, `${JSON.stringify(body, null, 2)}\n`);
+  }
+  const total = Object.values(recorded?.counts || {}).reduce((sum, n) => sum + n, 0);
+  const skipped = Object.values(recorded?.skipped || {}).reduce((sum, n) => sum + n, 0);
+  const elapsed = ((recorded?.elapsedMs || 0) / 1000).toFixed(1);
+  const which = shard ? `shard ${shard.index}/${shard.count}` : 'full suite';
+  console.log(`run-tests: ${which} ran ${selected.length} files, ${total} tests, ${skipped} skipped, ${elapsed}s, exit ${code}.`);
+  const slow = Object.entries(recorded?.durationsMs || {}).sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([file, ms]) => `${file} ${(ms / 1000).toFixed(1)}s`).join(', ');
+  if (slow) console.log(`run-tests: slowest: ${slow}`);
+  process.exitCode = code;
 }
 
 /**

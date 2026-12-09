@@ -238,6 +238,10 @@ export function createPublicAttestationWorker(deps) {
   }
 
   async function tick() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (running) return;
     running = true;
     try {

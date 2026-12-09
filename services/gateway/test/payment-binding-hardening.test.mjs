@@ -26,6 +26,7 @@ import {
   clearChainReaderForTests,
 } from '../src/x402-chain.js';
 import { assertX402Boot, isBindingRefusal, paymentErrorStatus, resetRefusalCounts } from '../src/x402-flags.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { DurableChallengeStore, setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { normalizePaymentRef } from '../src/payment-ref.js';
 import { encodeBase58 } from '../src/payment-ref.js';
@@ -251,6 +252,10 @@ test.beforeEach(() => {
   setOwnerProofVerifier(null);
   resetRefusalCounts();
   delete process.env.X402_ALLOW_UNBOUND;
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('PT1 no nonce never calls the facilitator', async () => {

@@ -15,6 +15,7 @@ import { ChallengeStore } from '../src/x402-adapter.js';
 import { settleBoundPayment } from '../src/x402-settle.js';
 import { DurableChallengeStore, setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
+import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
 import { assertV11Allowlist, V11_SIGNED_FIELDS } from '../src/v11-seal.js';
 import {
   listLateIssueOwnerView,
@@ -140,6 +141,10 @@ test.beforeEach(() => {
   setActiveChallengeStore(null);
   delete process.env.X402_LATE_ISSUE;
   delete process.env.X402_LATE_ISSUE_SHADOW;
+});
+
+test.afterEach(() => {
+  resetStuckPaymentAlertsForTests();
 });
 
 test('qualifying settle failures stay unknown and are not released', async () => {
