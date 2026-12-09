@@ -1,0 +1,115 @@
+{
+  "captured_from": "5e2d68bc70173e4b706199c01aa0e1ba21366daf",
+  "openapi_stripped_sha": "6d162d82bef3a368adc3805f1e2c0abca946fd6dd54ca37b326250ccd6c41803",
+  "released_v13_keys": [
+    "v",
+    "schema",
+    "id",
+    "bookId",
+    "epoch",
+    "hourStart",
+    "size",
+    "root",
+    "stateRoot",
+    "index",
+    "line",
+    "proof",
+    "epochProof",
+    "paymentProof",
+    "saltedBook",
+    "slotKey",
+    "slotValue",
+    "slotProof"
+  ],
+  "house_202": {
+    "status": 202,
+    "body": {
+      "error": {
+        "code": "pending_anchor",
+        "type": "pending_anchor",
+        "message": "Payment accepted. Receipt pending anchor. Do not pay again."
+      },
+      "code": "pending_anchor",
+      "message": "Payment accepted. Receipt pending anchor. Do not pay again.",
+      "state": "pending_anchor",
+      "retryable": false,
+      "finality": "pending",
+      "payment_ref": "base:0x<tx>",
+      "pending_id": "<id>",
+      "verify_url": "<origin>/receipt/<id>"
+    },
+    "keys": [
+      "code",
+      "error",
+      "finality",
+      "message",
+      "payment_ref",
+      "pending_id",
+      "retryable",
+      "state",
+      "verify_url"
+    ]
+  },
+  "no_header_get": {
+    "status": 202,
+    "keys": [
+      "finality",
+      "pending_id",
+      "stage",
+      "state"
+    ],
+    "body": {
+      "state": "pending_anchor",
+      "finality": "pending",
+      "pending_id": "<id>",
+      "stage": "awaiting_finality"
+    }
+  },
+  "outsider": {
+    "status": 200,
+    "keys": [
+      "chit",
+      "choices",
+      "created",
+      "id",
+      "model",
+      "object",
+      "usage",
+      "xfuel"
+    ],
+    "xfuel_keys": [
+      "agent_pubkey",
+      "caller_binding",
+      "claim_id",
+      "compute",
+      "created_at",
+      "delegation_hash",
+      "fulfillment",
+      "issuer_signature",
+      "links",
+      "output",
+      "parent_receipt_id",
+      "payment",
+      "payment_meta",
+      "privacy",
+      "proof",
+      "proof_outcome",
+      "route",
+      "route_meta",
+      "schema",
+      "session_expiry",
+      "status",
+      "surface",
+      "task_id",
+      "tolerance",
+      "tree_head_hash",
+      "updated_at",
+      "usage",
+      "verification",
+      "verify_url"
+    ],
+    "payload_version": null,
+    "schema": "xfuel.receipt.v4",
+    "has_pending": false
+  }
+}
