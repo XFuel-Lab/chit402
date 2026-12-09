@@ -14,6 +14,7 @@ import {
   storePendingStatement,
   updateLeaf,
 } from '../../chit-store/intake.js';
+import { committedReceiptForLine, readStoreMaps } from '../../chit-store/store.js';
 import { currentIssuerHistory, issuerKeyWindow } from './issuer-history.js';
 import { getIssuerKid, signJwsAsync } from './issuer-key.js';
 import { testSwitchesOn } from './test-switch.js';
@@ -38,6 +39,12 @@ const FORBIDDEN_PAYLOAD_KEYS = Object.freeze([
 let booted = false;
 let enabled = false;
 let deadlineSeconds = DEADLINE_SECONDS;
+let refundNow = () => Math.floor(Date.now() / 1000);
+
+export function setRefundClockForTests(fn) {
+  if (!testSwitchesOn()) return;
+  refundNow = typeof fn === 'function' ? fn : () => Math.floor(Date.now() / 1000);
+}
 
 export function assertDeadlineFloor(seconds) {
   if (!Number.isInteger(seconds) || seconds < DEADLINE_FLOOR_SECONDS) {
@@ -71,7 +78,6 @@ export function loadPendingStatementFlag(env = process.env) {
 }
 
 export function pendingStatementEnabled() {
-  if (!booted) return loadPendingStatementFlag(process.env);
   return enabled === true;
 }
 
@@ -263,7 +269,7 @@ export async function createPendingStatement(row, verifyUrl) {
  */
 export async function prepareHousePendingCompletion({ req, err, failure } = {}) {
   if (pendingStatementEnabled() !== true) return null;
-  if (req?.body?.stream === true) return null;
+  if (req?.body?.stream) return null;
   if (err?.replay === true) return null;
   if (!failure || failure.status !== 202 || failure.body?.code !== 'pending_anchor') return null;
   if (failure.body?.state === 'reorged') return null;
@@ -291,10 +297,11 @@ function normTx(value) {
 }
 
 /**
- * Live word for a keyed replay. Null when the row cannot be read.
- * Does not invent a state and does not return a receipt body.
+ * Live word for a keyed replay. Null when the flag is off, so a flag-off
+ * replay keeps the stored pending_anchor word. Does not return a receipt body.
  */
 export function liveStateWord(paymentRef) {
+  if (pendingStatementEnabled() !== true) return null;
   try {
     const tx = normTx(String(paymentRef || '').split(':').pop());
     if (!tx) return null;
@@ -305,13 +312,45 @@ export function liveStateWord(paymentRef) {
     const row = loaded.leaves.find((item) => item && normTx(item.txHash) === tx);
     if (!row) return null;
     if (row.state === 'refund_owed') return 'refund_owed';
+    if (row.state === 'reorged') return 'reorged';
     if (row.receiptId != null) return 'released';
     if (row.anchorOverdue === true) return 'anchor_overdue';
-    if (row.state === 'pending_anchor' || row.state === 'reorged') return 'pending_anchor';
+    if (row.state === 'pending_anchor') return 'pending_anchor';
     return null;
   } catch {
     return null;
   }
+}
+
+function signedAnchorDeadline(row) {
+  if (!alreadyIssued(row)) return null;
+  let envelope;
+  try { envelope = JSON.parse(row.pendingStatement); } catch { return null; }
+  const parts = typeof envelope?.jws === 'string' ? envelope.jws.split('.') : [];
+  if (parts.length !== 3) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')); } catch { return null; }
+  const deadline = payload && payload.anchor_deadline;
+  if (!Number.isSafeInteger(deadline) || deadline < 0) return null;
+  return deadline;
+}
+
+/**
+ * Under the intake file lock. A committed receipt refuses. A statement row
+ * refuses until its signed deadline has passed or the row is flagged overdue.
+ */
+function refundMutationAllowed(dir, row) {
+  if (!row || row.receiptId != null) return false;
+  if (row.state === 'refund_owed') return false;
+  if (row.state !== 'pending_anchor') return false;
+  const maps = readStoreMaps(dir);
+  if (!maps || maps.ok !== true) return false;
+  if (typeof row.line === 'string' && committedReceiptForLine(maps, row.line)) return false;
+  if (!alreadyIssued(row)) return true;
+  if (row.anchorOverdue === true) return true;
+  const deadline = signedAnchorDeadline(row);
+  if (deadline == null) return false;
+  return refundNow() > deadline;
 }
 
 /**
@@ -323,9 +362,7 @@ export async function operatorMarkRefundOwed(dir, paymentRef) {
   if (typeof paymentRef !== 'string' || !/^[0-9a-f]{160}$/.test(paymentRef)) return { ok: false, reason: 'refused' };
   return withLock(paymentRef, async () => {
     const wrote = updateLeaf(dir, paymentRef, (row) => {
-      if (!row || row.receiptId != null) return;
-      if (row.state === 'refund_owed') return;
-      if (row.state !== 'pending_anchor') return;
+      if (!refundMutationAllowed(dir, row)) return;
       row.state = 'refund_owed';
     });
     if (!wrote || wrote.ok !== true || !wrote.row || wrote.row.state !== 'refund_owed') {

@@ -58,7 +58,7 @@ import {
   takeServedReceipt,
 } from './paid-response-replay.js';
 import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
-import { abortUnfinishedPaidIdempotency, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, rememberPaidHandle, storesPaidOutcome } from './paid-idempotency.js';
+import { abortUnfinishedPaidIdempotency, forgetPaidHandle, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, paidHandleStored, paidIdempotencyArmed, rememberPaidHandle, storesPaidOutcome } from './paid-idempotency.js';
 import { loadPendingStatementFlag, prepareHousePendingCompletion } from './pending-statement.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
 import { lateVerifyUrl } from './late-issue.js';
@@ -2256,7 +2256,9 @@ export function applyPaidBodyIdempotency(req, res, status, body) {
   }
   const owed = status !== 200 && storesPaidOutcome(body);
   if (owed) guardPaidFailure(req, res, { status, body, retryAfter: null });
-  else if (req) abortUnfinishedPaidIdempotency(req);
+  else if (req) {
+    if (!abortUnfinishedPaidIdempotency(req)) forgetPaidHandle(req);
+  }
   return owed;
 }
 
@@ -2288,6 +2290,7 @@ async function sendPendingCompletion(res, req, metering, envelope, completion) {
   try {
     rememberPaidHandle(req, handle);
   } catch { /* money already moved; the 200 still goes out */ }
+  if (paidIdempotencyArmed(req) && paidHandleStored(req) !== true) return false;
   try {
     if (metering?.payment?.ref) {
       await setX402PaymentResponseHeaders(res, {
@@ -2951,24 +2954,28 @@ export function registerOpenAIRoutes(app, {
         }
       }
       const pending = await prepareHousePendingCompletion({ req, err, failure });
-      if (pending && pending.envelope) return { chit402Pending: pending.envelope };
-      const code = failure.body && failure.body.code;
-      if (
-        code === 'pending_anchor'
-        || code === 'not_settled'
-        || code === 'refund_owed'
-        || code === 'intake_not_booked'
-        || code === 'intake_unavailable'
-        || failure.status === 202
-        || failure.status === 409
-      ) {
-        abortServedReceipt(extractPaymentNonce(req));
-      }
-      setPaidRetryAfter(res, failure);
-      guardPaidFailure(req, res, failure);
-      res.status(failure.status).json(failure.body);
-      return null;
+      if (pending && pending.envelope) return { chit402Pending: pending.envelope, pendingHold: failure };
+      return sendHouseHold(res, req, failure);
     }
+  }
+
+  function sendHouseHold(res, req, failure) {
+    const code = failure.body && failure.body.code;
+    if (
+      code === 'pending_anchor'
+      || code === 'not_settled'
+      || code === 'refund_owed'
+      || code === 'intake_not_booked'
+      || code === 'intake_unavailable'
+      || failure.status === 202
+      || failure.status === 409
+    ) {
+      abortServedReceipt(extractPaymentNonce(req));
+    }
+    setPaidRetryAfter(res, failure);
+    guardPaidFailure(req, res, failure);
+    res.status(failure.status).json(failure.body);
+    return null;
   }
 
   async function plainReceipt(res, build) {
@@ -3503,7 +3510,7 @@ export function registerOpenAIRoutes(app, {
     }));
     if (!receipt) return undefined;
     if (receipt.chit402Pending) {
-      return sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
+      const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
         id,
         object: 'chat.completion',
         created,
@@ -3520,6 +3527,8 @@ export function registerOpenAIRoutes(app, {
         usage,
         chit: chitDisclosure(requestedModel, echoModel),
       });
+      if (sent === false) return sendHouseHold(res, req, receipt.pendingHold);
+      return sent;
     }
     stampLegacySolana(res, metering.payment);
 
@@ -3998,7 +4007,7 @@ export function registerOpenAIRoutes(app, {
     if (!receipt) return undefined;
     if (receipt.chit402Pending) {
       const shaped = toResponsesOutput(content, toolCalls);
-      return sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
+      const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, {
         id,
         object: 'response',
         created_at: created,
@@ -4009,6 +4018,8 @@ export function registerOpenAIRoutes(app, {
         usage,
         chit: chitDisclosure(requestedModel, echoModel),
       });
+      if (sent === false) return sendHouseHold(res, req, receipt.pendingHold);
+      return sent;
     }
     stampLegacySolana(res, metering.payment);
 

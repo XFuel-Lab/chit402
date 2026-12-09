@@ -317,6 +317,27 @@ export function committedReceiptForLine(store, line) {
 }
 
 /**
+ * Epoch and receipt maps from disk. Does not reconcile and does not seal.
+ * A missing file is an empty store. An unreadable file is refused.
+ */
+export function readStoreMaps(dir, io = fs) {
+  if (typeof dir !== 'string' || dir === '') return { ok: false };
+  const file = path.join(dir, 'store-state.json');
+  if (typeof io.existsSync !== 'function' || io.existsSync(file) !== true) {
+    return { ok: true, epochs: new Map(), receipts: new Map() };
+  }
+  const loaded = loadState(io, file);
+  if (!loaded) return { ok: false };
+  const epochs = new Map();
+  for (const row of loaded.epochs) epochs.set(String(row.epoch), row);
+  const receipts = new Map();
+  for (const row of loaded.receipts) {
+    if (row && typeof row.id === 'string') receipts.set(row.id, row);
+  }
+  return { ok: true, epochs, receipts };
+}
+
+/**
  * Startup recovery. A crash after commitEpoch and before the intake seal
  * leaves the committed line pending. Stamp it from the committed receipt
  * so the next closeHour cannot mint it again. A missing intake file is

@@ -42,7 +42,7 @@ import logger from './logger.js';
 import { clientRequestForRefusal, suppliedIdempotencyKey } from './request-binding.js';
 import { testSwitchesOn } from './test-switch.js';
 import { decodePaymentHeader, payerFromPaymentHeader, paymentHeaderNetwork } from './x402-facilitator.js';
-import { liveStateWord } from './pending-statement.js';
+import { liveStateWord, pendingStatementEnabled } from './pending-statement.js';
 
 const TTL_MS = 120_000;
 const TOMBSTONE_MS = 24 * 60 * 60 * 1000;
@@ -70,7 +70,7 @@ const LIVE_STATES = new Set(['pending_anchor', 'anchor_overdue', 'refund_owed', 
 
 export const PAID_CAP_PER_PAYER = MAX_PER_PAYER;
 export const PAID_CAP_ENTRIES = MAX_ENTRIES;
-export const PAID_HANDLE_MESSAGE = 'This payment was received. The completion and the signed statement were already issued on the first response. That completion cannot be sent again. Do not pay again. The statement is at the verify_url in this response.';
+export const PAID_HANDLE_MESSAGE = 'This payment was already received for this key. Do not pay again. This response is not the completion. Fetch the statement from verify_url with the original payment header.';
 
 const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REQUEST_STAMPS = new WeakMap();
@@ -82,6 +82,7 @@ let skipOutcome = false;
 let journalCorrupt = false;
 let limits = defaultLimits();
 let failPersistCount = 0;
+let skipPersistCount = 0;
 let failHandlePersist = false;
 
 function defaultLimits() {
@@ -306,7 +307,18 @@ const HELD_BODY = {
   paid: true,
 };
 
+const FULL_BODY = {
+  error: {
+    message: 'Idempotency store is full. Do not pay again for a key that already settled.',
+    type: 'server_error',
+    code: 'idempotency_unavailable',
+  },
+  code: 'idempotency_unavailable',
+  retryable: false,
+};
+
 function capBody(which) {
+  if (pendingStatementEnabled() !== true) return FULL_BODY;
   const limit = which === 'payer' ? limits.maxPerPayer : limits.maxEntries;
   const who = which === 'payer'
     ? `This wallet already has ${limit} paid calls waiting on this list.`
@@ -380,7 +392,9 @@ function ensureLoaded() {
 }
 
 function persist() {
-  if (failPersistCount > 0) {
+  if (skipPersistCount > 0) {
+    skipPersistCount -= 1;
+  } else if (failPersistCount > 0) {
     failPersistCount -= 1;
     return false;
   }
@@ -437,12 +451,23 @@ function roomFor(payer) {
 }
 
 function liveWord(paymentRef) {
+  if (pendingStatementEnabled() !== true) return null;
   try {
     const word = liveStateWord(paymentRef);
-    return LIVE_STATES.has(word) ? word : null;
+    if (word === 'reorged' || LIVE_STATES.has(word)) return word;
+    return null;
   } catch {
     return null;
   }
+}
+
+function applyLiveWord(body, status) {
+  if (body?.state === 'reorged') return;
+  const live = liveWord(body?.payment_ref);
+  if (!live) return;
+  const code = codeOf(body);
+  if (Number(status) === 202 && code === 'pending_anchor' && live === 'released') return;
+  body.state = live;
 }
 
 function copyHandle(body, from) {
@@ -499,10 +524,7 @@ function decisionFor(slot, digest) {
     const code = codeOf(outcome.body);
     if (HOLD_CODES.has(code) || age <= limits.ttlMs) {
       const body = cloneBody(outcome.body);
-      if (HOLD_CODES.has(code)) {
-        const live = liveWord(body.payment_ref);
-        if (live) body.state = live;
-      }
+      if (HOLD_CODES.has(code)) applyLiveWord(body, outcome.status);
       return paidDecision(Number(outcome.status) || 409, body, outcome.retryAfter ?? null);
     }
   }
@@ -558,6 +580,19 @@ export function beginPaidIdempotency(req) {
     return paidDecision(503, UNAVAILABLE_BODY);
   }
   return null;
+}
+
+/** Drop a stored handle. A 200 body applied onto that slot must not keep it. */
+export function forgetPaidHandle(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  const slot = slots.get(ctx.id);
+  if (!slot || slot.outcome?.kind !== 'handle') return false;
+  if (!slot.stamp || slot.stamp !== requestStamp(req)) return false;
+  slots.delete(ctx.id);
+  persist();
+  return true;
 }
 
 /** Drop a slot whose outcome was never recorded. A recorded failure stays. */
@@ -665,6 +700,7 @@ export function resetPaidIdempotencyForTests() {
   journalCorrupt = false;
   limits = defaultLimits();
   failPersistCount = 0;
+  skipPersistCount = 0;
   failHandlePersist = false;
   const file = journalFile();
   if (!file) return;
@@ -688,6 +724,29 @@ export function setSkipPaidOutcomeForTests(on) {
 export function failNextPaidPersistsForTests(count = 1) {
   if (!testSwitchesOn()) return;
   failPersistCount = count;
+}
+
+/** Let the next persists succeed, then failNextPaidPersistsForTests applies. */
+export function skipNextPaidPersistsForTests(count = 1) {
+  if (!testSwitchesOn()) return;
+  skipPersistCount = count;
+}
+
+/** True when this request opened an idempotency slot that must hold a handle. */
+export function paidIdempotencyArmed(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  return slots.has(ctx.id);
+}
+
+/** True when this request's slot holds a pending-statement handle. */
+export function paidHandleStored(req) {
+  ensureLoaded();
+  const ctx = contextOf(req);
+  if (!ctx) return false;
+  const slot = slots.get(ctx.id);
+  return slot?.outcome?.kind === 'handle';
 }
 
 export function failNextHandlePersistForTests() {
