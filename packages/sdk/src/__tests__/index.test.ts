@@ -21,6 +21,7 @@ import {
   type X402Challenge,
   type Es256Jwk,
   type Jwks,
+  renderPendingStatement,
 } from '../index.js';
 import { generateKeyPairSync, sign } from 'node:crypto';
 
@@ -639,6 +640,32 @@ describe('XFuelClient', () => {
       ).rejects.toThrow(XFuelApiError);
     });
 
+    it('a 409 payment_outcome_held says to fetch the statement and not to pay again', async () => {
+      mockPost
+        .mockResolvedValueOnce({ status: 402, data: challengeBody })
+        .mockResolvedValueOnce({
+          status: 409,
+          data: {
+            code: 'payment_outcome_held',
+            pending_id: 'ab'.repeat(16),
+            verify_url: 'https://example.test/receipt/x',
+          },
+        });
+      const client = makeClient();
+      try {
+        await client.submitTaskWithPayment(taskParams, createMockPayer());
+        throw new Error('expected held');
+      } catch (err) {
+        expect(err).toBeInstanceOf(XFuelApiError);
+        const api = err as XFuelApiError;
+        expect(api.code).toBe('payment_outcome_held');
+        expect(api.message).toBe('payment received; the completion cannot be resent; do not pay again; fetch the statement from verify_url with the original payment header');
+        expect(api.message.toLowerCase()).not.toContain('verified');
+        expect(api.message.toLowerCase()).not.toContain('valid');
+        expect(api.message.toLowerCase()).not.toContain('receipt');
+      }
+    });
+
     it('a 202 with pending_id is a pending hold, not a task and not payment_rejected', async () => {
       mockPost
         .mockResolvedValueOnce({ status: 402, data: challengeBody })
@@ -1162,6 +1189,27 @@ describe('ECDSA Receipt Verification', () => {
 
       expect(parsed[0]).toBe('minimal');
       expect(parsed.slice(1).every((v: unknown) => v === null)).toBe(true);
+    });
+  });
+
+  describe('pending statement wording', () => {
+    it('renders a pending statement as PENDING and never as a receipt', () => {
+      const text = renderPendingStatement({
+        chit402_pending: {
+          pending_id: 'ab'.repeat(16),
+          anchor_deadline: 1700010000,
+          verify_url: 'https://example.test/p/x',
+        },
+      });
+      expect(text).toContain('PENDING: signed promise, still awaiting an anchor.');
+      expect(text).toContain('not checked, unsigned copy');
+      expect(text?.toLowerCase()).not.toContain('verified');
+      expect(text?.toLowerCase()).not.toContain('valid');
+      expect(text?.toLowerCase()).not.toContain('receipt');
+    });
+
+    it('leaves a receipt body without a pending statement unrendered', () => {
+      expect(renderPendingStatement({ task_id: 't1', verify_url: 'https://example.test/r' })).toBeNull();
     });
   });
 });

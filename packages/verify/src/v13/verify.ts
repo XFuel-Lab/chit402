@@ -70,6 +70,16 @@ export interface V13Options {
    * caller passes to verifyReceipt.
    */
   rawText?: string | null;
+  /**
+   * When set, the v13 result's anchor block number is written here.
+   * Omitted callers keep the same verdict bytes.
+   */
+  anchorBlockOut?: { block: number | null };
+  /**
+   * When set, the public RPC URLs the anchor chain was read from are written
+   * here. Omitted callers keep the same verdict bytes.
+   */
+  anchorRpcOut?: { urls: string[] };
 }
 
 type MerkleModule = {
@@ -845,6 +855,10 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
 
 export async function verifyV13Document(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
   const version = packageVersion();
+  const publish = (result: V13Result): VerifyVerdict => {
+    if (options.anchorBlockOut) options.anchorBlockOut.block = result.anchorBlock;
+    return verdictOf(result, version);
+  };
   const trustedKids = options.trustedKids ?? DEFAULT_TRUSTED_ISSUER_KIDS;
   const bundled = readTestSnapshot(options)?.issuerHistory ?? loadBundledIssuerHistory();
   const bundleDoc = bundled.document;
@@ -861,7 +875,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       snapshotSigned: false,
       bundledPayload: payload,
     }), idleHooks());
-    return verdictOf(result, version);
+    return publish(result);
   }
 
   if (options.issuerHistoryBytes != null) {
@@ -869,7 +883,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     if (!ext.ok) {
       history = historyOf(bundleDoc, 'file', false, ext.reason);
       const result = runV13(receipt, blankWorld(history, { bundledPayload: payload }), idleHooks());
-      return verdictOf(result, version);
+      return publish(result);
     }
     sourceDoc = ext.doc;
     history = historyOf(ext.doc, 'file', true, null);
@@ -893,7 +907,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       liveExtension,
     }), idleHooks());
     if (isServedShape(receipt)) result.servedNote = SERVED_UNCHECKED_NOTE;
-    return verdictOf(result, version);
+    return publish(result);
   }
 
   const parsed = parseV13Receipt(receipt);
@@ -902,14 +916,14 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     try {
       loaded = await loadCores();
     } catch {
-      return verdictOf(runV13(receipt, blankWorld(history, {
+      return publish(runV13(receipt, blankWorld(history, {
         snapshotSigned: true,
         bundledPayload: payload,
         narrowing,
         liveExtension,
         line: null,
         lineReason: 'verifier_runtime_missing',
-      }), idleHooks()), version);
+      }), idleHooks()));
     }
   }
   let line: LineView | null = null;
@@ -931,6 +945,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
   const chainId = line?.chainId ?? null;
   const plan = chainId == null ? { publicUrls: [], keyed: null } : rpcPlan(chainId, options);
   const slots = rpcSlots(plan);
+  if (options.anchorRpcOut) options.anchorRpcOut.urls = [...plan.publicUrls];
   const base: Partial<V13World> = {
     history,
     snapshotSigned: true,
@@ -954,24 +969,24 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
   };
   if (parsed.ok && parsed.receipt.served && loaded) {
     if (!epochProofStructure(parsed.receipt.served.epochProof, loaded.smt)) {
-      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+      return publish(runV13(receipt, blankWorld(history, base), servedHooks()));
     }
     const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
     if (!line || !address) {
-      return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+      return publish(runV13(receipt, blankWorld(history, base), servedHooks()));
     }
     // The return above is the only path that leaves the contract unknown.
     parsed.receipt.contract = address ?? '';
   } else if (parsed.ok && line && loaded) {
     const address = pinnedAddress(parsed.receipt, line, payload, narrowing);
     if (!address) {
-      return verdictOf(runV13(receipt, blankWorld(history, base), idleHooks()), version);
+      return publish(runV13(receipt, blankWorld(history, base), idleHooks()));
     }
     parsed.receipt.contract = address;
   }
 
   if (!parsed.ok || !line || !loaded || plan.publicUrls.length < 2) {
-    return verdictOf(runV13(receipt, blankWorld(history, base), servedHooks()), version);
+    return publish(runV13(receipt, blankWorld(history, base), servedHooks()));
   }
 
   let finalizedNumber: number | null = null;
@@ -1155,7 +1170,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
       : undefined,
   };
   const pv13Windows = activeVersionWindows(readTestSnapshot(options)?.versionWindows);
-  return verdictOf(applyPv13Window(runV13(receipt, blankWorld(history, {
+  return publish(applyPv13Window(runV13(receipt, blankWorld(history, {
     ...base,
     finalizedNumber,
     events,
@@ -1179,7 +1194,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
     frozenEpoch,
     keyCutoff,
     rpcConfigured: true,
-  }), hooks), pv13Windows), version);
+  }), hooks), pv13Windows));
 }
 
 function idleHooks() {

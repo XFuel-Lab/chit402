@@ -332,3 +332,47 @@ export function readSignedHeadBinding(
     tolerance: signedTolerance,
   };
 }
+
+const COPY_CAP = 200;
+
+function safeCopy(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
+    out += ch;
+    if (out.length >= COPY_CAP) break;
+  }
+  return out;
+}
+
+const PENDING_LINE = 'PENDING: signed promise, still awaiting an anchor. signature not checked here.';
+const HELD_LINE = 'payment received; the completion cannot be resent; do not pay again; fetch the statement from verify_url with the original payment header';
+
+function pendingRow(data: unknown): { pending_id?: unknown; anchor_deadline?: unknown; verify_url?: unknown; code?: unknown; chit402_pending?: unknown } | null {
+  if (!data || typeof data !== 'object') return null;
+  return data as { pending_id?: unknown; anchor_deadline?: unknown; verify_url?: unknown; code?: unknown; chit402_pending?: unknown };
+}
+
+/** Wording for a body that carries chit402_pending. Not a receipt check. */
+export function renderPendingStatement(data: unknown): string | null {
+  const body = pendingRow(data);
+  const row = pendingRow(body?.chit402_pending);
+  if (!row) return null;
+  const id = typeof row.pending_id === 'string' ? safeCopy(row.pending_id) : '';
+  const deadline = typeof row.anchor_deadline === 'number' ? safeCopy(String(row.anchor_deadline)) : '';
+  const url = typeof row.verify_url === 'string' ? safeCopy(row.verify_url) : '';
+  const copies = [
+    id ? `pending_id ${id} (not checked, unsigned copy)` : '',
+    deadline ? `deadline ${deadline} (not checked, unsigned copy)` : '',
+    url ? `verify_url ${url} (not checked, unsigned copy)` : '',
+  ].filter(Boolean);
+  return `${PENDING_LINE} ${copies.join('; ')}. Check it with chit402-verify.`;
+}
+
+/** Wording for a 409 payment_outcome_held handle. Not a receipt. */
+export function renderPaymentOutcomeHeld(data: unknown): string | null {
+  const body = pendingRow(data);
+  if (!body || body.code !== 'payment_outcome_held') return null;
+  return HELD_LINE;
+}

@@ -5,6 +5,9 @@ All notable changes to the Chit402 MCP server are documented here. This project 
 
 ## 0.6.0
 
+### Added
+- A response that carries `chit402_pending` is shown as `PENDING: signed promise, still awaiting an anchor`, with `pending_id`, the deadline, and `verify_url` labeled as unsigned copies, and a pointer to `chit402-verify`. A 409 `payment_outcome_held` body says the payment was received, the completion cannot be resent, not to pay again, and to fetch the statement from `verify_url` with the original payment header. Not published.
+
 ### Removed
 - Board and bounty tools are gone. `src/board.ts` is deleted.
 - These tools are gone: `get_proof`, `verify_proof`, `verify_model_commitment`, `get_validation_status`, `get_provider_stake`, `get_verified_quote`, `submit_inference`, `get_task_status`, `get_book`, `get_my_stats`.

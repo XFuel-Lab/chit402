@@ -33,6 +33,23 @@ export function verifyUrlOf(res: ReceiptLike, apiUrl: string): string {
  * Return a shallow copy with top-level `task_id` and `verify_url` when known.
  * Does not remove nested `xfuel`. Callers keep the raw API shape too.
  */
+/** Unsigned copies on a chit402_pending envelope. Absent when the body has none. */
+export function pendingStatementCopies(payload: unknown): {
+  pending_id: string;
+  deadline: string;
+  verify_url: string;
+} | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const pending = (payload as { chit402_pending?: unknown }).chit402_pending;
+  if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return null;
+  const row = pending as { pending_id?: unknown; anchor_deadline?: unknown; verify_url?: unknown };
+  return {
+    pending_id: typeof row.pending_id === 'string' ? row.pending_id : '',
+    deadline: typeof row.anchor_deadline === 'number' ? String(row.anchor_deadline) : '',
+    verify_url: typeof row.verify_url === 'string' ? row.verify_url : '',
+  };
+}
+
 export function withReceiptFields(
   payload: Record<string, unknown>,
   apiUrl: string,

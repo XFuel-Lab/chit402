@@ -1,0 +1,29 @@
+{
+  "result": "invalid",
+  "exit_code": 1,
+  "reason": "unreadable",
+  "message": "Error reading receipt: Unexpected token 'e', \"eyJhbGciOi\"... is not valid JSON",
+  "next_step": null,
+  "receipt_id": null,
+  "display_id": null,
+  "payload_version": null,
+  "checks": {
+    "signature": "fail",
+    "key_window": "could_not_check",
+    "payment_binding": "could_not_check",
+    "log_inclusion": "could_not_check",
+    "anchor": "could_not_check",
+    "shape": "pass"
+  },
+  "history": {
+    "source": null,
+    "head_hash": null,
+    "entry_count": null,
+    "as_of": null
+  },
+  "log": null,
+  "verifier": {
+    "name": "chit402-verify",
+    "version": "0.5.0-pre.0"
+  }
+}

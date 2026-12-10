@@ -23,6 +23,8 @@ On-chain helpers (ethers peer): `import { verifyProof } from 'xfuel-sdk/onchain'
 
 HMAC receipt check does **not** need ethers: `import { verifyReceiptSignature } from 'xfuel-sdk'`. That is operator tamper-evidence (shared `RECEIPT_SIGNING_SECRET`), not a third-party settlement proof.
 
+`renderPendingStatement` turns a body that carries `chit402_pending` into a PENDING line: a signed promise, still awaiting an anchor. `renderPaymentOutcomeHeld` is the 409 handle sentence. Neither one is a receipt check.
+
 Examples live in the [repo](https://github.com/XFuel-Lab/xfuel-protocol/tree/main/packages/sdk/examples), not the npm tarball.
 
 ## First hour — no wallet
