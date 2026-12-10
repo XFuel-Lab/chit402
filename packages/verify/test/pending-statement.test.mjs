@@ -909,6 +909,14 @@ test('a released receipt that fails on its own keeps that exit', async () => {
   }
 });
 
+test('an anchor deadline earlier than iat is exit 1', async () => {
+  const out = await runJson(signedEnvelope({ anchor_deadline: IAT - 1 }));
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'pending_statement_invalid');
+  assert.notEqual(out.verdict.exit_code, 0);
+  assert.notEqual(out.verdict.exit_code, 2);
+});
+
 test('signed fields that break the statement rules are exit 1', async () => {
   const cases = [
     { state: 'released' },
