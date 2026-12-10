@@ -615,6 +615,8 @@ test('a reorged payment is exit 1', async () => {
     });
     assert.equal(out.verdict.exit_code, 1);
     assert.equal(out.verdict.reason, 'reorged');
+    assert.match(out.verdict.message, /lost or moved/);
+    assert.doesNotMatch(out.verdict.message, /not found/);
   } finally {
     await server.close();
   }
@@ -679,6 +681,8 @@ test('an RPC null or throw does not pass', async () => {
     const dropped = await runJson(env, { releasedText: released, rpcUrls: nullUrls });
     assert.equal(dropped.verdict.exit_code, 1);
     assert.equal(dropped.verdict.reason, 'tx_not_found');
+    assert.match(dropped.verdict.message, /not found/);
+    assert.doesNotMatch(dropped.verdict.message, /lost or moved/);
     assert.notEqual(dropped.verdict.reason, 'reorged');
     const throwUrls = [broken.url, broken.url.replace('127.0.0.1', '127.0.0.2')];
     const thrown = await runJson(env, { releasedText: released, rpcUrls: throwUrls });
