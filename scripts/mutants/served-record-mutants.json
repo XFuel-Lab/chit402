@@ -686,6 +686,38 @@
       "replace": "",
       "nth": 1,
       "suite": "sr"
+    },
+    {
+      "id": "q06_visible_model",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "model: catalogModel,\\n        route: catalogModel,",
+      "replace": "model: echoModel,\n        route: catalogModel,",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "flag_off_keeps_lead",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(pendingStatementEnabled\\(\\) === true \\|\\| servedLegacyEnabled\\(\\) === true\\) \\{",
+      "replace": "if (true) {",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "flag_on_drops_lead",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(pendingStatementEnabled\\(\\) === true \\|\\| servedLegacyEnabled\\(\\) === true\\) \\{",
+      "replace": "if (false) {",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "p14_clear_without_wait",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "if \\(!attemptsSet && !notBeforeSet\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
     }
   ]
 }

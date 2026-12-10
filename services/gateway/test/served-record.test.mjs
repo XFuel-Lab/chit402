@@ -61,7 +61,7 @@ function fixedTask() {
   };
 }
 
-const { splitCompletionPieces, applyServedSaltHeader } = await import('../src/openai-gateway.js');
+const { splitCompletionPieces, streamContentPieces, applyServedSaltHeader } = await import('../src/openai-gateway.js');
 const {
   rfc8785Bytes, canonicalServedBody, digestServed, buildServedRecord, houseBindingId, servedRecordShape,
   SERVED_FORM, SERVED_HEADER,
@@ -83,7 +83,7 @@ function independentDigest(salt, bindingId, canonical, domain = 'chit402-served/
 }
 
 function streamBytes(content) {
-  const pieces = splitCompletionPieces(content);
+  const pieces = streamContentPieces(content);
   const lines = [JSON.stringify({ delta: { role: 'assistant' } })];
   for (const piece of pieces) lines.push(JSON.stringify({ delta: { content: piece } }));
   lines.push(JSON.stringify({ delta: {}, finish_reason: 'stop' }));
@@ -206,6 +206,36 @@ test('leading whitespace survives the stream splitter', () => {
   const pieces = splitCompletionPieces(content);
   assert.equal(pieces.join(''), content);
   assert.equal(pieces[0].startsWith('\n\n'), true);
+});
+
+test('flag-off stream drops leading whitespace the way main does', async () => {
+  const { resetServedLegacyFlagForTests, servedLegacyEnabled } = await import('../src/receipt.js');
+  const { pendingStatementEnabled, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  resetServedLegacyFlagForTests();
+  resetPendingStatementFlagForTests();
+  assert.equal(servedLegacyEnabled(), false);
+  assert.equal(pendingStatementEnabled(), false);
+  const content = '  hello world';
+  const pieces = streamContentPieces(content);
+  assert.equal(pieces.join(''), 'hello world');
+  assert.equal(pieces[0].startsWith(' '), false);
+  assert.deepEqual(streamBytes(content), golden('stream-lead-off.txt'));
+});
+
+test('a flag-on stream keeps leading whitespace on the first delta', async () => {
+  const { loadServedLegacyFlag, resetServedLegacyFlagForTests } = await import('../src/receipt.js');
+  resetServedLegacyFlagForTests();
+  process.env.SERVED_LEGACY_ENABLED = 'true';
+  try {
+    assert.equal(loadServedLegacyFlag(process.env), true);
+    const content = '\n\nhello world';
+    const pieces = streamContentPieces(content);
+    assert.equal(pieces.join(''), content);
+    assert.equal(pieces[0].startsWith('\n\n'), true);
+  } finally {
+    delete process.env.SERVED_LEGACY_ENABLED;
+    resetServedLegacyFlagForTests();
+  }
 });
 
 test('A1 canonical form matches the RFC 8785 vectors and ignores key order', () => {

@@ -859,7 +859,18 @@ function noteSupersedeFailure(dir, row) {
   } catch { /* a bookkeeping miss does not stop the tick */ }
 }
 
+let clearSupersedeCalls = 0;
+
+export function clearSupersedeCallsForTests() {
+  if (!testSwitchesOn()) return 0;
+  return clearSupersedeCalls;
+}
+
 function clearSupersedeWait(dir, row) {
+  const attemptsSet = Number.isSafeInteger(row?.supersedeAttempts);
+  const notBeforeSet = Number.isSafeInteger(row?.supersedeNotBefore);
+  if (!attemptsSet && !notBeforeSet) return;
+  if (testSwitchesOn()) clearSupersedeCalls += 1;
   try {
     updateLeaf(dir, row.paymentRef, (target) => {
       if (!target) return;

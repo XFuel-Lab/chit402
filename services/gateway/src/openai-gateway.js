@@ -3457,7 +3457,7 @@ export function registerOpenAIRoutes(app, {
       attachServedRecord(task, req, metering.payment, {
         content,
         toolCalls,
-        model: echoModel,
+        model: catalogModel,
         route: catalogModel,
       });
     } else {
@@ -3999,7 +3999,7 @@ export function registerOpenAIRoutes(app, {
       attachServedRecord(task, req, metering.payment, {
         content,
         toolCalls,
-        model: echoModel,
+        model: catalogModel,
         route: catalogModel,
         responses: true,
       });
@@ -4235,6 +4235,18 @@ export function splitCompletionPieces(content) {
   return pieces;
 }
 
+/**
+ * Flag off uses main's splitter: a leading run of whitespace is not in the
+ * first delta. Either served flag keeps that run on the first piece, so the
+ * chunks rebuild the committed content.
+ */
+export function streamContentPieces(content) {
+  if (pendingStatementEnabled() === true || servedLegacyEnabled() === true) {
+    return splitCompletionPieces(content);
+  }
+  return content.match(/\S+\s*/g) || [content];
+}
+
 const servedSalts = new WeakMap();
 let servedBuildThrows = false;
 let saltDiscloseThrows = false;
@@ -4437,7 +4449,7 @@ function streamCompletion(res, { id, created, model, content, receipt }) {
   send([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
 
   // 2) content deltas (chunk on whitespace for a natural cadence)
-  const pieces = splitCompletionPieces(content);
+  const pieces = streamContentPieces(content);
   for (const piece of pieces) {
     send([{ index: 0, delta: { content: piece }, finish_reason: null }]);
   }

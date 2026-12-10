@@ -18,7 +18,7 @@ import { bookLeaf, noteServedFields, openIntake, readIntakeLeaves, updateLeaf } 
 import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
 import { acceptServedNoteForTests, failNextHouseContentForTests, failNextNoteServedForTests, rebuildHouseLine, resetHouseState, servedBookFlagsForTests, setV13Runtime } from '../src/v13-issue.js';
-import { runAnchorTick, setSupersedeClockForTests } from '../src/v13-anchor-scheduler.js';
+import { clearSupersedeCallsForTests, runAnchorTick, setSupersedeClockForTests } from '../src/v13-anchor-scheduler.js';
 import { wireV13Runtime } from '../src/v13-boot.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
 import {
@@ -841,14 +841,48 @@ test('a substituted model is the served model and the route stays the catalog ro
     const payload = payloadOf(out.body.chit402_pending.jws);
     const salt = out.headers.get('x-chit-served-salt');
     assert.match(salt, /^[0-9a-f]{64}$/);
+    assert.equal(out.body.model, 'theta/qwen3');
     assert.equal(payload.served.route, 'theta/qwen3');
     assert.equal(
-      digestFrom(salt, houseBinding(payload), 'qwen/qwen3-substituted', CONTENT),
+      digestFrom(salt, houseBinding(payload), out.body.model, CONTENT),
       payload.served.digest,
     );
     assert.notEqual(
-      digestFrom(salt, houseBinding(payload), 'theta/qwen3', CONTENT),
+      digestFrom(salt, houseBinding(payload), 'qwen/qwen3-substituted', CONTENT),
       payload.served.digest,
+    );
+  } finally {
+    setChatInferenceForTests(null);
+    await gate.close();
+  }
+});
+
+test('a substituted model stream rebuilds from the chunk model', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: false, legacy: true });
+  try {
+    setChatInferenceForTests(() => ({
+      content: CONTENT,
+      provider: 'openrouter',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: { model: 'qwen/qwen3-substituted' },
+    }));
+    const streamed = await pay(gate.base, 'substituted-stream', { payer: OUTSIDER, stream: true });
+    assert.equal(streamed.status, 200, streamed.text.slice(0, 300));
+    const salt = streamed.headers.get('x-chit-served-salt');
+    assert.match(salt, /^[0-9a-f]{64}$/);
+    const assembled = assembledStream(streamed.text);
+    assert.equal(assembled.model, 'theta/qwen3');
+    assert.equal(assembled.content, CONTENT);
+    const claims = payloadOf(assembled.receipt.issuer_signature.jws);
+    assert.equal(
+      digestFrom(salt, claims.payment.ref, assembled.model, assembled.content),
+      claims.output.served.digest,
+    );
+    assert.notEqual(
+      digestFrom(salt, claims.payment.ref, 'qwen/qwen3-substituted', assembled.content),
+      claims.output.served.digest,
     );
   } finally {
     setChatInferenceForTests(null);
@@ -895,6 +929,12 @@ test('supersede retry caps the wait, does not give up, and ignores a flag-off nu
     assert.equal(paused.pendingStatement, original);
     assert.equal(Object.hasOwn(paused, 'supersedeAttempts'), false);
     assert.equal(Object.hasOwn(paused, 'supersedeNotBefore'), false);
+    const writes = clearSupersedeCallsForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-off-quiet'));
+    const quiet = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(quiet.pendingStatement, original);
+    assert.equal(Object.hasOwn(quiet, 'supersedeAttempts'), false);
+    assert.equal(clearSupersedeCallsForTests(), writes);
     process.env.PENDING_STATEMENT_ENABLED = 'true';
     loadPendingStatementFlag(process.env);
     await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-on'));
