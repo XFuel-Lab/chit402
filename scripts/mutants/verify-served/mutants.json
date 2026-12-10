@@ -1,7 +1,9 @@
 {
   "about": "Served record on a pending statement. Each mutant is killed by a behavior assertion in test/served-record-verify.test.mjs or the MCP and SDK wording tests.",
   "timeoutSec": 180,
-  "equivalents": [],
+  "equivalents": [
+    "skip_lowercase_binding: TX_HASH accepts only lowercase, so a mixed-case hash fails the schema before the binding id is lowercased."
+  ],
   "suites": {
     "verify": {
       "cwd": "packages/verify",
@@ -177,7 +179,7 @@
     {
       "id": "skip_chain_body",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "if \\(text == null \\|\\| text !== firstText\\) return CHAIN_LINK;",
+      "find": "if \\(text == null \\|\\| text !== firstText\\) return CHAIN_BODY;",
       "replace": "if (false) return CHAIN_LINK;",
       "nth": 1,
       "suite": "verify"
@@ -235,14 +237,6 @@
       "file": "packages/verify/src/pending-statement.ts",
       "find": "if \\(hashes\\.has\\(hash\\)\\) return CHAIN_LINK;",
       "replace": "if (false) return CHAIN_LINK;",
-      "nth": 1,
-      "suite": "verify"
-    },
-    {
-      "id": "skip_lowercase_binding",
-      "file": "packages/verify/src/pending-statement.ts",
-      "find": "const raw = String\\(txHash \\|\\| ''\\)\\.toLowerCase\\(\\)",
-      "replace": "const raw = String(txHash || '')",
       "nth": 1,
       "suite": "verify"
     },
