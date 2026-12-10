@@ -19,7 +19,7 @@ import {
   type IssuerHistoryDocument,
 } from './issuer-history.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS, isEs256PublicJwk, type Es256Jwk } from './jws.js';
-import { jsonRpc } from './rpc-deadline.js';
+import { isLoopbackRpc, jsonRpc } from './rpc-deadline.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
 import type { VerifyVerdict } from './verdict.js';
 import { jsonHasDuplicateKeys } from './v13/json-keys.js';
@@ -90,13 +90,21 @@ async function coreLeafHash(line: Uint8Array): Promise<LeafResult> {
   return coreLeaf(line);
 }
 
-/** SHA-256 of the line alone. The statement uses the 0x00-prefixed leaf, not this. */
-function plainSha256(line: Uint8Array): LeafResult {
-  return { ok: true, hash: new Uint8Array(createHash('sha256').update(line).digest()) };
-}
-
 const leafOf = coreLeafHash;
-void plainSha256;
+
+const UNSIGNED_CAP = 200;
+
+/** Drop controls and newlines so a copy cannot forge a verdict line. */
+function safeUnsigned(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x1f || code === 0x7f) continue;
+    out += ch;
+    if (out.length >= UNSIGNED_CAP) break;
+  }
+  return out;
+}
 
 export interface PendingReadOptions {
   version: string;
@@ -200,6 +208,8 @@ export function envelopeOf(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
   if (obj.schema === PENDING_SCHEMA) return obj;
+  // A v13 receipt keeps its own check. An extra chit402_pending key is unsigned.
+  if (isExactV13Receipt(obj)) return null;
   const nested = obj.chit402_pending;
   if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
     const row = nested as Record<string, unknown>;
@@ -242,9 +252,12 @@ export function barePendingVerdict(version: string): VerifyVerdict {
 
 async function unsignedPrints(envelope: Record<string, unknown>): Promise<string[]> {
   const lines: string[] = [];
-  const shownUrl = typeof envelope.verify_url === 'string' ? envelope.verify_url : '';
+  const shownUrl = safeUnsigned(typeof envelope.verify_url === 'string' ? envelope.verify_url : '');
   if (shownUrl) lines.push(`verify_url (not checked, unsigned copy): ${shownUrl}`);
-  const extras = Object.keys(envelope).filter((key) => !(ENVELOPE_KEYS as readonly string[]).includes(key));
+  const extras = Object.keys(envelope)
+    .filter((key) => !(ENVELOPE_KEYS as readonly string[]).includes(key))
+    .map((key) => safeUnsigned(key))
+    .filter((key) => key !== '');
   if (extras.length > 0) lines.push(`not checked (unsigned): ${extras.join(', ')}`);
   return lines;
 }
@@ -280,6 +293,9 @@ function schemaProblem(payload: unknown): string | null {
     return 'The pending statement does not match the signed statement rules.';
   }
   if (!safeInt(row.hour_start) || !safeInt(row.anchor_deadline) || !safeInt(row.iat)) {
+    return 'The pending statement does not match the signed statement rules.';
+  }
+  if (row.anchor_deadline < row.iat) {
     return 'The pending statement does not match the signed statement rules.';
   }
   const payment = row.payment;
@@ -328,46 +344,107 @@ function urlsFor(chainId: number, options: PendingReadOptions): string[] {
   if (options.rpcUrls && options.rpcUrls.length > 0) {
     return options.rpcUrls.map((item) => item.trim()).filter((item) => item !== '');
   }
+  const env = options.env ?? process.env;
+  const fromEnv = typeof env.BASE_RPC_URL === 'string' ? env.BASE_RPC_URL : '';
+  if (fromEnv.includes(',')) {
+    const parts = fromEnv.split(',').map((item) => item.trim()).filter((item) => item !== '');
+    if (parts.length >= 2 && parts.every((item) => isLoopbackRpc(item))) return parts;
+  }
   if (typeof options.rpcUrl === 'string' && options.rpcUrl.trim() !== '') return [options.rpcUrl.trim()];
   return [...(V13_RPC_DEFAULTS[chainId] ?? [])];
 }
 
 const RPC_MESSAGE: Record<string, string> = {
-  rpc_unconfigured: 'No RPC is configured for this chain. The v13 anchor could not be checked.',
+  rpc_unconfigured: 'No RPC is configured for this payment chain. The payment block was not checked.',
   rpc_unreachable: 'The RPC did not answer. The receipt could not be checked.',
   rpc_disagreement: 'The RPCs did not agree. The receipt could not be checked.',
   block_not_final: 'The payment block is not final.',
   finality_unavailable: 'The finalized head could not be read.',
 };
 
+type RpcAnswer = { ok: true; value: unknown } | { ok: false; value: null };
+
+async function callRpc(url: string, method: string, params: unknown[]): Promise<RpcAnswer> {
+  try {
+    const value = await jsonRpc(url, method, params);
+    return { ok: true, value };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function hexText(value: unknown): string {
+  return typeof value === 'string' ? value.toLowerCase() : '';
+}
+
+/** Fields the decision reads. Extra provider fields are ignored. */
+function needed(method: string, value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (method === 'eth_getTransactionReceipt') {
+    return `receipt:${hexText(row.blockHash)}:${hexText(row.blockNumber)}`;
+  }
+  return `block:${hexText(row.hash)}:${hexText(row.number)}:${hexText(row.timestamp)}`;
+}
+
 async function agreed(
   urls: readonly string[],
   method: string,
   params: unknown[],
+  chainId: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false; reason: string; value: null }> {
   const list = [...new Set(urls.map((item) => item.trim()).filter((item) => item !== ''))];
   if (list.length < 2) return { ok: false, reason: 'rpc_unconfigured', value: null };
-  let settled: { ok: boolean; value: unknown }[];
+  const ids = await Promise.all(list.map((url) => callRpc(url, 'eth_chainId', [])));
+  if (ids.some((item) => !item.ok)) return { ok: false, reason: 'rpc_unreachable', value: null };
+  if (ids.some((item) => hexQty(item.value) !== chainId)) {
+    return { ok: false, reason: 'rpc_disagreement', value: null };
+  }
+  if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+    return agreedFinalized(list);
+  }
+  let settled: RpcAnswer[];
   try {
-    settled = await Promise.all(list.map(async (url) => {
-      try {
-        const value = await jsonRpc(url, method, params);
-        return { ok: true, value };
-      } catch {
-        return { ok: false, value: null };
-      }
-    }));
+    settled = await Promise.all(list.map((url) => callRpc(url, method, params)));
   } catch {
     return { ok: false, reason: 'rpc_unreachable', value: null };
   }
-  if (settled.some((item) => item.value == null)) {
+  if (method === 'eth_getTransactionReceipt' && settled.every((item) => item.ok && item.value == null)) {
+    return { ok: true, value: null };
+  }
+  if (settled.some((item) => !item.ok || item.value == null)) {
     return { ok: false, reason: 'rpc_unreachable', value: null };
   }
-  const first = JSON.stringify(settled[0].value);
-  if (settled.some((item) => JSON.stringify(item.value) !== first)) {
+  const projected = settled.map((item) => needed(method, item.value));
+  if (projected.some((item) => item == null || item.endsWith('::') || item === 'receipt::')) {
+    return { ok: false, reason: 'finality_unavailable', value: null };
+  }
+  const first = projected[0];
+  if (projected.some((item) => item !== first)) return { ok: false, reason: 'rpc_disagreement', value: null };
+  return { ok: true, value: settled[0].value };
+}
+
+/** Two honest heads one block apart use the lower finalized number. */
+async function agreedFinalized(
+  list: string[],
+): Promise<{ ok: true; value: unknown } | { ok: false; reason: string; value: null }> {
+  const heads = await Promise.all(list.map((url) => callRpc(url, 'eth_getBlockByNumber', ['finalized', false])));
+  if (heads.some((item) => !item.ok || item.value == null || typeof item.value !== 'object')) {
+    return { ok: false, reason: 'rpc_unreachable', value: null };
+  }
+  const numbers = heads.map((item) => hexQty((item.value as { number?: unknown }).number));
+  if (numbers.some((item) => item == null)) return { ok: false, reason: 'finality_unavailable', value: null };
+  const min = Math.min(...(numbers as number[]));
+  const tag = `0x${min.toString(16)}`;
+  const blocks = await Promise.all(list.map((url) => callRpc(url, 'eth_getBlockByNumber', [tag, false])));
+  if (blocks.some((item) => !item.ok || item.value == null)) {
+    return { ok: false, reason: 'rpc_unreachable', value: null };
+  }
+  const hashes = blocks.map((item) => hexText((item.value as { hash?: unknown }).hash));
+  if (hashes.some((item) => item === '' || item !== hashes[0])) {
     return { ok: false, reason: 'rpc_disagreement', value: null };
   }
-  return { ok: true, value: settled[0].value };
+  return { ok: true, value: { number: tag, hash: hashes[0] } };
 }
 
 function rpcFail(reason: string, version: string, history: VerifyVerdict['history'], prints: string[]): VerifyVerdict {
@@ -395,9 +472,66 @@ function jwkForKid(doc: IssuerHistoryDocument, kid: string): Es256Jwk | null {
 function lineBytes(receipt: unknown): Uint8Array | null {
   if (!receipt || typeof receipt !== 'object') return null;
   const line = (receipt as { line?: unknown }).line;
-  if (typeof line !== 'string' || line.length === 0 || line.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(line)) return null;
-  return new Uint8Array(Buffer.from(line, 'hex'));
+  if (typeof line !== 'string') return null;
+  const lineBody = line.startsWith('0x') ? line.slice(2) : line;
+  if (!/^[0-9a-f]{2048}$/.test(lineBody)) return null;
+  return new Uint8Array(Buffer.from(lineBody, 'hex'));
 }
+
+function bytesHex(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('hex');
+}
+
+async function paymentOf(line: Uint8Array): Promise<Record<string, unknown> | null> {
+  const href = pathToFileURL(join(dirname(__filename), '../vendor/cs2-core/line/index.mjs')).href;
+  const mod = await import(href) as {
+    decodeLine: (value: Uint8Array) => { ok: boolean; payment?: Record<string, unknown> };
+    paymentOffsets: () => Array<[string, number, number]>;
+    LAYOUT: { payment: number };
+  };
+  const decoded = mod.decodeLine(line);
+  if (decoded.ok && decoded.payment) return decoded.payment;
+  // A v13 receipt stores algorithm 0 and a zero sigma. decodeLine rejects that
+  // sigma. The payment half is earlier in the line, so the same field map
+  // still yields the signed payment.
+  const base = mod.LAYOUT.payment;
+  if (!Number.isInteger(base) || line.length < base) return null;
+  const out: Record<string, unknown> = {};
+  for (const [name, at, size] of mod.paymentOffsets()) {
+    const start = base + at;
+    const slice = line.subarray(start, start + size);
+    if (slice.length !== size) return null;
+    if (size <= 4) {
+      let n = 0;
+      for (const b of slice) n = n * 256 + b;
+      out[name] = n;
+    } else if (name === 'chainId' || name === 'blockNumber' || name === 'blockTime' || name === 'value') {
+      let n = 0n;
+      for (const b of slice) n = (n << 8n) + BigInt(b);
+      out[name] = n;
+    } else {
+      out[name] = new Uint8Array(slice);
+    }
+  }
+  return out;
+}
+
+function paymentMatches(payload: StatementPayload, payment: Record<string, unknown>): boolean {
+  const chain = typeof payment.chainId === 'bigint' ? Number(payment.chainId) : payment.chainId;
+  if (chain !== payload.payment.chain_id) return false;
+  if (!(payment.txHash instanceof Uint8Array)) return false;
+  if (`0x${bytesHex(payment.txHash)}` !== payload.payment.tx_hash.toLowerCase()) return false;
+  if (typeof payment.value !== 'bigint' || payment.value.toString() !== payload.payment.amount) return false;
+  if (!(payment.to instanceof Uint8Array)) return false;
+  if (`0x${bytesHex(payment.to)}` !== payload.payment.pay_to.toLowerCase()) return false;
+  const payer = (payload.payment as { from?: unknown }).from;
+  if (typeof payer === 'string') {
+    if (!(payment.from instanceof Uint8Array)) return false;
+    if (`0x${bytesHex(payment.from)}` !== payer.toLowerCase()) return false;
+  }
+  return true;
+}
+
 
 function nowSeconds(options: PendingReadOptions): number | null {
   if (options.now == null) return Math.floor(Date.now() / 1000);
@@ -471,9 +605,22 @@ export async function verifyPendingDocument(
     });
   }
   const [headerB64, payloadB64, signatureB64] = parts;
+  if (!/^[A-Za-z0-9_-]+$/.test(headerB64) || Buffer.from(headerB64, 'base64url').toString('base64url') !== headerB64) {
+    return statementVerdict({
+      version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'The pending statement does not match the signed statement rules.',
+      prints,
+      check: { shape: 'fail' },
+    });
+  }
+  let headerText = '';
   let header: Record<string, unknown>;
   try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Record<string, unknown>;
+    headerText = Buffer.from(headerB64, 'base64url').toString('utf8');
+    header = JSON.parse(headerText) as Record<string, unknown>;
   } catch {
     return statementVerdict({
       version,
@@ -481,6 +628,17 @@ export async function verifyPendingDocument(
       exit: 1,
       reason: 'pending_statement_invalid',
       message: 'The pending statement does not match the signed statement rules.',
+      prints,
+      check: { shape: 'fail' },
+    });
+  }
+  if (jsonHasDuplicateKeys(headerText)) {
+    return statementVerdict({
+      version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'The statement has a duplicate field.',
       prints,
       check: { shape: 'fail' },
     });
@@ -709,9 +867,9 @@ export async function verifyPendingDocument(
   if ('error' in released) {
     return statementVerdict({
       version,
-      result: 'invalid',
-      exit: 1,
-      reason: 'pending_statement_invalid',
+      result: 'could_not_check',
+      exit: 2,
+      reason: 'could_not_check',
       message: 'The released file could not be read.',
       prints,
       history,
@@ -757,6 +915,21 @@ export async function verifyPendingDocument(
     });
   }
 
+  let receipt: unknown;
+  try {
+    receipt = JSON.parse(released.text);
+  } catch {
+    return statementVerdict({
+      version,
+      result: 'could_not_check',
+      exit: 2,
+      reason: 'could_not_check',
+      message: 'The released file is not a v13 receipt.',
+      prints,
+      history,
+      check: { signature: 'pass', key_window: 'pass', shape: 'fail' },
+    });
+  }
   if (jsonHasDuplicateKeys(released.text)) {
     return statementVerdict({
       version,
@@ -769,27 +942,12 @@ export async function verifyPendingDocument(
       check: { signature: 'pass', key_window: 'pass', shape: 'fail' },
     });
   }
-  let receipt: unknown;
-  try {
-    receipt = JSON.parse(released.text);
-  } catch {
-    return statementVerdict({
-      version,
-      result: 'invalid',
-      exit: 1,
-      reason: 'pending_statement_invalid',
-      message: 'The released file is not a v13 receipt.',
-      prints,
-      history,
-      check: { signature: 'pass', key_window: 'pass', shape: 'fail' },
-    });
-  }
   if (!isExactV13Receipt(receipt) && !isServedShape(receipt)) {
     return statementVerdict({
       version,
-      result: 'invalid',
-      exit: 1,
-      reason: 'pending_statement_invalid',
+      result: 'could_not_check',
+      exit: 2,
+      reason: 'could_not_check',
       message: 'The released file is not a v13 receipt.',
       prints,
       history,
@@ -837,12 +995,38 @@ export async function verifyPendingDocument(
     });
   }
 
+  const payment = await paymentOf(line);
+  if (!payment || !paymentMatches(payload, payment)) {
+    return statementVerdict({
+      version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'The statement payment does not match the released receipt.',
+      prints,
+      history,
+      check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },
+    });
+  }
+
   const urls = urlsFor(payload.payment.chain_id, options);
-  const txRead = await agreed(urls, 'eth_getTransactionReceipt', [payload.payment.tx_hash]);
+  const txRead = await agreed(urls, 'eth_getTransactionReceipt', [payload.payment.tx_hash], payload.payment.chain_id);
   if (!txRead.ok) return rpcFail(txRead.reason, version, history, prints);
+  if (txRead.value == null) {
+    return statementVerdict({
+      version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'reorged',
+      message: 'REORGED',
+      prints,
+      history,
+      check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },
+    });
+  }
   const tx = txRead.value as { blockHash?: unknown; blockNumber?: unknown };
   if (typeof tx?.blockHash !== 'string') return rpcFail('finality_unavailable', version, history, prints);
-  const byHash = await agreed(urls, 'eth_getBlockByHash', [tx.blockHash, false]);
+  const byHash = await agreed(urls, 'eth_getBlockByHash', [tx.blockHash, false], payload.payment.chain_id);
   if (!byHash.ok) return rpcFail(byHash.reason, version, history, prints);
   const block = byHash.value as { timestamp?: unknown; number?: unknown };
   const blockTime = block && typeof block === 'object' ? hexQty(block.timestamp) : null;
@@ -851,7 +1035,7 @@ export async function verifyPendingDocument(
     ? tx.blockNumber
     : (block && typeof block.number === 'string' ? block.number : null);
   if (blockNumber == null) return rpcFail('finality_unavailable', version, history, prints);
-  const byNumber = await agreed(urls, 'eth_getBlockByNumber', [blockNumber, false]);
+  const byNumber = await agreed(urls, 'eth_getBlockByNumber', [blockNumber, false], payload.payment.chain_id);
   if (!byNumber.ok) return rpcFail(byNumber.reason, version, history, prints);
   const canon = byNumber.value as { hash?: unknown };
   if (typeof canon?.hash !== 'string' || canon.hash.toLowerCase() !== tx.blockHash.toLowerCase()) {
@@ -866,7 +1050,7 @@ export async function verifyPendingDocument(
       check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },
     });
   }
-  const fin = await agreed(urls, 'eth_getBlockByNumber', ['finalized', false]);
+  const fin = await agreed(urls, 'eth_getBlockByNumber', ['finalized', false], payload.payment.chain_id);
   if (!fin.ok) return rpcFail(fin.reason, version, history, prints);
   const finNum = fin.value && typeof fin.value === 'object' ? hexQty((fin.value as { number?: unknown }).number) : null;
   const payNum = hexQty(blockNumber);
@@ -888,20 +1072,23 @@ export async function verifyPendingDocument(
   }
 
   const anchorBlockOut: { block: number | null } = { block: null };
+  const anchorRpcOut: { urls: string[] } = { urls: [] };
   const receiptVerdict = await verifyV13Document(receipt, carryTestSnapshot(options.snapshotOptions, {
     issuerHistoryBytes: options.issuerHistoryBytes ?? null,
     trustedKids,
     fetchImpl: options.fetchImpl,
     rpcUrl: options.rpcUrl,
-    rpcUrls: options.rpcUrls,
+    rpcUrls: urls,
     env: options.env,
     rawText: released.text,
     anchorBlockOut,
+    anchorRpcOut,
   }));
   if (receiptVerdict.exit_code !== 0) return receiptVerdict;
   if (anchorBlockOut.block == null) return rpcFail('finality_unavailable', version, history, prints);
   const anchorHex = `0x${anchorBlockOut.block.toString(16)}`;
-  const anchorRead = await agreed(urls, 'eth_getBlockByNumber', [anchorHex, false]);
+  const anchorUrls = anchorRpcOut.urls.length >= 2 ? anchorRpcOut.urls : urls;
+  const anchorRead = await agreed(anchorUrls, 'eth_getBlockByNumber', [anchorHex, false], payload.payment.chain_id);
   if (!anchorRead.ok) return rpcFail(anchorRead.reason, version, history, prints);
   const anchorRow = anchorRead.value as { timestamp?: unknown } | null;
   const anchorTime = anchorRow && typeof anchorRow === 'object' ? hexQty(anchorRow.timestamp) : null;

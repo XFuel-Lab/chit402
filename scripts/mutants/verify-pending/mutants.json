@@ -41,8 +41,8 @@
     {
       "id": "drop_leaf_prefix",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "const leafOf = coreLeafHash;",
-      "replace": "const leafOf = plainSha256;",
+      "find": "return coreLeaf\\(line\\);",
+      "replace": "return { ok: true, hash: createHash('sha256').update(line).digest() };",
       "nth": 1,
       "suite": "verify"
     },
@@ -201,8 +201,8 @@
     {
       "id": "fetch_verify_url",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "const shownUrl = typeof envelope\\.verify_url === 'string' \\? envelope\\.verify_url : '';",
-      "replace": "const shownUrl = String(await fetch(String(envelope.verify_url)).then((response) => response.url));",
+      "find": "const shownUrl = safeUnsigned\\(typeof envelope\\.verify_url === 'string' \\? envelope\\.verify_url : ''\\);",
+      "replace": "const shownUrl = String((await fetch(String(envelope.verify_url))).url);",
       "nth": 1,
       "suite": "verify"
     },
@@ -211,6 +211,62 @@
       "file": "packages/verify/src/public-attestation.ts",
       "find": "header\\.typ === 'chit402-pending-anchor\\+jwt' \\? 'typ_mismatch' : 'invalid_jws'",
       "replace": "'invalid_jws'",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_deadline_copy",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "envelope\\.anchor_deadline !== payload\\.anchor_deadline",
+      "replace": "false",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_pending_id_copy",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "envelope\\.pending_id !== payload\\.pending_id",
+      "replace": "false",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_payment_match",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(!payment \\|\\| !paymentMatches\\(payload, payment\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "accept_deadline_before_iat",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(row\\.anchor_deadline < row\\.iat\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_header_duplicate",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(jsonHasDuplicateKeys\\(headerText\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "print_raw_unsigned",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "function safeUnsigned\\(value: string\\): string \\{\\n  let out = '';",
+      "replace": "function safeUnsigned(value: string): string {\n  return value;\n  let out = '';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "null_receipt_exit_2",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(txRead\\.value == null\\)",
+      "replace": "if (false)",
       "nth": 1,
       "suite": "verify"
     },

@@ -16,7 +16,7 @@ import { jwkThumbprint, ISSUER_JWS_TYP, verifyIssuerJws } from '../dist/jws.js';
 import { parsePublicAttestation } from '../dist/public-attestation.js';
 import { issuerHistoryEntryHash } from '../dist/issuer-history.js';
 import { TEST_SNAPSHOT } from '../dist/internal/test-seam.js';
-import { pairFacts, runReleasedPair } from './pending-v13-scene.mjs';
+import { openPairRpc, pairAuthority, pairFacts, releasedText, runReleasedPair } from './pending-v13-scene.mjs';
 
 const { leafHash } = await import(new URL('../../cs2-core/merkle/index.js', import.meta.url));
 
@@ -246,12 +246,14 @@ test('flipping a signed field breaks the signature', async () => {
 });
 
 test('flipping an envelope copy while leaving the jws is exit 1', async () => {
-  const env = signedEnvelope();
-  env.state = 'released';
-  const out = await runJson(env);
-  assert.equal(out.verdict.exit_code, 1);
-  assert.equal(out.verdict.reason, 'pending_statement_invalid');
-  assert.match(out.verdict.message, /envelope copy/);
+  for (const [field, value] of [['state', 'released'], ['anchor_deadline', DEADLINE + 9], ['pending_id', 'cd'.repeat(16)]]) {
+    const env = signedEnvelope();
+    env[field] = value;
+    const out = await runJson(env);
+    assert.equal(out.verdict.exit_code, 1, field);
+    assert.equal(out.verdict.reason, 'pending_statement_invalid', field);
+    assert.match(out.verdict.message, /envelope copy/);
+  }
 });
 
 test('a stripped signature is exit 1', async () => {
@@ -392,6 +394,7 @@ test('unknown envelope keys do not change the verdict and are labeled not checke
 
 test('statement alone does not fetch verify_url when the network is blocked', async () => {
   let hits = 0;
+  let called = false;
   const server = createServer((_req, res) => {
     hits += 1;
     res.end('no');
@@ -399,14 +402,22 @@ test('statement alone does not fetch verify_url when the network is blocked', as
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const env = signedEnvelope();
-  env.verify_url = `http://127.0.0.1:${port}/statement`;
+  const originalUrl = `http://127.0.0.1:${port}/statement`;
+  env.verify_url = originalUrl;
   const original = globalThis.fetch;
-  globalThis.fetch = () => { throw new Error('network blocked'); };
+  globalThis.fetch = async () => {
+    called = true;
+    return { url: 'https://example.test/fetched-copy' };
+  };
   try {
     const out = await runJson(env);
+    const text = out.lines.join('\n');
     assert.equal(out.verdict.exit_code, 2);
     assert.equal(out.verdict.reason, 'pending_anchor');
     assert.equal(hits, 0);
+    assert.equal(called, false);
+    assert.equal(text.includes(originalUrl), true);
+    assert.equal(text.includes('fetched-copy'), false);
   } finally {
     globalThis.fetch = original;
     await new Promise((resolve) => server.close(resolve));
@@ -484,7 +495,10 @@ function listen(handler) {
 function chain(over = {}) {
   const time = over.timestamp ?? BLOCK_TIME;
   const canon = over.canonHash ?? BLOCK_HASH;
+  const payBlock = over.payBlock ?? '0x64';
+  const finalized = over.finalized ?? '0x6e';
   return (method, params) => {
+    if (method === 'eth_chainId') return '0x14a34';
     if (over.nullReceipt && method === 'eth_getTransactionReceipt') return null;
     if (over.throw && method === 'eth_getTransactionReceipt') return 'throw';
     // A swallowed throw must not fall through to a null later call. These
@@ -500,15 +514,23 @@ function chain(over = {}) {
     }
     if (over.throw) return null;
     if (method === 'eth_getTransactionReceipt' && params[0] === TX) {
-      return { blockHash: BLOCK_HASH, blockNumber: '0x64', status: '0x1' };
+      const row = { blockHash: BLOCK_HASH, blockNumber: payBlock, status: '0x1' };
+      if (over.extra) row.extra = over.extra;
+      return row;
     }
     if (method === 'eth_getBlockByHash') {
-      return { number: '0x64', timestamp: `0x${time.toString(16)}`, hash: BLOCK_HASH };
+      const row = { number: payBlock, hash: BLOCK_HASH };
+      if (!over.noTimestamp) row.timestamp = `0x${time.toString(16)}`;
+      if (over.extra) row.extra = over.extra;
+      return row;
     }
-    if (method === 'eth_getBlockByNumber' && params[0] === '0x64') {
-      return { number: '0x64', hash: canon, timestamp: `0x${time.toString(16)}` };
+    if (method === 'eth_getBlockByNumber' && params[0] === payBlock) {
+      return { number: payBlock, hash: canon, timestamp: `0x${time.toString(16)}` };
     }
     if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+      return { number: finalized, hash: `0x${'ab'.repeat(32)}` };
+    }
+    if (method === 'eth_getBlockByNumber' && String(params[0]).toLowerCase() === '0x6e') {
       return { number: '0x6e', hash: `0x${'ab'.repeat(32)}` };
     }
     return null;
@@ -524,8 +546,12 @@ function releasedWith(lineHex) {
   };
 }
 
+function realLine() {
+  return pairFacts().line;
+}
+
 test('leaf mismatch and a plain sha256 line hash are exit 1', async () => {
-  const line = Buffer.from('released-line');
+  const line = Buffer.from(realLine(), 'hex');
   const hashed = leafHash(line);
   assert.equal(hashed.ok, true);
   const leaf = Buffer.from(hashed.hash).toString('hex');
@@ -544,21 +570,26 @@ test('leaf mismatch and a plain sha256 line hash are exit 1', async () => {
       assert.equal(out.verdict.exit_code, 1);
       assert.equal(out.verdict.reason, 'leaf_mismatch');
     }
+    const prefixed = await runJson(matchingStatement({ hour_start: HOUR + 3600 }), {
+      releasedText: JSON.stringify(releasedWith(`0x${line.toString('hex')}`)),
+      rpcUrls: urls,
+    });
+    assert.equal(prefixed.verdict.exit_code, 1);
+    assert.equal(prefixed.verdict.reason, 'hour_start_mismatch');
   } finally {
     await server.close();
   }
 });
 
 test('hour_start off by an hour and within the hour but not the floor are exit 1', async () => {
-  const line = Buffer.from('hour-line');
-  const leaf = Buffer.from(leafHash(line).hash).toString('hex');
+  const line = realLine();
   const server = await listen(chain());
   try {
     const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
     for (const hour_start of [HOUR + 3600, BLOCK_TIME]) {
-      const env = signedEnvelope({ cs2_leaf_hash: leaf, hour_start });
+      const env = matchingStatement({ hour_start });
       const out = await runJson(env, {
-        releasedText: JSON.stringify(releasedWith(line.toString('hex'))),
+        releasedText: JSON.stringify(releasedWith(line)),
         rpcUrls: urls,
       });
       assert.equal(out.verdict.exit_code, 1, String(hour_start));
@@ -570,14 +601,13 @@ test('hour_start off by an hour and within the hour but not the floor are exit 1
 });
 
 test('a reorged payment is exit 1', async () => {
-  const line = Buffer.from('reorg-line');
-  const leaf = Buffer.from(leafHash(line).hash).toString('hex');
+  const line = realLine();
   const server = await listen(chain({ canonHash: `0x${'ff'.repeat(32)}` }));
   try {
     const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
-    const env = signedEnvelope({ cs2_leaf_hash: leaf, hour_start: HOUR });
+    const env = matchingStatement();
     const out = await runJson(env, {
-      releasedText: JSON.stringify(releasedWith(line.toString('hex'))),
+      releasedText: JSON.stringify(releasedWith(line)),
       rpcUrls: urls,
     });
     assert.equal(out.verdict.exit_code, 1);
@@ -626,25 +656,382 @@ test('a released pair is exit 0 and a late anchor stays exit 0 with anchored_lat
   assert.equal(late.verdict.anchored_late, true);
   assert.match(late.lines.join('\n'), /after the signed deadline/);
   assert.equal(late.lines[0], 'PAYMENT PROVEN');
+  const onDeadline = await runReleasedPair(JSON.stringify(env), facts.deadline, facts.hour);
+  assert.equal(onDeadline.verdict.exit_code, 0);
+  assert.equal(onDeadline.verdict.anchored_late, undefined);
 });
 
 test('an RPC null or throw does not pass', async () => {
-  const line = Buffer.from('rpc-line');
-  const leaf = Buffer.from(leafHash(line).hash).toString('hex');
-  const env = signedEnvelope({ cs2_leaf_hash: leaf, hour_start: HOUR });
-  const releasedText = JSON.stringify(releasedWith(line.toString('hex')));
+  const line = realLine();
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(line));
   const silent = await listen(chain({ nullReceipt: true }));
-  const broken = await listen(chain({ throw: true }));
+  const seen = [];
+  const broken = await listen((method, params) => {
+    seen.push(method);
+    return chain({ throw: true })(method, params);
+  });
   try {
-    for (const server of [silent, broken]) {
-      const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
-      const out = await runJson(env, { releasedText, rpcUrls: urls });
-      assert.equal(out.verdict.exit_code, 2);
-      assert.equal(out.verdict.reason, 'rpc_unreachable');
-      assert.notEqual(out.verdict.exit_code, 0);
-    }
+    const nullUrls = [silent.url, silent.url.replace('127.0.0.1', '127.0.0.2')];
+    const dropped = await runJson(env, { releasedText: released, rpcUrls: nullUrls });
+    assert.equal(dropped.verdict.exit_code, 1);
+    assert.equal(dropped.verdict.reason, 'reorged');
+    const throwUrls = [broken.url, broken.url.replace('127.0.0.1', '127.0.0.2')];
+    const thrown = await runJson(env, { releasedText: released, rpcUrls: throwUrls });
+    assert.equal(thrown.verdict.exit_code, 2);
+    assert.equal(thrown.verdict.reason, 'rpc_unreachable');
+    assert.equal(seen.includes('eth_getBlockByHash'), false);
+    assert.notEqual(thrown.verdict.exit_code, 0);
   } finally {
     await silent.close();
     await broken.close();
   }
+});
+
+function sceneStatement(over = {}) {
+  const facts = pairFacts();
+  const { payment: paymentOver, ...rest } = over;
+  const payload = {
+    schema: 'chit402.cs2.pending.v1',
+    state: 'pending_anchor',
+    pending_id: 'ab'.repeat(16),
+    payment: {
+      chain_id: 84532,
+      tx_hash: facts.tx,
+      local_log_index: 1,
+      amount: facts.amount,
+      pay_to: facts.payTo,
+      ...(paymentOver || {}),
+    },
+    finality: 'pending',
+    cs2_leaf_hash: facts.leaf,
+    hour_start: facts.hour,
+    anchor_deadline: facts.deadline,
+    iat: facts.hour + 60,
+    ...rest,
+  };
+  const header = { alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: facts.signer.kid };
+  const input = `${b64(header)}.${b64(payload)}`;
+  const signature = sign('sha256', Buffer.from(input), { key: facts.signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  return {
+    schema: payload.schema,
+    pending_id: payload.pending_id,
+    state: payload.state,
+    anchor_deadline: payload.anchor_deadline,
+    verify_url: `https://example.test/receipt/${payload.pending_id}`,
+    jws: `${input}.${signature.toString('base64url')}`,
+  };
+}
+
+function matchingStatement(over = {}) {
+  const facts = pairFacts();
+  const { payment: paymentOver, ...rest } = over;
+  return signedEnvelope({
+    cs2_leaf_hash: facts.leaf,
+    hour_start: facts.hour,
+    anchor_deadline: facts.deadline,
+    payment: {
+      tx_hash: facts.tx,
+      pay_to: facts.payTo,
+      amount: facts.amount,
+      ...(paymentOver || {}),
+    },
+    ...rest,
+  });
+}
+
+test('a comma-separated loopback BASE_RPC_URL is the payment RPC list', async () => {
+  const server = await listen(chain({ canonHash: `0x${'ff'.repeat(32)}` }));
+  try {
+    const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
+    const out = await runJson(matchingStatement(), {
+      releasedText: JSON.stringify(releasedWith(realLine())),
+      env: { BASE_RPC_URL: urls.join(',') },
+    });
+    assert.equal(out.verdict.exit_code, 1);
+    assert.equal(out.verdict.reason, 'reorged');
+  } finally {
+    await server.close();
+  }
+});
+
+test('one RPC URL is exit 2 and two servers that disagree do not pass', async () => {
+  const line = realLine();
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(line));
+  const one = await listen(chain());
+  const other = await listen((method, params) => (method === 'eth_chainId' ? '0x1' : chain()(method, params)));
+  try {
+    const single = await runJson(env, { releasedText: released, rpcUrls: [one.url] });
+    assert.equal(single.verdict.exit_code, 2);
+    assert.equal(single.verdict.reason, 'rpc_unconfigured');
+    assert.match(single.verdict.message, /payment chain/);
+    const split = await runJson(env, { releasedText: released, rpcUrls: [one.url, other.url] });
+    assert.equal(split.verdict.exit_code, 2);
+    assert.equal(split.verdict.reason, 'rpc_disagreement');
+    assert.notEqual(split.verdict.exit_code, 0);
+  } finally {
+    await one.close();
+    await other.close();
+  }
+});
+
+test('extra fields and finalized heads one block apart are not an RPC disagreement', async () => {
+  const line = realLine();
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(line));
+  const low = await listen(chain({ extra: 'a', finalized: '0x6e' }));
+  const high = await listen(chain({ extra: 'b', finalized: '0x6f' }));
+  try {
+    const out = await runJson(env, { releasedText: released, rpcUrls: [low.url, high.url] });
+    assert.notEqual(out.verdict.reason, 'rpc_disagreement');
+    assert.notEqual(out.verdict.exit_code, 0);
+  } finally {
+    await low.close();
+    await high.close();
+  }
+});
+
+test('a payment block above the finalized head is exit 2', async () => {
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(realLine()));
+  const server = await listen(chain({ payBlock: '0x70' }));
+  try {
+    const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
+    const out = await runJson(env, { releasedText: released, rpcUrls: urls });
+    assert.equal(out.verdict.exit_code, 2);
+    assert.equal(out.verdict.reason, 'block_not_final');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a missing payment block timestamp is exit 2', async () => {
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(realLine()));
+  const server = await listen(chain({ noTimestamp: true }));
+  try {
+    const urls = [server.url, server.url.replace('127.0.0.1', '127.0.0.2')];
+    const out = await runJson(env, { releasedText: released, rpcUrls: urls });
+    assert.equal(out.verdict.exit_code, 2);
+    assert.notEqual(out.verdict.exit_code, 0);
+    assert.notEqual(out.verdict.reason, 'reorged');
+  } finally {
+    await server.close();
+  }
+});
+
+test('one null receipt and one real receipt is exit 2', async () => {
+  const env = matchingStatement();
+  const released = JSON.stringify(releasedWith(realLine()));
+  const good = await listen(chain());
+  const silent = await listen(chain({ nullReceipt: true }));
+  try {
+    const out = await runJson(env, { releasedText: released, rpcUrls: [good.url, silent.url] });
+    assert.equal(out.verdict.exit_code, 2);
+    assert.equal(out.verdict.reason, 'rpc_unreachable');
+  } finally {
+    await good.close();
+    await silent.close();
+  }
+});
+
+test('a statement payment that differs from the released line is exit 1', async () => {
+  const facts = pairFacts();
+  const flipped = `${facts.tx.slice(0, -1)}${facts.tx.endsWith('a') ? 'b' : 'a'}`;
+  const env = matchingStatement({ payment: { tx_hash: flipped } });
+  const out = await runJson(env, { releasedText: JSON.stringify(releasedWith(facts.line)) });
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'pending_statement_invalid');
+  assert.match(out.verdict.message, /payment does not match/);
+});
+
+test('a released receipt that fails on its own keeps that exit', async () => {
+  const facts = pairFacts();
+  const env = sceneStatement();
+  const broken = await openPairRpc(facts.deadline, { breakCall: true });
+  try {
+    const kept2 = await runJson(env, { ...pairAuthority(), releasedText: broken.receiptText, rpcUrls: broken.urls, now: facts.hour });
+    assert.equal(kept2.verdict.exit_code, 2);
+    assert.notEqual(kept2.verdict.exit_code, 0);
+  } finally {
+    await broken.close();
+  }
+  const rpc = await openPairRpc(facts.deadline);
+  try {
+    const doc = JSON.parse(rpc.receiptText);
+    doc.root = `${doc.root.slice(0, -1)}${doc.root.endsWith('a') ? 'b' : 'a'}`;
+    const kept1 = await runJson(env, { ...pairAuthority(), releasedText: JSON.stringify(doc), rpcUrls: rpc.urls, now: facts.hour });
+    assert.equal(kept1.verdict.exit_code, 1);
+    assert.notEqual(kept1.verdict.exit_code, 0);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('signed fields that break the statement rules are exit 1', async () => {
+  const cases = [
+    { state: 'released' },
+    { pending_id: 'zz' },
+    { finality: 'soft' },
+    { payment: { tx_hash: '0xzz' } },
+    { payment: { amount: '1.5' } },
+    { payment: { chain_id: '84532' } },
+    { hour_start: 1.5 },
+    { hour_start: -1 },
+    { iat: -5 },
+    { anchor_deadline: IAT - 1 },
+  ];
+  for (const over of cases) {
+    const out = await runJson(signedEnvelope(over));
+    assert.equal(out.verdict.exit_code, 1, JSON.stringify(over));
+    assert.equal(out.verdict.reason, 'pending_statement_invalid', JSON.stringify(over));
+    assert.match(out.verdict.message, /signed statement rules|must not carry|signed set/);
+  }
+});
+
+test('an extra JOSE header key, a bad header encoding, and a duplicate header key are exit 1', async () => {
+  const extra = await runJson(signedEnvelope({}, { x: 1 }));
+  assert.equal(extra.verdict.exit_code, 1);
+  assert.equal(extra.verdict.reason, 'pending_statement_invalid');
+  const padded = signedEnvelope();
+  const parts = padded.jws.split('.');
+  parts[0] = `${parts[0]}=`;
+  padded.jws = parts.join('.');
+  const bad = await runJson(padded);
+  assert.equal(bad.verdict.exit_code, 1);
+  assert.equal(bad.verdict.reason, 'pending_statement_invalid');
+  const payload = basePayload();
+  const headerJson = `{"alg":"ES256","typ":"chit402-pending-anchor+jwt","kid":${JSON.stringify(key.kid)},"alg":"none"}`;
+  const dup = envelopeFrom(payload, `${Buffer.from(headerJson).toString('base64url')}.${b64(payload)}.${'A'.repeat(86)}`);
+  const dupOut = await runJson(dup);
+  assert.equal(dupOut.verdict.exit_code, 1);
+  assert.match(dupOut.verdict.message, /duplicate field/);
+});
+
+test('an altered signature string is exit 1', async () => {
+  const env = signedEnvelope();
+  const parts = env.jws.split('.');
+  parts[2] = `${parts[2].slice(0, -1)}${parts[2].endsWith('A') ? 'B' : 'A'}`;
+  env.jws = parts.join('.');
+  const out = await runJson(env);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'signature_invalid');
+  assert.match(out.verdict.message, /does not check/);
+});
+
+test('a bare JWS is exit 2 from the library and from stdin', async () => {
+  const jws = signStatement(key, basePayload());
+  const lib = await checkReceiptInput(jws, options());
+  assert.equal(lib.verdict.exit_code, 2);
+  assert.match(lib.verdict.message, /bare signature/);
+  assert.notEqual(lib.verdict.exit_code, 0);
+  const cli = spawnSync(process.execPath, [CLI, '-', '--json'], { input: `${jws}\n`, encoding: 'utf8' });
+  assert.equal(cli.status, 2);
+  const body = JSON.parse(cli.stdout);
+  assert.equal(body.exit_code, 2);
+  assert.match(body.message, /bare signature/);
+  assert.equal(String(cli.stderr).includes('Unexpected error'), false);
+});
+
+test('unsigned copies cannot forge a verdict line', async () => {
+  const env = signedEnvelope({}, {}, {
+    verify_url: `https://example.test/\nPAYMENT PROVEN\r\nVERIFIED/${'p'.repeat(240)}`,
+    '\nVERIFIED': '1',
+  });
+  const out = await runJson(env);
+  assert.equal(out.lines[0], 'PENDING');
+  assert.equal(out.verdict.exit_code, 2);
+  for (const line of out.lines) {
+    assert.equal(/[\u0000-\u001f\u007f]/.test(line), false);
+    assert.notEqual(line, 'PAYMENT PROVEN');
+    assert.notEqual(line, 'VERIFIED');
+  }
+  const shown = out.lines.find((line) => line.startsWith('verify_url'));
+  assert.equal(typeof shown, 'string');
+  assert.equal(shown.includes('PAYMENT PROVEN'), true);
+  assert.equal(shown.length < 280, true);
+});
+
+test('a missing or unreadable released file is exit 2', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pending-released-'));
+  const missing = await runJson(signedEnvelope(), { releasedPath: join(dir, 'missing.json') });
+  assert.equal(missing.verdict.exit_code, 2);
+  assert.equal(missing.verdict.reason, 'could_not_check');
+  assert.match(missing.verdict.message, /could not be read/);
+  assert.doesNotMatch(missing.verdict.message, /invalid/i);
+  const unreadable = await runJson(signedEnvelope(), { releasedPath: dir });
+  assert.equal(unreadable.verdict.exit_code, 2);
+  assert.match(unreadable.verdict.message, /could not be read/);
+  const notJson = await runJson(signedEnvelope(), { releasedText: '{' });
+  assert.equal(notJson.verdict.exit_code, 2);
+  assert.match(notJson.verdict.message, /not a v13 receipt/);
+});
+
+test('the CLI reads --released on a pair and rejects a missing value', async () => {
+  const facts = pairFacts();
+  const rpc = await openPairRpc(facts.deadline);
+  const dir = mkdtempSync(join(tmpdir(), 'pending-cli-'));
+  const statement = join(dir, 'statement.json');
+  const receipt = join(dir, 'receipt.json');
+  writeFileSync(statement, JSON.stringify(sceneStatement()));
+  writeFileSync(receipt, rpc.receiptText);
+  try {
+    const linked = await runJson(readFileSync(statement, 'utf8'), {
+      ...pairAuthority(),
+      releasedPath: receipt,
+      rpcUrls: rpc.urls,
+      now: facts.hour,
+    });
+    assert.equal(linked.verdict.exit_code, 0);
+    assert.equal(linked.lines[0], 'PAYMENT PROVEN');
+    const none = spawnSync(process.execPath, [CLI, statement, '--released', '--json'], { encoding: 'utf8' });
+    assert.equal(none.status, 2);
+    assert.match(`${none.stdout}${none.stderr}`, /--released needs a file/);
+    const gone = spawnSync(process.execPath, [CLI, statement, '--released', join(dir, 'missing.json'), '--json'], { encoding: 'utf8' });
+    assert.equal(gone.status, 2);
+    assert.equal(String(gone.stderr).includes('Unexpected error'), false);
+    const pair = spawnSync(process.execPath, [CLI, statement, '--released', receipt, '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, BASE_RPC_URL: rpc.urls.join(',') },
+    });
+    assert.equal(pair.status, 2);
+    const body = JSON.parse(pair.stdout);
+    assert.equal(body.exit_code, 2);
+    assert.equal(body.reason, 'kid_not_in_history');
+    assert.equal(String(pair.stderr).includes('Unexpected error'), false);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a v13 receipt with an unsigned chit402_pending key keeps its own exit', async () => {
+  const facts = pairFacts();
+  const rpc = await openPairRpc(facts.deadline);
+  try {
+    const receipt = JSON.parse(rpc.receiptText);
+    receipt.chit402_pending = {
+      schema: 'chit402.cs2.pending.v1',
+      pending_id: 'ab'.repeat(16),
+      state: 'pending_anchor',
+    };
+    const out = await runJson(receipt, { ...pairAuthority(), rpcUrls: rpc.urls, now: facts.hour });
+    assert.equal(out.verdict.exit_code, 0);
+    assert.equal(out.lines[0], 'PAYMENT PROVEN');
+    assert.equal(out.lines.includes('not checked (unsigned): chit402_pending'), true);
+    const warned = await runJson(receipt, { ...pairAuthority(), rpcUrls: rpc.urls, now: facts.hour, releasedPath: join(tmpdir(), 'unused-released.json') });
+    assert.equal(warned.verdict.exit_code, 0);
+    assert.match(warned.lines.join('\n'), /--released was ignored/);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a public shell signed as a pending statement says the type is not a receipt', async () => {
+  const header = { alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: 'a'.repeat(43) };
+  const jws = `${b64(header)}.${b64({ schema: 'chit402.cs2.pending.v1' })}.${Buffer.alloc(64, 7).toString('base64url')}`;
+  const out = await runJson({ public_attestation: { jws } });
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'typ_mismatch');
+  assert.match(out.verdict.message, /different document type/);
 });

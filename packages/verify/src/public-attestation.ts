@@ -146,7 +146,8 @@ export function publicReceiptPayload(claims: PublicReceiptClaims): string {
 
 /**
  * Parse without trusting: header keys, typ, tag, canonical form, allowlist.
- * Any failure is `invalid_jws` (exit 1). Nothing here checks the signature.
+ * The pending-anchor typ is `typ_mismatch`. Every other failure is
+ * `invalid_jws` (exit 1). Nothing here checks the signature.
  */
 export function parsePublicAttestation(jws: unknown): ParsedPublicAttestation {
   if (typeof jws !== 'string' || jws.length === 0 || jws.length > 8192) return fail('invalid_jws', 'not a jws string');

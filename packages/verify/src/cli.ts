@@ -28,8 +28,9 @@ Usage:
 The on-chain payer check runs by default. Exit 0 is VERIFIED only when that
 check ran and passed, with the signature, the key window, the log, and the
 anchor. A payer, payee, or amount mismatch is exit 1 INVALID. An RPC that
-does not answer, returns null, or errors, a missing payer field, an unsigned
-public shell, or an unsupported rail is exit 2 COULD_NOT_CHECK.
+does not answer or errors, a missing payer field, an unsigned public shell,
+or an unsupported rail is exit 2 COULD_NOT_CHECK. --released without a file
+is exit 2. A dropped payment that every RPC reports as null is exit 1.
 
 Exit codes:
   0  VERIFIED           every check passed, including the payer
@@ -71,7 +72,7 @@ function removedFlagMessage(argv: string[]): string | null {
     }
     if (arg === '--released') {
       const value = argv[i + 1];
-      if (!value || value.startsWith('-')) return 'removed in 0.4: --released needs a file';
+      if (!value || value.startsWith('-')) return '--released needs a file';
       i += 1;
       continue;
     }
@@ -190,6 +191,7 @@ async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const jsonEarly = argv.includes('--json');
   const removed = removedFlagMessage(argv);
+  if (removed === '--released needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
 
   const args = parseLocked(argv);
@@ -223,6 +225,7 @@ async function main(): Promise<number> {
   const outcome = await checkReceiptInput(args.positionals[0], {
     issuerHistoryBytes,
     releasedPath: args.releasedFile,
+    env: process.env,
   });
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');

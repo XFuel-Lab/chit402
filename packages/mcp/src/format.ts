@@ -7,16 +7,29 @@
 import { XFuelApiError } from 'xfuel-sdk';
 import { pendingStatementCopies } from './receipt-fields.js';
 
-const PENDING_LINE = 'PENDING: signed promise, still awaiting an anchor.';
+const COPY_CAP = 200;
+
+function safeCopy(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x1f || code === 0x7f) continue;
+    out += ch;
+    if (out.length >= COPY_CAP) break;
+  }
+  return out;
+}
+
+const PENDING_LINE = 'PENDING: signed promise, still awaiting an anchor. signature not checked here.';
 const HELD_LINE = 'payment received; the completion cannot be resent; do not pay again; fetch the statement from verify_url with the original payment header';
 
 function pendingStatementText(structured: Record<string, unknown>): string | null {
   const copies = pendingStatementCopies(structured);
   if (!copies) return null;
   const parts = [
-    copies.pending_id ? `pending_id ${copies.pending_id} (not checked, unsigned copy)` : '',
-    copies.deadline ? `deadline ${copies.deadline} (not checked, unsigned copy)` : '',
-    copies.verify_url ? `verify_url ${copies.verify_url} (not checked, unsigned copy)` : '',
+    copies.pending_id ? `pending_id ${safeCopy(copies.pending_id)} (not checked, unsigned copy)` : '',
+    copies.deadline ? `deadline ${safeCopy(copies.deadline)} (not checked, unsigned copy)` : '',
+    copies.verify_url ? `verify_url ${safeCopy(copies.verify_url)} (not checked, unsigned copy)` : '',
   ].filter(Boolean);
   return `${PENDING_LINE} ${parts.join('; ')}. Check it with chit402-verify.`;
 }

@@ -75,6 +75,11 @@ export interface V13Options {
    * Omitted callers keep the same verdict bytes.
    */
   anchorBlockOut?: { block: number | null };
+  /**
+   * When set, the public RPC URLs the anchor chain was read from are written
+   * here. Omitted callers keep the same verdict bytes.
+   */
+  anchorRpcOut?: { urls: string[] };
 }
 
 type MerkleModule = {
@@ -940,6 +945,7 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
   const chainId = line?.chainId ?? null;
   const plan = chainId == null ? { publicUrls: [], keyed: null } : rpcPlan(chainId, options);
   const slots = rpcSlots(plan);
+  if (options.anchorRpcOut) options.anchorRpcOut.urls = [...plan.publicUrls];
   const base: Partial<V13World> = {
     history,
     snapshotSigned: true,

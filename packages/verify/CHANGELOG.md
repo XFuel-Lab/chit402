@@ -8,7 +8,8 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 ### Added: pending statement
 - A document with schema `chit402.cs2.pending.v1`, or a body carrying `chit402_pending` with that schema, is read as a signed promise. It is not a receipt. The statement alone is exit 2 (`pending_anchor`, or `anchor_overdue` after the signed deadline). Exit 0 is the released v13 receipt passed with `--released`, when that receipt verifies on its own and the statement leaf matches. A late anchor stays exit 0 and adds `anchored_late`.
 - The statement signature is required and the only accepted algorithm is ES256. A stripped signature is exit 1. Any other algorithm is exit 2. The kid is resolved through the same issuer history and key window as a receipt, at the statement's signed `iat`.
-- `verify_url` is shown as an unsigned copy and is not fetched. A statement alone does not search for an anchor. Version stays `0.5.0-pre.0`. Not published. Publishable only after the issuer-history ceremony.
+- `verify_url` is shown as an unsigned copy and is not fetched. Control characters and newlines are stripped from unsigned copies, and each copy is capped at 200 characters. A statement alone does not search for an anchor. Version stays `0.5.0-pre.0`. Not published. Publishable only after the issuer-history ceremony.
+- A missing or unreadable `--released` file is exit 2. A payment that every RPC reports as null is exit 1 `reorged`. The statement's signed payment fields must match the released line. A v13 receipt that also carries `chit402_pending` keeps its own exit and labels that key `not checked`.
 
 ### Fixed: already-served outer possession `session`
 - A top-level outer `session` that is 64 lowercase hex, while the signed `session` claim is JSON `null`, is reported as `not_covered_by_signature` instead of `claim_mismatch`. The exit code is whatever the other checks give. The label does not turn a 1 or a 2 into 0. Nothing else is tolerated.

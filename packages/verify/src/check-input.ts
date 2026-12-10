@@ -653,7 +653,8 @@ export async function verifyPublicShell(
   }
   const parsed = parsePublicAttestation(att && typeof att === 'object' ? att.jws : null);
   if (!parsed.ok || !parsed.claims) {
-    return publicVerdict(opts, 'invalid', 'invalid_jws', { ...could, shape: 'fail' }, null, null, null);
+    const reason = parsed.reason === 'typ_mismatch' ? 'typ_mismatch' : 'invalid_jws';
+    return publicVerdict(opts, 'invalid', reason, { ...could, shape: 'fail' }, null, null, null);
   }
   const claims = parsed.claims;
   const checks: PublicChecks = { ...could, shape: 'pass' };
@@ -900,6 +901,26 @@ function linesOutcome(verdict: VerifyVerdict): CheckReceiptOutcome {
   return { verdict, lines: humanVerdictLines(verdict), report: 'lines' };
 }
 
+function noteNonPending(verdict: VerifyVerdict, receipt: unknown, options: CheckReceiptOptions): VerifyVerdict {
+  const extra: string[] = [];
+  if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+    && Object.prototype.hasOwnProperty.call(receipt, 'chit402_pending')) {
+    extra.push('not checked (unsigned): chit402_pending');
+  }
+  const released = (typeof options.releasedPath === 'string' && options.releasedPath !== '')
+    || (typeof options.releasedText === 'string' && options.releasedText !== '');
+  if (released) extra.push('--released was ignored because this input is not a pending statement.');
+  if (extra.length === 0) return verdict;
+  return { ...verdict, prints: [...(verdict.prints ?? []), ...extra] };
+}
+
+function withoutPendingKey(receipt: XFuelReceipt): XFuelReceipt {
+  if (!Object.prototype.hasOwnProperty.call(receipt, 'chit402_pending')) return receipt;
+  const copy = { ...receipt } as XFuelReceipt & { chit402_pending?: unknown };
+  delete copy.chit402_pending;
+  return copy;
+}
+
 function barePendingOutcome(): CheckReceiptOutcome {
   return linesOutcome(barePendingVerdict(packageVersion()));
 }
@@ -1023,7 +1044,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     return linesOutcome(verdict);
   }
   if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
-    const verdict = await verifyV13Document(receipt, carryTestSnapshot(options, {
+    const verdict = await verifyV13Document(withoutPendingKey(receipt), carryTestSnapshot(options, {
       issuerHistoryBytes: options.issuerHistoryBytes ?? null,
       trustedKids,
       fetchImpl: options.fetchImpl,
@@ -1031,7 +1052,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrls: options.rpcUrls,
       rawText,
     }));
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
   const checkPayer = options.checkPayer !== false;
   let resolved: ResolvedIssuerHistory;
@@ -1090,7 +1111,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       logInclusion: 'unclaimed',
       anchor: 'unclaimed',
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
 
   const unsigned = typeof receipt.issuer_signature?.jws !== 'string' || receipt.issuer_signature.jws.length === 0;
@@ -1109,7 +1130,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrl: options.rpcUrl,
       trustedKids,
     });
-    if (publicResult) return linesOutcome(publicResult);
+    if (publicResult) return linesOutcome(noteNonPending(publicResult, receipt, options));
     let logInclusion: CheckState | 'unclaimed' = 'unclaimed';
     let anchorState: CheckState | 'unclaimed' = 'unclaimed';
     let logReason: string | null = 'signed_receipt_unavailable';
@@ -1133,7 +1154,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       anchor: anchorState,
       notInLog: logReason === 'not_in_log',
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
 
   const result = await verifyReceipt(receipt, carryTestSnapshot(options, {
@@ -1209,7 +1230,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     };
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
-  return linesOutcome(verdict);
+  return linesOutcome(noteNonPending(verdict, receipt, options));
 }
 
 function stderrVerdict(reason: string): VerifyVerdict {

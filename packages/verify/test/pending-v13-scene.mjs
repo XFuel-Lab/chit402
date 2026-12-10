@@ -201,6 +201,10 @@ function listen(handler) {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       seen.push(body);
       const result = handler(body.method, body.params);
+      if (result === 'throw') {
+        res.end('not-json');
+        return;
+      }
       res.setHeader('content-type', 'application/json');
       if (result && result.error) {
         res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: result.code ?? -32000, message: result.error } }));
@@ -689,16 +693,50 @@ function popcountMismatchProof() {
   return Buffer.concat([Buffer.alloc(32), Buffer.alloc(32, 0x11)]).toString('hex');
 }
 
+export function pairAuthority() {
+  return {
+    trustedKids: [signer.kid],
+    [TEST_SNAPSHOT]: { issuerHistory: { document: doc, bytes: JSON.stringify(doc) } },
+  };
+}
+
 export function pairFacts() {
   return {
     signer,
     doc,
     leaf: built.leaf,
+    line: Buffer.from(built.line).toString('hex'),
     hour: HOUR,
     tx: `0x${built.payment.txHash}`,
     payTo: `0x${built.payment.to}`,
+    from: `0x${built.payment.from}`,
     amount: String(built.payment.value),
     deadline: HOUR + 10800,
+  };
+}
+
+export function releasedText() {
+  return JSON.stringify(servedFrom(built, headA));
+}
+
+export async function openPairRpc(anchorTimestamp, over = {}) {
+  const handler = chainHandler(sceneA);
+  const wrapped = (method, params) => {
+    if (over.breakCall && method === 'eth_call') return 'throw';
+    if (method === 'eth_getBlockByNumber' && String(params[0]).toLowerCase() === '0x69') {
+      return {
+        number: '0x69',
+        timestamp: `0x${Number(anchorTimestamp).toString(16)}`,
+        hash: `0x${'ef'.repeat(32)}`,
+      };
+    }
+    return handler(method, params);
+  };
+  const server = await listen(wrapped);
+  return {
+    urls: rpcPair(server.url),
+    receiptText: releasedText(),
+    close: server.close,
   };
 }
 

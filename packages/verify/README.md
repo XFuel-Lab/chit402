@@ -197,7 +197,7 @@ This matches `SP1ProofHooks.computePaymentCommitment` on-chain.
 | 1 | `INVALID`. Tamper, a bad signature, a revoked key, a payer mismatch, `NOT_IN_LOG` |
 | 2 | `COULD_NOT_CHECK`. The log, the anchor, or the payer was not checked. An RPC timeout, a null or error result, a missing payer field, an unsigned public shell, or an unsupported rail is this code |
 
-The command is `chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--json]`. `-h`/`--help` and `-V`/`--version` exit 0. Any other flag, and any argument after `--`, exits 1. `unsupported_version` is exit 2 and is decided before any chain RPC. No flag turns it into a pass.
+The command is `chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--json]`. `-h`/`--help` and `-V`/`--version` exit 0. `--released` without a file is exit 2. Any other flag, and any argument after `--`, exits 1. `unsupported_version` is exit 2 and is decided before any chain RPC. No flag turns it into a pass.
 
 Already-served paid copies may carry a top-level possession `session` (64 lowercase hex) that was attached after signing, while the signed claim is `null`. `chit402-verify` 0.5.0 labels that one path `not covered by signature`. The exit code stays whatever the other checks give, and the label does not turn a failure into a pass. The session value is not printed. Public `verify_url` bodies never included that field, so their results are unchanged. Any other difference, including a `session` that is not that exact pair, is still `claim_mismatch`.
 
@@ -213,9 +213,11 @@ The verifier trusts the endpoint it reads, as in 0.4.9: a confirmation from the 
 
 ## Pending statement
 
-A document whose top-level schema is `chit402.cs2.pending.v1`, or a JSON body that carries `chit402_pending` with that schema, is a signed promise that an anchor is still to come. It is not a receipt. Exit 0 is never printed for the statement alone. Pass the released v13 receipt with `--released <receipt.json>`. The library takes the same file as `releasedText` or `releasedPath`, and takes `now` as unix seconds. The CLI uses the system clock.
+A document whose top-level schema is `chit402.cs2.pending.v1`, or a JSON body that carries `chit402_pending` with that schema, is a signed promise that an anchor is still to come. It is not a receipt. Exit 0 is never printed for the statement alone. Pass the released v13 receipt with `--released <receipt.json>`. A missing or unreadable `--released` file is exit 2. The library takes the same file as `releasedText` or `releasedPath`, and takes `now` as unix seconds. The CLI uses the system clock. `--released` on an input that is not a pending statement is ignored, and the verdict keeps that input's own exit.
 
-`verify_url` is shown and labeled as an unsigned copy. It is not fetched. A statement alone does not search the chain for an anchor. A bare compact JWS is exit 2: wrap it in the pending-statement envelope.
+A v13 receipt that also carries `chit402_pending` stays a receipt. The extra key is labeled `not checked` and does not change the receipt's exit.
+
+`verify_url` and other unsigned copies are shown with control characters and newlines removed, and each copy is capped at 200 characters. They are not fetched. A statement alone does not search the chain for an anchor. A bare compact JWS is exit 2: wrap it in the pending-statement envelope.
 
 - `pending_anchor` — no anchor was given with the statement. Exit 2. The human line is PENDING.
 - `anchor_overdue` — the signed deadline has passed and no anchor was given. Exit 2. The human line is PENDING. `--json` sets `deadline_passed` true. The clock does not make this exit 1.
@@ -224,7 +226,7 @@ A document whose top-level schema is `chit402.cs2.pending.v1`, or a JSON body th
 - `pending_statement_invalid` — the statement does not match the signed statement rules, or an envelope copy differs from the signed value. Exit 1.
 - `unsupported_alg` — the signature algorithm is not ES256, so it was not checked. Exit 2.
 
-A released receipt that verifies on its own is exit 0. If the anchor block time is after the signed deadline, the exit stays 0 and the pair adds `anchored_late`.
+A released receipt that verifies on its own is exit 0. If the anchor block time is after the signed deadline, the exit stays 0 and the pair adds `anchored_late`. An anchor time equal to the deadline is on time. The statement's signed chain, tx hash, amount, and payTo must equal the released line. A mismatch is exit 1. A receipt that exits 1 or 2 on its own keeps that exit. A payment transaction that every configured RPC reports as null is exit 1 `reorged`. One RPC URL, or RPCs that do not agree on the fields the decision reads, is exit 2.
 
 ## Receipts issued before the public log (Oct 2, 2026)
 
