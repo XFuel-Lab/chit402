@@ -35,6 +35,7 @@ import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
 import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
+import { createSupersedingStatement } from './pending-statement.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -907,9 +908,10 @@ async function reconcileReorged(session, leaves) {
       if (!rebuilt) continue;
       const caller = readV13Runtime() && readV13Runtime().caller;
       const oldSha = createHash('sha256').update(Buffer.from(row.line, 'hex')).digest('hex');
+      let booked = null;
       if (caller) {
         const intake = openIntake(dir, { io });
-        bookLeaf(intake, {
+        booked = bookLeaf(intake, {
           paymentRef: row.paymentRef,
           line: rebuilt,
           caller,
@@ -917,6 +919,11 @@ async function reconcileReorged(session, leaves) {
           hourStart: Number.isSafeInteger(row.hourStart) ? row.hourStart : null,
           txHash: leaf.txHash,
         });
+      }
+      if (booked && booked.rebooked === true && typeof booked.row?.pendingStatement === 'string' && booked.row.pendingStatement.length > 0) {
+        try {
+          await createSupersedingStatement(booked.row, dir);
+        } catch { /* the rebooked line stays; the previous statement stays if the new one is not stored */ }
       }
       continue;
     }

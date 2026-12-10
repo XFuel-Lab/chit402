@@ -32,6 +32,7 @@ import {
   readIntakeLeaves,
   readOwnedPending,
   setHouseIntakeDir,
+  noteServedFields,
   writeRefund,
 } from '../../chit-store/intake.js';
 import { decisionHoldResult } from './x402-flags.js';
@@ -424,9 +425,9 @@ export async function withLock(key, fn) {
   }
 }
 
-function houseContent() {
+function houseContent(servedDigest) {
   const hex = (n) => randomBytes(n).toString('hex');
-  return {
+  const content = {
     ...SAMPLE.content,
     uuid: hex(16),
     sellerIdHash: hex(32),
@@ -436,12 +437,16 @@ function houseContent() {
     responseDigest: hex(32),
     saltC: hex(32),
   };
+  if (typeof servedDigest === 'string' && /^[0-9a-f]{64}$/.test(servedDigest)) {
+    content.contentDigest = servedDigest;
+  }
+  return content;
 }
 
-function coreLine(payment) {
+function coreLine(payment, servedDigest) {
   const encoded = encodeLine({
     payment,
-    content: houseContent(),
+    content: houseContent(servedDigest),
     sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
   });
   if (!encoded.ok) {
@@ -829,7 +834,7 @@ async function issueV13(input) {
           localLogIndex,
           txHash,
           saltP: randomBytes(32).toString('hex'),
-        });
+        }, input.servedDigest);
       } catch (err) {
         note(input, 'intake_not_booked');
         void err;
@@ -844,6 +849,14 @@ async function issueV13(input) {
         paymentHash: input.paymentHash,
         txHash,
       }));
+      if (booked && booked.ok === true && typeof input.servedDigest === 'string') {
+        try {
+          noteServedFields(intakeDirOf(input), key.hex, input.task && input.task.meta && input.task.meta.served);
+        } catch (err) {
+          note(input, 'served_not_built');
+          void err;
+        }
+      }
       if (!booked || booked.ok !== true) {
         if (booked && booked.reason === 'intake_not_booked') return intakeBusy(input);
         if (booked && booked.reason === 'intake_unavailable') return intakeUnavailable(input);
