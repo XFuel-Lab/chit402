@@ -90,6 +90,10 @@ export interface VerifyVerdict {
   not_covered_by_signature?: NotCoveredBySignature[];
   /** v13 only. The lines check 4 prints on a verified receipt. */
   prints?: string[];
+  /** Pending statement alone, after the signed deadline. Exit stays 2. */
+  deadline_passed?: true;
+  /** Released receipt verified, and the anchor block time is after the deadline. Exit stays 0. */
+  anchored_late?: true;
   /** v13 only. Set when a live issuer-history document was refused. */
   live_extension?: string | null;
   verifier: {
@@ -703,7 +707,12 @@ export function overallLine(verdict: VerifyVerdict, legacyOverall?: string | nul
   if (verdict.result === 'verified_public') return 'VERIFIED_PUBLIC';
   if (verdict.reason === 'not_in_log') return 'NOT_IN_LOG';
   if (verdict.result === 'invalid') return 'INVALID';
-  if (legacyOverall === 'pending' || verdict.reason === 'pending' || verdict.reason === 'pending_anchor') return 'PENDING';
+  if (
+    legacyOverall === 'pending'
+    || verdict.reason === 'pending'
+    || verdict.reason === 'pending_anchor'
+    || verdict.reason === 'anchor_overdue'
+  ) return 'PENDING';
   if (legacyOverall === 'partial') return 'PARTIAL';
   return 'COULD_NOT_CHECK';
 }
@@ -849,4 +858,9 @@ export const VERDICT_DOC_ANCHORS = [
   'legacy_form_not_allowlisted',
   'payer_binding_invalid',
   'fixed_head_invalid',
+  'anchor_overdue',
+  'leaf_mismatch',
+  'hour_start_mismatch',
+  'pending_statement_invalid',
+  'unsupported_alg',
 ] as const;

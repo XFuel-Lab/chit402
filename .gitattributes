@@ -23,6 +23,7 @@ packages/cs2-core/ecdsa/curves.js text eol=lf
 packages/cs2-core/ecdsa/recover.js text eol=lf
 packages/cs2-core/key-status/status.mjs text eol=lf
 packages/cs2-core/smt-fixtures/** -text
+packages/verify/test/fixtures/pending-goldens/** -text
 services/gateway/test/fixtures/served-record/** -text
 packages/verify/vendor/cs2-core/eip712/domain.mjs text eol=lf
 packages/verify/vendor/cs2-core/eip712/index.mjs text eol=lf

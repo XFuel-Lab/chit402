@@ -974,14 +974,15 @@ test('honest receipt --json output with no --issuer-history is byte-identical to
   assert.equal(run.stdout, HONEST_JSON);
 });
 
-test('source scan: CLI accepts only --issuer-history, --json and the existing help/version flags', () => {
+test('source scan: CLI accepts only --issuer-history, --released, --json and the existing help/version flags', () => {
   const src = readFileSync(fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(/--issuer-history <file>/.test(src), 'help names --issuer-history');
+  assert.ok(/--released <file>/.test(src), 'help names --released');
   assert.ok(/--json/.test(src), 'help names --json');
   assert.ok(/-h, --help/.test(src), 'help names help');
   assert.ok(/-V, --version/.test(src), 'help names version');
   assert.ok(/'--no-issuer-history': 'removed in 0\.4: the history check is always on'/.test(src), 'history check stays on');
-  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes only --issuer-history before positionals');
+  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--released' && argv\[i \+ 1\]\) \{\n\s+parsed\.releasedFile = argv\[\+\+i\];\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes only --issuer-history and --released before positionals');
   assert.ok(/if \(arg === '--json' \|\| arg === '--help' \|\| arg === '-h' \|\| arg === '--version' \|\| arg === '-V'\) continue;/.test(src), 'removed-flag scan allows only json, help and version');
 });
 

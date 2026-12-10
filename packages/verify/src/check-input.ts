@@ -6,6 +6,12 @@
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import {
+  barePendingVerdict,
+  isBarePendingJws,
+  pendingSchemaOf,
+  verifyPendingDocument,
+} from './pending-statement.js';
+import {
   verifyReceipt,
   verifyRefusal,
   isRefusalDocument,
@@ -647,7 +653,8 @@ export async function verifyPublicShell(
   }
   const parsed = parsePublicAttestation(att && typeof att === 'object' ? att.jws : null);
   if (!parsed.ok || !parsed.claims) {
-    return publicVerdict(opts, 'invalid', 'invalid_jws', { ...could, shape: 'fail' }, null, null, null);
+    const reason = parsed.reason === 'typ_mismatch' ? 'typ_mismatch' : 'invalid_jws';
+    return publicVerdict(opts, 'invalid', reason, { ...could, shape: 'fail' }, null, null, null);
   }
   const claims = parsed.claims;
   const checks: PublicChecks = { ...could, shape: 'pass' };
@@ -745,6 +752,11 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       throw err;
     }
     const text = stripOneLeadingBom(readFileSync(0, 'utf8'));
+    if (isBarePendingJws(text)) {
+      const err = new Error('bare pending');
+      (err as { code?: string }).code = 'BARE_PENDING';
+      throw err;
+    }
     return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
   }
   let url: string | null = null;
@@ -789,6 +801,11 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     throw err;
   }
   const text = stripOneLeadingBom(readFileSync(target, 'utf8'));
+  if (isBarePendingJws(text)) {
+    const err = new Error('bare pending');
+    (err as { code?: string }).code = 'BARE_PENDING';
+    throw err;
+  }
   return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
 }
 
@@ -859,6 +876,13 @@ export interface CheckReceiptOptions {
   solanaRpcUrl?: string;
   /** Test seam. Not a CLI flag. */
   fetchImpl?: typeof fetch;
+  /** Unix seconds. The CLI uses the system clock. */
+  now?: number;
+  /** Released v13 receipt beside a pending statement. */
+  releasedPath?: string | null;
+  /** Library form of the released receipt. A `{` string is JSON, not a path. */
+  releasedText?: string | null;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface CheckReceiptOutcome {
@@ -875,6 +899,30 @@ export interface CheckReceiptOutcome {
 
 function linesOutcome(verdict: VerifyVerdict): CheckReceiptOutcome {
   return { verdict, lines: humanVerdictLines(verdict), report: 'lines' };
+}
+
+function noteNonPending(verdict: VerifyVerdict, receipt: unknown, options: CheckReceiptOptions): VerifyVerdict {
+  const extra: string[] = [];
+  if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+    && Object.prototype.hasOwnProperty.call(receipt, 'chit402_pending')) {
+    extra.push('not checked (unsigned): chit402_pending');
+  }
+  const released = (typeof options.releasedPath === 'string' && options.releasedPath !== '')
+    || (typeof options.releasedText === 'string' && options.releasedText !== '');
+  if (released) extra.push('--released was ignored because this input is not a pending statement.');
+  if (extra.length === 0) return verdict;
+  return { ...verdict, prints: [...(verdict.prints ?? []), ...extra] };
+}
+
+function withoutPendingKey(receipt: XFuelReceipt): XFuelReceipt {
+  if (!Object.prototype.hasOwnProperty.call(receipt, 'chit402_pending')) return receipt;
+  const copy = { ...receipt } as XFuelReceipt & { chit402_pending?: unknown };
+  delete copy.chit402_pending;
+  return copy;
+}
+
+function barePendingOutcome(): CheckReceiptOutcome {
+  return linesOutcome(barePendingVerdict(packageVersion()));
 }
 
 /**
@@ -914,6 +962,9 @@ async function logTimeCheck(
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
   const publicInput = options.publicInput === true;
   const target = publicInput ? String(raw ?? '').trim() : String(raw ?? '');
+  if (isBarePendingJws(target)) {
+    return barePendingOutcome();
+  }
   let receipt: XFuelReceipt;
   let receiptOrigin: string | null = null;
   let rawText: string | null = null;
@@ -954,6 +1005,10 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rawText = loaded.text;
     }
   } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
+    if (code === 'BARE_PENDING') {
+      return barePendingOutcome();
+    }
     const failure = inputFailure(err, target);
     if (failure.status === 2) {
       const verdict = buildVerifyVerdict({
@@ -972,8 +1027,24 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   }
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
+  if (pendingSchemaOf(receipt)) {
+    const verdict = await verifyPendingDocument(receipt, rawText, {
+      version: packageVersion(),
+      now: options.now,
+      releasedPath: options.releasedPath ?? null,
+      releasedText: options.releasedText ?? null,
+      issuerHistoryBytes: options.issuerHistoryBytes ?? null,
+      trustedKids,
+      rpcUrl: options.rpcUrl,
+      rpcUrls: options.rpcUrls,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      snapshotOptions: options,
+    });
+    return linesOutcome(verdict);
+  }
   if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
-    const verdict = await verifyV13Document(receipt, carryTestSnapshot(options, {
+    const verdict = await verifyV13Document(withoutPendingKey(receipt), carryTestSnapshot(options, {
       issuerHistoryBytes: options.issuerHistoryBytes ?? null,
       trustedKids,
       fetchImpl: options.fetchImpl,
@@ -981,7 +1052,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrls: options.rpcUrls,
       rawText,
     }));
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
   const checkPayer = options.checkPayer !== false;
   let resolved: ResolvedIssuerHistory;
@@ -1040,7 +1111,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       logInclusion: 'unclaimed',
       anchor: 'unclaimed',
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
 
   const unsigned = typeof receipt.issuer_signature?.jws !== 'string' || receipt.issuer_signature.jws.length === 0;
@@ -1059,7 +1130,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrl: options.rpcUrl,
       trustedKids,
     });
-    if (publicResult) return linesOutcome(publicResult);
+    if (publicResult) return linesOutcome(noteNonPending(publicResult, receipt, options));
     let logInclusion: CheckState | 'unclaimed' = 'unclaimed';
     let anchorState: CheckState | 'unclaimed' = 'unclaimed';
     let logReason: string | null = 'signed_receipt_unavailable';
@@ -1083,7 +1154,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       anchor: anchorState,
       notInLog: logReason === 'not_in_log',
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteNonPending(verdict, receipt, options));
   }
 
   const result = await verifyReceipt(receipt, carryTestSnapshot(options, {
@@ -1159,7 +1230,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     };
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
-  return linesOutcome(verdict);
+  return linesOutcome(noteNonPending(verdict, receipt, options));
 }
 
 function stderrVerdict(reason: string): VerifyVerdict {

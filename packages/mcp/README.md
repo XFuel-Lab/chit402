@@ -6,7 +6,7 @@ MCP server for Chit402. Seven tools. The paid door is `chat_completions`.
 
 **Book:** `register_agent`, then `get_agent_book` (read-only, possession-gated last-N spend). The book tool does not set or clear a budget.
 
-**Prove it:** `verify_receipt` (the `chit402-verify` verdict: VERIFIED, INVALID, or COULD_NOT_CHECK; issuer host only). SP1 settlement proofs are not offered.
+**Prove it:** `verify_receipt` (the `chit402-verify` verdict: VERIFIED, INVALID, or COULD_NOT_CHECK; issuer host only). SP1 settlement proofs are not offered. A chat body that carries `chit402_pending` is shown as PENDING: a signed promise, still awaiting an anchor. It is not a receipt. A 409 `payment_outcome_held` handle says the payment was received and the completion cannot be resent.
 
 **Price and health:** `quote_task`, `get_health`.
 
