@@ -5,6 +5,21 @@
  * `structuredContent` (the raw JSON), so MCP clients can render either.
  */
 import { XFuelApiError } from 'xfuel-sdk';
+import { pendingStatementCopies } from './receipt-fields.js';
+
+const PENDING_LINE = 'PENDING: signed promise, still awaiting an anchor.';
+const HELD_LINE = 'payment received; the completion cannot be resent; do not pay again; fetch the statement from verify_url with the original payment header';
+
+function pendingStatementText(structured: Record<string, unknown>): string | null {
+  const copies = pendingStatementCopies(structured);
+  if (!copies) return null;
+  const parts = [
+    copies.pending_id ? `pending_id ${copies.pending_id} (not checked, unsigned copy)` : '',
+    copies.deadline ? `deadline ${copies.deadline} (not checked, unsigned copy)` : '',
+    copies.verify_url ? `verify_url ${copies.verify_url} (not checked, unsigned copy)` : '',
+  ].filter(Boolean);
+  return `${PENDING_LINE} ${parts.join('; ')}. Check it with chit402-verify.`;
+}
 
 /** Cap response size so a huge payload never blows out the client context. */
 export const CHARACTER_LIMIT = 20_000;
@@ -23,7 +38,8 @@ export function ok(structured: Record<string, unknown>, summary?: string): ToolR
   if (json.length > CHARACTER_LIMIT) {
     json = json.slice(0, CHARACTER_LIMIT) + '\n… (truncated)';
   }
-  const text = summary ? `${summary}\n\n${json}` : json;
+  const pendingText = pendingStatementText(structured);
+  const text = pendingText ? `${pendingText}\n\n${json}` : (summary ? `${summary}\n\n${json}` : json);
   return {
     content: [{ type: 'text', text }],
     structuredContent: structured,
@@ -41,7 +57,8 @@ export function fail(message: string): ToolResult {
 /** Shared hold sentence for describeError and the stamp/pay tools. */
 export function describeHold(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null;
-  const body = data as { pending_id?: unknown; verify_url?: unknown; status?: unknown; message?: unknown };
+  const body = data as { pending_id?: unknown; verify_url?: unknown; status?: unknown; message?: unknown; code?: unknown };
+  if (body.code === 'payment_outcome_held') return HELD_LINE;
   const pendingId = typeof body.pending_id === 'string' ? body.pending_id : '';
   if (!pendingId) {
     return body.message === 'Do not pay again.' ? 'Do not pay again.' : null;

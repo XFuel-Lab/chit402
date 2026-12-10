@@ -9,6 +9,7 @@ import {
   type X402Challenge,
   selectAccept,
 } from './x402.js';
+import { renderPaymentOutcomeHeld, renderPendingStatement } from './receipt.js';
 
 export {
   type X402Accept,
@@ -44,6 +45,7 @@ export {
   type Es256Jwk,
   type Jwks,
 } from './receipt.js';
+export { renderPaymentOutcomeHeld, renderPendingStatement };
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -851,6 +853,10 @@ export class XFuelClient {
       params,
       { validateStatus: acceptStatus },
     );
+    const firstHeld = renderPaymentOutcomeHeld(first.data);
+    if (firstHeld) {
+      throw new XFuelApiError(firstHeld, first.status, 'payment_outcome_held', undefined, { body: first.data });
+    }
     const firstHold = paymentHoldOf(first.data);
     if (firstHold) throw paymentHoldError(first.status, firstHold, first.data);
     const firstFallback = doNotPayAgainError(first.data, first.status);
@@ -870,6 +876,10 @@ export class XFuelClient {
       params,
       { headers, validateStatus: acceptStatus },
     );
+    const secondHeld = renderPaymentOutcomeHeld(second.data);
+    if (secondHeld) {
+      throw new XFuelApiError(secondHeld, second.status, 'payment_outcome_held', undefined, { body: second.data });
+    }
     const secondHold = paymentHoldOf(second.data);
     if (secondHold) throw paymentHoldError(second.status, secondHold, second.data);
     const secondFallback = doNotPayAgainError(second.data, second.status);
