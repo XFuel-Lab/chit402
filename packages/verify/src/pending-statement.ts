@@ -73,7 +73,7 @@ const BARE_EXIT: 0 | 1 | 2 = 2;
 
 const PENDING_ID = /^[0-9a-f]{32}$/;
 const LEAF_HEX = /^[0-9a-f]{64}$/;
-const TX_HASH = /^0x[0-9a-f]{64}$/;
+const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const PAY_TO = /^0x[0-9a-f]{40}$/;
 const AMOUNT = /^(0|[1-9][0-9]*)$/;
 
@@ -101,6 +101,7 @@ function safeUnsigned(value: string): string {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
     if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue;
+    if ((code >= 0x200b && code <= 0x200f) || code === 0x061c || code === 0xfeff) continue;
     out += ch;
     if (out.length >= UNSIGNED_CAP) break;
   }
@@ -858,6 +859,10 @@ function rebuiltDigest(bindingId: string, salt: string, responseText: string): s
 const MATCHED_LINE = 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)';
 const MISMATCH_LINE = 'served: does not match what you supplied';
 const RECEIVED_LINE = 'received: not_signed';
+const VERDICT_INVALID_LINE = 'served: not_checked (verdict_invalid)';
+const PREDECESSOR_LINE = 'served: not_checked (predecessor_not_supplied)';
+const CHAIN_LINK = 'A superseding statement does not name the hash of the previous statement.';
+const STATEMENT_LIST_CAP = 32;
 
 function withPrints(verdict: VerifyVerdict, lines: string[]): VerifyVerdict {
   if (lines.length === 0) return verdict;
@@ -904,6 +909,16 @@ export function annotateServed(
   const response = typeof input.responseText === 'string' ? input.responseText : null;
   const asked = salt != null || response != null;
   const record = input.record;
+  if (verdict.exit_code === 1 && record != null) {
+    if (servedRecordShape(record) && salt != null && response != null) {
+      const bindingId = input.bindingId;
+      const digest = bindingId ? rebuiltDigest(bindingId, salt, response) : null;
+      if (digest == null || digest !== record.digest) {
+        return withPrints(verdict, [MISMATCH_LINE, RECEIVED_LINE]);
+      }
+    }
+    return withPrints(verdict, [VERDICT_INVALID_LINE, RECEIVED_LINE]);
+  }
   if (!servedRecordShape(record)) {
     if (!asked && (record == null)) return verdict;
     if (record != null) return withPrints(verdict, [`served: not_checked (unknown_form)`, RECEIVED_LINE]);
@@ -930,6 +945,25 @@ function jwsHash(jws: string): string {
   return createHash('sha256').update(Buffer.from(jws, 'utf8')).digest('hex');
 }
 
+function chainBody(payload: StatementPayload): Record<string, unknown> {
+  return {
+    schema: payload.schema,
+    state: payload.state,
+    pending_id: payload.pending_id,
+    payment: {
+      chain_id: payload.payment.chain_id,
+      tx_hash: payload.payment.tx_hash,
+      local_log_index: payload.payment.local_log_index,
+      amount: payload.payment.amount,
+      pay_to: payload.payment.pay_to,
+    },
+    finality: payload.finality,
+    cs2_leaf_hash: payload.cs2_leaf_hash,
+    hour_start: payload.hour_start,
+    anchor_deadline: payload.anchor_deadline,
+  };
+}
+
 function chainMessage(
   members: { payload: StatementPayload; jws: string }[],
   topJws: string,
@@ -937,28 +971,30 @@ function chainMessage(
   const hashes = new Map<string, { payload: StatementPayload; jws: string }>();
   for (const item of members) {
     const hash = jwsHash(item.jws);
-    if (hashes.has(hash)) return 'A superseding statement does not name the hash of the previous statement.';
+    if (hashes.has(hash)) return CHAIN_LINK;
     hashes.set(hash, item);
   }
   const referenced = new Set<string>();
   for (const item of members) {
     if (typeof item.payload.supersedes !== 'string') continue;
     if (!hashes.has(item.payload.supersedes)) {
-      return 'A superseding statement does not name the hash of the previous statement.';
+      return CHAIN_LINK;
     }
     if (item.payload.supersedes === jwsHash(item.jws)) {
-      return 'A superseding statement does not name the hash of the previous statement.';
+      return CHAIN_LINK;
     }
     referenced.add(item.payload.supersedes);
   }
-  const newest = members.filter((item) => !referenced.has(jwsHash(item.jws)));
-  if (newest.length !== 1 || newest[0].jws !== topJws) {
-    return 'A superseding statement does not name the hash of the previous statement.';
+  const unique = [...hashes.values()];
+  const newest = unique.filter((item) => !referenced.has(jwsHash(item.jws)));
+  const top = newest[0];
+  if (newest.length !== 1 || !top || top.jws !== topJws) {
+    return CHAIN_LINK;
   }
-  const digest = members[0].payload.served?.digest ?? null;
-  const servedAt = members[0].payload.served?.served_at ?? null;
-  const binding = statementBinding(members[0].payload);
-  for (const item of members) {
+  const digest = unique[0]?.payload.served?.digest ?? null;
+  const servedAt = unique[0]?.payload.served?.served_at ?? null;
+  const binding = unique[0] ? statementBinding(unique[0].payload) : null;
+  for (const item of unique) {
     if ((item.payload.served?.digest ?? null) !== digest) {
       return 'The superseding statements do not share one served digest.';
     }
@@ -968,6 +1004,38 @@ function chainMessage(
     if (statementBinding(item.payload) !== binding) {
       return 'The superseding statements do not share one payment binding.';
     }
+  }
+  const oldest = unique.filter((item) => {
+    const prev = item.payload.supersedes;
+    return typeof prev !== 'string' || !hashes.has(prev);
+  });
+  if (oldest.length !== 1) return CHAIN_LINK;
+  const root = oldest[0];
+  if (!root) return CHAIN_LINK;
+  const ordered = [root];
+  const seen = new Set<string>([jwsHash(root.jws)]);
+  while (ordered.length < unique.length) {
+    const prev = ordered[ordered.length - 1];
+    if (!prev) return CHAIN_LINK;
+    const prevHash = jwsHash(prev.jws);
+    const next = unique.filter((item) => item.payload.supersedes === prevHash);
+    if (next.length !== 1) return CHAIN_LINK;
+    const step = next[0];
+    if (!step) return CHAIN_LINK;
+    const nextHash = jwsHash(step.jws);
+    if (seen.has(nextHash)) return CHAIN_LINK;
+    ordered.push(step);
+    seen.add(nextHash);
+  }
+  const firstText = rfcValue(chainBody(ordered[0].payload));
+  if (firstText == null) return CHAIN_LINK;
+  for (let i = 1; i < ordered.length; i += 1) {
+    const current = ordered[i];
+    const earlier = ordered[i - 1];
+    if (!current || !earlier) return CHAIN_LINK;
+    const text = rfcValue(chainBody(current.payload));
+    if (text == null || text !== firstText) return CHAIN_LINK;
+    if (current.payload.iat < earlier.payload.iat) return CHAIN_LINK;
   }
   return null;
 }
@@ -1470,9 +1538,10 @@ async function readPendingDocument(
     });
   }
 
-  if (payload.served) {
+  const servedDigest = payload.served ? payload.served.digest : null;
+  if (servedDigest != null) {
     const lineDigest = await contentDigestOf(line);
-    if (lineDigest == null || lineDigest !== payload.served.digest) {
+    if (lineDigest == null || lineDigest !== servedDigest) {
       return statementVerdict({
         version,
         result: 'invalid',
@@ -1588,12 +1657,7 @@ async function chainFailure(
 ): Promise<string | null> {
   if (options.chainCheck === false) return null;
   const priors = options.priorStatements ?? [];
-  if (priors.length === 0) {
-    if (typeof payload.supersedes === 'string') {
-      return 'A superseding statement does not name the hash of the previous statement.';
-    }
-    return null;
-  }
+  if (priors.length === 0) return null;
   const members: { payload: StatementPayload; jws: string }[] = [{ payload, jws }];
   for (const prior of priors) {
     const opened = await readPendingDocument(prior, null, {
@@ -1604,6 +1668,7 @@ async function chainFailure(
       releasedText: null,
       servedResponseText: null,
       servedSalt: null,
+      // now is 0 so an older statement's deadline is not read as overdue while the chain is linked.
       now: 0,
     });
     if (opened.exit_code !== 2 || opened.reason !== 'pending_anchor') {
@@ -1634,13 +1699,22 @@ export async function verifyPendingDocument(
     if (!asked) return verdict;
     return withPrints(verdict, ['served: not_checked (missing_record)']);
   }
-  return annotateServed(verdict, {
+  let noted = annotateServed(verdict, {
     record: payload.served ?? null,
     bindingId: statementBinding(payload),
     responseText: options.servedResponseText,
     salt: options.servedSalt,
     legacy: false,
   });
+  const priors = options.priorStatements ?? [];
+  if (
+    options.chainCheck !== false
+    && typeof payload.supersedes === 'string'
+    && priors.length === 0
+  ) {
+    noted = withPrints(noted, [PREDECESSOR_LINE]);
+  }
+  return noted;
 }
 
 export async function verifyStatementList(
@@ -1658,6 +1732,16 @@ export async function verifyStatementList(
       check: { shape: 'fail' },
     });
   }
+  if (items.length > STATEMENT_LIST_CAP) {
+    return statementVerdict({
+      version: options.version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'A statement array is at most 32 statements.',
+      check: { shape: 'fail' },
+    });
+  }
   const opened: { value: unknown; payload: StatementPayload; jws: string }[] = [];
   for (const item of items) {
     const verdict = await readPendingDocument(item, null, {
@@ -1668,6 +1752,7 @@ export async function verifyStatementList(
       releasedText: null,
       servedResponseText: null,
       servedSalt: null,
+      // now is 0 so an older statement's deadline is not read as overdue while the chain is linked.
       now: 0,
     });
     if (verdict.exit_code !== 2 || verdict.reason !== 'pending_anchor') return verdict;
@@ -1696,7 +1781,7 @@ export async function verifyStatementList(
       result: 'invalid',
       exit: 1,
       reason: 'pending_statement_invalid',
-      message: 'A superseding statement does not name the hash of the previous statement.',
+      message: CHAIN_LINK,
       check: { signature: 'pass', shape: 'pass' },
     });
   }
