@@ -100,6 +100,7 @@ function safeUnsigned(value: string): string {
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue;
     out += ch;
     if (out.length >= UNSIGNED_CAP) break;
   }
@@ -118,6 +119,14 @@ export interface PendingReadOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   snapshotOptions?: unknown;
+  /** Buyer's saved response JSON. Absent means the served digest is not checked. */
+  servedResponseText?: string | null;
+  /** 64 lowercase hex. Absent means the served digest is not checked. */
+  servedSalt?: string | null;
+  /** Older statements in a superseding chain. The newest is the one compared to the line. */
+  priorStatements?: readonly unknown[] | null;
+  /** A chain member skips its own link check. The parent checks the whole chain. */
+  chainCheck?: boolean;
 }
 
 interface StatementPayload {
@@ -136,6 +145,15 @@ interface StatementPayload {
   hour_start: number;
   anchor_deadline: number;
   iat: number;
+  served?: ServedRecord;
+  supersedes?: string;
+}
+
+interface ServedRecord {
+  form: string;
+  digest: string;
+  served_at: number;
+  route: string;
 }
 
 function safeInt(value: unknown): value is number {
@@ -274,6 +292,24 @@ function copiesDiffer(envelope: Record<string, unknown>, payload: StatementPaylo
     || envelope.pending_id !== payload.pending_id;
 }
 
+const SERVED_FORM = 'chit402-served-body-v1';
+const SERVED_PROFILE = 'openai-chat-v1';
+const SERVED_DOMAIN = 'chit402-served/v1';
+const SERVED_CONTENT_MAX = 1048576;
+
+function servedRecordShape(value: unknown): value is ServedRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row);
+  if (keys.length !== 4) return false;
+  if (keys[0] !== 'form' || keys[1] !== 'digest' || keys[2] !== 'served_at' || keys[3] !== 'route') return false;
+  if (row.form !== SERVED_FORM) return false;
+  if (typeof row.digest !== 'string' || !LEAF_HEX.test(row.digest)) return false;
+  if (!safeInt(row.served_at)) return false;
+  if (typeof row.route !== 'string' || row.route.length === 0 || row.route.length > 300) return false;
+  return true;
+}
+
 function schemaProblem(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return 'The pending statement does not match the signed statement rules.';
@@ -283,7 +319,23 @@ function schemaProblem(payload: unknown): string | null {
     return 'The statement carries a field it must not carry.';
   }
   const keys = Object.keys(row);
-  if (keys.length !== PAYLOAD_KEYS.length || PAYLOAD_KEYS.some((key, index) => keys[index] !== key)) {
+  if (keys.length < PAYLOAD_KEYS.length || PAYLOAD_KEYS.some((key, index) => keys[index] !== key)) {
+    return 'The statement fields are not the signed set, in order.';
+  }
+  let rest = keys.slice(PAYLOAD_KEYS.length);
+  if (rest[0] === 'served') {
+    if (!servedRecordShape(row.served)) {
+      return 'The pending statement does not match the signed statement rules.';
+    }
+    rest = rest.slice(1);
+  }
+  if (rest[0] === 'supersedes') {
+    if (typeof row.supersedes !== 'string' || !LEAF_HEX.test(row.supersedes)) {
+      return 'The pending statement does not match the signed statement rules.';
+    }
+    rest = rest.slice(1);
+  }
+  if (rest.length !== 0) {
     return 'The statement fields are not the signed set, in order.';
   }
   if (row.schema !== PENDING_SCHEMA || row.state !== 'pending_anchor') {
@@ -484,6 +536,20 @@ function lineBytes(receipt: unknown): Uint8Array | null {
   return new Uint8Array(Buffer.from(lineBody, 'hex'));
 }
 
+async function contentDigestOf(line: Uint8Array): Promise<string | null> {
+  const href = pathToFileURL(join(dirname(__filename), '../vendor/cs2-core/line/index.mjs')).href;
+  const mod = await import(href) as {
+    contentOffsets: () => Array<[string, number, number]>;
+    LAYOUT: { content: number };
+  };
+  const row = mod.contentOffsets().find((item) => item[0] === 'contentDigest');
+  if (!row) return null;
+  const start = mod.LAYOUT.content + row[1];
+  const size = row[2];
+  if (line.length < start + size) return null;
+  return Buffer.from(line.subarray(start, start + size)).toString('hex');
+}
+
 function bytesHex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('hex');
 }
@@ -554,7 +620,385 @@ function readReleased(options: PendingReadOptions): { text: string } | { error: 
   return { text: '' };
 }
 
-export async function verifyPendingDocument(
+function wellFormed(str: string): boolean {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = str.charCodeAt(i + 1);
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return false;
+      i += 1;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function utf16Compare(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function rfcValue(value: unknown): string | null {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'boolean') return value ? 'true' : 'false';
+  if (type === 'number') {
+    if (!Number.isFinite(value)) return null;
+    if (Object.is(value, -0)) return '0';
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'string') {
+    if (!wellFormed(value)) return null;
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      const child = value[i] === undefined ? 'null' : rfcValue(value[i]);
+      if (typeof child !== 'string') return null;
+      parts.push(child);
+    }
+    return `[${parts.join(',')}]`;
+  }
+  if (type === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>).sort(utf16Compare);
+    const parts: string[] = [];
+    const row = value as Record<string, unknown>;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key == null || row[key] === undefined) continue;
+      if (!wellFormed(key)) return null;
+      const child = rfcValue(row[key]);
+      if (typeof child !== 'string') return null;
+      parts.push(`${JSON.stringify(key)}:${child}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return null;
+}
+
+function rfc8785Bytes(value: unknown): Buffer | null {
+  const text = rfcValue(value);
+  if (typeof text !== 'string') return null;
+  return Buffer.from(text, 'utf8');
+}
+
+function houseBindingId(chainId: number, txHash: string, localLogIndex: number): string | null {
+  if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
+  const raw = String(txHash || '').toLowerCase().split(':').pop()?.replace(/^0x/, '') ?? '';
+  if (!LEAF_HEX.test(raw)) return null;
+  if (!Number.isSafeInteger(localLogIndex) || localLogIndex < 0) return null;
+  return `${chainId}:${raw}:${localLogIndex}`;
+}
+
+function digestServed(salt: Buffer, bindingId: string, canonical: Buffer): string | null {
+  if (!Buffer.isBuffer(salt) || salt.length !== 32) return null;
+  if (typeof bindingId !== 'string' || bindingId.length === 0) return null;
+  const id = Buffer.from(bindingId, 'utf8');
+  if (id.length === 0 || id.length > 255) return null;
+  if (!Buffer.isBuffer(canonical)) return null;
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64BE(BigInt(canonical.length));
+  const hash = createHash('sha256');
+  hash.update(Buffer.from(SERVED_DOMAIN, 'ascii'));
+  hash.update(Buffer.from([0]));
+  hash.update(salt);
+  hash.update(Buffer.from([id.length]));
+  hash.update(id);
+  hash.update(len);
+  hash.update(canonical);
+  return hash.digest('hex');
+}
+
+function canonicalServedBody(input: {
+  model: string;
+  content: string | null;
+  toolCalls: unknown;
+  finishReason: string;
+}): Buffer | null {
+  const model = input.model;
+  if (typeof model !== 'string' || model.length === 0) return null;
+  const toolCalls = input.toolCalls == null ? null : input.toolCalls;
+  if (toolCalls != null && !Array.isArray(toolCalls)) return null;
+  let content: string | null;
+  if (toolCalls) content = input.content == null || input.content === '' ? null : input.content;
+  else content = input.content == null ? null : input.content;
+  if (content != null && typeof content !== 'string') return null;
+  if (typeof content === 'string' && content.length > SERVED_CONTENT_MAX) return null;
+  const finish = typeof input.finishReason === 'string' && input.finishReason.length > 0
+    ? input.finishReason
+    : (toolCalls ? 'tool_calls' : 'stop');
+  const body = {
+    profile: SERVED_PROFILE,
+    model_served: model,
+    choices: [{
+      index: 0,
+      content,
+      tool_calls: toolCalls,
+      finish_reason: finish,
+    }],
+  };
+  return rfc8785Bytes(body);
+}
+
+function fromChoices(model: string, choices: unknown[]): {
+  model: string;
+  content: string | null;
+  toolCalls: unknown;
+  finishReason: string;
+} | null {
+  let content: string | null = null;
+  let saw = false;
+  let toolCalls: unknown = null;
+  let finish = '';
+  for (const choice of choices) {
+    if (!choice || typeof choice !== 'object' || Array.isArray(choice)) return null;
+    const row = choice as Record<string, unknown>;
+    const message = row.message && typeof row.message === 'object' && !Array.isArray(row.message)
+      ? row.message as Record<string, unknown>
+      : null;
+    const delta = row.delta && typeof row.delta === 'object' && !Array.isArray(row.delta)
+      ? row.delta as Record<string, unknown>
+      : null;
+    const src = message || delta;
+    if (src && Object.prototype.hasOwnProperty.call(src, 'content')) {
+      const raw = src.content;
+      if (raw == null) {
+        if (!saw) content = null;
+      } else if (typeof raw === 'string') {
+        content = saw && content != null ? content + raw : raw;
+        saw = true;
+      } else {
+        return null;
+      }
+    }
+    if (src && src.tool_calls != null) {
+      if (!Array.isArray(src.tool_calls)) return null;
+      toolCalls = src.tool_calls;
+    }
+    if (typeof row.finish_reason === 'string' && row.finish_reason.length > 0) finish = row.finish_reason;
+  }
+  return { model, content, toolCalls, finishReason: finish };
+}
+
+function choiceFromResponse(value: unknown): {
+  model: string;
+  content: string | null;
+  toolCalls: unknown;
+  finishReason: string;
+} | null {
+  if (Array.isArray(value)) {
+    let model = '';
+    let content: string | null = null;
+    let saw = false;
+    let toolCalls: unknown = null;
+    let finish = '';
+    for (const chunk of value) {
+      if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) return null;
+      const row = chunk as Record<string, unknown>;
+      if (typeof row.model === 'string' && row.model.length > 0) model = row.model;
+      if (Array.isArray(row.choices)) {
+        const part = fromChoices(model || 'pending', row.choices);
+        if (!part) return null;
+        if (typeof part.content === 'string') {
+          content = saw && content != null ? content + part.content : part.content;
+          saw = true;
+        }
+        if (part.toolCalls) toolCalls = part.toolCalls;
+        if (part.finishReason) finish = part.finishReason;
+      } else if (row.delta && typeof row.delta === 'object' && !Array.isArray(row.delta)) {
+        const delta = row.delta as Record<string, unknown>;
+        if (typeof delta.content === 'string') {
+          content = saw && content != null ? content + delta.content : delta.content;
+          saw = true;
+        } else if (delta.content != null) {
+          return null;
+        }
+        if (typeof row.finish_reason === 'string' && row.finish_reason.length > 0) finish = row.finish_reason;
+      } else if (typeof row.finish_reason === 'string') {
+        if (row.finish_reason.length > 0) finish = row.finish_reason;
+      } else {
+        return null;
+      }
+    }
+    if (model.length === 0) return null;
+    return { model, content, toolCalls, finishReason: finish };
+  }
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.model !== 'string' || row.model.length === 0) return null;
+  if (!Array.isArray(row.choices) || row.choices.length === 0) return null;
+  return fromChoices(row.model, row.choices);
+}
+
+export function servedResponseKnown(text: string): boolean {
+  try {
+    return choiceFromResponse(JSON.parse(text)) != null;
+  } catch {
+    return false;
+  }
+}
+
+function rebuiltDigest(bindingId: string, salt: string, responseText: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(responseText);
+  } catch {
+    return null;
+  }
+  const choice = choiceFromResponse(parsed);
+  if (!choice) return null;
+  const canonical = canonicalServedBody(choice);
+  if (!canonical) return null;
+  return digestServed(Buffer.from(salt, 'hex'), bindingId, canonical);
+}
+
+const MATCHED_LINE = 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)';
+const MISMATCH_LINE = 'served: does not match what you supplied';
+const RECEIVED_LINE = 'received: not_signed';
+
+function withPrints(verdict: VerifyVerdict, lines: string[]): VerifyVerdict {
+  if (lines.length === 0) return verdict;
+  return { ...verdict, prints: [...(verdict.prints ?? []), ...lines] };
+}
+
+const carriedPayload = new WeakMap<VerifyVerdict, StatementPayload>();
+
+function carry(verdict: VerifyVerdict, payload: StatementPayload): VerifyVerdict {
+  carriedPayload.set(verdict, payload);
+  return verdict;
+}
+
+function payloadFromTrusted(value: unknown, verdict: VerifyVerdict): StatementPayload | null {
+  if (verdict.checks.signature !== 'pass' || verdict.checks.shape !== 'pass') return null;
+  const envelope = envelopeOf(value);
+  if (!envelope || typeof envelope.jws !== 'string') return null;
+  const parts = envelope.jws.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as unknown;
+    if (schemaProblem(payload)) return null;
+    return payload as StatementPayload;
+  } catch {
+    return null;
+  }
+}
+
+function statementBinding(payload: StatementPayload): string | null {
+  return houseBindingId(payload.payment.chain_id, payload.payment.tx_hash, payload.payment.local_log_index);
+}
+
+export function annotateServed(
+  verdict: VerifyVerdict,
+  input: {
+    record: unknown;
+    bindingId: string | null;
+    responseText?: string | null;
+    salt?: string | null;
+    legacy?: boolean;
+  },
+): VerifyVerdict {
+  const salt = typeof input.salt === 'string' && input.salt.length > 0 ? input.salt : null;
+  const response = typeof input.responseText === 'string' ? input.responseText : null;
+  const asked = salt != null || response != null;
+  const record = input.record;
+  if (!servedRecordShape(record)) {
+    if (!asked && (record == null)) return verdict;
+    if (record != null) return withPrints(verdict, [`served: not_checked (unknown_form)`, RECEIVED_LINE]);
+    const reason = input.legacy ? 'old_receipt' : 'missing_record';
+    if (!asked) return verdict;
+    return withPrints(verdict, [`served: not_checked (${reason})`]);
+  }
+  if (salt == null || response == null) {
+    const reason = salt == null ? 'missing_salt' : 'missing_response';
+    return withPrints(verdict, [`served: not_checked (${reason})`, RECEIVED_LINE]);
+  }
+  const bindingId = input.bindingId;
+  if (bindingId == null || bindingId.length === 0) {
+    return withPrints(verdict, ['served: not_checked (missing_record)', RECEIVED_LINE]);
+  }
+  const digest = rebuiltDigest(bindingId, salt, response);
+  if (digest == null || digest !== record.digest) {
+    return withPrints(verdict, [MISMATCH_LINE, RECEIVED_LINE]);
+  }
+  return withPrints(verdict, [MATCHED_LINE, RECEIVED_LINE]);
+}
+
+function jwsHash(jws: string): string {
+  return createHash('sha256').update(Buffer.from(jws, 'utf8')).digest('hex');
+}
+
+function chainMessage(
+  members: { payload: StatementPayload; jws: string }[],
+  topJws: string,
+): string | null {
+  const hashes = new Map<string, { payload: StatementPayload; jws: string }>();
+  for (const item of members) {
+    const hash = jwsHash(item.jws);
+    if (hashes.has(hash)) return 'A superseding statement does not name the hash of the previous statement.';
+    hashes.set(hash, item);
+  }
+  const referenced = new Set<string>();
+  for (const item of members) {
+    if (typeof item.payload.supersedes !== 'string') continue;
+    if (!hashes.has(item.payload.supersedes)) {
+      return 'A superseding statement does not name the hash of the previous statement.';
+    }
+    if (item.payload.supersedes === jwsHash(item.jws)) {
+      return 'A superseding statement does not name the hash of the previous statement.';
+    }
+    referenced.add(item.payload.supersedes);
+  }
+  const newest = members.filter((item) => !referenced.has(jwsHash(item.jws)));
+  if (newest.length !== 1 || newest[0].jws !== topJws) {
+    return 'A superseding statement does not name the hash of the previous statement.';
+  }
+  const digest = members[0].payload.served?.digest ?? null;
+  const servedAt = members[0].payload.served?.served_at ?? null;
+  const binding = statementBinding(members[0].payload);
+  for (const item of members) {
+    if ((item.payload.served?.digest ?? null) !== digest) {
+      return 'The superseding statements do not share one served digest.';
+    }
+    if ((item.payload.served?.served_at ?? null) !== servedAt) {
+      return 'The superseding statements do not share one served time.';
+    }
+    if (statementBinding(item.payload) !== binding) {
+      return 'The superseding statements do not share one payment binding.';
+    }
+  }
+  return null;
+}
+
+export function servedUsageVerdict(
+  version: string,
+  salt: string | null | undefined,
+  responseText: string | null | undefined,
+): VerifyVerdict | null {
+  if (typeof salt === 'string' && salt.length > 0 && !LEAF_HEX.test(salt)) {
+    return statementVerdict({
+      version,
+      result: 'could_not_check',
+      exit: 2,
+      reason: 'could_not_check',
+      message: 'The served salt is not 64 hex characters.',
+    });
+  }
+  if (typeof responseText === 'string' && !servedResponseKnown(responseText)) {
+    return statementVerdict({
+      version,
+      result: 'could_not_check',
+      exit: 2,
+      reason: 'could_not_check',
+      message: 'The served response is not a known form.',
+    });
+  }
+  return null;
+}
+
+async function readPendingDocument(
   value: unknown,
   rawText: string | null,
   options: PendingReadOptions,
@@ -866,6 +1310,20 @@ export async function verifyPendingDocument(
     });
   }
 
+  const linked = await chainFailure(payload, jws, options);
+  if (linked) {
+    return statementVerdict({
+      version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: linked,
+      prints,
+      history,
+      check: { signature: 'pass', key_window: 'pass', shape: 'pass' },
+    });
+  }
+
   const released = readReleased(options);
   if ('error' in released) {
     return statementVerdict({
@@ -1012,6 +1470,22 @@ export async function verifyPendingDocument(
     });
   }
 
+  if (payload.served) {
+    const lineDigest = await contentDigestOf(line);
+    if (lineDigest == null || lineDigest !== payload.served.digest) {
+      return statementVerdict({
+        version,
+        result: 'invalid',
+        exit: 1,
+        reason: 'pending_statement_invalid',
+        message: 'The statement served digest does not equal the released line digest.',
+        prints,
+        history,
+        check: { signature: 'pass', key_window: 'pass', shape: 'pass' },
+      });
+    }
+  }
+
   const urls = urlsFor(payload.payment.chain_id, options);
   const txRead = await agreed(urls, 'eth_getTransactionReceipt', [payload.payment.tx_hash], payload.payment.chain_id);
   if (!txRead.ok) return rpcFail(txRead.reason, version, history, prints);
@@ -1021,7 +1495,7 @@ export async function verifyPendingDocument(
       result: 'invalid',
       exit: 1,
       reason: 'tx_not_found',
-      message: 'The payment transaction was not found.',
+      message: 'The payment transaction was not found on the configured RPCs.',
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },
@@ -1047,7 +1521,7 @@ export async function verifyPendingDocument(
       result: 'invalid',
       exit: 1,
       reason: 'reorged',
-      message: 'REORGED',
+      message: 'The payment transaction was seen, and then it was lost or moved.',
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },
@@ -1087,7 +1561,7 @@ export async function verifyPendingDocument(
     anchorBlockOut,
     anchorRpcOut,
   }));
-  if (receiptVerdict.exit_code !== 0) return receiptVerdict;
+  if (receiptVerdict.exit_code !== 0) return carry(receiptVerdict, payload);
   if (anchorBlockOut.block == null) return rpcFail('finality_unavailable', version, history, prints);
   const anchorHex = `0x${anchorBlockOut.block.toString(16)}`;
   const anchorUrls = anchorRpcOut.urls.length >= 2 ? anchorRpcOut.urls : urls;
@@ -1104,5 +1578,133 @@ export async function verifyPendingDocument(
   };
   if (late) pair.anchored_late = true;
   if (late) pair.prints = [...(pair.prints ?? []), 'The anchor block time is after the signed deadline.'];
-  return pair;
+  return carry(pair, payload);
+}
+
+async function chainFailure(
+  payload: StatementPayload,
+  jws: string,
+  options: PendingReadOptions,
+): Promise<string | null> {
+  if (options.chainCheck === false) return null;
+  const priors = options.priorStatements ?? [];
+  if (priors.length === 0) {
+    if (typeof payload.supersedes === 'string') {
+      return 'A superseding statement does not name the hash of the previous statement.';
+    }
+    return null;
+  }
+  const members: { payload: StatementPayload; jws: string }[] = [{ payload, jws }];
+  for (const prior of priors) {
+    const opened = await readPendingDocument(prior, null, {
+      ...options,
+      chainCheck: false,
+      priorStatements: null,
+      releasedPath: null,
+      releasedText: null,
+      servedResponseText: null,
+      servedSalt: null,
+      now: 0,
+    });
+    if (opened.exit_code !== 2 || opened.reason !== 'pending_anchor') {
+      return 'A superseding statement does not name the hash of the previous statement.';
+    }
+    const parsed = payloadFromTrusted(prior, opened);
+    const envelope = envelopeOf(prior);
+    if (!parsed || !envelope || typeof envelope.jws !== 'string') {
+      return 'A superseding statement does not name the hash of the previous statement.';
+    }
+    members.push({ payload: parsed, jws: envelope.jws });
+  }
+  return chainMessage(members, jws);
+}
+
+export async function verifyPendingDocument(
+  value: unknown,
+  rawText: string | null,
+  options: PendingReadOptions,
+): Promise<VerifyVerdict> {
+  const usage = servedUsageVerdict(options.version, options.servedSalt, options.servedResponseText);
+  if (usage) return usage;
+  const verdict = await readPendingDocument(value, rawText, options);
+  const payload = carriedPayload.get(verdict) ?? payloadFromTrusted(value, verdict);
+  if (!payload) {
+    const asked = (typeof options.servedSalt === 'string' && options.servedSalt.length > 0)
+      || typeof options.servedResponseText === 'string';
+    if (!asked) return verdict;
+    return withPrints(verdict, ['served: not_checked (missing_record)']);
+  }
+  return annotateServed(verdict, {
+    record: payload.served ?? null,
+    bindingId: statementBinding(payload),
+    responseText: options.servedResponseText,
+    salt: options.servedSalt,
+    legacy: false,
+  });
+}
+
+export async function verifyStatementList(
+  items: readonly unknown[],
+  rawText: string | null,
+  options: PendingReadOptions,
+): Promise<VerifyVerdict> {
+  if (items.length === 0) {
+    return statementVerdict({
+      version: options.version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'The pending statement does not match the signed statement rules.',
+      check: { shape: 'fail' },
+    });
+  }
+  const opened: { value: unknown; payload: StatementPayload; jws: string }[] = [];
+  for (const item of items) {
+    const verdict = await readPendingDocument(item, null, {
+      ...options,
+      chainCheck: false,
+      priorStatements: null,
+      releasedPath: null,
+      releasedText: null,
+      servedResponseText: null,
+      servedSalt: null,
+      now: 0,
+    });
+    if (verdict.exit_code !== 2 || verdict.reason !== 'pending_anchor') return verdict;
+    const parsed = payloadFromTrusted(item, verdict);
+    const envelope = envelopeOf(item);
+    if (!parsed || !envelope || typeof envelope.jws !== 'string') {
+      return statementVerdict({
+        version: options.version,
+        result: 'invalid',
+        exit: 1,
+        reason: 'pending_statement_invalid',
+        message: 'The pending statement does not match the signed statement rules.',
+        check: { shape: 'fail' },
+      });
+    }
+    opened.push({ value: item, payload: parsed, jws: envelope.jws });
+  }
+  const referenced = new Set<string>();
+  for (const item of opened) {
+    if (typeof item.payload.supersedes === 'string') referenced.add(item.payload.supersedes);
+  }
+  const newest = opened.filter((item) => !referenced.has(jwsHash(item.jws)));
+  if (newest.length !== 1) {
+    return statementVerdict({
+      version: options.version,
+      result: 'invalid',
+      exit: 1,
+      reason: 'pending_statement_invalid',
+      message: 'A superseding statement does not name the hash of the previous statement.',
+      check: { signature: 'pass', shape: 'pass' },
+    });
+  }
+  const head = newest[0];
+  const priors = opened.filter((item) => item.jws !== head.jws).map((item) => item.value);
+  return verifyPendingDocument(head.value, rawText, {
+    ...options,
+    priorStatements: priors,
+    chainCheck: true,
+  });
 }

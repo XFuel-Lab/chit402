@@ -3,7 +3,7 @@
  * chit402-verify — receipt verdict.
  *
  * Usage:
- *   chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--json]
+ *   chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--served-response <file>] [--served-salt <hex>] [--json]
  *
  * Exit codes:
  *   0 = VERIFIED (every check passed, including the on-chain payer check)
@@ -11,7 +11,7 @@
  *   2 = COULD_NOT_CHECK
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, packageVersion } from './check-input.js';
 import { buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
@@ -41,6 +41,8 @@ Exit codes:
 Flags:
   --issuer-history <file>   History that prefix-extends the bundled snapshot
   --released <file>         Released v13 receipt beside a pending statement
+  --served-response <file>  Saved response JSON for a served record
+  --served-salt <hex>       64 hex characters from the served salt header
   --json                    Print the verdict JSON
   -h, --help
   -V, --version
@@ -77,6 +79,20 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--served-response') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--served-response needs a file';
+      i += 1;
+      continue;
+    }
+    if (arg === '--served-salt') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-') || !/^[0-9a-f]{64}$/.test(value)) {
+        return '--served-salt needs 64 hex characters';
+      }
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -90,6 +106,8 @@ function parseLocked(argv: string[]): {
   version: boolean;
   issuerHistoryFile: string | null;
   releasedFile: string | null;
+  servedResponseFile: string | null;
+  servedSalt: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -98,6 +116,8 @@ function parseLocked(argv: string[]): {
     version: false,
     issuerHistoryFile: null as string | null,
     releasedFile: null as string | null,
+    servedResponseFile: null as string | null,
+    servedSalt: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -110,11 +130,32 @@ function parseLocked(argv: string[]): {
       parsed.issuerHistoryFile = argv[++i];
     } else if (arg === '--released' && argv[i + 1]) {
       parsed.releasedFile = argv[++i];
+    } else if (arg === '--served-response' && argv[i + 1]) {
+      parsed.servedResponseFile = argv[++i];
+    } else if (arg === '--served-salt' && argv[i + 1]) {
+      parsed.servedSalt = argv[++i];
     } else if (!arg.startsWith('-') || arg === '-') {
       parsed.positionals.push(arg);
     }
   }
   return parsed;
+}
+
+function loopbackHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/** Two or more loopback URLs in BASE_RPC_URL. A single URL stays on the default list. */
+function loopbackRpcList(raw: string | undefined): string[] | null {
+  if (typeof raw !== 'string' || !raw.includes(',')) return null;
+  const parts = raw.split(',').map((item) => item.trim()).filter((item) => item !== '');
+  if (parts.length < 2 || !parts.every(loopbackHost)) return null;
+  return parts;
 }
 
 function printLocked(verdict: VerifyVerdict, json: boolean): number {
@@ -188,11 +229,13 @@ async function finish(code: number): Promise<void> {
   }
 }
 
-async function main(): Promise<number> {
+export async function runCli(): Promise<number> {
   const argv = process.argv.slice(2);
   const jsonEarly = argv.includes('--json');
   const removed = removedFlagMessage(argv);
   if (removed === '--released needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
+  if (removed === '--served-response needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
+  if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
 
   const args = parseLocked(argv);
@@ -223,10 +266,26 @@ async function main(): Promise<number> {
     }
   }
 
+  let servedResponseText: string | null = null;
+  if (args.servedResponseFile) {
+    try {
+      servedResponseText = readFileSync(args.servedResponseFile, 'utf8');
+    } catch {
+      return lockedError(args.json, 2, 'The served response file could not be read.', 'could_not_check');
+    }
+  }
+
+  const loopback = loopbackRpcList(process.env.BASE_RPC_URL);
+  const env = loopback
+    ? { ...process.env, BASE_RPC_URL: loopback[0] }
+    : process.env;
   const outcome = await checkReceiptInput(args.positionals[0], {
     issuerHistoryBytes,
     releasedPath: args.releasedFile,
-    env: process.env,
+    servedResponseText,
+    servedSalt: args.servedSalt,
+    rpcUrls: loopback ?? undefined,
+    env,
   });
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
@@ -234,9 +293,21 @@ async function main(): Promise<number> {
   return printLocked(outcome.verdict, args.json);
 }
 
-main()
-  .then((code) => finish(code))
-  .catch((err) => {
-    console.error('Unexpected error:', err);
-    return finish(1);
-  });
+function isDirectRun(): boolean {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  try {
+    return realpathSync(__filename) === realpathSync(arg);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  runCli()
+    .then((code) => finish(code))
+    .catch((err) => {
+      console.error('Unexpected error:', err);
+      return finish(1);
+    });
+}
