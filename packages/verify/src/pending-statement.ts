@@ -73,7 +73,7 @@ const BARE_EXIT: 0 | 1 | 2 = 2;
 
 const PENDING_ID = /^[0-9a-f]{32}$/;
 const LEAF_HEX = /^[0-9a-f]{64}$/;
-const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+const TX_HASH = /^0x[0-9a-f]{64}$/;
 const PAY_TO = /^0x[0-9a-f]{40}$/;
 const AMOUNT = /^(0|[1-9][0-9]*)$/;
 
@@ -124,10 +124,13 @@ export interface PendingReadOptions {
   servedResponseText?: string | null;
   /** 64 lowercase hex. Absent means the served digest is not checked. */
   servedSalt?: string | null;
-  /** Older statements in a superseding chain. The newest is the one compared to the line. */
-  priorStatements?: readonly unknown[] | null;
   /** A chain member skips its own link check. The parent checks the whole chain. */
   chainCheck?: boolean;
+}
+
+/** Passed inside the statement list. Not part of the exported read options. */
+interface StatementChainOptions extends PendingReadOptions {
+  priorStatements?: readonly unknown[] | null;
 }
 
 interface StatementPayload {
@@ -862,6 +865,7 @@ const RECEIVED_LINE = 'received: not_signed';
 const VERDICT_INVALID_LINE = 'served: not_checked (verdict_invalid)';
 const PREDECESSOR_LINE = 'served: not_checked (predecessor_not_supplied)';
 const CHAIN_LINK = 'A superseding statement does not name the hash of the previous statement.';
+const CHAIN_BODY = 'The superseding statements do not share the copied statement fields.';
 const STATEMENT_LIST_CAP = 32;
 
 function withPrints(verdict: VerifyVerdict, lines: string[]): VerifyVerdict {
@@ -953,14 +957,9 @@ function chainBody(payload: StatementPayload): Record<string, unknown> {
     payment: {
       chain_id: payload.payment.chain_id,
       tx_hash: payload.payment.tx_hash,
-      local_log_index: payload.payment.local_log_index,
       amount: payload.payment.amount,
       pay_to: payload.payment.pay_to,
     },
-    finality: payload.finality,
-    cs2_leaf_hash: payload.cs2_leaf_hash,
-    hour_start: payload.hour_start,
-    anchor_deadline: payload.anchor_deadline,
   };
 }
 
@@ -1034,7 +1033,7 @@ function chainMessage(
     const earlier = ordered[i - 1];
     if (!current || !earlier) return CHAIN_LINK;
     const text = rfcValue(chainBody(current.payload));
-    if (text == null || text !== firstText) return CHAIN_LINK;
+    if (text == null || text !== firstText) return CHAIN_BODY;
     if (current.payload.iat < earlier.payload.iat) return CHAIN_LINK;
   }
   return null;
@@ -1069,7 +1068,7 @@ export function servedUsageVerdict(
 async function readPendingDocument(
   value: unknown,
   rawText: string | null,
-  options: PendingReadOptions,
+  options: StatementChainOptions,
 ): Promise<VerifyVerdict> {
   const version = options.version;
   const envelope = envelopeOf(value);
@@ -1653,7 +1652,7 @@ async function readPendingDocument(
 async function chainFailure(
   payload: StatementPayload,
   jws: string,
-  options: PendingReadOptions,
+  options: StatementChainOptions,
 ): Promise<string | null> {
   if (options.chainCheck === false) return null;
   const priors = options.priorStatements ?? [];
@@ -1689,6 +1688,14 @@ export async function verifyPendingDocument(
   rawText: string | null,
   options: PendingReadOptions,
 ): Promise<VerifyVerdict> {
+  return finishPendingDocument(value, rawText, options);
+}
+
+async function finishPendingDocument(
+  value: unknown,
+  rawText: string | null,
+  options: StatementChainOptions,
+): Promise<VerifyVerdict> {
   const usage = servedUsageVerdict(options.version, options.servedSalt, options.servedResponseText);
   if (usage) return usage;
   const verdict = await readPendingDocument(value, rawText, options);
@@ -1712,7 +1719,8 @@ export async function verifyPendingDocument(
     && typeof payload.supersedes === 'string'
     && priors.length === 0
   ) {
-    noted = withPrints(noted, [PREDECESSOR_LINE]);
+    const kept = (noted.prints ?? []).filter((line) => !line.startsWith('served:'));
+    noted = { ...noted, prints: [...kept, PREDECESSOR_LINE] };
   }
   return noted;
 }
@@ -1787,7 +1795,7 @@ export async function verifyStatementList(
   }
   const head = newest[0];
   const priors = opened.filter((item) => item.jws !== head.jws).map((item) => item.value);
-  return verifyPendingDocument(head.value, rawText, {
+  return finishPendingDocument(head.value, rawText, {
     ...options,
     priorStatements: priors,
     chainCheck: true,
