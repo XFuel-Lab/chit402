@@ -1,5 +1,5 @@
 {
-  "source": "e00a568c35da4c6a1ad2eb906763dd5d3a88f2d0",
+  "source": "14e3c965100e75571befea3b5759bc4f2f04cc82",
   "cases": {
     "house_first": {
       "status": 202,
@@ -25,6 +25,23 @@
       }
     },
     "house_replay": {
+      "status": 202,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "30",
+        "x-should-retry": "false"
+      },
+      "body": {
+        "error": "pending_anchor",
+        "code": "pending_anchor",
+        "state": "pending_anchor",
+        "pending_id": "<hex32>",
+        "verify_url": "http://<host>/receipt/<hex32>",
+        "finality": "pending",
+        "stage": "awaiting_finality"
+      }
+    },
+    "house_same_header_after_stored": {
       "status": 202,
       "headers": {
         "content-type": "application/json; charset=utf-8",
@@ -807,6 +824,13 @@
             "day_used": 0,
             "state": "off"
           }
+        },
+        "v13_anchor": {
+          "epoch": 1,
+          "hour_start": 0,
+          "size": 1,
+          "released": false,
+          "pending_leaves": 5
         }
       }
     },

@@ -347,18 +347,20 @@ function signedAnchorDeadline(row) {
  * Under the intake file lock. A committed receipt refuses. A statement row
  * refuses until its signed deadline has passed or the row is flagged overdue.
  */
-function refundMutationAllowed(dir, row) {
-  if (!row || row.receiptId != null) return false;
-  if (row.state === 'refund_owed') return false;
-  if (row.state !== 'pending_anchor') return false;
+function refundRefusal(dir, row) {
+  if (!row || row.receiptId != null) return 'refused';
+  if (row.state === 'refund_owed') return 'refused';
+  if (row.state === 'reorged' && row.transferConfirmed !== true) return 'reorg_unconfirmed';
+  if (row.state !== 'pending_anchor' && row.state !== 'reorged') return 'refused';
   const maps = readStoreMaps(dir);
-  if (!maps || maps.ok !== true) return false;
-  if (typeof row.line === 'string' && committedReceiptForLine(maps, row.line)) return false;
-  if (!alreadyIssued(row)) return true;
-  if (row.anchorOverdue === true) return true;
+  if (!maps || maps.ok !== true) return 'refused';
+  if (typeof row.line === 'string' && committedReceiptForLine(maps, row.line)) return 'refused';
+  if (!alreadyIssued(row)) return null;
+  if (row.anchorOverdue === true) return null;
   const deadline = signedAnchorDeadline(row);
-  if (deadline == null) return false;
-  return refundNow() > deadline;
+  if (deadline == null) return 'refused';
+  if (refundNow() > deadline) return null;
+  return 'refused';
 }
 
 /**
@@ -370,12 +372,14 @@ export async function operatorMarkRefundOwed(dir, paymentRef) {
   if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'refused' };
   if (typeof paymentRef !== 'string' || !/^[0-9a-f]{160}$/.test(paymentRef)) return { ok: false, reason: 'refused' };
   return withLock(paymentRef, async () => {
+    let reason = 'refused';
     const wrote = updateLeaf(dir, paymentRef, (row) => {
-      if (!refundMutationAllowed(dir, row)) return;
+      reason = refundRefusal(dir, row);
+      if (reason) return;
       row.state = 'refund_owed';
     });
     if (!wrote || wrote.ok !== true || !wrote.row || wrote.row.state !== 'refund_owed') {
-      return { ok: false, reason: 'refused' };
+      return { ok: false, reason: reason || 'refused' };
     }
     return { ok: true };
   });

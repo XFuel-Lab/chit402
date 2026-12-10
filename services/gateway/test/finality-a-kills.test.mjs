@@ -27,6 +27,7 @@ import {
   setV13Runtime,
 } from '../src/v13-issue.js';
 import { isBaseHousePayment } from '../src/openai-gateway.js';
+import { operatorMarkRefundOwed } from '../src/pending-statement.js';
 import { eip1559Decode } from '../../../packages/cs2-core/ecdsa/eip1559.js';
 
 process.env.NODE_ENV = 'test';
@@ -1287,6 +1288,263 @@ test('FA16 an unknown receipt id is a miss and a known pending id is 202', async
     const known = serveHousePending({ receiptId: parked.body.pending_id });
     assert.equal(known.status, 202);
     assert.equal(known.body.state, 'pending_anchor');
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('a refund_owed row is not marked reorged when the block hash mismatches', async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 20, salt: 'owed' });
+  const right = await startLagRpc({ lag: 0, latest: 20, salt: 'owed' });
+  const clock = { now: 7200 };
+  const inner = routeLagFetch(left, right);
+  let flipped = false;
+  const fetch = async (url, opts) => {
+    let method = '';
+    let params = [];
+    try {
+      const body = JSON.parse(opts && opts.body || '{}');
+      method = body.method || '';
+      params = Array.isArray(body.params) ? body.params : [];
+    } catch {
+      method = '';
+    }
+    if (!flipped && method === 'eth_getBlockByNumber' && String(params[0]).toLowerCase() === '0xa') {
+      flipped = true;
+      const row = readIntakeLeaves(box.store.dir).leaves[0];
+      updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'refund_owed'; });
+    }
+    return inner(url, opts);
+  };
+  try {
+    await book(box, 80, 10, 'ab'.repeat(32));
+    const who = await signer();
+    setV13Runtime({
+      store: box.store, dir: join(box.root, 'bind'), caller: box.caller, client: who.client, send: async () => '0x1',
+    });
+    const handle = await startV13AnchorScheduler({
+      env: flags({
+        CHIT_V13_SEALER_DIR: box.sealerDir,
+        CHIT_SEALER_RPC_URL: PRIMARY,
+        CHIT_SEALER_RPC_URL_2: SECONDARY,
+      }),
+      clock: () => clock.now,
+      runtime: { store: box.store, client: who.client },
+      deps: { testInjection: true, signer: who.signer, fetch, timeoutMs: 1000 },
+    });
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(flipped, true);
+    assert.equal(row.state, 'refund_owed');
+    assert.equal(row.receiptId, null);
+    let sealed = false;
+    for (const item of box.store.receipts.values()) if (item.line === row.line) sealed = true;
+    assert.equal(sealed, false);
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('reconcile leaves a refund_owed row alone after the transfer is gone', async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 20, salt: 'gone-owed' });
+  const right = await startLagRpc({ lag: 0, latest: 20, salt: 'gone-owed' });
+  const clock = { now: 7200 };
+  const inner = routeLagFetch(left, right);
+  let flipped = false;
+  const fetch = async (url, opts) => {
+    let method = '';
+    try { method = JSON.parse(opts && opts.body || '{}').method; } catch { method = ''; }
+    if (!flipped && method === 'eth_getTransactionReceipt') {
+      flipped = true;
+      const row = readIntakeLeaves(box.store.dir).leaves[0];
+      updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'refund_owed'; });
+    }
+    return inner(url, opts);
+  };
+  try {
+    left.setAuthorization('*', false);
+    right.setAuthorization('*', false);
+    const hash = left.hashOf(10).slice(2);
+    await book(box, 81, 10, hash);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'reorged'; });
+    const who = await signer();
+    setV13Runtime({
+      store: box.store, dir: join(box.root, 'bind'), caller: box.caller, client: who.client, send: async () => '0x1',
+    });
+    const handle = await startV13AnchorScheduler({
+      env: flags({
+        CHIT_V13_SEALER_DIR: box.sealerDir,
+        CHIT_SEALER_RPC_URL: PRIMARY,
+        CHIT_SEALER_RPC_URL_2: SECONDARY,
+      }),
+      clock: () => clock.now,
+      runtime: { store: box.store, client: who.client },
+      deps: { testInjection: true, signer: who.signer, fetch, timeoutMs: 1000 },
+    });
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(flipped, true);
+    assert.equal(after.state, 'refund_owed');
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('a reorged row is refundable only after the transfer is seen again', async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 0, latest: 30, salt: 'seen' });
+  const right = await startLagRpc({ lag: 0, latest: 30, salt: 'seen' });
+  const clock = { now: 7200 };
+  try {
+    const hash = left.hashOf(10).slice(2);
+    await book(box, 82, 10, hash);
+    const before = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, before.paymentRef, (target) => { target.state = 'reorged'; });
+    const early = await operatorMarkRefundOwed(box.store.dir, before.paymentRef);
+    assert.equal(early.ok, false);
+    assert.equal(early.reason, 'reorg_unconfirmed');
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'reorged');
+    const tx = `0x${createHash('sha256').update('tx-82').digest('hex')}`;
+    const receipt = {
+      txHash: tx,
+      blockNumber: 10,
+      status: '0x1',
+      transactionIndex: '0x1',
+      logs: [transferLog('11'.repeat(20), '22'.repeat(20))],
+    };
+    left.putReceipt(receipt);
+    right.putReceipt(receipt);
+    const handle = await boot(box, left, right, clock);
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const seen = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(seen.state, 'reorged');
+    assert.equal(seen.transferConfirmed, true);
+    const marked = await operatorMarkRefundOwed(box.store.dir, seen.paymentRef);
+    assert.equal(marked.ok, true, marked.reason);
+    const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(after.state, 'refund_owed');
+    assert.equal(after.receiptId, null);
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('a rebooked row is reorg_unconfirmed after it is reorged again', async () => {
+  resetHouseState();
+  const box = world();
+  const left = await startLagRpc({ lag: 20, latest: 30, salt: 'rebook' });
+  const right = await startLagRpc({ lag: 20, latest: 30, salt: 'rebook' });
+  const clock = { now: 7200 };
+  try {
+    await book(box, 85, 10, 'ab'.repeat(32));
+    const tx = `0x${createHash('sha256').update('tx-85').digest('hex')}`;
+    const receipt = {
+      txHash: tx,
+      blockNumber: 12,
+      status: '0x1',
+      transactionIndex: '0x1',
+      logs: [transferLog('11'.repeat(20), '22'.repeat(20))],
+    };
+    left.putReceipt(receipt);
+    right.putReceipt(receipt);
+    const handle = await boot(box, left, right, clock);
+    await handle.tick();
+    await stopV13AnchorScheduler();
+    const rebooked = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(rebooked.state, 'pending_anchor', JSON.stringify({ state: rebooked.state, confirmed: rebooked.transferConfirmed }));
+    assert.notEqual(rebooked.transferConfirmed, true);
+    updateLeaf(box.store.dir, rebooked.paymentRef, (target) => { target.state = 'reorged'; });
+    const marked = await operatorMarkRefundOwed(box.store.dir, rebooked.paymentRef);
+    assert.equal(marked.ok, false);
+    assert.equal(marked.reason, 'reorg_unconfirmed');
+    assert.equal(readIntakeLeaves(box.store.dir).leaves[0].state, 'reorged');
+  } finally {
+    await left.close();
+    await right.close();
+    rmSync(box.root, { recursive: true, force: true });
+    setV13Runtime(null);
+  }
+});
+
+test('an epoch holding a refund_owed line is not committed and is not broadcast', async () => {
+  const { closeHour, openSealer, recover } = await import('../../chit-sealer/close.js');
+  resetHouseState();
+  const box = world();
+  try {
+    await book(box, 83, 10, 'ab'.repeat(32));
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, row.paymentRef, (target) => { target.state = 'refund_owed'; });
+    const who = await signer();
+    const sealer = openSealer({
+      dir: box.sealerDir,
+      store: box.store,
+      signer: who.signer,
+      chainId: 8453n,
+      contract: MAINNET_CHECKPOINT,
+      clock: () => 7200,
+    });
+    const line = Uint8Array.from(Buffer.from(row.line, 'hex'));
+    let sends = 0;
+    const closed = await closeHour(sealer, {
+      hourStart: 0,
+      lines: [{ bookId: box.book.id, line }],
+      fees: { gasLimit: '300000', maxFeePerGas: '10', maxPriorityFeePerGas: '1' },
+      send: async () => { sends += 1; return `0x${'ab'.repeat(32)}`; },
+    });
+    assert.equal(closed.ok, false);
+    assert.equal(closed.reason, 'refund_owed');
+    assert.equal(closed.broadcast, false);
+    assert.equal(sends, 0);
+    assert.equal(box.store.epochs.size, 0);
+    const pending = await book(box, 84, 10, 'cd'.repeat(32));
+    assert.equal(pending.status, 202);
+    const live = readIntakeLeaves(box.store.dir).leaves.find((item) => item.pendingId === pending.body.pending_id);
+    const recoverDir = join(box.root, 'sealer-recover');
+    mkdirSync(recoverDir, { mode: 0o700 });
+    chmodSync(recoverDir, 0o700);
+    const crash = openSealer({
+      dir: recoverDir,
+      store: box.store,
+      signer: who.signer,
+      chainId: 8453n,
+      contract: MAINNET_CHECKPOINT,
+      clock: () => 7200,
+    });
+    const crashed = await closeHour(crash, {
+      hourStart: 0,
+      lines: [{ bookId: box.book.id, line: Uint8Array.from(Buffer.from(live.line, 'hex')) }],
+      fees: { gasLimit: '300000', maxFeePerGas: '10', maxPriorityFeePerGas: '1' },
+      send: async () => { throw new Error('crash'); },
+    });
+    assert.equal(crashed.committed, true, crashed.reason);
+    updateLeaf(box.store.dir, live.paymentRef, (target) => { target.state = 'refund_owed'; });
+    let recoveredSends = 0;
+    const again = await recover(crash, {
+      send: async () => { recoveredSends += 1; return `0x${'ef'.repeat(32)}`; },
+    });
+    assert.equal(again.ok, false);
+    assert.equal(again.reason, 'refund_owed');
+    assert.equal(again.broadcast, false);
+    assert.equal(recoveredSends, 0);
   } finally {
     rmSync(box.root, { recursive: true, force: true });
     setV13Runtime(null);

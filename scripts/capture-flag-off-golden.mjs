@@ -4,6 +4,7 @@
  *
  *   node scripts/capture-flag-off-golden.mjs /path/to/main-checkout
  */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -44,7 +45,8 @@ const { _setIssuerSignerForTest } = await fromRoot('services/gateway/src/issuer-
 const { openStore } = await fromRoot('services/chit-store/store.js');
 const { readIntakeLeaves, updateLeaf } = await fromRoot('services/chit-store/intake.js');
 const { publicHealthBody, healthIsDegraded } = await fromRoot('services/gateway/src/public-metrics.js');
-const { anchorStallStatus, legacyUnreleasedEpochs, v13AnchorHealth } = await fromRoot('services/gateway/src/v13-anchor-scheduler.js');
+const { anchorStallStatus, intakeStall, legacyUnreleasedEpochs, v13AnchorHealth } = await fromRoot('services/gateway/src/v13-anchor-scheduler.js');
+const { clearReplayMemory } = await fromRoot('services/gateway/src/paid-response-replay.js');
 const { receiptFailureCount } = await fromRoot('services/gateway/src/receipt-failures.js');
 const { getReceiptMerkleTree } = await fromRoot('services/gateway/src/receipt-merkle.js');
 const { issuanceCapHealth } = await fromRoot('services/gateway/src/issuance-cap.js');
@@ -343,6 +345,9 @@ try {
   cases.house_first = { status: first.status, headers: first.headers, body: first.body };
   const replay = await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce });
   cases.house_replay = { status: replay.status, headers: replay.headers, body: replay.body };
+  clearReplayMemory();
+  const afterStored = await pay(gate.base, 'house', { header: first.payment, challengeNonce: first.nonce });
+  cases.house_same_header_after_stored = { status: afterStored.status, headers: afterStored.headers, body: afterStored.body };
   const keyed = await pay(gate.base, 'keyed', { key: 'same-key' });
   cases.keyed_first = { status: keyed.status, headers: keyed.headers, body: keyed.body };
   const keyedSame = await pay(gate.base, 'keyed', { key: 'same-key', header: keyed.payment, challengeNonce: keyed.nonce });
@@ -394,6 +399,24 @@ try {
     headers: { accept: 'application/json', 'x-payment': first.payment },
   });
   cases.holder_get = { status: held.status, headers: relevantHeaders(held.headers), body: normalizePaid(await held.json()) };
+  const committed = box.store.commitEpoch({
+    epoch: 1,
+    hourStart: 1_699_999_200,
+    size: 1,
+    root: 'ab'.repeat(32),
+    stateRoot: 'cd'.repeat(32),
+    chainId: '8453',
+    contract: PAY_TO,
+    checkpoint: MAINNET_CHECKPOINT,
+    receipts: [],
+  });
+  if (!committed.ok) throw new Error(committed.reason || 'epoch not committed');
+  intakeStall({
+    dir: box.root,
+    env: process.env,
+    log: () => {},
+    sealer: { clock: () => 1_700_000_000, store: box.store, state: { commits: [{ epoch: 1 }] } },
+  });
   const health = await fetch(`${gate.base}/health`);
   cases.health = { status: health.status, headers: relevantHeaders(health.headers), body: normalizePaid(await health.json()) };
 } finally {
@@ -427,8 +450,9 @@ try {
 }
 
 const outPath = process.argv[3];
+const source = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 const out = {
-  source: 'e00a568c35da4c6a1ad2eb906763dd5d3a88f2d0',
+  source,
   cases,
 };
 const text = `${JSON.stringify(out, null, 2)}\n`;

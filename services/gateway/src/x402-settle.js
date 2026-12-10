@@ -28,6 +28,7 @@ import { answerStoredHouseRow, houseAuthorizationKey, houseRowRetired, readV13Ru
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
 import { legacyReason, retireLegacyRows } from './v13-retire.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled, v13Flags } from './v13-flags.js';
+import { pendingStatementEnabled } from './pending-statement.js';
 import { recordReceiptFailure, refusalNetworkName, refusalSubReason } from './receipt-failures.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
 import { challengeStoreFailed, getActiveChallengeStore } from './x402-durable-store.js';
@@ -474,6 +475,14 @@ async function solanaFinalizedError(cfg, signature) {
     maxSupportedTransactionVersion: 0,
   }]);
   return !!(tx && tx.meta && tx.meta.err != null);
+}
+
+/** The raw header bytes match the hash stored on the row, or on the settlement. */
+function originalPaymentHeader(paymentHeader, row, challenge) {
+  const got = headerDigest(paymentHeader);
+  const stored = (row && row.paymentHash) || (challenge && challenge.settlement && challenge.settlement.paymentHash) || null;
+  if (typeof got !== 'string' || typeof stored !== 'string') return false;
+  return digestEqual(got, stored);
 }
 
 /** SHA-256 of the raw payment header. The signature is inside that header. */
@@ -1018,6 +1027,7 @@ async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) 
   if (!houseReplayOpen({ chainId })) return null;
   const row = intakeRowForHeader(paymentHeader, challenge);
   if (!row) return null;
+  if (!originalPaymentHeader(paymentHeader, row, challenge)) return null;
   const baseUrl = (cfg && (cfg.publicBaseUrl || cfg.publicBase)) || requestBaseUrl || '';
   // A row with no line is not a receipt. 202 only when this call books it.
   if (row.state === 'awaiting_block' && row.line == null) {
@@ -1070,6 +1080,33 @@ async function houseIntakeReplay(challenge, paymentHeader, cfg, requestBaseUrl) 
           status: resumed.status,
           body: resumed.body,
           retryAfter: resumed.retryAfter ?? null,
+        };
+      }
+    }
+  }
+  if (pendingStatementEnabled() === true && row.state === 'pending_anchor' && typeof row.line === 'string') {
+    const fresh = await rereadBaseObservation(challenge, cfg || {});
+    const ready = fresh && fresh.blockNumber != null && fresh.blockHash && fresh.blockTime != null
+      && fresh.txIndex != null && fresh.localLogIndex != null;
+    if (ready) {
+      let resumed = null;
+      try {
+        resumed = await resumeAwaitingHouse({
+          row,
+          observation: fresh,
+          paymentHeader,
+          challenge,
+          baseUrl,
+        });
+      } catch {
+        resumed = null;
+      }
+      if (resumed && resumed.replay === true) {
+        return {
+          kind: 'house_answer',
+          status: resumed.status,
+          body: resumed.body,
+          retryAfter: resumed.retryAfter ?? (resumed.status === 202 ? 30 : null),
         };
       }
     }
@@ -1320,7 +1357,7 @@ export async function settleBoundPayment({
   // `sub` names the check (logs only). A spent nonce logs spent_nonce, never
   // the field, so the logs do not describe another payer's settled challenge.
   const parked = intakeRowForHeader(paymentHeader, challenge);
-  if (parked && parked.state === 'not_settled') {
+  if (parked && parked.state === 'not_settled' && originalPaymentHeader(paymentHeader, parked, challenge)) {
     return refused(req, 'not_settled', {
       pendingId: parked.pendingId,
       holdClass: 'terminal',

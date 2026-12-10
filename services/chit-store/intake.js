@@ -416,6 +416,23 @@ function atomicWrite(io, dir, file, text) {
   }
 }
 
+/**
+ * Hold the intake file lock, re-read the leaves, then run.
+ * The lock is still held when run returns.
+ */
+export function withIntakeLock(dir, io, run) {
+  if (typeof dir !== 'string' || dir === '') return { ok: false, reason: 'intake_unreadable' };
+  const intake = { dir, file: path.join(dir, INTAKE_FILE), io: io || fs, leaves: [] };
+  try {
+    return locked(intake, 'throw', () => run(intake));
+  } catch (err) {
+    if (err && (err.code === 'intake_not_booked' || err.code === 'intake_unreadable')) {
+      return { ok: false, reason: err.code, permanent: !!err.permanent };
+    }
+    throw err;
+  }
+}
+
 function locked(intake, style, run) {
   let releaseLock;
   try {
@@ -718,6 +735,7 @@ export function bookLeaf(intake, input) {
         existing.rebooked_from = input.rebookedFrom;
         existing.receiptId = null;
         existing.epoch = null;
+        delete existing.transferConfirmed;
         if (Number.isSafeInteger(input.hourStart)) existing.hourStart = input.hourStart;
         if (typeof input.txHash === 'string' && input.txHash) existing.txHash = input.txHash;
         if (input.deferPersist === true) return { ok: true, replay: false, rebooked: true, row: existing };
@@ -1042,6 +1060,11 @@ export function sealIntakeLines(dir, pairs, io = fs) {
 }
 
 function sealIntakeBody(intake, pairs) {
+  for (let i = 0; i < pairs.length; i += 1) {
+    const asked = pairs[i];
+    const owed = findRef(intake, asked && asked.paymentRef);
+    if (owed && owed.state === 'refund_owed') return { ok: false, reason: 'refund_owed', sealed: 0 };
+  }
   let sealed = 0;
   for (let i = 0; i < pairs.length; i += 1) {
     const pair = pairs[i];

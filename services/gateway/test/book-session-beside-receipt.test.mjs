@@ -369,7 +369,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // receipt.js and usage-settled.js stay fenced.
   const V13_CONTENT_PIN = {
     'services/gateway/src/v13-issue.js': 'ca0e336ed179062cf6820ae39f5afa7d70715d11cec30271792e60d7cdb31047',
-    'services/gateway/src/v13-anchor-scheduler.js': '47a16f9e7c45e23a167ae88dc4cb4fc502875474d8fe58eb81231cdb4b9f9caa',
+    'services/gateway/src/v13-anchor-scheduler.js': '116f381293a9bc82116aca2917c070924eeecb9eab1b0e3c758061cfa72b27ce',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'services/gateway/test/v13-wiring.test.mjs': '037fa47bef8d1e211b9ba7867710eb8566f4c48fbbcd8b64f7a4ab0915d53640',
   };
