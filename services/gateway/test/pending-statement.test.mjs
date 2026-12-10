@@ -1917,7 +1917,7 @@ test('the same payment header reaches issue again after booking and is a replay'
   }
 });
 
-test('house replay accepts only the original header', async () => {
+test('house replay checks the stored payment hash', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
@@ -1940,7 +1940,7 @@ test('house replay accepts only the original header', async () => {
   }
 });
 
-test('house replay returns the receipt only for the original header', async () => {
+test('house replay checks the stored payment hash on a released row', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
@@ -1983,7 +1983,7 @@ test('house replay returns the receipt only for the original header', async () =
   }
 });
 
-test('house replay books an awaiting row only for the original header', async () => {
+test('house replay checks the stored payment hash on an awaiting row', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   setChainReaderForTests(async ({ challenge, facilitator }) => ({
@@ -2031,7 +2031,7 @@ test('house replay books an awaiting row only for the original header', async ()
   }
 });
 
-test('house replay without a stored payment hash uses the settlement hash', async () => {
+test('house replay falls back to the settlement hash', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
@@ -2064,7 +2064,7 @@ test('house replay without a stored payment hash uses the settlement hash', asyn
   }
 });
 
-test('house replay refuses a different header on a reorged or refund_owed row', async () => {
+test('house replay checks the stored payment hash on reorged and refund_owed rows', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
@@ -2083,7 +2083,7 @@ test('house replay refuses a different header on a reorged or refund_owed row', 
   }
 });
 
-test('house replay refuses a different header on a not_settled row', async () => {
+test('house replay checks the stored payment hash on a not_settled row', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
@@ -2102,7 +2102,7 @@ test('house replay refuses a different header on a not_settled row', async () =>
   }
 });
 
-test('house replay accepts an ERC-6492 header and refuses a changed byte', async () => {
+test('house replay checks the stored payment hash with an ERC-6492 header', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
   try {
