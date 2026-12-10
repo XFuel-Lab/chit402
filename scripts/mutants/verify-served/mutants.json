@@ -1,0 +1,178 @@
+{
+  "about": "Served record on a pending statement. Each mutant is killed by a behavior assertion in test/served-record-verify.test.mjs or the MCP and SDK wording tests.",
+  "timeoutSec": 180,
+  "equivalents": [],
+  "suites": {
+    "verify": {
+      "cwd": "packages/verify",
+      "argv": [
+        "sh",
+        "-c",
+        "./node_modules/.bin/tsc -p . --pretty false && node --test --test-concurrency=1 --test-reporter=spec test/served-record-verify.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    },
+    "mcp": {
+      "cwd": "packages/mcp",
+      "argv": [
+        "sh",
+        "-c",
+        "node --import tsx --test --test-concurrency=1 --test-reporter=spec src/__tests__/format.test.ts"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    },
+    "sdk": {
+      "cwd": "packages/sdk",
+      "argv": [
+        "sh",
+        "-c",
+        "npx tsc -p . --pretty false && node --test --test-concurrency=1 --test-reporter=spec test/pending-wording.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "drop_served_key",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(rest\\[0\\] === 'served'\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "accept_trailing_extra",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(rest\\.length !== 0\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "mismatch_looks_matched",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(digest == null \\|\\| digest !== record\\.digest\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "mismatch_fails_receipt",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[MISMATCH_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return { ...verdict, exit_code: 1, prints: [...(verdict.prints ?? []), MISMATCH_LINE, RECEIVED_LINE] };",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_line_digest",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(payload\\.served\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "line_digest_zero",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return Buffer\\.from\\(line\\.subarray\\(start, start \\+ size\\)\\)\\.toString\\('hex'\\);",
+      "replace": "return '00'.repeat(32);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_served_time",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(item\\.payload\\.served\\?\\.served_at \\?\\? null\\) !== servedAt\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_served_digest_link",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(item\\.payload\\.served\\?\\.digest \\?\\? null\\) !== digest\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_binding_link",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(statementBinding\\(item\\.payload\\) !== binding\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "lone_supersedes_ok",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(priors\\.length === 0\\) \\{\\n    if \\(typeof payload\\.supersedes === 'string'\\)",
+      "replace": "if (priors.length === 0) {\n    if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "bad_salt_accepted",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof salt === 'string' && salt\\.length > 0 && !LEAF_HEX\\.test\\(salt\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "unknown_form_ignored",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof responseText === 'string' && !servedResponseKnown\\(responseText\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_bidi_verify",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_received_line",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const RECEIVED_LINE = 'received: not_signed';",
+      "replace": "const RECEIVED_LINE = 'served: received';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "array_not_json",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "if \\(input\\.startsWith\\('\\{'\\) \\|\\| input\\.startsWith\\('\\['\\)\\)",
+      "replace": "if (input.startsWith('{'))",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_bidi_mcp",
+      "file": "packages/mcp/src/format.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "mcp"
+    },
+    {
+      "id": "drop_bidi_sdk",
+      "file": "packages/sdk/src/receipt.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "sdk"
+    }
+  ]
+}
