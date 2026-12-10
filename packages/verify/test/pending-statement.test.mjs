@@ -1098,6 +1098,7 @@ test('the anchor block is read from the receipt RPC plan', async () => {
     const out = await runJson(sceneStatement(), {
       ...pairAuthority(),
       releasedText: rpc.receiptText,
+      rpcUrl: decoy.url,
       rpcUrls: rpc.urls,
       now: facts.hour,
     });
