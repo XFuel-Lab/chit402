@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { isCanonicalCompactEs256 } from './jws-canonical.js';
+import { servedRecordShape } from './served-record.js';
 import { verifyMessage, getAddress, keccak256, toUtf8Bytes } from 'ethers';
 import { decodeBase58, encodeBase58, isSolanaSignature } from './payment-ref.js';
 import { computePaymentCommitment, computeInferenceBinding } from './payment-binding.js';
@@ -322,7 +323,14 @@ export function displayReceiptView(receipt) {
   const binding = view.caller_binding && typeof view.caller_binding === 'object'
     ? { ...view.caller_binding, payer_wallet: sp.payer }
     : view.caller_binding;
-  return { ...view, payment, caller_binding: binding };
+  const next = { ...view, payment, caller_binding: binding };
+  if (next.output && typeof next.output === 'object' && !Array.isArray(next.output)
+    && Object.prototype.hasOwnProperty.call(next.output, 'served')) {
+    const output = { ...next.output };
+    delete output.served;
+    next.output = output;
+  }
+  return next;
 }
 
 const FOREIGN_PAYOUT_SCHEMA = 'chit402.foreign_payout.v1';
@@ -1286,6 +1294,12 @@ function clientRequestBinding(view) {
   return { request_preimage, request_digest };
 }
 
+function signedOutput(view) {
+  const output = { hash: view.output?.hash ?? null };
+  if (!issuerRootActive() && servedRecordShape(view.output?.served)) output.served = view.output.served;
+  return output;
+}
+
 export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
   const view = mergeReceiptView(receipt);
   const issuedAt = iat ?? toUnixSeconds(receipt.created_at) ?? Math.floor(Date.now() / 1000);
@@ -1336,9 +1350,7 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
       model_commitment: view.route?.model_commitment?.commitment ?? null,
       provider: view.route?.provider ?? null,
     },
-    output: {
-      hash: view.output?.hash ?? null,
-    },
+    output: signedOutput(view),
     binding: {
       expected_commitment: view.binding?.expected_commitment ?? null,
     },
@@ -1522,6 +1534,12 @@ export function redactPublicReceipt(receipt) {
       delete cogs.below_low_water;
       out.provider_cogs = cogs;
     }
+  }
+  if (out.output && typeof out.output === 'object' && !Array.isArray(out.output)
+    && Object.prototype.hasOwnProperty.call(out.output, 'served')) {
+    const output = { ...out.output };
+    delete output.served;
+    out.output = output;
   }
   return out;
 }
@@ -2562,6 +2580,12 @@ export function usageOf(task) {
  *                          apiKeyHash, agentId, agentPubkey, payerWallet enable caller binding for
  *                          entitlement verification (who is entitled to this receipt).
  */
+function outputDraft(output, task) {
+  const claim = { hash: output.value, kind: output.kind };
+  if (!issuerRootActive() && servedRecordShape(task?.meta?.served)) claim.served = task.meta.served;
+  return claim;
+}
+
 export async function buildReceipt(task, { baseUrl = '', signingSecret = null, coSignerSecret = null, viPolicy = null, reqHost = null, apiKeyHash = null, agentId = null, agentPubkey = null, payerWallet = null, payTo = null, persistSignature = false, readOnly = false } = {}) {
   if (agentId != null && task && typeof task === 'object') {
     task.meta = task.meta || {};
@@ -2722,7 +2746,7 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
     privacy: privacyOf(task),
     lineage: lineageOf(task),
     handoff: handoffOf(task),
-    output: output ? { hash: output.value, kind: output.kind } : null,
+    output: output ? outputDraft(output, task) : null,
     fulfillment,
     caller_binding: callerBindingOf(task, {
       apiKeyHash,
