@@ -922,6 +922,27 @@ export function updateLeaf(dir, paymentRef, mutate, io = fs) {
   });
 }
 
+const SERVED_DIGEST = /^[0-9a-f]{64}$/;
+
+/**
+ * Optional served fields. A later call does not overwrite digest or served_at.
+ * Rows that never receive them stay unchanged.
+ */
+export function noteServedFields(dir, paymentRef, fields) {
+  if (!fields || typeof fields !== 'object') return { ok: false, reason: 'served_not_built' };
+  return updateLeaf(dir, paymentRef, (row) => {
+    if (!row || typeof row.digest === 'string') return;
+    if (typeof fields.digest !== 'string' || !SERVED_DIGEST.test(fields.digest)) return;
+    if (!Number.isSafeInteger(fields.served_at) || fields.served_at < 0) return;
+    if (typeof fields.route !== 'string' || fields.route.length === 0 || fields.route.length > 300) return;
+    if (fields.form !== 'chit402-served-body-v1') return;
+    row.form = fields.form;
+    row.digest = fields.digest;
+    row.served_at = fields.served_at;
+    row.route = fields.route;
+  });
+}
+
 export function findLeafByPendingId(dir, pendingId, io = fs) {
   if (typeof pendingId !== 'string' || !PENDING_ID.test(pendingId)) return null;
   let intake;
