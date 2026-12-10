@@ -3,6 +3,9 @@
  * Replaces the bundled issuer-history file and adds one throwaway kid
  * to the default pin so a fixture signed by that kid can be checked.
  */
+if (process.env.NODE_ENV !== 'test') {
+  throw new Error('pending-cli-preload refuses to run unless NODE_ENV is test');
+}
 const fs = require('node:fs');
 const Module = require('node:module');
 
