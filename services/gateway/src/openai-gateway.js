@@ -4173,6 +4173,20 @@ export function registerOpenAIRoutes(app, {
   });
 }
 
+/**
+ * Chunk assembled text on whitespace. Leading whitespace stays on the first piece.
+ * Content with no leading whitespace keeps the same pieces as before.
+ * @param {string} content
+ */
+export function splitCompletionPieces(content) {
+  const text = typeof content === 'string' ? content : String(content ?? '');
+  const pieces = text.match(/\S+\s*/g);
+  if (!pieces || pieces.length === 0) return [text];
+  const lead = /^\s*/.exec(text);
+  if (lead && lead[0].length > 0) pieces[0] = lead[0] + pieces[0];
+  return pieces;
+}
+
 // ─── SSE streaming ─────────────────────────────────────────────────────────────
 
 /**
@@ -4194,7 +4208,7 @@ function streamCompletion(res, { id, created, model, content, receipt }) {
   send([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
 
   // 2) content deltas (chunk on whitespace for a natural cadence)
-  const pieces = content.match(/\S+\s*/g) || [content];
+  const pieces = splitCompletionPieces(content);
   for (const piece of pieces) {
     send([{ index: 0, delta: { content: piece }, finish_reason: null }]);
   }

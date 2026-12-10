@@ -56,8 +56,10 @@ function fixedTask() {
   };
 }
 
+const { splitCompletionPieces } = await import('../src/openai-gateway.js');
+
 function streamBytes(content) {
-  const pieces = content.match(/\S+\s*/g) || [content];
+  const pieces = splitCompletionPieces(content);
   const lines = [JSON.stringify({ delta: { role: 'assistant' } })];
   for (const piece of pieces) lines.push(JSON.stringify({ delta: { content: piece } }));
   lines.push(JSON.stringify({ delta: {}, finish_reason: 'stop' }));
@@ -125,4 +127,11 @@ test('golden pending statement payload stays byte-identical without a served rec
 test('golden streaming outputs without leading whitespace', () => {
   assert.deepEqual(streamBytes('hello world'), golden('stream-plain.txt'));
   assert.deepEqual(streamBytes('alpha  beta'), golden('stream-gap.txt'));
+});
+
+test('leading whitespace survives the stream splitter', () => {
+  const content = '\n\nhello world';
+  const pieces = splitCompletionPieces(content);
+  assert.equal(pieces.join(''), content);
+  assert.equal(pieces[0].startsWith('\n\n'), true);
 });
