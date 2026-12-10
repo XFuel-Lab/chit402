@@ -67,13 +67,13 @@
       "file": "packages/verify/src/pending-statement.ts",
       "find": "return withPrints\\(verdict, \\[MISMATCH_LINE, RECEIVED_LINE\\]\\);",
       "replace": "return { ...verdict, exit_code: 1, prints: [...(verdict.prints ?? []), MISMATCH_LINE, RECEIVED_LINE] };",
-      "nth": 1,
+      "nth": 2,
       "suite": "verify"
     },
     {
       "id": "skip_line_digest",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "if \\(payload\\.served\\)",
+      "find": "if \\(lineDigest == null \\|\\| lineDigest !== servedDigest\\)",
       "replace": "if (false)",
       "nth": 1,
       "suite": "verify"
@@ -113,8 +113,8 @@
     {
       "id": "lone_supersedes_ok",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "if \\(priors\\.length === 0\\) \\{\\n    if \\(typeof payload\\.supersedes === 'string'\\)",
-      "replace": "if (priors.length === 0) {\n    if (false)",
+      "find": "if \\(priors\\.length === 0\\) return null;",
+      "replace": "if (false) return null;",
       "nth": 1,
       "suite": "verify"
     },
@@ -170,6 +170,142 @@
       "id": "drop_bidi_sdk",
       "file": "packages/sdk/src/receipt.ts",
       "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "sdk"
+    },
+    {
+      "id": "skip_chain_body",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(text == null \\|\\| text !== firstText\\) return CHAIN_LINK;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_chain_iat",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(current\\.payload\\.iat < earlier\\.payload\\.iat\\) return CHAIN_LINK;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_statement_cap",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(items\\.length > STATEMENT_LIST_CAP\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "matched_on_exit_1",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[VERDICT_INVALID_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return withPrints(verdict, [MATCHED_LINE, RECEIVED_LINE]);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "always_verdict_invalid",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[MISMATCH_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return withPrints(verdict, [VERDICT_INVALID_LINE, RECEIVED_LINE]);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_prior_statements",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const priors = options.priorStatements \\?\\? \\[\\];",
+      "replace": "const priors: readonly unknown[] = [];",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "non_statement_array",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "value.every\\(\\(item\\) => pendingSchemaOf\\(item\\) != null\\)",
+      "replace": "true",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_duplicate_hash",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(hashes\\.has\\(hash\\)\\) return CHAIN_LINK;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_lowercase_binding",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const raw = String\\(txHash \\|\\| ''\\)\\.toLowerCase\\(\\)",
+      "replace": "const raw = String(txHash || '')",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_tool_calls_finish",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": ": \\(toolCalls \\? 'tool_calls' : 'stop'\\);",
+      "replace": ": 'stop';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "served_fifth_key",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(keys\\.length !== 4\\) return false;",
+      "replace": "if (false) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "served_at_not_integer",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(!safeInt\\(row\\.served_at\\)\\) return false;",
+      "replace": "if (false) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "empty_route_ok",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof row\\.route !== 'string' \\|\\| row\\.route\\.length === 0 \\|\\| row\\.route\\.length > 300\\) return false;",
+      "replace": "if (typeof row.route !== 'string' || row.route.length > 300) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "supersedes_not_hex",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof row\\.supersedes !== 'string' \\|\\| !LEAF_HEX\\.test\\(row\\.supersedes\\)\\)",
+      "replace": "if (typeof row.supersedes !== 'string')",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_format_verify",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_format_mcp",
+      "file": "packages/mcp/src/format.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "mcp"
+    },
+    {
+      "id": "drop_format_sdk",
+      "file": "packages/sdk/src/receipt.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
       "replace": "if (false) continue;",
       "nth": 1,
       "suite": "sdk"
