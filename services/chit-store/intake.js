@@ -10,6 +10,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { acceptCoreLine } from '../chit-sealer/lines.js';
 
 export const INTAKE_FILE = 'pending-intake.json';
 
@@ -919,6 +920,39 @@ export function updateLeaf(dir, paymentRef, mutate, io = fs) {
       return { ok: false, reason: err?.code || 'intake_not_booked' };
     }
     return { ok: true, row };
+  });
+}
+
+const SERVED_DIGEST = /^[0-9a-f]{64}$/;
+
+function lineContentDigest(lineHex) {
+  if (typeof lineHex !== 'string' || !LINE_HEX.test(lineHex)) return null;
+  const accepted = acceptCoreLine(Uint8Array.from(Buffer.from(lineHex, 'hex')));
+  if (!accepted || accepted.ok !== true || !accepted.content || !accepted.content.contentDigest) return null;
+  return Buffer.from(accepted.content.contentDigest).toString('hex');
+}
+
+/**
+ * Optional served fields on a new pending_anchor booking. A later call does
+ * not overwrite digest or served_at. A retired row, a refund_owed row, a
+ * rebooked row, and a line whose content digest differs are left unchanged.
+ */
+export function noteServedFields(dir, paymentRef, fields) {
+  if (!fields || typeof fields !== 'object') return { ok: false, reason: 'served_not_built' };
+  return updateLeaf(dir, paymentRef, (row) => {
+    if (!row || typeof row.digest === 'string') return;
+    if (row.state !== 'pending_anchor') return;
+    if (typeof row.rebooked_from === 'string') return;
+    if (typeof fields.digest !== 'string' || !SERVED_DIGEST.test(fields.digest)) return;
+    const lineDigest = lineContentDigest(row.line);
+    if (typeof lineDigest !== 'string' || lineDigest.toLowerCase() !== fields.digest.toLowerCase()) return;
+    if (!Number.isSafeInteger(fields.served_at) || fields.served_at < 0) return;
+    if (typeof fields.route !== 'string' || fields.route.length === 0 || fields.route.length > 300) return;
+    if (fields.form !== 'chit402-served-body-v1') return;
+    row.form = fields.form;
+    row.digest = fields.digest;
+    row.served_at = fields.served_at;
+    row.route = fields.route;
   });
 }
 

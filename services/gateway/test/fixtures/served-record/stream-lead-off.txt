@@ -1,0 +1,4 @@
+{"delta":{"role":"assistant"}}
+{"delta":{"content":"hello "}}
+{"delta":{"content":"world"}}
+{"delta":{},"finish_reason":"stop"}

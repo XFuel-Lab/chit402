@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import { isCanonicalCompactEs256 } from './jws-canonical.js';
+import { servedRecordShape } from './served-record.js';
+import { testSwitchesOn } from './test-switch.js';
 import { verifyMessage, getAddress, keccak256, toUtf8Bytes } from 'ethers';
 import { decodeBase58, encodeBase58, isSolanaSignature } from './payment-ref.js';
 import { computePaymentCommitment, computeInferenceBinding } from './payment-binding.js';
@@ -322,7 +324,14 @@ export function displayReceiptView(receipt) {
   const binding = view.caller_binding && typeof view.caller_binding === 'object'
     ? { ...view.caller_binding, payer_wallet: sp.payer }
     : view.caller_binding;
-  return { ...view, payment, caller_binding: binding };
+  const next = { ...view, payment, caller_binding: binding };
+  if (next.output && typeof next.output === 'object' && !Array.isArray(next.output)
+    && Object.prototype.hasOwnProperty.call(next.output, 'served')) {
+    const output = { ...next.output };
+    delete output.served;
+    next.output = output;
+  }
+  return next;
 }
 
 const FOREIGN_PAYOUT_SCHEMA = 'chit402.foreign_payout.v1';
@@ -1286,6 +1295,83 @@ function clientRequestBinding(view) {
   return { request_preimage, request_digest };
 }
 
+/** Legacy mirror under the signed output claim. Read once at boot. Default off. */
+const SERVED_LEGACY_FLAG = 'SERVED_LEGACY_ENABLED';
+let servedLegacyBooted = false;
+let servedLegacyOn = false;
+
+export function resetServedLegacyFlagForTests() {
+  if (!testSwitchesOn()) return;
+  servedLegacyBooted = false;
+  servedLegacyOn = false;
+}
+
+/**
+ * Unset is off. Exactly `true` is on. Any other value refuses boot.
+ * A later call returns the cached value and does not read the environment.
+ */
+export function loadServedLegacyFlag(env = process.env) {
+  if (servedLegacyBooted) return servedLegacyOn;
+  const source = env && typeof env === 'object' ? env : {};
+  let on = false;
+  if (Object.prototype.hasOwnProperty.call(source, SERVED_LEGACY_FLAG)) {
+    const raw = source[SERVED_LEGACY_FLAG];
+    if (raw === 'true' || raw === true) on = true;
+    else {
+      const refused = new Error(`${SERVED_LEGACY_FLAG} is invalid`);
+      refused.code = 'served_legacy_flag_invalid';
+      throw refused;
+    }
+  }
+  servedLegacyOn = on === true;
+  servedLegacyBooted = true;
+  return servedLegacyOn;
+}
+
+/** Cached boot value. Does not read the environment and does not throw. */
+export function servedLegacyEnabled() {
+  return servedLegacyOn === true;
+}
+
+let outputDraftThrows = false;
+let signedOutputThrows = false;
+
+export function failNextOutputDraftForTests() {
+  if (!testSwitchesOn()) return;
+  outputDraftThrows = true;
+}
+
+export function failNextSignedOutputForTests() {
+  if (!testSwitchesOn()) return;
+  signedOutputThrows = true;
+}
+
+function noteServedFault(receipt) {
+  const task = receipt && receipt._v11Task;
+  if (!task || typeof task !== 'object') return;
+  task.meta = task.meta || {};
+  task.meta.servedFault = true;
+}
+
+function signedOutput(view, receipt) {
+  const output = { hash: view.output?.hash ?? null };
+  try {
+    if (signedOutputThrows) {
+      signedOutputThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(view.output?.served)) {
+      output.served = view.output.served;
+    }
+  } catch {
+    delete output.served;
+    noteServedFault(receipt);
+  }
+  return output;
+}
+
 export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
   const view = mergeReceiptView(receipt);
   const issuedAt = iat ?? toUnixSeconds(receipt.created_at) ?? Math.floor(Date.now() / 1000);
@@ -1336,9 +1422,7 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
       model_commitment: view.route?.model_commitment?.commitment ?? null,
       provider: view.route?.provider ?? null,
     },
-    output: {
-      hash: view.output?.hash ?? null,
-    },
+    output: signedOutput(view, receipt),
     binding: {
       expected_commitment: view.binding?.expected_commitment ?? null,
     },
@@ -1522,6 +1606,12 @@ export function redactPublicReceipt(receipt) {
       delete cogs.below_low_water;
       out.provider_cogs = cogs;
     }
+  }
+  if (out.output && typeof out.output === 'object' && !Array.isArray(out.output)
+    && Object.prototype.hasOwnProperty.call(out.output, 'served')) {
+    const output = { ...out.output };
+    delete output.served;
+    out.output = output;
   }
   return out;
 }
@@ -2562,6 +2652,36 @@ export function usageOf(task) {
  *                          apiKeyHash, agentId, agentPubkey, payerWallet enable caller binding for
  *                          entitlement verification (who is entitled to this receipt).
  */
+function outputDraft(output, task) {
+  const claim = { hash: output.value, kind: output.kind };
+  try {
+    if (outputDraftThrows) {
+      outputDraftThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    // An issuer root signs a v11 payload. That payload has no served object,
+    // and the response then carries no salt.
+    if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(task?.meta?.served)) {
+      claim.served = task.meta.served;
+    }
+  } catch {
+    delete claim.served;
+    if (task && typeof task === 'object') {
+      task.meta = task.meta || {};
+      task.meta.servedFault = true;
+    }
+  }
+  return claim;
+}
+
+/** The output claim outputDraft would sign. Test-only. */
+export function servedClaimForTests(task) {
+  if (!testSwitchesOn()) return null;
+  return outputDraft({ value: 'abc', kind: 'sha256_of_output' }, task);
+}
+
 export async function buildReceipt(task, { baseUrl = '', signingSecret = null, coSignerSecret = null, viPolicy = null, reqHost = null, apiKeyHash = null, agentId = null, agentPubkey = null, payerWallet = null, payTo = null, persistSignature = false, readOnly = false } = {}) {
   if (agentId != null && task && typeof task === 'object') {
     task.meta = task.meta || {};
@@ -2722,7 +2842,7 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
     privacy: privacyOf(task),
     lineage: lineageOf(task),
     handoff: handoffOf(task),
-    output: output ? { hash: output.value, kind: output.kind } : null,
+    output: output ? outputDraft(output, task) : null,
     fulfillment,
     caller_binding: callerBindingOf(task, {
       apiKeyHash,

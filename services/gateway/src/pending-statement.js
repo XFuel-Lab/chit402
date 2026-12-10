@@ -4,6 +4,7 @@
  * This module does not log the statement, the line, the transaction, or the payer.
  */
 
+import { createHash } from 'node:crypto';
 import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import {
@@ -19,8 +20,10 @@ import { currentIssuerHistory, issuerKeyWindow } from './issuer-history.js';
 import { getIssuerKid, signJwsAsync } from './issuer-key.js';
 import { getIssuerSigner } from './issuer-signer.js';
 import { testSwitchesOn } from './test-switch.js';
+import logger from './logger.js';
 import { readClosedFlag } from './v13-flags.js';
 import { withLock } from './v13-issue.js';
+import { servedRecordShape } from './served-record.js';
 
 export const PENDING_STATEMENT_FLAG = 'PENDING_STATEMENT_ENABLED';
 export const PENDING_SCHEMA = 'chit402.cs2.pending.v1';
@@ -152,10 +155,51 @@ function withSignTimeout(promise, ms) {
   });
 }
 
+let servedBlockThrows = false;
+
+export function failNextServedBlockForTests() {
+  if (!testSwitchesOn()) return;
+  servedBlockThrows = true;
+}
+
+function servedBlockFromRow(row) {
+  try {
+    if (servedBlockThrows) {
+      servedBlockThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    if (!row || typeof row.digest !== 'string') return null;
+    const block = {
+      form: row.form,
+      digest: row.digest,
+      served_at: row.served_at,
+      route: row.route,
+    };
+    if (!servedRecordShape(block)) return null;
+    if (JSON.stringify(block).includes('VALID')) return null;
+    return block;
+  } catch {
+    logger.warn({ code: 'served_not_built' }, 'served record was not built');
+    return null;
+  }
+}
+
 function payloadAllowed(payload) {
   const keys = Object.keys(payload);
-  const want = ['schema', 'state', 'pending_id', 'payment', 'finality', 'cs2_leaf_hash', 'hour_start', 'anchor_deadline', 'iat'];
-  if (keys.length !== want.length || want.some((key, i) => keys[i] !== key)) return false;
+  const base = ['schema', 'state', 'pending_id', 'payment', 'finality', 'cs2_leaf_hash', 'hour_start', 'anchor_deadline', 'iat'];
+  if (keys.length < base.length || base.some((key, i) => keys[i] !== key)) return false;
+  let rest = keys.slice(base.length);
+  if (rest[0] === 'served') {
+    if (!servedRecordShape(payload.served)) return false;
+    rest = rest.slice(1);
+  }
+  if (rest[0] === 'supersedes') {
+    if (typeof payload.supersedes !== 'string' || !/^[0-9a-f]{64}$/.test(payload.supersedes)) return false;
+    rest = rest.slice(1);
+  }
+  if (rest.length !== 0) return false;
   if (FORBIDDEN_PAYLOAD_KEYS.some((key) => Object.prototype.hasOwnProperty.call(payload, key))) return false;
   const paymentKeys = Object.keys(payload.payment || {});
   const paymentWant = ['chain_id', 'tx_hash', 'local_log_index', 'amount', 'pay_to'];
@@ -166,7 +210,7 @@ function payloadAllowed(payload) {
   return true;
 }
 
-async function signPendingEnvelope(row, verifyUrl) {
+async function signPendingEnvelope(row, verifyUrl, extras = null) {
   const lineBytes = lineBytesFromBookedRow(row);
   if (!lineBytes) throw refused('statement_refused');
   const hashed = leafHash(lineBytes);
@@ -191,14 +235,20 @@ async function signPendingEnvelope(row, verifyUrl) {
   if (typeof row.pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(row.pendingId)) throw refused('statement_refused');
   if (typeof verifyUrl !== 'string' || verifyUrl.length === 0 || verifyUrl.length > 300) throw refused('statement_refused');
   if (!verifyUrl.endsWith(`/receipt/${row.pendingId}`)) throw refused('statement_refused');
-  const iat = Math.floor(Date.now() / 1000);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iat = Math.max(nowSec, hourStart);
   const anchorDeadline = hourStart + deadlineSecondsForNewStatements();
-  if (!Number.isSafeInteger(anchorDeadline)) throw refused('statement_refused');
+  if (!Number.isSafeInteger(anchorDeadline) || !Number.isSafeInteger(iat)) throw refused('statement_refused');
   const history = await currentIssuerHistory();
   const doc = JSON.parse(history.body);
   const kid = getIssuerKid();
-  const opened = issuerKeyWindow(doc, kid, iat);
-  if (!opened || opened.ok !== true) throw refused('statement_sign_failed');
+  // iat may sit on the block hour when that hour is slightly ahead of this
+  // clock. Both instants have to fall inside the key window: the clock must
+  // not open a key early, and the clamped iat must not sit after retirement.
+  const openedNow = issuerKeyWindow(doc, kid, nowSec);
+  if (!openedNow || openedNow.ok !== true) throw refused('statement_sign_failed');
+  const openedAt = issuerKeyWindow(doc, kid, iat);
+  if (!openedAt || openedAt.ok !== true) throw refused('statement_sign_failed');
   const payload = {
     schema: PENDING_SCHEMA,
     state: 'pending_anchor',
@@ -216,6 +266,13 @@ async function signPendingEnvelope(row, verifyUrl) {
     anchor_deadline: anchorDeadline,
     iat,
   };
+  const served = servedBlockFromRow(row);
+  if (served) payload.served = served;
+  if (testSwitchesOn() && row && row.testBadServedShape === true) {
+    payload.served = { form: 'chit402-served-body-v1', digest: 'zz', served_at: 1, route: 'r' };
+  }
+  if (extras && typeof extras.supersedes === 'string') payload.supersedes = extras.supersedes;
+  if (testSwitchesOn() && row && row.testUnknownPayloadKey === true) payload.extra = 'x';
   if (!payloadAllowed(payload)) throw refused('statement_refused');
   let typ = PENDING_TYP;
   if (testSwitchesOn()) {
@@ -268,6 +325,120 @@ export async function createPendingStatement(row, verifyUrl) {
   const stored = storePendingStatement(dir, row.paymentRef, bytes);
   if (!stored || stored.ok !== true || stored.reason !== 'stored') throw refused('statement_not_stored');
   if (stored.row?.pendingStatement !== bytes) throw refused('statement_not_stored');
+  return envelope;
+}
+
+/**
+ * One new statement after a rebook. The previous statement stays in history.
+ * served_at is the stored value. This does not reserve a second signature.
+ * @param {object} row
+ * @param {string} dir
+ */
+let supersedeThrows = false;
+
+export function failNextSupersedeForTests() {
+  if (!testSwitchesOn()) return;
+  supersedeThrows = true;
+}
+
+export async function createSupersedingStatement(row, dir) {
+  if (pendingStatementEnabled() !== true) return null;
+  if (testSwitchesOn() && supersedeThrows) {
+    supersedeThrows = false;
+    const err = new Error('served_not_built');
+    err.code = 'served_not_built';
+    throw err;
+  }
+  if (!alreadyIssued(row)) return null;
+  if (typeof dir !== 'string' || dir === '') return null;
+  let prior;
+  try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (typeof prior?.jws !== 'string' || prior.jws.split('.').length !== 3) return null;
+  const verifyUrl = typeof prior.verify_url === 'string' ? prior.verify_url : '';
+  let supersedes = createHash('sha256').update(Buffer.from(prior.jws, 'utf8')).digest('hex');
+  if (testSwitchesOn() && row.testBadSupersedes === true) supersedes = 'zz';
+  let envelope;
+  try {
+    envelope = await signPendingEnvelope(row, verifyUrl, { supersedes });
+  } catch (err) {
+    if (err && err.code === 'statement_refused') return null;
+    throw err;
+  }
+  const bytes = JSON.stringify(envelope);
+  const priorBytes = row.pendingStatement;
+  const wrote = updateLeaf(dir, row.paymentRef, (target) => {
+    if (!target || target.pendingStatement !== priorBytes) return;
+    if (!Array.isArray(target.statementHistory)) target.statementHistory = [];
+    target.statementHistory.push(priorBytes);
+    target.pendingStatement = bytes;
+  });
+  if (!wrote || wrote.ok !== true || wrote.row?.pendingStatement !== bytes) return null;
+  return envelope;
+}
+
+function envelopeHasServed(envelope) {
+  try {
+    const jws = envelope && envelope.jws;
+    if (typeof jws !== 'string' || jws.split('.').length !== 3) return false;
+    const payload = JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString('utf8'));
+    return !!(payload && payload.served);
+  } catch {
+    return false;
+  }
+}
+
+let replaceVisits = 0;
+
+export function replaceVisitsForTests() {
+  if (!testSwitchesOn()) return 0;
+  return replaceVisits;
+}
+
+/**
+ * The response did not disclose the salt. Replace the stored statement
+ * with one that has no served object. The undisclosed statement is not kept.
+ * A statement that already has no served object is not signed again.
+ */
+export async function replaceStatementDroppingServed(pendingId) {
+  if (pendingStatementEnabled() !== true) return null;
+  replaceVisits += 1;
+  const dir = houseIntakeDir();
+  if (!dir || typeof pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(pendingId)) return null;
+  const row = findLeafByPendingId(dir, pendingId);
+  if (!row || typeof row.paymentRef !== 'string' || typeof row.pendingStatement !== 'string') return null;
+  let prior;
+  try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (!envelopeHasServed(prior)) return prior;
+  const verifyUrl = typeof prior?.verify_url === 'string' ? prior.verify_url : '';
+  const copy = { ...row };
+  delete copy.digest;
+  delete copy.form;
+  delete copy.served_at;
+  delete copy.route;
+  let envelope;
+  try {
+    envelope = await signPendingEnvelope(copy, verifyUrl);
+  } catch {
+    return null;
+  }
+  const bytes = JSON.stringify(envelope);
+  const priorBytes = row.pendingStatement;
+  if (testSwitchesOn() && row.testReplaceConflict === true) {
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      target.testReplaceConflict = false;
+      target.pendingStatement = `${priorBytes} `;
+    });
+  }
+  const wrote = updateLeaf(dir, row.paymentRef, (target) => {
+    if (!target || target.pendingStatement !== priorBytes) return;
+    delete target.digest;
+    delete target.form;
+    delete target.served_at;
+    delete target.route;
+    target.pendingStatement = bytes;
+  });
+  if (!wrote || wrote.ok !== true || wrote.row?.pendingStatement !== bytes) return null;
   return envelope;
 }
 

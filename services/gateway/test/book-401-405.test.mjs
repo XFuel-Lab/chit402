@@ -447,7 +447,7 @@ const NOT_FOUND = '{"error":"not_found"}';
 const POST_ONLY = ['inflow', 'inflow/correct', 'ingest', 'escrow', 'rotate'];
 
 const OPTIONS_ALLOW_HEADERS = 'Content-Type, Authorization, X-API-Key, X-Chit-Ingest-Key, X-Chit-Strict-Model, X-PAYMENT, X-PAYMENT-NONCE, PAYMENT-SIGNATURE, PAYMENT-NONCE, X-XFuel-Session, x-xfuel-session, X-Chit-Board-Ops';
-const OPTIONS_EXPOSE_HEADERS = 'X-XFuel-Signature, x-xfuel-task-id, x-xfuel-provider, x-xfuel-compute-real, x-xfuel-payment-rail, x-xfuel-proof-status, x-xfuel-proof-url, x-xfuel-verify-url, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Chit-Requested-Model, X-Chit-Served-Model, X-Chit-Model-Substituted, X-Chit-Request-Salt, X-Chit-Verifier-Min';
+const OPTIONS_EXPOSE_HEADERS = 'X-XFuel-Signature, x-xfuel-task-id, x-xfuel-provider, x-xfuel-compute-real, x-xfuel-payment-rail, x-xfuel-proof-status, x-xfuel-proof-url, x-xfuel-verify-url, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Chit-Requested-Model, X-Chit-Served-Model, X-Chit-Model-Substituted, X-Chit-Request-Salt, X-Chit-Served-Salt, X-Chit-Verifier-Min';
 
 test('GET and HEAD on POST-only book subroutes are 405 with Allow POST', async () => {
   for (const sub of POST_ONLY) {

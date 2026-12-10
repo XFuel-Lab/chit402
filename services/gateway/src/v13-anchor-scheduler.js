@@ -31,10 +31,12 @@ import {
   readPaymentReceipts,
 } from '../../chit-sealer/rpc-base.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
+import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
 import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
+import { createSupersedingStatement, pendingStatementEnabled } from './pending-statement.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -822,6 +824,106 @@ function markHashMismatches(session, point, leaves) {
   }
 }
 
+function statementLeafHex(row) {
+  try {
+    const env = JSON.parse(row.pendingStatement);
+    const payload = JSON.parse(Buffer.from(String(env.jws).split('.')[1], 'base64url').toString('utf8'));
+    return typeof payload.cs2_leaf_hash === 'string' ? payload.cs2_leaf_hash.replace(/^0x/, '').toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+const SUPERSEDE_BACKOFF_MS = 1000;
+const SUPERSEDE_BACKOFF_CAP_MS = 5 * 60 * 1000;
+let supersedeNow = () => Date.now();
+
+export function setSupersedeClockForTests(fn) {
+  if (!testSwitchesOn()) return;
+  supersedeNow = typeof fn === 'function' ? fn : () => Date.now();
+}
+
+function noteSupersedeFailure(dir, row) {
+  try {
+    const started = supersedeNow();
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      const n = Number.isSafeInteger(target.supersedeAttempts) ? target.supersedeAttempts : 0;
+      const next = n + 1;
+      const shift = Math.min(next, 12);
+      const raw = SUPERSEDE_BACKOFF_MS * (2 ** shift);
+      const delay = Math.min(raw, SUPERSEDE_BACKOFF_CAP_MS);
+      target.supersedeAttempts = next;
+      target.supersedeNotBefore = started + delay;
+    });
+  } catch { /* a bookkeeping miss does not stop the tick */ }
+}
+
+let clearSupersedeCalls = 0;
+
+export function clearSupersedeCallsForTests() {
+  if (!testSwitchesOn()) return 0;
+  return clearSupersedeCalls;
+}
+
+function clearSupersedeWait(dir, row) {
+  const attemptsSet = Number.isSafeInteger(row?.supersedeAttempts);
+  const notBeforeSet = Number.isSafeInteger(row?.supersedeNotBefore);
+  if (!attemptsSet && !notBeforeSet) return;
+  if (testSwitchesOn()) clearSupersedeCalls += 1;
+  try {
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      delete target.supersedeAttempts;
+      delete target.supersedeNotBefore;
+    });
+  } catch { /* a bookkeeping miss does not stop the tick */ }
+}
+
+/** A rebook whose superseding statement did not land is tried on a later tick. */
+async function retrySupersedingStatements(dir, leaves) {
+  if (!Array.isArray(leaves)) return;
+  const now = supersedeNow();
+  for (let i = 0; i < leaves.length; i += 1) {
+    const row = leaves[i];
+    if (!row || row.state !== 'pending_anchor') continue;
+    if (typeof row.rebooked_from !== 'string' || row.rebooked_from.length === 0) continue;
+    if (typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) continue;
+    if (typeof row.line !== 'string') continue;
+    if (pendingStatementEnabled() !== true) {
+      let signed = null;
+      let failed = false;
+      try {
+        signed = await createSupersedingStatement(row, dir);
+      } catch {
+        failed = true;
+      }
+      if (failed) {
+        try { noteSupersedeFailure(dir, row); } catch { /* a bookkeeping miss does not stop the tick */ }
+      } else if (!signed) clearSupersedeWait(dir, row);
+      continue;
+    }
+    if (Number.isSafeInteger(row.supersedeNotBefore) && now < row.supersedeNotBefore) continue;
+    let hashed = null;
+    try { hashed = leafHash(Buffer.from(row.line, 'hex')); } catch { hashed = null; }
+    if (!hashed || hashed.ok !== true) continue;
+    const current = Buffer.from(hashed.hash).toString('hex');
+    if (statementLeafHex(row) === current) continue;
+    let signed = null;
+    let failed = false;
+    try {
+      signed = await createSupersedingStatement(row, dir);
+    } catch {
+      failed = true;
+    }
+    if (signed) {
+      clearSupersedeWait(dir, row);
+      continue;
+    }
+    try { noteSupersedeFailure(dir, row); } catch { /* a bookkeeping miss does not stop the tick */ }
+  }
+}
+
 async function reconcileReorged(session, leaves) {
   const dir = session.sealer.store.dir;
   const io = session.sealer.store.io;
@@ -907,9 +1009,10 @@ async function reconcileReorged(session, leaves) {
       if (!rebuilt) continue;
       const caller = readV13Runtime() && readV13Runtime().caller;
       const oldSha = createHash('sha256').update(Buffer.from(row.line, 'hex')).digest('hex');
+      let booked = null;
       if (caller) {
         const intake = openIntake(dir, { io });
-        bookLeaf(intake, {
+        booked = bookLeaf(intake, {
           paymentRef: row.paymentRef,
           line: rebuilt,
           caller,
@@ -917,6 +1020,11 @@ async function reconcileReorged(session, leaves) {
           hourStart: Number.isSafeInteger(row.hourStart) ? row.hourStart : null,
           txHash: leaf.txHash,
         });
+      }
+      if (booked && booked.rebooked === true && typeof booked.row?.pendingStatement === 'string' && booked.row.pendingStatement.length > 0) {
+        try {
+          await createSupersedingStatement(booked.row, dir);
+        } catch { /* the rebooked line stays; the previous statement stays if the new one is not stored */ }
       }
       continue;
     }
@@ -1654,6 +1762,7 @@ export async function runAnchorTick(session) {
       report(session.log, 'intake_unreadable');
       return finish(session, end(false, 'intake_unreadable'));
     }
+    await retrySupersedingStatements(session.sealer.store.dir, loaded.leaves);
     await reconcileReorged(session, loaded.leaves);
     const fresh = readIntakeLeaves(session.sealer.store.dir, session.sealer.store.io);
     const leaves = fresh.ok ? fresh.leaves : loaded.leaves;

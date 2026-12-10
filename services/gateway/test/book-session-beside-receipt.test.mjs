@@ -364,14 +364,17 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // packages/verify is a different PR. This job runs on every branch, so a
   // verifier diff must not fail the issuer checks below.
   names = names.filter((name) => !name.startsWith('packages/verify/'));
-  // PR #745 keeps the #740 fence. These four pinned files may differ from main only
+  // PR #745 keeps the #740 fence. These files may differ from main only
   // while their bytes equal the pin. A later edit, delete, or rename fails.
-  // receipt.js and usage-settled.js stay fenced.
+  // The served record updates the line, the rebook, and the signed output claim.
+  // These pins are the file bytes. Flag-off response bytes stay on the main golden.
+  // usage-settled.js stays fenced.
   const V13_CONTENT_PIN = {
-    'services/gateway/src/v13-issue.js': 'ca0e336ed179062cf6820ae39f5afa7d70715d11cec30271792e60d7cdb31047',
-    'services/gateway/src/v13-anchor-scheduler.js': '116f381293a9bc82116aca2917c070924eeecb9eab1b0e3c758061cfa72b27ce',
+    'services/gateway/src/v13-issue.js': '3d510f33a834327b471144e53d07d02e2fffb5615260ca6cf4afdc5f9af885ba',
+    'services/gateway/src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'services/gateway/test/v13-wiring.test.mjs': '037fa47bef8d1e211b9ba7867710eb8566f4c48fbbcd8b64f7a4ab0915d53640',
+    'services/gateway/src/receipt.js': 'd243a6a3ae86bfb0e4d3f088bcf83b4acdade7f68ce808cd143b826f4816f65a',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));
   for (const [rel, pin] of Object.entries(V13_CONTENT_PIN)) {
@@ -386,7 +389,6 @@ test('A-T10 v13 issuance files are unchanged', () => {
     if (pinned.has(path)) continue;
     assert.equal(names.includes(path), false, path);
   }
-  assert.equal(names.includes('services/gateway/src/receipt.js'), false);
   assert.equal(names.includes('services/gateway/src/usage-settled.js'), false);
 });
 

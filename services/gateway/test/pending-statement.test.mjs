@@ -449,6 +449,30 @@ function shot(out) {
   return { status: out.status, headers: relevantHeaders(out.headers), body: normalizePaid(out.body) };
 }
 
+function normalizeStream(text) {
+  const blocks = [];
+  for (const block of String(text).split('\n\n')) {
+    if (!block) continue;
+    const rows = block.split('\n');
+    const event = rows.find((line) => line.startsWith('event: '));
+    const data = rows.find((line) => line.startsWith('data: '));
+    if (!data) continue;
+    if (data === 'data: [DONE]') {
+      blocks.push('data: [DONE]');
+      continue;
+    }
+    let json;
+    try { json = JSON.parse(data.slice(6)); } catch { blocks.push(data); continue; }
+    const line = `data: ${JSON.stringify(normalizePaid(json))}`;
+    blocks.push(event ? `${event}\n${line}` : line);
+  }
+  return `${blocks.join('\n\n')}\n\n`;
+}
+
+function streamShot(out) {
+  return { status: out.status, headers: relevantHeaders(out.headers), body: normalizeStream(out.text) };
+}
+
 test('T26 flag off matches main bytes for the paid paths', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: false });
@@ -490,6 +514,21 @@ test('T26 flag off matches main bytes for the paid paths', async () => {
     got.responses = shot(await pay(gate.base, 'responses', { path: '/v1/responses' }));
     got.stream = shot(await pay(gate.base, 'stream', { stream: true }));
     got.stream_text = shot(await pay(gate.base, 'stream-text', { stream: 'true' }));
+    setChatInferenceForTests(() => ({
+      content: ` ${DUMMY_SECRET}`,
+      provider: 'test',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: {},
+    }));
+    got.stream_lead = streamShot(await pay(gate.base, 'stream-lead', { payer: OUTSIDER, stream: true }));
+    setChatInferenceForTests(() => ({
+      content: DUMMY_SECRET,
+      provider: 'test',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: {},
+    }));
     const outsider = await pay(gate.base, 'outsider', { payer: OUTSIDER });
     got.outsider = shot(outsider);
     got.outsider_replay = shot(await pay(gate.base, 'outsider', { payer: OUTSIDER, header: outsider.payment, challengeNonce: outsider.nonce }));
