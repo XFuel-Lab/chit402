@@ -61,6 +61,24 @@ test('pending statement copies drop bidi overrides and isolates', () => {
   assert.match(text, /PAYMENT PROVEN/);
 });
 
+const COPY_CODES = [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x061c, 0xfeff, 0x2066, 0x2067, 0x2068, 0x2069];
+for (const code of COPY_CODES) {
+  test(`pending statement copies drop U+${code.toString(16).toUpperCase().padStart(4, '0')}`, () => {
+    const mark = String.fromCodePoint(code);
+    const text = String(renderPendingStatement({
+      chit402_pending: {
+        pending_id: `ab${mark}cd`,
+        anchor_deadline: 1700010000,
+        verify_url: `https://example.test/${mark}copy`,
+      },
+    }));
+    const line = text.split('\n')[0];
+    assert.equal(line.includes(mark), false);
+    assert.match(line, /abcd/);
+    assert.match(line, /copy/);
+  });
+}
+
 test('payment outcome held wording does not say verified', () => {
   const text = renderPaymentOutcomeHeld({ code: 'payment_outcome_held', pending_id: 'ab'.repeat(16) });
   assert.match(text, /do not pay again/);

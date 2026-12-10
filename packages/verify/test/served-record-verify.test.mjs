@@ -4,6 +4,7 @@
  */
 import { createHash, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkReceiptInput } from '../dist/check-input.js';
+import { verifyPendingDocument } from '../dist/pending-statement.js';
 import { openPairRpc, pairAuthority, pairFacts, releasedText } from './pending-v13-scene.mjs';
 
 spawnSync('ip', ['addr', 'add', '127.0.0.2/8', 'dev', 'lo'], { stdio: 'ignore' });
@@ -331,51 +333,57 @@ test('a matching line digest stays exit 0 and a missing salt does not fail the r
 
 test('a superseding chain shares the record, and a changed digest, time, binding, or hash is exit 1', async () => {
   const digest = 'ab'.repeat(32);
-  const first = signStatement(payload({ pending_id: 'aa'.repeat(16), served: served(digest) }));
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served(digest), iat: hour + 60 }));
   const linked = signStatement(payload({
-    pending_id: 'bb'.repeat(16),
     served: served(digest),
+    iat: hour + 120,
     supersedes: jwsHash(first.jws),
   }));
   const ok = await run(JSON.stringify([first, linked]));
   assert.equal(ok.verdict.exit_code, 2, ok.verdict.message);
   assert.equal(ok.verdict.reason, 'pending_anchor');
+  assert.equal(hasLine(ok, 'served: not_checked (predecessor_not_supplied)'), false);
   const changed = signStatement(payload({
-    pending_id: 'bb'.repeat(16),
     served: served('cd'.repeat(32)),
+    iat: hour + 120,
     supersedes: jwsHash(first.jws),
   }));
   const digestBreak = await run(JSON.stringify([first, changed]));
   assert.equal(digestBreak.verdict.exit_code, 1);
   assert.match(digestBreak.verdict.message, /served digest/);
+  assert.equal(hasLine(digestBreak, 'served: not_checked (verdict_invalid)'), true);
+  assert.equal(hasLine(digestBreak, 'served: not_checked (missing_salt)'), false);
   const timed = signStatement(payload({
-    pending_id: 'bb'.repeat(16),
-    served: served(digest, pairFacts().hour + 1),
+    served: served(digest, hour + 1),
+    iat: hour + 120,
     supersedes: jwsHash(first.jws),
   }));
   const timeBreak = await run(JSON.stringify([first, timed]));
   assert.equal(timeBreak.verdict.exit_code, 1);
   assert.match(timeBreak.verdict.message, /served time/);
   const moved = signStatement(payload({
-    pending_id: 'bb'.repeat(16),
     payment: { tx_hash: `0x${'ef'.repeat(32)}` },
     served: served(digest),
+    iat: hour + 120,
     supersedes: jwsHash(first.jws),
   }));
   const bindBreak = await run(JSON.stringify([first, moved]));
   assert.equal(bindBreak.verdict.exit_code, 1);
   assert.match(bindBreak.verdict.message, /payment binding/);
   const broken = signStatement(payload({
-    pending_id: 'bb'.repeat(16),
     served: served(digest),
+    iat: hour + 120,
     supersedes: 'ff'.repeat(32),
   }));
   const hashBreak = await run(JSON.stringify([first, broken]));
   assert.equal(hashBreak.verdict.exit_code, 1);
   assert.match(hashBreak.verdict.message, /previous statement/);
+  assert.equal(hasLine(hashBreak, 'served: not_checked (predecessor_not_supplied)'), false);
   const alone = await run(signStatement(payload({ supersedes: 'ee'.repeat(32) })));
-  assert.equal(alone.verdict.exit_code, 1);
-  assert.match(alone.verdict.message, /previous statement/);
+  assert.equal(alone.verdict.exit_code, 2);
+  assert.equal(alone.verdict.reason, 'pending_anchor');
+  assert.equal(hasLine(alone, 'served: not_checked (predecessor_not_supplied)'), true);
 });
 
 test('the newest unsuperseded statement is the one compared to the line', async () => {
@@ -383,10 +391,10 @@ test('the newest unsuperseded statement is the one compared to the line', async 
   const rpc = await openPairRpc(facts.hour + 3600);
   try {
     const shared = 'bb'.repeat(32);
-    const first = signStatement(payload({ pending_id: 'aa'.repeat(16), served: served(shared) }));
+    const first = signStatement(payload({ served: served(shared), iat: facts.hour + 60 }));
     const newest = signStatement(payload({
-      pending_id: 'bb'.repeat(16),
       served: served(shared),
+      iat: facts.hour + 120,
       supersedes: jwsHash(first.jws),
     }));
     const out = await run(JSON.stringify([first, newest]), {
@@ -396,10 +404,12 @@ test('the newest unsuperseded statement is the one compared to the line', async 
     });
     assert.equal(out.verdict.exit_code, 1);
     assert.match(out.verdict.message, /released line digest/);
-    const older = signStatement(payload({ pending_id: 'cc'.repeat(16), served: served('aa'.repeat(32)) }));
+    assert.equal(hasLine(out, 'served: not_checked (verdict_invalid)'), true);
+    assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
+    const older = signStatement(payload({ served: served('aa'.repeat(32)), iat: facts.hour + 60 }));
     const match = signStatement(payload({
-      pending_id: 'dd'.repeat(16),
       served: served('aa'.repeat(32)),
+      iat: facts.hour + 120,
       supersedes: jwsHash(older.jws),
     }));
     const kept = await run(JSON.stringify([older, match]), {
@@ -458,6 +468,207 @@ test('the CLI prints a match for a saved response and a throwaway salt', () => {
   assert.equal(runCli.stdout.includes(SALT.toString('hex')), false);
 });
 
+test('a top-level array that is not statements keeps exit 2', async () => {
+  for (const text of ['[1]', '[{"a":1}]']) {
+    const out = await run(text);
+    assert.equal(out.verdict.exit_code, 2, `${text} ${out.verdict.reason} ${out.verdict.message}`);
+    assert.notEqual(out.verdict.reason, 'pending_statement_invalid');
+  }
+});
+
+test('a statement array longer than 32 is exit 1', async () => {
+  const items = [];
+  for (let i = 0; i < 33; i += 1) items.push({ schema: 'chit402.cs2.pending.v1' });
+  const out = await run(JSON.stringify(items));
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /at most 32/);
+});
+
+test('a duplicated earlier statement in the array is exit 1', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const second = signStatement(payload({
+    served: served('ab'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  const out = await run(JSON.stringify([first, second, first]));
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /previous statement/);
+});
+
+test('prior statements are read from the priorStatements option', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const second = signStatement(payload({
+    served: served('cd'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  const authority = pairAuthority();
+  const out = await verifyPendingDocument(second, JSON.stringify(second), {
+    version: '0.5.0-pre.0',
+    now: hour + 60,
+    ...authority,
+    snapshotOptions: authority,
+    priorStatements: [first],
+    chainCheck: true,
+  });
+  assert.equal(out.exit_code, 1);
+  assert.match(out.message, /served digest/);
+  assert.equal((out.prints || []).includes('served: not_checked (predecessor_not_supplied)'), false);
+});
+
+const CHAIN_FIELDS = [
+  ['pending_id', { pending_id: 'cd'.repeat(16) }],
+  ['schema', { schema: 'chit402.cs2.pending.v2' }],
+  ['state', { state: 'released' }],
+  ['finality', { finality: 'final' }],
+  ['cs2_leaf_hash', { cs2_leaf_hash: '12'.repeat(32) }],
+  ['hour_start', { hour_start: pairFacts().hour - 3600, anchor_deadline: pairFacts().hour - 3600 + 10800 }],
+  ['anchor_deadline', { anchor_deadline: pairFacts().hour + 20000 }],
+  ['payment.amount', { payment: { amount: '3' } }],
+  ['payment.chain_id', { payment: { chain_id: 8453 } }],
+  ['payment.local_log_index', { payment: { local_log_index: 2 } }],
+  ['payment.pay_to', { payment: { pay_to: `0x${'33'.repeat(20)}` } }],
+  ['payment.tx_hash', { payment: { tx_hash: `0x${'44'.repeat(32)}` } }],
+];
+
+for (const [name, over] of CHAIN_FIELDS) {
+  test(`a superseding chain that changes ${name} is exit 1`, async () => {
+    const hour = pairFacts().hour;
+    const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+    const second = signStatement(payload({
+      served: served('ab'.repeat(32)),
+      iat: hour + 120,
+      supersedes: jwsHash(first.jws),
+      ...over,
+    }));
+    if (name === 'schema') second.schema = 'chit402.cs2.pending.v1';
+    const out = await run(JSON.stringify([first, second]));
+    assert.equal(out.verdict.exit_code, 1, out.verdict.message);
+  });
+}
+
+test('a superseding chain allows a later iat', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const second = signStatement(payload({
+    served: served('ab'.repeat(32)),
+    iat: hour + 30,
+    supersedes: jwsHash(first.jws),
+  }));
+  const early = await run(JSON.stringify([first, second]));
+  assert.equal(early.verdict.exit_code, 1);
+  assert.match(early.verdict.message, /previous statement/);
+  const later = signStatement(payload({
+    served: served('ab'.repeat(32)),
+    iat: hour + 180,
+    supersedes: jwsHash(first.jws),
+  }));
+  const ok = await run(JSON.stringify([first, later]));
+  assert.equal(ok.verdict.exit_code, 2, ok.verdict.message);
+  assert.equal(ok.verdict.reason, 'pending_anchor');
+});
+
+test('a served block with a fifth key, a fractional served time, an empty route, or a short supersedes is exit 1', async () => {
+  const fifth = { ...served('ab'.repeat(32)), note: 'x' };
+  const extra = await run(signStatement(payload({ served: fifth })));
+  assert.equal(extra.verdict.exit_code, 1);
+  const fractional = served('ab'.repeat(32));
+  fractional.served_at = 1.5;
+  const time = await run(signStatement(payload({ served: fractional })));
+  assert.equal(time.verdict.exit_code, 1);
+  const empty = await run(signStatement(payload({ served: { ...served('ab'.repeat(32)), route: '' } })));
+  assert.equal(empty.verdict.exit_code, 1);
+  const short = await run(signStatement(payload({ supersedes: 'ab' })));
+  assert.equal(short.verdict.exit_code, 1);
+  assert.equal(short.verdict.reason, 'pending_statement_invalid');
+});
+
+test('a mixed-case transaction hash uses the lowercase binding id', async () => {
+  const facts = pairFacts();
+  const content = streamContent();
+  const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
+  const mixed = `0x${facts.tx.slice(2).toUpperCase()}`;
+  const out = await run(signStatement(payload({
+    payment: { tx_hash: mixed },
+    served: served(digest),
+  })), {
+    servedResponseText: chatResponse('theta/qwen3', content),
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+});
+
+test('a tool call response uses the tool_calls finish reason when none is set', async () => {
+  const tools = [{ id: 'call_1', type: 'function', function: { name: 'ping', arguments: '{}' } }];
+  const canonical = rfcValue({
+    profile: 'openai-chat-v1',
+    model_served: 'theta/qwen3',
+    choices: [{ index: 0, content: null, tool_calls: tools, finish_reason: 'tool_calls' }],
+  });
+  assert.equal(typeof canonical, 'string');
+  const digest = independentDigest(SALT, bindingOf(pairFacts()), Buffer.from(canonical, 'utf8'));
+  const response = JSON.stringify({
+    model: 'theta/qwen3',
+    choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: tools } }],
+  });
+  const out = await run(signStatement(payload({ served: served(digest) })), {
+    servedResponseText: response,
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+});
+
+test('a different line digest does not print served matched on exit 1', async () => {
+  const facts = pairFacts();
+  const rpc = await openPairRpc(facts.hour + 3600);
+  try {
+    const content = streamContent();
+    const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
+    const env = signStatement(payload({ served: served(digest) }));
+    const matched = await run(env, {
+      releasedText: rpc.receiptText,
+      rpcUrls: rpc.urls,
+      now: facts.hour,
+      servedResponseText: chatResponse('theta/qwen3', content),
+      servedSalt: SALT.toString('hex'),
+    });
+    assert.equal(matched.verdict.exit_code, 1);
+    assert.match(matched.verdict.message, /released line digest/);
+    assert.equal(hasLine(matched, 'served: not_checked (verdict_invalid)'), true);
+    assert.equal(hasLine(matched, 'received: not_signed'), true);
+    assert.equal(hasLine(matched, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
+    const missed = await run(env, {
+      releasedText: rpc.receiptText,
+      rpcUrls: rpc.urls,
+      now: facts.hour,
+      servedResponseText: chatResponse('theta/qwen3', 'other'),
+      servedSalt: SALT.toString('hex'),
+    });
+    assert.equal(missed.verdict.exit_code, 1);
+    assert.equal(hasLine(missed, 'served: does not match what you supplied'), true);
+    assert.equal(hasLine(missed, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
+  } finally {
+    await rpc.close();
+  }
+});
+
+const COPY_CODES = [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x061c, 0xfeff, 0x2066, 0x2067, 0x2068, 0x2069];
+for (const code of COPY_CODES) {
+  test(`unsigned copy drops U+${code.toString(16).toUpperCase().padStart(4, '0')}`, async () => {
+    const mark = String.fromCodePoint(code);
+    const env = signStatement(payload());
+    env.verify_url = `https://example.test/${mark}copy`;
+    const out = await run(env);
+    assert.equal(out.lines.join('\n').includes(mark), false);
+    assert.match(out.lines.join('\n'), /copy/);
+  });
+}
+
 test('the test preload refuses to run unless NODE_ENV is test', () => {
   const preload = fileURLToPath(new URL('./pending-cli-preload.cjs', import.meta.url));
   const refused = spawnSync(process.execPath, ['--require', preload, '-e', 'process.exit(0)'], {
@@ -466,4 +677,153 @@ test('the test preload refuses to run unless NODE_ENV is test', () => {
   });
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /NODE_ENV is test/);
+});
+
+function signLegacy(claims) {
+  const facts = pairFacts();
+  const header = { alg: 'ES256', typ: 'chit402-receipt+jwt', kid: facts.signer.kid };
+  const input = `${b64(header)}.${b64(claims)}`;
+  const signature = sign('sha256', Buffer.from(input), { key: facts.signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  return {
+    ...claims,
+    issuer_signature: {
+      alg: 'ES256',
+      kid: facts.signer.kid,
+      jws: `${input}.${signature.toString('base64url')}`,
+      issuer_jwk: facts.signer.publicJwk,
+      payload_version: claims.payload_version,
+    },
+  };
+}
+
+function sealHead(body, key) {
+  const header = { alg: 'ES256', typ: 'chit402-tree-head+jwt', kid: key.kid };
+  const input = `${b64(header)}.${b64(body)}`;
+  const signature = sign('sha256', Buffer.from(input), { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
+  return {
+    ...body,
+    issuer_signature: {
+      alg: 'ES256',
+      typ: 'chit402-tree-head+jwt',
+      jws: `${input}.${signature.toString('base64url')}`,
+      kid: key.kid,
+      issuer_jwk: key.publicJwk,
+    },
+  };
+}
+
+test('a signed legacy receipt carries output.served on exit 0 and does not print matched on exit 1', async () => {
+  const { leafHash } = await import('../dist/anchor-witness.js');
+  const { PINNED_BASE_ANCHOR_WALLET } = await import('../dist/anchor-trust.js');
+  const facts = pairFacts();
+  const task = 'xfuel-11111111-2222-4333-8444-555555555555';
+  const row = '11'.repeat(32);
+  const leaf = leafHash(Buffer.from(`${task}|${row}`)).toString('hex');
+  const anchorTx = `0x${'ab'.repeat(32)}`;
+  const payTx = `0x${'cd'.repeat(32)}`;
+  const payee = `0x${'22'.repeat(20)}`;
+  const payer = `0x${'11'.repeat(20)}`;
+  const usdc = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+  const transfer = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+  const topic = (addr) => `0x${'0'.repeat(24)}${addr.slice(2).toLowerCase()}`;
+  const binding = `base:${payTx}`;
+  const content = 'hello world';
+  const digest = independentDigest(SALT, binding, canonicalBody('theta/qwen3', content));
+  const servedRecord = served(digest, 1700000000);
+  const claims = {
+    task_id: task,
+    payload_version: 8,
+    iat: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000),
+    payment: { rail: 'usdc', ref: binding, asset: usdc, payee, gross_amount: '2000', settled_amount: '2000' },
+    caller_binding: { payer_wallet: payer },
+    output: { hash: 'ab'.repeat(32), served: servedRecord },
+  };
+  const holder = signLegacy(claims);
+  const head = sealHead({
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: leaf,
+    tree_size: 1,
+    published_at: '2026-10-01T00:00:00.000Z',
+    anchors: {
+      base: { status: 'anchored', tx: anchorTx, calldata: `0x${leaf}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
+      solana: { status: 'pending' },
+    },
+  }, facts.signer);
+  const server = http.createServer((req, res) => {
+    const send = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const hash = msg.params?.[0];
+        let result = null;
+        if (msg.method === 'eth_chainId') result = '0x2105';
+        else if (msg.method === 'eth_blockNumber') result = '0x80';
+        else if (msg.method === 'eth_getTransactionByHash' && hash === anchorTx) {
+          result = { hash: anchorTx, input: `0x${leaf}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };
+        } else if (msg.method === 'eth_getTransactionReceipt' && hash === anchorTx) {
+          result = { transactionHash: anchorTx, status: '0x1', blockNumber: '0x64', from: PINNED_BASE_ANCHOR_WALLET.toLowerCase() };
+        } else if (msg.method === 'eth_getTransactionReceipt' && hash === payTx) {
+          result = {
+            transactionHash: payTx,
+            status: '0x1',
+            blockNumber: '0x64',
+            logs: [{ address: usdc, topics: [transfer, topic(payer), topic(payee)], data: `0x${(2000).toString(16).padStart(64, '0')}` }],
+          };
+        }
+        send(200, { jsonrpc: '2.0', id: msg.id, result });
+      });
+      return;
+    }
+    if (String(req.url).includes('/inclusion')) {
+      return send(200, { task_id: task, leaf_index: 0, tree_size: 1, root: leaf, row_hash: row, proof: [] });
+    }
+    if (String(req.url).startsWith('/v1/receipts/tree/head')) return send(200, head);
+    send(404, { error: 'not_found' });
+  });
+  const port = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  holder.verify_url = `${origin}/receipt/${task}`;
+  const dir = mkdtempSync(join(tmpdir(), 'served-legacy-'));
+  const file = join(dir, 'receipt.json');
+  writeFileSync(file, JSON.stringify(holder));
+  const previousBase = process.env.BASE_RPC_URL;
+  const previousSol = process.env.SOLANA_RPC_URL;
+  process.env.BASE_RPC_URL = `${origin}/rpc`;
+  process.env.SOLANA_RPC_URL = `${origin}/rpc`;
+  const servedArgs = {
+    servedResponseText: chatResponse('theta/qwen3', content),
+    servedSalt: SALT.toString('hex'),
+    rpcUrl: `${origin}/rpc`,
+    ...pairAuthority(),
+    checkPayer: true,
+  };
+  try {
+    const ok = await checkReceiptInput(file, servedArgs);
+    assert.equal(ok.verdict.exit_code, 0, ok.verdict.reason);
+    assert.equal(hasLine(ok, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+    assert.equal(hasLine(ok, 'received: not_signed'), true);
+    const invalid = JSON.parse(JSON.stringify(holder));
+    invalid.payment.settled_amount = '1';
+    const badFile = join(dir, 'invalid.json');
+    writeFileSync(badFile, JSON.stringify(invalid));
+    const bad = await checkReceiptInput(badFile, servedArgs);
+    assert.equal(bad.verdict.exit_code, 1, bad.verdict.reason);
+    assert.equal(hasLine(bad, 'served: not_checked (verdict_invalid)'), true);
+    assert.equal(hasLine(bad, 'received: not_signed'), true);
+    assert.equal(hasLine(bad, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
+  } finally {
+    if (previousBase === undefined) delete process.env.BASE_RPC_URL;
+    else process.env.BASE_RPC_URL = previousBase;
+    if (previousSol === undefined) delete process.env.SOLANA_RPC_URL;
+    else process.env.SOLANA_RPC_URL = previousSol;
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
