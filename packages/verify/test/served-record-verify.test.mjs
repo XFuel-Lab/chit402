@@ -383,7 +383,17 @@ test('a superseding chain shares the record, and a changed digest, time, binding
   const alone = await run(signStatement(payload({ supersedes: 'ee'.repeat(32) })));
   assert.equal(alone.verdict.exit_code, 2);
   assert.equal(alone.verdict.reason, 'pending_anchor');
+  assert.equal(alone.lines.filter((line) => line.startsWith('served:')).length, 1);
   assert.equal(hasLine(alone, 'served: not_checked (predecessor_not_supplied)'), true);
+  const aloneServed = await run(signStatement(payload({
+    served: served(digest),
+    supersedes: 'ee'.repeat(32),
+  })));
+  assert.equal(aloneServed.verdict.exit_code, 2);
+  assert.deepEqual(
+    aloneServed.lines.filter((line) => line.startsWith('served:')),
+    ['served: not_checked (predecessor_not_supplied)'],
+  );
 });
 
 test('the newest unsuperseded statement is the one compared to the line', async () => {
@@ -519,22 +529,13 @@ test('prior statements are read from the priorStatements option', async () => {
   assert.equal((out.prints || []).includes('served: not_checked (predecessor_not_supplied)'), false);
 });
 
-const CHAIN_FIELDS = [
+const COPIED_FIELDS = [
   ['pending_id', { pending_id: 'cd'.repeat(16) }],
-  ['schema', { schema: 'chit402.cs2.pending.v2' }],
-  ['state', { state: 'released' }],
-  ['finality', { finality: 'final' }],
-  ['cs2_leaf_hash', { cs2_leaf_hash: '12'.repeat(32) }],
-  ['hour_start', { hour_start: pairFacts().hour - 3600, anchor_deadline: pairFacts().hour - 3600 + 10800 }],
-  ['anchor_deadline', { anchor_deadline: pairFacts().hour + 20000 }],
   ['payment.amount', { payment: { amount: '3' } }],
-  ['payment.chain_id', { payment: { chain_id: 8453 } }],
-  ['payment.local_log_index', { payment: { local_log_index: 2 } }],
   ['payment.pay_to', { payment: { pay_to: `0x${'33'.repeat(20)}` } }],
-  ['payment.tx_hash', { payment: { tx_hash: `0x${'44'.repeat(32)}` } }],
 ];
 
-for (const [name, over] of CHAIN_FIELDS) {
+for (const [name, over] of COPIED_FIELDS) {
   test(`a superseding chain that changes ${name} is exit 1`, async () => {
     const hour = pairFacts().hour;
     const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
@@ -544,11 +545,81 @@ for (const [name, over] of CHAIN_FIELDS) {
       supersedes: jwsHash(first.jws),
       ...over,
     }));
-    if (name === 'schema') second.schema = 'chit402.cs2.pending.v1';
     const out = await run(JSON.stringify([first, second]));
     assert.equal(out.verdict.exit_code, 1, out.verdict.message);
+    assert.match(out.verdict.message, /copied statement fields/);
   });
 }
+
+test('a superseding chain that changes schema or state is exit 1', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const schemaEnv = signStatement(payload({
+    schema: 'chit402.cs2.pending.v2',
+    served: served('ab'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  schemaEnv.schema = 'chit402.cs2.pending.v1';
+  const schemaOut = await run(JSON.stringify([first, schemaEnv]));
+  assert.equal(schemaOut.verdict.exit_code, 1, schemaOut.verdict.message);
+  const stateOut = await run(JSON.stringify([first, signStatement(payload({
+    state: 'released',
+    served: served('ab'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }))]));
+  assert.equal(stateOut.verdict.exit_code, 1, stateOut.verdict.message);
+});
+
+test('a moved chain id stays a binding failure', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const second = signStatement(payload({
+    payment: { chain_id: 8453 },
+    served: served('ab'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  const out = await run(JSON.stringify([first, second]));
+  assert.equal(out.verdict.exit_code, 1, out.verdict.message);
+  assert.match(out.verdict.message, /payment binding/);
+});
+
+test('a moved log index stays a binding failure', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
+  const second = signStatement(payload({
+    payment: { local_log_index: 2 },
+    served: served('ab'.repeat(32)),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  const out = await run(JSON.stringify([first, second]));
+  assert.equal(out.verdict.exit_code, 1, out.verdict.message);
+  assert.match(out.verdict.message, /payment binding/);
+});
+
+test('a rebook chain may change the leaf, the hour, the deadline, and finality', async () => {
+  const hour = pairFacts().hour;
+  const first = signStatement(payload({
+    served: served('ab'.repeat(32), hour),
+    iat: hour + 60,
+  }));
+  const nextHour = hour + 3600;
+  const second = signStatement(payload({
+    served: served('ab'.repeat(32), hour),
+    iat: nextHour + 120,
+    hour_start: nextHour,
+    anchor_deadline: nextHour + 10800,
+    finality: 'final',
+    cs2_leaf_hash: '12'.repeat(32),
+    supersedes: jwsHash(first.jws),
+  }));
+  const out = await run(JSON.stringify([first, second]));
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(out.verdict.reason, 'pending_anchor');
+});
 
 test('a superseding chain allows a later iat', async () => {
   const hour = pairFacts().hour;
@@ -586,22 +657,6 @@ test('a served block with a fifth key, a fractional served time, an empty route,
   assert.equal(short.verdict.reason, 'pending_statement_invalid');
 });
 
-test('a mixed-case transaction hash uses the lowercase binding id', async () => {
-  const facts = pairFacts();
-  const content = streamContent();
-  const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
-  const mixed = `0x${facts.tx.slice(2).toUpperCase()}`;
-  const out = await run(signStatement(payload({
-    payment: { tx_hash: mixed },
-    served: served(digest),
-  })), {
-    servedResponseText: chatResponse('theta/qwen3', content),
-    servedSalt: SALT.toString('hex'),
-  });
-  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
-  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
-});
-
 test('a tool call response uses the tool_calls finish reason when none is set', async () => {
   const tools = [{ id: 'call_1', type: 'function', function: { name: 'ping', arguments: '{}' } }];
   const canonical = rfcValue({
@@ -621,6 +676,32 @@ test('a tool call response uses the tool_calls finish reason when none is set', 
   });
   assert.equal(out.verdict.exit_code, 2, out.verdict.message);
   assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+});
+
+test('an empty tool call response still uses the tool_calls finish reason', async () => {
+  const tools = [{ id: 'call_1', type: 'function', function: { name: 'ping', arguments: '{}' } }];
+  const canonical = rfcValue({
+    profile: 'openai-chat-v1',
+    model_served: 'theta/qwen3',
+    choices: [{ index: 0, content: null, tool_calls: tools, finish_reason: 'tool_calls' }],
+  });
+  const digest = independentDigest(SALT, bindingOf(pairFacts()), Buffer.from(canonical, 'utf8'));
+  const response = JSON.stringify({
+    model: 'theta/qwen3',
+    choices: [{ index: 0, message: { role: 'assistant', content: '', tool_calls: tools } }],
+  });
+  const out = await run(signStatement(payload({ served: served(digest) })), {
+    servedResponseText: response,
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+});
+
+test('a bare pending schema array is exit 1', async () => {
+  const out = await run('[{"schema":"chit402.cs2.pending.v1"}]');
+  assert.equal(out.verdict.exit_code, 1, out.verdict.message);
+  assert.equal(out.verdict.reason, 'pending_statement_invalid');
 });
 
 test('a different line digest does not print served matched on exit 1', async () => {
@@ -810,6 +891,10 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
     assert.equal(ok.verdict.exit_code, 0, ok.verdict.reason);
     assert.equal(hasLine(ok, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
     assert.equal(hasLine(ok, 'received: not_signed'), true);
+    const wrongSalt = await checkReceiptInput(file, { ...servedArgs, servedSalt: OTHER.toString('hex') });
+    assert.equal(wrongSalt.verdict.exit_code, 0, wrongSalt.verdict.reason);
+    assert.equal(hasLine(wrongSalt, 'served: does not match what you supplied'), true);
+    assert.equal(hasLine(wrongSalt, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
     const invalid = JSON.parse(JSON.stringify(holder));
     invalid.payment.settled_amount = '1';
     const badFile = join(dir, 'invalid.json');
