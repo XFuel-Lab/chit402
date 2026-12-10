@@ -370,11 +370,11 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // These pins are the file bytes. Flag-off response bytes stay on the main golden.
   // usage-settled.js stays fenced.
   const V13_CONTENT_PIN = {
-    'services/gateway/src/v13-issue.js': '195bc7011aa1d145200b6f5f3c32f8190ccfa0acdb69c2adc127ab2a49fcd38b',
-    'services/gateway/src/v13-anchor-scheduler.js': '4ac222379fea825d035fed56385b68ca0af30c491aff31f55ab2775380645509',
+    'services/gateway/src/v13-issue.js': '3d510f33a834327b471144e53d07d02e2fffb5615260ca6cf4afdc5f9af885ba',
+    'services/gateway/src/v13-anchor-scheduler.js': 'f308c56b683f6ac95ac72d0ae518d055c0a0733a5b27b011d2e32cf039752417',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'services/gateway/test/v13-wiring.test.mjs': '037fa47bef8d1e211b9ba7867710eb8566f4c48fbbcd8b64f7a4ab0915d53640',
-    'services/gateway/src/receipt.js': 'fdd752c697f177c16f84ed5ab808170677a975572e62b0531922313acdaa1aa5',
+    'services/gateway/src/receipt.js': 'd243a6a3ae86bfb0e4d3f088bcf83b4acdade7f68ce808cd143b826f4816f65a',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));
   for (const [rel, pin] of Object.entries(V13_CONTENT_PIN)) {

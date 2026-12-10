@@ -207,7 +207,11 @@ export function buildServedRecord(input) {
   if (typeof route !== 'string' || route.length === 0) throw notBuilt();
   const bindingId = input.bindingId;
   if (typeof bindingId !== 'string' || bindingId.length === 0) throw notBuilt();
-  if (Buffer.byteLength(bindingId, 'utf8') > 255) throw notBuilt();
+  if (Buffer.byteLength(bindingId, 'utf8') > 255) {
+    const err = notBuilt();
+    err.limit = 255;
+    throw err;
+  }
   const canonical = canonicalServedBody({
     model: input.model,
     content: input.content,

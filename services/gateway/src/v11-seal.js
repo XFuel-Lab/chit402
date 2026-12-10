@@ -26,6 +26,7 @@
  * short settled amount is payment_unbound and is not signed.
  */
 
+import { SERVED_HEADER } from './served-record.js';
 import { VERIFIER_MIN_HTML_HINT } from './verifier-min.js';
 import crypto from 'crypto';
 import { jcsRfc8785 } from './offer-receipt.js';
@@ -625,7 +626,7 @@ function stripSensitive(value, drop) {
   }
   if (!value || typeof value !== 'object') return;
   for (const key of Object.keys(value)) {
-    if (drop.has(key) || key === 'salt' || key.toLowerCase() === 'x-chit-request-salt' || key.toLowerCase() === 'x-chit-served-salt') {
+    if (drop.has(key) || key === 'salt' || key.toLowerCase() === 'x-chit-request-salt' || key.toLowerCase() === SERVED_HEADER.toLowerCase()) {
       delete value[key];
       continue;
     }

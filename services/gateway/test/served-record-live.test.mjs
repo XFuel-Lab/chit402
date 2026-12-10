@@ -17,8 +17,8 @@ import { openStore } from '../../chit-store/store.js';
 import { bookLeaf, noteServedFields, openIntake, readIntakeLeaves, updateLeaf } from '../../chit-store/intake.js';
 import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
-import { failNextHouseContentForTests, rebuildHouseLine, resetHouseState, setV13Runtime } from '../src/v13-issue.js';
-import { runAnchorTick } from '../src/v13-anchor-scheduler.js';
+import { acceptServedNoteForTests, failNextHouseContentForTests, failNextNoteServedForTests, rebuildHouseLine, resetHouseState, servedBookFlagsForTests, setV13Runtime } from '../src/v13-issue.js';
+import { runAnchorTick, setSupersedeClockForTests } from '../src/v13-anchor-scheduler.js';
 import { wireV13Runtime } from '../src/v13-boot.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
 import {
@@ -26,10 +26,11 @@ import {
   failNextServedBuildForTests,
   registerOpenAIRoutes,
   resetServedBuildsForTests,
+  servedAttachCallsForTests,
   servedBuildsForTests,
   setChatInferenceForTests,
 } from '../src/openai-gateway.js';
-import { failNextOutputDraftForTests } from '../src/receipt.js';
+import { failNextOutputDraftForTests, failNextSignedOutputForTests, resetServedLegacyFlagForTests } from '../src/receipt.js';
 import { resetIssuerHistoryStore } from '../src/issuer-history.js';
 import { _resetIssuerKey } from '../src/issuer-key.js';
 import { _setIssuerSignerForTest } from '../src/issuer-signer.js';
@@ -241,6 +242,7 @@ async function bootGateway(box, { flag = false, legacy = false, content = CONTEN
   }));
   const app = express();
   app.use(express.json());
+  resetServedLegacyFlagForTests();
   registerOpenAIRoutes(app, {
     rateLimit: (_req, _res, next) => next(),
     authenticate: (_req, _res, next) => next(),
@@ -263,6 +265,7 @@ async function bootGateway(box, { flag = false, legacy = false, content = CONTEN
       delete process.env.PENDING_STATEMENT_ENABLED;
       delete process.env.SERVED_LEGACY_ENABLED;
       resetPendingStatementFlagForTests();
+      resetServedLegacyFlagForTests();
       await new Promise((resolve) => server.close(resolve));
       await fac.close();
       await lag.close();
@@ -388,17 +391,20 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
   try {
     const out = await pay(gate.base, 'house-served');
     assert.equal(out.status, 200, out.text.slice(0, 400));
+    assert.equal(servedAttachCallsForTests() > 0, true);
     const salt = out.headers.get('x-chit-served-salt');
     assert.match(salt, /^[0-9a-f]{64}$/);
     assert.equal(out.headers.get('cache-control'), 'private, no-store');
     assert.equal(out.text.includes(salt), false);
     const env = out.body.chit402_pending;
     const payload = payloadOf(env.jws);
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(Object.hasOwn(row, 'digest'), true);
+    assert.equal(typeof row.digest, 'string');
+    assert.equal(payload.served == null, false);
     assert.equal(payload.served.form, 'chit402-served-body-v1');
     assert.equal(Object.keys(payload).at(-1), 'served');
-    const row = readIntakeLeaves(box.store.dir).leaves[0];
-    assert.equal(typeof row.digest, 'string');
-    assert.equal(row.digest, payload.served && payload.served.digest);
+    assert.equal(row.digest, payload.served.digest);
     assert.equal(
       digestFrom(salt, houseBinding(payload), out.body.model, out.body.choices[0].message.content),
       payload.served.digest,
@@ -463,6 +469,8 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
     assert.equal(nextPayload.served.served_at, servedAt);
     assert.equal(nextPayload.supersedes, createHash('sha256').update(priorJws, 'utf8').digest('hex'));
     const after = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(Array.isArray(after.statementHistory), true);
+    assert.equal(after.statementHistory.length, 1);
     assert.equal(JSON.parse(after.statementHistory[0]).jws, priorJws);
     assert.equal(after.served_at, servedAt);
     const bare = { ...after, pendingStatement: '' };
@@ -561,6 +569,20 @@ test('A3 A6 A10 A11 legacy paid response carries the salt once', async () => {
     const v13stream = await pay(gate.base, 'v13-stream', { payer: PAYER, stream: true });
     assert.equal(v13stream.headers.get('x-chit-served-salt'), null);
     assert.equal(v13stream.text.includes('chit402-served-body-v1'), false);
+    setChatInferenceForTests(() => ({
+      content: null, provider: 'test', mock: true, resolvedModel: 'theta/qwen3', raw: {},
+    }));
+    const blank = await pay(gate.base, 'legacy-null-stream', { payer: OUTSIDER, stream: true });
+    assert.equal(blank.status, 200, blank.text.slice(0, 300));
+    const blankSalt = blank.headers.get('x-chit-served-salt');
+    assert.match(blankSalt, /^[0-9a-f]{64}$/);
+    const blankAssembled = assembledStream(blank.text);
+    assert.equal(blankAssembled.content, '');
+    const blankClaims = payloadOf(blankAssembled.receipt.issuer_signature.jws);
+    assert.equal(
+      digestFrom(blankSalt, blankClaims.payment.ref, blankAssembled.model, ''),
+      blankClaims.output.served.digest,
+    );
   } finally {
     logger.warn = origWarn;
     await gate.close();
@@ -591,9 +613,22 @@ test('a tool-call stream and a responses call build no record', async () => {
     assert.equal(responses.status, 200, responses.text.slice(0, 400));
     assert.equal(responses.headers.get('x-chit-served-salt'), null);
     assert.equal(responses.text.includes('chit402-served-body-v1'), false);
+    const beforeResponses = servedAttachCallsForTests();
     const houseResponses = await pay(gate.base, 'house-responses', { path: '/v1/responses' });
     assert.equal(houseResponses.headers.get('x-chit-served-salt'), null);
     assert.equal(houseResponses.text.includes('chit402-served-body-v1'), false);
+    assert.equal(servedAttachCallsForTests(), beforeResponses + 1);
+    const builds = servedBuildsForTests();
+    const calls = servedAttachCallsForTests();
+    const houseStream = await pay(gate.base, 'house-stream-flag', { stream: true });
+    assert.equal(houseStream.status === 200 || houseStream.status === 202, true, houseStream.text.slice(0, 300));
+    assert.equal(houseStream.headers.get('x-chit-served-salt'), null);
+    assert.equal(houseStream.text.includes('chit402-served-body-v1'), false);
+    assert.equal(servedBuildsForTests(), builds);
+    assert.equal(servedAttachCallsForTests(), calls + 1);
+    assert.equal(acceptServedNoteForTests({ ok: true, replay: true, rebooked: false }), false);
+    assert.equal(acceptServedNoteForTests({ ok: true, replay: false, rebooked: true }), false);
+    assert.equal(acceptServedNoteForTests({ ok: true, replay: false, rebooked: false }), true);
   } finally {
     await gate.close();
   }
@@ -638,7 +673,20 @@ test('a throw after the record is built still returns the paid response without 
     assert.equal(payloadOf(block.body.chit402_pending.jws).served, undefined);
     const draft = await once(() => failNextOutputDraftForTests(), 'throw-draft', OUTSIDER);
     assert.equal(payloadOf(draft.body.xfuel.issuer_signature.jws).output.served, undefined);
+    const signed = await once(() => failNextSignedOutputForTests(), 'throw-signed', OUTSIDER);
+    assert.equal(payloadOf(signed.body.xfuel.issuer_signature.jws).output.served, undefined);
+    assert.equal(JSON.stringify(signed.body).includes('chit402-served-body-v1'), false);
     await once(() => failNextSaltDiscloseForTests(), 'throw-salt', OUTSIDER);
+    const houseSalt = await once(() => failNextSaltDiscloseForTests(), 'throw-house-salt');
+    assert.equal(payloadOf(houseSalt.body.chit402_pending.jws).served, undefined);
+    const generic = await once(() => failNextHouseContentForTests(true), 'throw-generic');
+    assert.notEqual(generic.body && generic.body.code, 'refund_owed');
+    assert.equal(payloadOf(generic.body.chit402_pending.jws).served, undefined);
+    assert.equal(servedBookFlagsForTests().servedFault, true);
+    assert.equal(servedBookFlagsForTests().servedForLine, false);
+    const missed = await once(() => failNextNoteServedForTests(), 'note-miss');
+    assert.equal(payloadOf(missed.body.chit402_pending.jws).served, undefined);
+    assert.equal(servedBookFlagsForTests().servedFault, true);
   } finally {
     logger.warn = origWarn;
     await gate.close();
@@ -714,6 +762,7 @@ test('a rebook tick signs one superseding statement and retries a failed one', a
     assert.equal(out.status, 200, out.text.slice(0, 300));
     const first = readIntakeLeaves(box.store.dir).leaves[0];
     const ref = first.paymentRef;
+    const originalStatement = first.pendingStatement;
     const mark = () => updateLeaf(box.store.dir, ref, (target) => { target.state = 'reorged'; });
     const stored = () => readIntakeLeaves(box.store.dir).leaves[0].pendingStatement;
     const supersedes = (bytes) => payloadOf(JSON.parse(bytes).jws).supersedes;
@@ -729,12 +778,36 @@ test('a rebook tick signs one superseding statement and retries a failed one', a
     const retried = stored();
     assert.notEqual(retried, signed);
     assert.match(supersedes(retried), /^[0-9a-f]{64}$/);
+    updateLeaf(box.store.dir, ref, (target) => {
+      target.state = 'reorged';
+      target.pendingStatement = originalStatement;
+    });
+    const parked = stored();
+    const parkedSession = anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'parked');
+    parkedSession.rpc.fetchImpl = async () => { throw new Error('rpc down'); };
+    await runAnchorTick(parkedSession);
+    assert.equal(stored(), parked);
+    mark();
+    failNextSupersedeForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'backoff-fail'));
+    const stalled = stored();
+    failNextSupersedeForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'backoff-retry'));
+    assert.equal(stored(), stalled);
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'backoff-wait'));
+    assert.equal(stored(), stalled);
+    setSupersedeClockForTests(() => Date.now() + 60_000);
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'backoff-later'));
+    const later = stored();
+    assert.notEqual(later, stalled);
+    setSupersedeClockForTests(null);
     mark();
     delete process.env.PENDING_STATEMENT_ENABLED;
     resetPendingStatementFlagForTests();
     await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'four'));
-    assert.equal(stored(), retried);
+    assert.equal(stored(), later);
   } finally {
+    setSupersedeClockForTests(null);
     await gate.close();
   }
 });

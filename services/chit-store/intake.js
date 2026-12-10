@@ -941,9 +941,11 @@ export function noteServedFields(dir, paymentRef, fields) {
   if (!fields || typeof fields !== 'object') return { ok: false, reason: 'served_not_built' };
   return updateLeaf(dir, paymentRef, (row) => {
     if (!row || typeof row.digest === 'string') return;
-    if (row.state !== 'pending_anchor' || typeof row.rebooked_from === 'string') return;
+    if (row.state !== 'pending_anchor') return;
+    if (typeof row.rebooked_from === 'string') return;
     if (typeof fields.digest !== 'string' || !SERVED_DIGEST.test(fields.digest)) return;
-    if (lineContentDigest(row.line) !== fields.digest) return;
+    const lineDigest = lineContentDigest(row.line);
+    if (typeof lineDigest !== 'string' || lineDigest.toLowerCase() !== fields.digest.toLowerCase()) return;
     if (!Number.isSafeInteger(fields.served_at) || fields.served_at < 0) return;
     if (typeof fields.route !== 'string' || fields.route.length === 0 || fields.route.length > 300) return;
     if (fields.form !== 'chit402-served-body-v1') return;

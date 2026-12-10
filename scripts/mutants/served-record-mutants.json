@@ -4,7 +4,14 @@
   "suites": {
     "sr": {
       "cwd": "services/gateway",
-      "argv": ["node", "--test", "--test-concurrency=1", "--test-force-exit", "test/served-record.test.mjs", "test/served-record-live.test.mjs"],
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-force-exit",
+        "test/served-record.test.mjs",
+        "test/served-record-live.test.mjs"
+      ],
       "env": {
         "NODE_ENV": "test",
         "ISSUER_HISTORY_TEST_ROTATION": "true",
@@ -139,16 +146,16 @@
     {
       "id": "rebook_without_supersedes",
       "file": "services/gateway/src/pending-statement.js",
-      "find": "const envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
-      "replace": "const envelope = await signPendingEnvelope(row, verifyUrl, {});",
+      "find": "envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
+      "replace": "envelope = await signPendingEnvelope(row, verifyUrl, {});",
       "nth": 1,
       "suite": "sr"
     },
     {
       "id": "silent_resign",
       "file": "services/gateway/src/pending-statement.js",
-      "find": "const supersedes = createHash\\('sha256'\\)\\.update\\(Buffer\\.from\\(prior\\.jws, 'utf8'\\)\\)\\.digest\\('hex'\\);\\n  const envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
-      "replace": "const envelope = prior;",
+      "find": "let supersedes = createHash\\('sha256'\\)\\.update\\(Buffer\\.from\\(prior\\.jws, 'utf8'\\)\\)\\.digest\\('hex'\\);\\n  if \\(testSwitchesOn\\(\\) && row\\.testBadSupersedes === true\\) supersedes = 'zz';\\n  let envelope;\\n  try \\{\\n    envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
+      "replace": "let envelope = prior;\n  try {\n    envelope = prior;",
       "nth": 1,
       "suite": "sr"
     },
@@ -171,7 +178,7 @@
     {
       "id": "statement_digest_differs",
       "file": "services/gateway/src/v13-issue.js",
-      "find": "if \\(typeof servedDigest === 'string' && /\\^\\[0-9a-f\\]\\{64\\}\\$/.test\\(servedDigest\\)\\) \\{\\n    content\\.contentDigest = servedDigest;\\n  \\}\\n",
+      "find": "content\\.contentDigest = servedDigest;\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -195,8 +202,8 @@
     {
       "id": "stream_header_after_write",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "if \\(stream\\) \\{\\n      discloseServedSalt\\(res, task, receipt\\);\\n",
-      "replace": "if (stream) {\n",
+      "find": "const shown = await releaseServedSalt\\(res, task, receipt, rebuildLegacy\\);\\n      abortUnfinishedPaidIdempotency\\(req\\);",
+      "replace": "const shown = receipt;\n      abortUnfinishedPaidIdempotency(req);",
       "nth": 1,
       "suite": "sr"
     },
@@ -211,7 +218,7 @@
     {
       "id": "delete_header_call",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "discloseServedSalt\\(res, task, envelope\\);\\n",
+      "find": "await releaseServedSalt\\(res, task, envelope, null\\);\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -220,7 +227,7 @@
       "id": "delete_persist_call",
       "file": "services/gateway/src/v13-issue.js",
       "find": "noteServedFields\\(intakeDirOf\\(input\\), key\\.hex, input\\.task && input\\.task\\.meta && input\\.task\\.meta\\.served\\);\\n",
-      "replace": "",
+      "replace": "{ ok: false };\n",
       "nth": 1,
       "suite": "sr"
     },
@@ -267,7 +274,7 @@
     {
       "id": "skip_row_state_guard",
       "file": "services/chit-store/intake.js",
-      "find": "if \\(row\\.state !== 'pending_anchor' \\|\\| typeof row\\.rebooked_from === 'string'\\) return;\\n",
+      "find": "if \\(row\\.state !== 'pending_anchor'\\) return;\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -275,7 +282,7 @@
     {
       "id": "skip_line_digest_guard",
       "file": "services/chit-store/intake.js",
-      "find": "if \\(lineContentDigest\\(row\\.line\\) !== fields\\.digest\\) return;\\n",
+      "find": "if \\(typeof lineDigest !== 'string' \\|\\| lineDigest\\.toLowerCase\\(\\) !== fields\\.digest\\.toLowerCase\\(\\)\\) return;\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -285,6 +292,326 @@
       "file": "services/gateway/src/pending-statement.js",
       "find": "if \\(pendingStatementEnabled\\(\\) !== true\\) return null;\\n",
       "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "lone_low_surrogate",
+      "file": "services/gateway/src/served-record.js",
+      "find": "} else if \\(code >= 0xDC00 && code <= 0xDFFF\\) \\{\\n      return false;\\n    \\}",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "tx_not_lowercased",
+      "file": "services/gateway/src/served-record.js",
+      "find": "const raw = String\\(txHash \\|\\| ''\\)\\.toLowerCase\\(\\)\\.split",
+      "replace": "const raw = String(txHash || '').split",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "salt_length",
+      "file": "services/gateway/src/served-record.js",
+      "find": "if \\(!Buffer\\.isBuffer\\(salt\\) \\|\\| salt\\.length !== 32\\) return null;",
+      "replace": "if (!Buffer.isBuffer(salt)) return null;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "cap_digest_255",
+      "file": "services/gateway/src/served-record.js",
+      "find": "if \\(id\\.length === 0 \\|\\| id\\.length > 255\\) return null;",
+      "replace": "if (id.length === 0) return null;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "cap_build_255",
+      "file": "services/gateway/src/served-record.js",
+      "find": "if \\(Buffer\\.byteLength\\(bindingId, 'utf8'\\) > 255\\) \\{\\n    const err = notBuilt\\(\\);\\n    err\\.limit = 255;\\n    throw err;\\n  \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "empty_content_with_tools",
+      "file": "services/gateway/src/served-record.js",
+      "find": "if \\(toolCalls\\) return value == null \\|\\| value === '' \\? null : value;",
+      "replace": "if (toolCalls) return value == null ? null : value;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "finish_reason_default",
+      "file": "services/gateway/src/served-record.js",
+      "find": ": \\(toolCalls \\? 'tool_calls' : 'stop'\\);",
+      "replace": ": 'stop';",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "shape_key_order",
+      "file": "services/gateway/src/served-record.js",
+      "find": "if \\(keys\\[0\\] !== 'form' \\|\\| keys\\[1\\] !== 'digest' \\|\\| keys\\[2\\] !== 'served_at' \\|\\| keys\\[3\\] !== 'route'\\) return false;",
+      "replace": "if (keys.length !== 4) return false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "shape_route_length",
+      "file": "services/gateway/src/served-record.js",
+      "find": "value\\.route\\.length > 300",
+      "replace": "value.route.length > 100000",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "shape_served_at",
+      "file": "services/gateway/src/served-record.js",
+      "find": "value\\.served_at < 0",
+      "replace": "value.served_at < -1",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "model_served_uses_route",
+      "file": "services/gateway/src/served-record.js",
+      "find": "model: input\\.model,",
+      "replace": "model: route,",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "route_uses_model",
+      "file": "services/gateway/src/served-record.js",
+      "find": "served_at: servedAt,\\n    route,",
+      "replace": "served_at: servedAt,\n    route: input.model,",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "v13_stream_builds_record",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(v13 && stream\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "keep_salt_when_uncommitted",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(!task \\|\\| !servedCommitted\\(artifact, task\\)\\) \\{\\n      clearServedSalt\\(task\\);\\n      return;\\n    \\}",
+      "replace": "if (!task || !servedCommitted(artifact, task)) {\n      return;\n    }",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "splitter_drops_empty",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(!pieces \\|\\| pieces\\.length === 0\\) return \\[text\\];\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "delete_attach_responses",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "attachServedRecord\\(task, req, metering\\.payment, \\{",
+      "replace": "void 0; if (false) attachServedRecord(task, req, metering.payment, {",
+      "nth": 2,
+      "suite": "sr"
+    },
+    {
+      "id": "served_committed_skips_digest",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "return !!served && served\\.digest === want;",
+      "replace": "return !!served;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_served_header_deny",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "  SERVED_HEADER\\.toLowerCase\\(\\),\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_served_header_scrub",
+      "file": "services/gateway/src/v11-seal.js",
+      "find": " \\|\\| key\\.toLowerCase\\(\\) === SERVED_HEADER\\.toLowerCase\\(\\)",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "supersedes_any_string",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(typeof payload\\.supersedes !== 'string' \\|\\| !/\\^\\[0-9a-f\\]\\{64\\}\\$/.test\\(payload\\.supersedes\\)\\) return false;",
+      "replace": "if (typeof payload.supersedes !== 'string') return false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "payload_skips_served_shape",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(!servedRecordShape\\(payload\\.served\\)\\) return false;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "rebook_skips_cas",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(input\\.rebookedFrom !== oldSha\\) return \\{ ok: false, reason: 'intake_conflict' \\};\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_history_push",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "target\\.statementHistory\\.push\\(priorBytes\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "note_skips_form",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(fields\\.form !== 'chit402-served-body-v1'\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "note_skips_digest_form",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(typeof fields\\.digest !== 'string' \\|\\| !SERVED_DIGEST\\.test\\(fields\\.digest\\)\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "note_skips_rebooked_from",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(typeof row\\.rebooked_from === 'string'\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "accept_replay",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "return booked && booked\\.ok === true && booked\\.replay !== true && booked\\.rebooked !== true;",
+      "replace": "return booked && booked.ok === true && booked.rebooked !== true;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "accept_rebooked",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "return booked && booked\\.ok === true && booked\\.replay !== true && booked\\.rebooked !== true;",
+      "replace": "return booked && booked.ok === true && booked.replay !== true;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "note_miss_clears_fault",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "if \\(!wrote && input\\.task && input\\.task\\.meta\\) \\{\\n            input\\.task\\.meta\\.servedFault = true;\\n            rememberServedBookFlags\\(input\\.task\\);\\n          \\}",
+      "replace": "if (!wrote && input.task && input.task.meta) {\n            rememberServedBookFlags(input.task);\n          }",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "catch_skips_served_fault",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "input\\.task\\.meta\\.servedFault = true;\\n            input\\.task\\.meta\\.servedForLine = false;",
+      "replace": "input.task.meta.servedForLine = false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "catch_skips_served_for_line",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "input\\.task\\.meta\\.servedForLine = false;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "generic_throw_refunds",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "const generic = !err \\|\\| err\\.code == null;",
+      "replace": "const generic = false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "legacy_off_still_drafts",
+      "file": "services/gateway/src/receipt.js",
+      "find": "if \\(!issuerRootActive\\(\\) && servedLegacyEnabled\\(\\) && servedRecordShape\\(task\\?\\.meta\\?\\.served\\)\\)",
+      "replace": "if (!issuerRootActive() && servedRecordShape(task?.meta?.served))",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "legacy_off_still_signs",
+      "file": "services/gateway/src/receipt.js",
+      "find": "if \\(!issuerRootActive\\(\\) && servedLegacyEnabled\\(\\) && servedRecordShape\\(view\\.output\\?\\.served\\)\\)",
+      "replace": "if (!issuerRootActive() && servedRecordShape(view.output?.served))",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "display_keeps_served",
+      "file": "services/gateway/src/receipt.js",
+      "find": "delete output\\.served;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "redact_keeps_served",
+      "file": "services/gateway/src/receipt.js",
+      "find": "delete output\\.served;\\n",
+      "replace": "",
+      "nth": 3,
+      "suite": "sr"
+    },
+    {
+      "id": "retry_any_state",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "if \\(!row \\|\\| row\\.state !== 'pending_anchor'\\) continue;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "retry_ignores_backoff",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "if \\(Number\\.isSafeInteger\\(row\\.supersedeNotBefore\\) && now < row\\.supersedeNotBefore\\) continue;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "iat_uses_clock",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const iat = Math\\.max\\(nowSec, hourStart\\);",
+      "replace": "const iat = nowSec;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "window_uses_clamped_iat",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const opened = issuerKeyWindow\\(doc, kid, nowSec\\);",
+      "replace": "const opened = issuerKeyWindow(doc, kid, iat);",
       "nth": 1,
       "suite": "sr"
     }

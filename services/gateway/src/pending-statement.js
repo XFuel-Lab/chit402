@@ -235,13 +235,17 @@ async function signPendingEnvelope(row, verifyUrl, extras = null) {
   if (typeof row.pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(row.pendingId)) throw refused('statement_refused');
   if (typeof verifyUrl !== 'string' || verifyUrl.length === 0 || verifyUrl.length > 300) throw refused('statement_refused');
   if (!verifyUrl.endsWith(`/receipt/${row.pendingId}`)) throw refused('statement_refused');
-  const iat = Math.floor(Date.now() / 1000);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iat = Math.max(nowSec, hourStart);
   const anchorDeadline = hourStart + deadlineSecondsForNewStatements();
-  if (!Number.isSafeInteger(anchorDeadline)) throw refused('statement_refused');
+  if (!Number.isSafeInteger(anchorDeadline) || !Number.isSafeInteger(iat)) throw refused('statement_refused');
   const history = await currentIssuerHistory();
   const doc = JSON.parse(history.body);
   const kid = getIssuerKid();
-  const opened = issuerKeyWindow(doc, kid, iat);
+  // The signed iat may sit on the block hour when that hour is slightly ahead
+  // of this clock. The key window stays on the clock, so a clamp does not
+  // open a key whose not_before is still in the future.
+  const opened = issuerKeyWindow(doc, kid, nowSec);
   if (!opened || opened.ok !== true) throw refused('statement_sign_failed');
   const payload = {
     schema: PENDING_SCHEMA,
@@ -262,6 +266,9 @@ async function signPendingEnvelope(row, verifyUrl, extras = null) {
   };
   const served = servedBlockFromRow(row);
   if (served) payload.served = served;
+  if (testSwitchesOn() && row && row.testBadServedShape === true) {
+    payload.served = { form: 'chit402-served-body-v1', digest: 'zz', served_at: 1, route: 'r' };
+  }
   if (extras && typeof extras.supersedes === 'string') payload.supersedes = extras.supersedes;
   if (testSwitchesOn() && row && row.testUnknownPayloadKey === true) payload.extra = 'x';
   if (!payloadAllowed(payload)) throw refused('statement_refused');
@@ -346,14 +353,59 @@ export async function createSupersedingStatement(row, dir) {
   try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
   if (typeof prior?.jws !== 'string' || prior.jws.split('.').length !== 3) return null;
   const verifyUrl = typeof prior.verify_url === 'string' ? prior.verify_url : '';
-  const supersedes = createHash('sha256').update(Buffer.from(prior.jws, 'utf8')).digest('hex');
-  const envelope = await signPendingEnvelope(row, verifyUrl, { supersedes });
+  let supersedes = createHash('sha256').update(Buffer.from(prior.jws, 'utf8')).digest('hex');
+  if (testSwitchesOn() && row.testBadSupersedes === true) supersedes = 'zz';
+  let envelope;
+  try {
+    envelope = await signPendingEnvelope(row, verifyUrl, { supersedes });
+  } catch (err) {
+    if (err && err.code === 'statement_refused') return null;
+    throw err;
+  }
   const bytes = JSON.stringify(envelope);
   const priorBytes = row.pendingStatement;
   const wrote = updateLeaf(dir, row.paymentRef, (target) => {
     if (!target || target.pendingStatement !== priorBytes) return;
     if (!Array.isArray(target.statementHistory)) target.statementHistory = [];
     target.statementHistory.push(priorBytes);
+    target.pendingStatement = bytes;
+  });
+  if (!wrote || wrote.ok !== true || wrote.row?.pendingStatement !== bytes) return null;
+  return envelope;
+}
+
+/**
+ * The response did not disclose the salt. Replace the stored statement
+ * with one that has no served object. The undisclosed statement is not kept.
+ */
+export async function replaceStatementDroppingServed(pendingId) {
+  if (pendingStatementEnabled() !== true) return null;
+  const dir = houseIntakeDir();
+  if (!dir || typeof pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(pendingId)) return null;
+  const row = findLeafByPendingId(dir, pendingId);
+  if (!row || typeof row.paymentRef !== 'string' || typeof row.pendingStatement !== 'string') return null;
+  let prior;
+  try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
+  const verifyUrl = typeof prior?.verify_url === 'string' ? prior.verify_url : '';
+  const copy = { ...row };
+  delete copy.digest;
+  delete copy.form;
+  delete copy.served_at;
+  delete copy.route;
+  let envelope;
+  try {
+    envelope = await signPendingEnvelope(copy, verifyUrl);
+  } catch {
+    return null;
+  }
+  const bytes = JSON.stringify(envelope);
+  const priorBytes = row.pendingStatement;
+  const wrote = updateLeaf(dir, row.paymentRef, (target) => {
+    if (!target || target.pendingStatement !== priorBytes) return;
+    delete target.digest;
+    delete target.form;
+    delete target.served_at;
+    delete target.route;
     target.pendingStatement = bytes;
   });
   if (!wrote || wrote.ok !== true || wrote.row?.pendingStatement !== bytes) return null;

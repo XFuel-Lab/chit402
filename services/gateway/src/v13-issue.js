@@ -428,19 +428,45 @@ export async function withLock(key, fn) {
 }
 
 let houseContentThrows = false;
+let houseContentGeneric = false;
+let noteWriteFails = false;
+let lastServedBookFlags = null;
 
-export function failNextHouseContentForTests() {
+export function failNextHouseContentForTests(generic = false) {
   if (!testSwitchesOn()) return;
   houseContentThrows = true;
+  houseContentGeneric = generic === true;
+}
+
+export function failNextNoteServedForTests() {
+  if (!testSwitchesOn()) return;
+  noteWriteFails = true;
+}
+
+export function servedBookFlagsForTests() {
+  if (!testSwitchesOn()) return null;
+  return lastServedBookFlags;
+}
+
+function rememberServedBookFlags(task) {
+  if (!testSwitchesOn() || !task || !task.meta) return;
+  lastServedBookFlags = {
+    servedFault: task.meta.servedFault === true,
+    servedForLine: task.meta.servedForLine,
+  };
+}
+
+/** A new booking only. Replay and rebook do not write served fields. */
+export function acceptServedNote(booked) {
+  return booked && booked.ok === true && booked.replay !== true && booked.rebooked !== true;
+}
+
+export function acceptServedNoteForTests(booked) {
+  if (!testSwitchesOn()) return false;
+  return acceptServedNote(booked);
 }
 
 function houseContent(servedDigest) {
-  if (houseContentThrows) {
-    houseContentThrows = false;
-    const err = new Error(SERVED_NOT_BUILT);
-    err.code = SERVED_NOT_BUILT;
-    throw err;
-  }
   const hex = (n) => randomBytes(n).toString('hex');
   const content = {
     ...SAMPLE.content,
@@ -453,6 +479,16 @@ function houseContent(servedDigest) {
     saltC: hex(32),
   };
   if (typeof servedDigest === 'string' && /^[0-9a-f]{64}$/.test(servedDigest)) {
+    if (houseContentThrows) {
+      houseContentThrows = false;
+      if (houseContentGeneric) {
+        houseContentGeneric = false;
+        throw new Error('boom');
+      }
+      const err = new Error(SERVED_NOT_BUILT);
+      err.code = SERVED_NOT_BUILT;
+      throw err;
+    }
     content.contentDigest = servedDigest;
   }
   return content;
@@ -852,10 +888,14 @@ async function issueV13(input) {
       try {
         line = coreLine(linePayment, input.servedDigest);
       } catch (err) {
-        if (err && err.code === SERVED_NOT_BUILT) {
+        const coded = err && err.code === SERVED_NOT_BUILT;
+        const generic = !err || err.code == null;
+        if (typeof input.servedDigest === 'string' && (coded || generic)) {
           if (input.task && input.task.meta) {
             input.task.meta.servedFault = true;
             input.task.meta.servedForLine = false;
+            rememberServedBookFlags(input.task);
+            input.servedDigest = null;
           }
           try {
             line = coreLine({ ...linePayment, saltP: randomBytes(32).toString('hex') });
@@ -879,16 +919,27 @@ async function issueV13(input) {
         paymentHash: input.paymentHash,
         txHash,
       }));
-      const freshBooking = booked && booked.ok === true && booked.replay !== true && booked.rebooked !== true;
+      const freshBooking = acceptServedNote(booked);
       if (freshBooking && input.task?.meta?.servedFault !== true && typeof input.servedDigest === 'string') {
         try {
           let noted = null;
-          noted = noteServedFields(intakeDirOf(input), key.hex, input.task && input.task.meta && input.task.meta.served);
+          if (noteWriteFails) {
+            noteWriteFails = false;
+            noted = { ok: false };
+          } else {
+            noted = noteServedFields(intakeDirOf(input), key.hex, input.task && input.task.meta && input.task.meta.served);
+          }
           const wrote = noted && noted.ok === true && noted.row && noted.row.digest === input.servedDigest;
-          if (!wrote && input.task && input.task.meta) input.task.meta.servedFault = true;
+          if (!wrote && input.task && input.task.meta) {
+            input.task.meta.servedFault = true;
+            rememberServedBookFlags(input.task);
+          }
         } catch (err) {
           note(input, 'served_not_built');
-          if (input.task && input.task.meta) input.task.meta.servedFault = true;
+          if (input.task && input.task.meta) {
+            input.task.meta.servedFault = true;
+            rememberServedBookFlags(input.task);
+          }
           void err;
         }
       }

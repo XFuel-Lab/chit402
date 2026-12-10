@@ -63,7 +63,8 @@ function fixedTask() {
 
 const { splitCompletionPieces, applyServedSaltHeader } = await import('../src/openai-gateway.js');
 const {
-  rfc8785Bytes, canonicalServedBody, digestServed, buildServedRecord, houseBindingId, SERVED_FORM, SERVED_HEADER,
+  rfc8785Bytes, canonicalServedBody, digestServed, buildServedRecord, houseBindingId, servedRecordShape,
+  SERVED_FORM, SERVED_HEADER,
 } = await import('../src/served-record.js');
 
 function independentDigest(salt, bindingId, canonical, domain = 'chit402-served/v1') {
@@ -332,7 +333,10 @@ test('A12 the served-record module has no network, disk, or environment access',
 });
 
 test('A4 public readers omit the unsigned served object', async () => {
-  const { buildReceipt, decodeReceiptClaims, redactPublicReceipt, displayReceiptView, storedReceiptJson, renderReceiptHtml } = await import('../src/receipt.js');
+  const {
+    buildReceipt, decodeReceiptClaims, redactPublicReceipt, displayReceiptView, storedReceiptJson, renderReceiptHtml,
+    loadServedLegacyFlag, resetServedLegacyFlagForTests,
+  } = await import('../src/receipt.js');
   const { buildReceiptOgSvg } = await import('../src/receipt-og.js');
   const { privateFieldsOf } = await import('../src/receipt-shell.js');
   const salt = 'e7'.repeat(32);
@@ -342,12 +346,15 @@ test('A4 public readers omit the unsigned served object', async () => {
   });
   const task = fixedTask();
   task.meta.served = built.record;
+  resetServedLegacyFlagForTests();
   process.env.SERVED_LEGACY_ENABLED = 'true';
+  loadServedLegacyFlag(process.env);
   let receipt;
   try {
     receipt = await buildReceipt(task, { baseUrl: 'http://127.0.0.1:9' });
   } finally {
     delete process.env.SERVED_LEGACY_ENABLED;
+    resetServedLegacyFlagForTests();
   }
   const claims = decodeReceiptClaims(receipt);
   assert.equal(claims.output.served.digest, built.record.digest);
@@ -475,4 +482,326 @@ test('a public view does not receive the salt header', () => {
   applyServedSaltHeader(res, 'ab'.repeat(32), { publicView: false });
   assert.equal(headers[SERVED_HEADER], 'ab'.repeat(32));
   assert.equal(headers['Cache-Control'], 'private, no-store');
+});
+
+test('output shape guards reject a lone surrogate, a long salt, and a long binding id', () => {
+  assert.equal(rfc8785Bytes('\uDC00'), null);
+  assert.throws(() => buildServedRecord({
+    model: 'm', content: '\uDC00', bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1,
+  }));
+  const tx = 'AB'.repeat(32);
+  assert.equal(houseBindingId(8453, `0x${tx}`, 2), `8453:${tx.toLowerCase()}:2`);
+  const salt = Buffer.alloc(32, 4);
+  const body = Buffer.from('{}');
+  assert.equal(digestServed(Buffer.alloc(31, 4), 'ref', body), null);
+  assert.equal(digestServed(Buffer.alloc(33, 4), 'ref', body), null);
+  assert.equal(typeof digestServed(salt, 'ref', body), 'string');
+  const id255 = 'b'.repeat(255);
+  const id256 = 'b'.repeat(256);
+  assert.equal(typeof digestServed(salt, id255, body), 'string');
+  assert.equal(digestServed(salt, id256, body), null);
+  assert.throws(() => buildServedRecord({
+    model: 'm', content: 'hi', bindingId: id256, salt, now: 1,
+  }), (err) => err && err.limit === 255);
+  const capped = buildServedRecord({ model: 'm', content: 'hi', bindingId: id255, salt, now: 1 });
+  assert.equal(capped.record.route, 'm');
+  const calls = [{ id: '1', type: 'function', function: { name: 'sum', arguments: '{}' } }];
+  const empty = canonicalServedBody({ model: 'm', content: '', toolCalls: calls });
+  assert.equal(empty.toString().includes('"content":null'), true);
+  assert.equal(empty.toString().includes('"finish_reason":"tool_calls"'), true);
+  const stopped = canonicalServedBody({ model: 'm', content: 'hi', toolCalls: null });
+  assert.equal(stopped.toString().includes('"finish_reason":"stop"'), true);
+  const swapped = buildServedRecord({
+    model: 'served-model', route: 'route-model', content: 'hi', bindingId: 'ref', salt, now: 9,
+  });
+  assert.equal(swapped.record.route, 'route-model');
+  const bodyServed = canonicalServedBody({
+    model: 'served-model', content: 'hi', toolCalls: null, finishReason: 'stop',
+  });
+  const bodyRoute = canonicalServedBody({
+    model: 'route-model', content: 'hi', toolCalls: null, finishReason: 'stop',
+  });
+  assert.equal(digestServed(salt, 'ref', bodyServed), swapped.record.digest);
+  assert.notEqual(digestServed(salt, 'ref', bodyRoute), swapped.record.digest);
+});
+
+test('servedRecordShape requires key order, a short route, and a non-negative served_at', () => {
+  const good = { form: SERVED_FORM, digest: 'ab'.repeat(32), served_at: 0, route: 'r' };
+  assert.equal(servedRecordShape(good), true);
+  assert.equal(servedRecordShape({ ...good, route: 'r'.repeat(300) }), true);
+  assert.equal(servedRecordShape({ ...good, route: 'r'.repeat(301) }), false);
+  assert.equal(servedRecordShape({ ...good, served_at: -1 }), false);
+  const disorder = { digest: good.digest, form: good.form, route: 'r', served_at: 0 };
+  assert.equal(servedRecordShape(disorder), false);
+});
+
+test('RFC 8785 section 3.2.3 sort and appendix B numbers match the fixtures', () => {
+  const sample = {
+    '\u20ac': 'Euro Sign',
+    '\r': 'Carriage Return',
+    '\ufb33': 'Hebrew Letter Dalet With Dagesh',
+    '1': 'One',
+    '\ud83d\ude00': 'Emoji: Grinning Face',
+    '\u0080': 'Control',
+    '\u00f6': 'Latin Small Letter O With Diaeresis',
+  };
+  assert.deepEqual(rfc8785Bytes(sample), golden('rfc8785-sort-3.2.3.txt'));
+  const table = JSON.parse(golden('rfc8785-appendix-b.json').toString('utf8'));
+  for (const row of table) {
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(`0x${row.ieee}`));
+    const n = buf.readDoubleBE(0);
+    if (row.json == null) assert.equal(rfc8785Bytes(n), null, row.ieee);
+    else assert.equal(rfc8785Bytes(n).toString(), row.json, row.ieee);
+  }
+});
+
+test('a stream splitter keeps empty and all-whitespace content', () => {
+  assert.deepEqual(splitCompletionPieces(''), ['']);
+  assert.deepEqual(splitCompletionPieces('   '), ['   ']);
+  assert.deepEqual(splitCompletionPieces('hello'), ['hello']);
+  assert.equal(splitCompletionPieces('\n\nhello').join(''), '\n\nhello');
+});
+
+test('SERVED_LEGACY_ENABLED refuses a bad boot value and does not throw later', async () => {
+  const {
+    loadServedLegacyFlag, resetServedLegacyFlagForTests, servedLegacyEnabled, servedClaimForTests,
+    canonicalSignedClaims, displayReceiptView, redactPublicReceipt,
+  } = await import('../src/receipt.js');
+  resetServedLegacyFlagForTests();
+  for (const bad of ['false', '', 'TRUE', '1', 'yes']) {
+    assert.throws(
+      () => loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: bad }),
+      (err) => err && err.code === 'served_legacy_flag_invalid',
+    );
+  }
+  assert.equal(servedLegacyEnabled(), false);
+  resetServedLegacyFlagForTests();
+  assert.equal(loadServedLegacyFlag({}), false);
+  process.env.SERVED_LEGACY_ENABLED = 'nope';
+  const record = buildServedRecord({
+    model: 'theta/qwen3', route: 'theta/qwen3', content: 'hi', bindingId: 'ref-off', salt: Buffer.alloc(32, 5), now: 10,
+  }).record;
+  const task = fixedTask();
+  task.meta.served = record;
+  let claim;
+  assert.doesNotThrow(() => { claim = servedClaimForTests(task); });
+  assert.equal(claim.served, undefined);
+  assert.equal(servedLegacyEnabled(), false);
+  const signed = await canonicalSignedClaims({
+    task_id: task.taskId,
+    created_at: 1700000000,
+    output: { hash: `0x${'cd'.repeat(32)}`, kind: 'sha256', served: record },
+    fulfillment: { status: 'unverified', hash: null },
+    payment: { rail: 'usdc', ref: task.intent.paymentRef, gross_amount: '2000' },
+    route: { model: 'theta/qwen3', provider: 'theta-edgecloud' },
+  });
+  assert.equal(signed.output.served, undefined);
+  const crafted = { task_id: 't', output: { hash: 'abc', kind: 'sha256_of_output', served: record } };
+  assert.equal(displayReceiptView(crafted).output.served, undefined);
+  assert.equal(redactPublicReceipt(crafted).output.served, undefined);
+  delete process.env.SERVED_LEGACY_ENABLED;
+  resetServedLegacyFlagForTests();
+  assert.equal(loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: 'true' }), true);
+  assert.equal(loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: 'false' }), true);
+  resetServedLegacyFlagForTests();
+});
+
+test('replay headers and disk scrub drop the served salt', async () => {
+  const {
+    replayHeaderNamesForTests, captureReplayHeadersForTests, deliverStoredPaidForTests,
+    discloseServedSaltForTests, stageServedSaltForTests,
+  } = await import('../src/openai-gateway.js');
+  const { scrubLedgerRow } = await import('../src/v11-seal.js');
+  assert.equal(replayHeaderNamesForTests().includes('x-chit-served-salt'), false);
+  assert.equal(replayHeaderNamesForTests().includes(SERVED_HEADER), false);
+  const seen = {};
+  const res = {
+    setHeader(name, value) { seen[String(name).toLowerCase()] = value; },
+    getHeader(name) { return seen[String(name).toLowerCase()]; },
+    status() {},
+    end() {},
+  };
+  res.setHeader(SERVED_HEADER, 'ab'.repeat(32));
+  res.setHeader('x-chit-served-model', 'theta/qwen3');
+  const captured = captureReplayHeadersForTests(res);
+  assert.equal(captured[SERVED_HEADER], undefined);
+  assert.equal(captured['x-chit-served-salt'], undefined);
+  assert.equal(captured['x-chit-served-model'], 'theta/qwen3');
+  const replay = {};
+  deliverStoredPaidForTests({
+    status() {},
+    setHeader(name, value) { replay[String(name).toLowerCase()] = value; },
+    end() {},
+  }, { status: 200, bytes: '{}', headers: { [SERVED_HEADER]: 'cd'.repeat(32), 'x-chit-served-model': 'theta/qwen3' } });
+  assert.equal(replay['x-chit-served-salt'], undefined);
+  assert.equal(replay['x-chit-served-model'], 'theta/qwen3');
+  const scrubbed = scrubLedgerRow({ 'X-Chit-Served-Salt': 'ef'.repeat(32), keep: 1 });
+  assert.equal(Object.hasOwn(scrubbed, 'X-Chit-Served-Salt'), false);
+  assert.equal(scrubbed.keep, 1);
+  const digest = 'ab'.repeat(32);
+  const task = { meta: { served: { digest } } };
+  const bag = {};
+  const out = {
+    setHeader(name, value) { bag[name] = value; },
+    getHeader(name) { return bag[name]; },
+  };
+  const token = (payload) => `aaa.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.bbb`;
+  stageServedSaltForTests(task, '11'.repeat(32));
+  discloseServedSaltForTests(out, task, { jws: token({ served: { digest: 'cd'.repeat(32) } }) });
+  assert.equal(out.getHeader(SERVED_HEADER), undefined);
+  discloseServedSaltForTests(out, task, { jws: token({ served: { digest } }) });
+  assert.equal(out.getHeader(SERVED_HEADER), undefined);
+  stageServedSaltForTests(task, '11'.repeat(32));
+  discloseServedSaltForTests(out, task, { jws: token({ served: { digest } }) });
+  assert.equal(out.getHeader(SERVED_HEADER), '11'.repeat(32));
+});
+
+test('a rebook refuses a mismatched previous line, and a bad form or digest is not stored', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'served-cas-'));
+  try {
+    setHouseIntakeDir(dir);
+    const key = 'e1'.repeat(80);
+    const digest = bookedLine(dir, key);
+    const before = readIntakeLeaves(dir).leaves[0].line;
+    updateLeaf(dir, key, (row) => { row.state = 'reorged'; });
+    const other = encodeLine({
+      payment: { ...SAMPLE.payment, saltP: '22'.repeat(32) },
+      content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32) },
+      sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+    });
+    const intake = openIntake(dir);
+    const conflict = bookLeaf(intake, {
+      paymentRef: key,
+      line: new Uint8Array(other.line),
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      rebookedFrom: 'ab'.repeat(32),
+      hourStart: Math.floor(SAMPLE.payment.blockTime / 3600) * 3600,
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.reason, 'intake_conflict');
+    assert.equal(readIntakeLeaves(dir).leaves[0].line, before);
+    const fresh = 'e2'.repeat(80);
+    const lineDigest = bookedLine(dir, fresh);
+    const fields = { form: 'chit402-served-body-v1', digest: lineDigest, served_at: 10, route: 'theta/qwen3' };
+    noteServedFields(dir, fresh, { ...fields, form: 'other-form' });
+    assert.equal(Object.hasOwn(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === fresh), 'digest'), false);
+    noteServedFields(dir, fresh, { ...fields, digest: lineDigest.toUpperCase() });
+    assert.equal(Object.hasOwn(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === fresh), 'digest'), false);
+    noteServedFields(dir, fresh, fields);
+    assert.equal(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === fresh).digest, lineDigest);
+    assert.equal(digest.length, 64);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a bad supersedes value and a bad served shape are not stored', async () => {
+  const { createPendingStatement, createSupersedingStatement, loadPendingStatementFlag, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const dir = mkdtempSync(join(tmpdir(), 'served-shape-'));
+  try {
+    setHouseIntakeDir(dir);
+    bookedLine(dir, 'e3'.repeat(80));
+    const pendingId = '0123456789abcdef0123456789abce30';
+    updateLeaf(dir, 'e3'.repeat(80), (row) => { row.pendingId = pendingId; row.testBadServedShape = true; });
+    let stored = false;
+    try {
+      await createPendingStatement(readIntakeLeaves(dir).leaves[0], `http://127.0.0.1:9/receipt/${pendingId}`);
+      stored = true;
+    } catch { stored = false; }
+    assert.equal(stored, false);
+    assert.equal(typeof readIntakeLeaves(dir).leaves[0].pendingStatement, 'undefined');
+    updateLeaf(dir, 'e3'.repeat(80), (row) => {
+      delete row.testBadServedShape;
+      row.statementReserved = false;
+    });
+    const envelope = await createPendingStatement(readIntakeLeaves(dir).leaves[0], `http://127.0.0.1:9/receipt/${pendingId}`);
+    assert.equal(typeof envelope.jws, 'string');
+    const before = readIntakeLeaves(dir).leaves[0].pendingStatement;
+    updateLeaf(dir, 'e3'.repeat(80), (row) => { row.testBadSupersedes = true; });
+    const next = await createSupersedingStatement(readIntakeLeaves(dir).leaves[0], dir);
+    assert.equal(next, null);
+    assert.equal(readIntakeLeaves(dir).leaves[0].pendingStatement, before);
+  } finally {
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a block a few seconds ahead clamps iat and does not open the key window early', async () => {
+  const { createPendingStatement, loadPendingStatementFlag, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  const { resetIssuerHistoryStore } = await import('../src/issuer-history.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const hourStart = 1_699_999_200;
+  const blockTime = hourStart + 3;
+  const nowMs = (hourStart - 3) * 1000;
+  const realNow = Date.now;
+  const dir = mkdtempSync(join(tmpdir(), 'served-clock-'));
+  try {
+    setHouseIntakeDir(dir);
+    const encoded = encodeLine({
+      payment: { ...SAMPLE.payment, saltP: '33'.repeat(32), blockTime },
+      content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32) },
+      sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+    });
+    assert.equal(encoded.ok, true);
+    const line = new Uint8Array(encoded.line);
+    line.fill(0, LAYOUT.sigma, LAYOUT.sigma + LAYOUT.sigmaBytes);
+    const key = 'e4'.repeat(80);
+    const intake = openIntake(dir);
+    const booked = bookLeaf(intake, {
+      paymentRef: key,
+      line,
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      hourStart,
+      finality: 'pending',
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(booked.ok, true);
+    const pendingId = '0123456789abcdef0123456789abce40';
+    updateLeaf(dir, key, (row) => { row.pendingId = pendingId; });
+    Date.now = () => nowMs;
+    resetIssuerHistoryStore();
+    const envelope = await createPendingStatement(readIntakeLeaves(dir).leaves[0], `http://127.0.0.1:9/receipt/${pendingId}`);
+    const payload = JSON.parse(Buffer.from(envelope.jws.split('.')[1], 'base64url').toString('utf8'));
+    assert.equal(payload.iat, hourStart);
+    assert.equal(payload.hour_start, hourStart);
+    assert.ok(payload.iat > Math.floor(nowMs / 1000));
+    const earlyId = '0123456789abcdef0123456789abce41';
+    const earlyKey = 'e5'.repeat(80);
+    const again = bookLeaf(openIntake(dir), {
+      paymentRef: earlyKey,
+      line,
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      hourStart,
+      finality: 'pending',
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(again.ok, true);
+    updateLeaf(dir, earlyKey, (row) => { row.pendingId = earlyId; });
+    process.env.ISSUER_KEY_NOT_BEFORE = new Date(hourStart * 1000).toISOString();
+    resetIssuerHistoryStore();
+    let signed = false;
+    try {
+      await createPendingStatement(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === earlyKey), `http://127.0.0.1:9/receipt/${earlyId}`);
+      signed = true;
+    } catch { signed = false; }
+    const early = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === earlyKey);
+    assert.equal(signed, false);
+    assert.equal(typeof early.pendingStatement, 'undefined');
+  } finally {
+    Date.now = realNow;
+    process.env.ISSUER_KEY_NOT_BEFORE = '2020-01-01T00:00:00.000Z';
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    resetIssuerHistoryStore();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

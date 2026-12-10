@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import { isCanonicalCompactEs256 } from './jws-canonical.js';
 import { servedRecordShape } from './served-record.js';
-import { readClosedFlag } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
 import { verifyMessage, getAddress, keccak256, toUtf8Bytes } from 'ethers';
 import { decodeBase58, encodeBase58, isSolanaSignature } from './payment-ref.js';
@@ -1296,22 +1295,79 @@ function clientRequestBinding(view) {
   return { request_preimage, request_digest };
 }
 
-/** Legacy mirror under the signed output claim. Default off. */
-export function servedLegacyEnabled(env = process.env) {
-  return readClosedFlag(env, 'SERVED_LEGACY_ENABLED') === true;
+/** Legacy mirror under the signed output claim. Read once at boot. Default off. */
+const SERVED_LEGACY_FLAG = 'SERVED_LEGACY_ENABLED';
+let servedLegacyBooted = false;
+let servedLegacyOn = false;
+
+export function resetServedLegacyFlagForTests() {
+  if (!testSwitchesOn()) return;
+  servedLegacyBooted = false;
+  servedLegacyOn = false;
+}
+
+/**
+ * Unset is off. Exactly `true` is on. Any other value refuses boot.
+ * A later call returns the cached value and does not read the environment.
+ */
+export function loadServedLegacyFlag(env = process.env) {
+  if (servedLegacyBooted) return servedLegacyOn;
+  const source = env && typeof env === 'object' ? env : {};
+  let on = false;
+  if (Object.prototype.hasOwnProperty.call(source, SERVED_LEGACY_FLAG)) {
+    const raw = source[SERVED_LEGACY_FLAG];
+    if (raw === 'true' || raw === true) on = true;
+    else {
+      const refused = new Error(`${SERVED_LEGACY_FLAG} is invalid`);
+      refused.code = 'served_legacy_flag_invalid';
+      throw refused;
+    }
+  }
+  servedLegacyOn = on === true;
+  servedLegacyBooted = true;
+  return servedLegacyOn;
+}
+
+/** Cached boot value. Does not read the environment and does not throw. */
+export function servedLegacyEnabled() {
+  return servedLegacyOn === true;
 }
 
 let outputDraftThrows = false;
+let signedOutputThrows = false;
 
 export function failNextOutputDraftForTests() {
   if (!testSwitchesOn()) return;
   outputDraftThrows = true;
 }
 
-function signedOutput(view) {
+export function failNextSignedOutputForTests() {
+  if (!testSwitchesOn()) return;
+  signedOutputThrows = true;
+}
+
+function noteServedFault(receipt) {
+  const task = receipt && receipt._v11Task;
+  if (!task || typeof task !== 'object') return;
+  task.meta = task.meta || {};
+  task.meta.servedFault = true;
+}
+
+function signedOutput(view, receipt) {
   const output = { hash: view.output?.hash ?? null };
-  if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(view.output?.served)) {
-    output.served = view.output.served;
+  try {
+    if (signedOutputThrows) {
+      signedOutputThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(view.output?.served)) {
+      output.served = view.output.served;
+    }
+  } catch {
+    delete output.served;
+    noteServedFault(receipt);
   }
   return output;
 }
@@ -1366,7 +1422,7 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
       model_commitment: view.route?.model_commitment?.commitment ?? null,
       provider: view.route?.provider ?? null,
     },
-    output: signedOutput(view),
+    output: signedOutput(view, receipt),
     binding: {
       expected_commitment: view.binding?.expected_commitment ?? null,
     },
@@ -2618,6 +2674,12 @@ function outputDraft(output, task) {
     }
   }
   return claim;
+}
+
+/** The output claim outputDraft would sign. Test-only. */
+export function servedClaimForTests(task) {
+  if (!testSwitchesOn()) return null;
+  return outputDraft({ value: 'abc', kind: 'sha256_of_output' }, task);
 }
 
 export async function buildReceipt(task, { baseUrl = '', signingSecret = null, coSignerSecret = null, viPolicy = null, reqHost = null, apiKeyHash = null, agentId = null, agentPubkey = null, payerWallet = null, payTo = null, persistSignature = false, readOnly = false } = {}) {

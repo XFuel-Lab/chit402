@@ -834,22 +834,50 @@ function statementLeafHex(row) {
   }
 }
 
+const SUPERSEDE_ATTEMPT_CAP = 4;
+const SUPERSEDE_BACKOFF_MS = 1000;
+let supersedeNow = () => Date.now();
+
+export function setSupersedeClockForTests(fn) {
+  if (!testSwitchesOn()) return;
+  supersedeNow = typeof fn === 'function' ? fn : () => Date.now();
+}
+
+function noteSupersedeFailure(dir, row) {
+  const started = supersedeNow();
+  updateLeaf(dir, row.paymentRef, (target) => {
+    if (!target) return;
+    const n = Number.isSafeInteger(target.supersedeAttempts) ? target.supersedeAttempts : 0;
+    const next = n + 1;
+    target.supersedeAttempts = next;
+    target.supersedeNotBefore = started + (SUPERSEDE_BACKOFF_MS * (2 ** Math.min(next, 5)));
+  });
+}
+
 /** A rebook whose superseding statement did not land is tried on a later tick. */
 async function retrySupersedingStatements(dir, leaves) {
   if (!Array.isArray(leaves)) return;
+  const now = supersedeNow();
   for (let i = 0; i < leaves.length; i += 1) {
     const row = leaves[i];
-    if (!row || typeof row.rebooked_from !== 'string' || row.rebooked_from.length === 0) continue;
+    if (!row || row.state !== 'pending_anchor') continue;
+    if (typeof row.rebooked_from !== 'string' || row.rebooked_from.length === 0) continue;
     if (typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) continue;
     if (typeof row.line !== 'string') continue;
+    const attempts = Number.isSafeInteger(row.supersedeAttempts) ? row.supersedeAttempts : 0;
+    if (attempts >= SUPERSEDE_ATTEMPT_CAP) continue;
+    if (Number.isSafeInteger(row.supersedeNotBefore) && now < row.supersedeNotBefore) continue;
     let hashed = null;
     try { hashed = leafHash(Buffer.from(row.line, 'hex')); } catch { hashed = null; }
     if (!hashed || hashed.ok !== true) continue;
     const current = Buffer.from(hashed.hash).toString('hex');
     if (statementLeafHex(row) === current) continue;
     try {
-      await createSupersedingStatement(row, dir);
-    } catch { /* the next tick tries this row again */ }
+      const signed = await createSupersedingStatement(row, dir);
+      if (!signed) noteSupersedeFailure(dir, row);
+    } catch {
+      noteSupersedeFailure(dir, row);
+    }
   }
 }
 
