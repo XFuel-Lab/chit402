@@ -19,7 +19,7 @@ import {
   type IssuerHistoryDocument,
 } from './issuer-history.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS, isEs256PublicJwk, type Es256Jwk } from './jws.js';
-import { isLoopbackRpc, jsonRpc } from './rpc-deadline.js';
+import { jsonRpc } from './rpc-deadline.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
 import type { VerifyVerdict } from './verdict.js';
 import { jsonHasDuplicateKeys } from './v13/json-keys.js';
@@ -99,7 +99,7 @@ function safeUnsigned(value: string): string {
   let out = '';
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code <= 0x1f || code === 0x7f) continue;
+    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
     out += ch;
     if (out.length >= UNSIGNED_CAP) break;
   }
@@ -250,14 +250,20 @@ export function barePendingVerdict(version: string): VerifyVerdict {
   });
 }
 
-async function unsignedPrints(envelope: Record<string, unknown>): Promise<string[]> {
+async function unsignedPrints(envelope: Record<string, unknown>, holder: unknown): Promise<string[]> {
   const lines: string[] = [];
   const shownUrl = safeUnsigned(typeof envelope.verify_url === 'string' ? envelope.verify_url : '');
   if (shownUrl) lines.push(`verify_url (not checked, unsigned copy): ${shownUrl}`);
-  const extras = Object.keys(envelope)
-    .filter((key) => !(ENVELOPE_KEYS as readonly string[]).includes(key))
-    .map((key) => safeUnsigned(key))
-    .filter((key) => key !== '');
+  const names: string[] = [];
+  if (holder && holder !== envelope && typeof holder === 'object' && !Array.isArray(holder)) {
+    for (const key of Object.keys(holder as Record<string, unknown>)) {
+      if (key !== 'chit402_pending') names.push(key);
+    }
+  }
+  for (const key of Object.keys(envelope)) {
+    if (!(ENVELOPE_KEYS as readonly string[]).includes(key)) names.push(key);
+  }
+  const extras = names.map((key) => safeUnsigned(key)).filter((key) => key !== '');
   if (extras.length > 0) lines.push(`not checked (unsigned): ${extras.join(', ')}`);
   return lines;
 }
@@ -296,6 +302,12 @@ function schemaProblem(payload: unknown): string | null {
     return 'The pending statement does not match the signed statement rules.';
   }
   if (row.anchor_deadline < row.iat) {
+    return 'The pending statement does not match the signed statement rules.';
+  }
+  if (row.hour_start > row.iat) {
+    return 'The pending statement does not match the signed statement rules.';
+  }
+  if (row.anchor_deadline - row.hour_start < 7200) {
     return 'The pending statement does not match the signed statement rules.';
   }
   const payment = row.payment;
@@ -343,12 +355,6 @@ function hexQty(value: unknown): number | null {
 function urlsFor(chainId: number, options: PendingReadOptions): string[] {
   if (options.rpcUrls && options.rpcUrls.length > 0) {
     return options.rpcUrls.map((item) => item.trim()).filter((item) => item !== '');
-  }
-  const env = options.env ?? process.env;
-  const fromEnv = typeof env.BASE_RPC_URL === 'string' ? env.BASE_RPC_URL : '';
-  if (fromEnv.includes(',')) {
-    const parts = fromEnv.split(',').map((item) => item.trim()).filter((item) => item !== '');
-    if (parts.length >= 2 && parts.every((item) => isLoopbackRpc(item))) return parts;
   }
   if (typeof options.rpcUrl === 'string' && options.rpcUrl.trim() !== '') return [options.rpcUrl.trim()];
   return [...(V13_RPC_DEFAULTS[chainId] ?? [])];
@@ -521,14 +527,11 @@ function paymentMatches(payload: StatementPayload, payment: Record<string, unkno
   if (chain !== payload.payment.chain_id) return false;
   if (!(payment.txHash instanceof Uint8Array)) return false;
   if (`0x${bytesHex(payment.txHash)}` !== payload.payment.tx_hash.toLowerCase()) return false;
+  const index = typeof payment.localLogIndex === 'bigint' ? Number(payment.localLogIndex) : payment.localLogIndex;
+  if (index !== payload.payment.local_log_index) return false;
   if (typeof payment.value !== 'bigint' || payment.value.toString() !== payload.payment.amount) return false;
   if (!(payment.to instanceof Uint8Array)) return false;
   if (`0x${bytesHex(payment.to)}` !== payload.payment.pay_to.toLowerCase()) return false;
-  const payer = (payload.payment as { from?: unknown }).from;
-  if (typeof payer === 'string') {
-    if (!(payment.from instanceof Uint8Array)) return false;
-    if (`0x${bytesHex(payment.from)}` !== payer.toLowerCase()) return false;
-  }
   return true;
 }
 
@@ -568,7 +571,7 @@ export async function verifyPendingDocument(
       check: { shape: 'fail' },
     });
   }
-  const prints = await unsignedPrints(envelope);
+  const prints = await unsignedPrints(envelope, value);
   if (typeof rawText === 'string' && jsonHasDuplicateKeys(rawText)) {
     return statementVerdict({
       version,
@@ -960,8 +963,8 @@ export async function verifyPendingDocument(
       version,
       result: 'invalid',
       exit: 1,
-      reason: 'leaf_mismatch',
-      message: 'The statement leaf hash is not the leaf hash of the released line.',
+      reason: 'bad_receipt',
+      message: 'The v13 receipt fields are not the exact type.',
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'fail' },
@@ -1017,8 +1020,8 @@ export async function verifyPendingDocument(
       version,
       result: 'invalid',
       exit: 1,
-      reason: 'reorged',
-      message: 'REORGED',
+      reason: 'tx_not_found',
+      message: 'The payment transaction was not found.',
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'pass', payment_binding: 'fail' },

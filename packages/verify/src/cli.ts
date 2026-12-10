@@ -30,7 +30,8 @@ check ran and passed, with the signature, the key window, the log, and the
 anchor. A payer, payee, or amount mismatch is exit 1 INVALID. An RPC that
 does not answer or errors, a missing payer field, an unsigned public shell,
 or an unsupported rail is exit 2 COULD_NOT_CHECK. --released without a file
-is exit 2. A dropped payment that every RPC reports as null is exit 1.
+is exit 2. In pair mode, a transaction that every RPC reports as null is
+exit 1. A statement by itself does not ask an RPC.
 
 Exit codes:
   0  VERIFIED           every check passed, including the payer

@@ -736,6 +736,7 @@ export async function openPairRpc(anchorTimestamp, over = {}) {
   return {
     urls: rpcPair(server.url),
     receiptText: releasedText(),
+    seen: server.seen,
     close: server.close,
   };
 }
