@@ -10,17 +10,17 @@ The binding id for a house line is exactly `chain:tx:local_log_index`. `chain` i
 
 `served_at` is the issuer clock at serve time. It is not a dating proof.
 
-The statement carries an optional trailing `served` object (`form`, `digest`, `served_at`, `route`) when a record was built and the pending-statement flag is on. The same digest is the line's `contentDigest` on a new block-ready booking. The flag stays off unless an operator turns it on. A legacy receipt carries the same object under the signed output claim only when `SERVED_LEGACY_ENABLED` is on. That flag is read once at boot. Unset is off. Exactly `true` is on. Any other value refuses boot. An issuer-root signature uses a payload that has no `served` object, and that response sends no salt.
+The statement carries an optional trailing `served` object (`form`, `digest`, `served_at`, `route`) when a record was built and the pending-statement flag is on. The same digest is the line's `contentDigest` on a new block-ready booking. The flag stays off unless an operator turns it on. A legacy receipt carries the same object under the signed output claim only when `SERVED_LEGACY_ENABLED` is on. That flag is read once at boot. Unset is off. Exactly `true` is on. `false` refuses boot, and so does any other value. Roll back by unsetting `SERVED_LEGACY_ENABLED` and restarting. Do not set it to `false`. An issuer-root signature uses a payload that has no `served` object, and that response sends no salt.
 
 Part B of this record, and a published chit402-verify 0.5.0 that reads it, have to land before either flag is turned on.
 
 A stream whose result has `tool_calls` does not get a record: the stream body is empty content and finish `stop`, so a buyer cannot rebuild the committed choice. `/v1/responses` does not get a record yet: the record would commit to a chat-shaped body the buyer does not receive.
 
-A 202 hold sends no salt. The booked line can already carry the digest when the HTTP response later falls back to that hold. That is a known gap: the line may commit to a body that hold did not send.
+A 202 hold sends no salt. The booked line can already carry the digest when the HTTP response later falls back to that hold. That is a known gap: the line may commit to a body that hold did not send. A verifier that has the digest and no salt reads that as `not_checked`.
 
-A rebook that already has a statement issues one superseding statement when the pending-statement flag is on. It keeps the same served block and the same `served_at`, and it sets `supersedes` to the SHA-256 of the previous statement. The previous statement stays in the row history. A failed or crashed superseding statement is tried again on a later scheduler tick, only for a `pending_anchor` row, and the same failure waits before it is tried again. The flag off signs none.
+A rebook that already has a statement issues one superseding statement when the pending-statement flag is on. It keeps the same served block and the same `served_at`, and it sets `supersedes` to the SHA-256 of the previous statement. The previous statement stays in the row history. A failed or crashed superseding statement is tried again on a later scheduler tick, only for a `pending_anchor` row. The wait grows and stops growing at five minutes. It does not stop for good. A null return because the flag is off is not a failure and does not count. Turning the flag back on can sign on the next tick. The flag off signs none.
 
-A stream whose content is null and that has no tool calls commits to empty content, which is what the stream emits. A throw after a statement or receipt is signed, and before the salt header is set, replaces that signature with one that has no served object. The buyer does not keep the commitment without the salt.
+A stream whose content is null and that has no tool calls commits to empty content, which is what the stream emits. A throw after a house pending statement is signed, and before the salt header is set, replaces that signature with one that has no served object. A legacy receipt is not re-signed. `buildReceipt` reuses the stored JWS, so a throw after that signature can leave a signed served digest with no salt. A verifier reads that as `not_checked`, the same as the 202 hold.
 
 Labels:
 

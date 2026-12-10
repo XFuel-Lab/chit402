@@ -36,7 +36,7 @@ import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
 import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
-import { createSupersedingStatement } from './pending-statement.js';
+import { createSupersedingStatement, pendingStatementEnabled } from './pending-statement.js';
 import { committedReceiptForLine, isHouseShapedEpoch, noteAnchored } from '../../chit-store/store.js';
 import logger from './logger.js';
 import { legacyLookupBound, lookupLegacyPayment } from './legacy-for-payment.js';
@@ -834,8 +834,8 @@ function statementLeafHex(row) {
   }
 }
 
-const SUPERSEDE_ATTEMPT_CAP = 4;
 const SUPERSEDE_BACKOFF_MS = 1000;
+const SUPERSEDE_BACKOFF_CAP_MS = 5 * 60 * 1000;
 let supersedeNow = () => Date.now();
 
 export function setSupersedeClockForTests(fn) {
@@ -844,14 +844,29 @@ export function setSupersedeClockForTests(fn) {
 }
 
 function noteSupersedeFailure(dir, row) {
-  const started = supersedeNow();
-  updateLeaf(dir, row.paymentRef, (target) => {
-    if (!target) return;
-    const n = Number.isSafeInteger(target.supersedeAttempts) ? target.supersedeAttempts : 0;
-    const next = n + 1;
-    target.supersedeAttempts = next;
-    target.supersedeNotBefore = started + (SUPERSEDE_BACKOFF_MS * (2 ** Math.min(next, 5)));
-  });
+  try {
+    const started = supersedeNow();
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      const n = Number.isSafeInteger(target.supersedeAttempts) ? target.supersedeAttempts : 0;
+      const next = n + 1;
+      const shift = Math.min(next, 12);
+      const raw = SUPERSEDE_BACKOFF_MS * (2 ** shift);
+      const delay = Math.min(raw, SUPERSEDE_BACKOFF_CAP_MS);
+      target.supersedeAttempts = next;
+      target.supersedeNotBefore = started + delay;
+    });
+  } catch { /* a bookkeeping miss does not stop the tick */ }
+}
+
+function clearSupersedeWait(dir, row) {
+  try {
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      delete target.supersedeAttempts;
+      delete target.supersedeNotBefore;
+    });
+  } catch { /* a bookkeeping miss does not stop the tick */ }
 }
 
 /** A rebook whose superseding statement did not land is tried on a later tick. */
@@ -864,20 +879,37 @@ async function retrySupersedingStatements(dir, leaves) {
     if (typeof row.rebooked_from !== 'string' || row.rebooked_from.length === 0) continue;
     if (typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) continue;
     if (typeof row.line !== 'string') continue;
-    const attempts = Number.isSafeInteger(row.supersedeAttempts) ? row.supersedeAttempts : 0;
-    if (attempts >= SUPERSEDE_ATTEMPT_CAP) continue;
+    if (pendingStatementEnabled() !== true) {
+      let signed = null;
+      let failed = false;
+      try {
+        signed = await createSupersedingStatement(row, dir);
+      } catch {
+        failed = true;
+      }
+      if (failed) {
+        try { noteSupersedeFailure(dir, row); } catch { /* a bookkeeping miss does not stop the tick */ }
+      } else if (!signed) clearSupersedeWait(dir, row);
+      continue;
+    }
     if (Number.isSafeInteger(row.supersedeNotBefore) && now < row.supersedeNotBefore) continue;
     let hashed = null;
     try { hashed = leafHash(Buffer.from(row.line, 'hex')); } catch { hashed = null; }
     if (!hashed || hashed.ok !== true) continue;
     const current = Buffer.from(hashed.hash).toString('hex');
     if (statementLeafHex(row) === current) continue;
+    let signed = null;
+    let failed = false;
     try {
-      const signed = await createSupersedingStatement(row, dir);
-      if (!signed) noteSupersedeFailure(dir, row);
+      signed = await createSupersedingStatement(row, dir);
     } catch {
-      noteSupersedeFailure(dir, row);
+      failed = true;
     }
+    if (signed) {
+      clearSupersedeWait(dir, row);
+      continue;
+    }
+    try { noteSupersedeFailure(dir, row); } catch { /* a bookkeeping miss does not stop the tick */ }
   }
 }
 

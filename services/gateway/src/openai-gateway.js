@@ -2316,7 +2316,7 @@ async function sendPendingCompletion(res, req, metering, envelope, task, complet
     clearServedSalt(task);
     return false;
   }
-  await releaseServedSalt(res, task, envelope, null);
+  await releaseServedSalt(res, task, envelope);
   try {
     if (metering?.payment?.ref) {
       await setX402PaymentResponseHeaders(res, {
@@ -3457,7 +3457,7 @@ export function registerOpenAIRoutes(app, {
       attachServedRecord(task, req, metering.payment, {
         content,
         toolCalls,
-        model: catalogModel,
+        model: echoModel,
         route: catalogModel,
       });
     } else {
@@ -3571,21 +3571,14 @@ export function registerOpenAIRoutes(app, {
     await setReceiptHeaders(res, receipt, paidResourceUrl(baseUrl, resourcePath));
     applySubstitutionHeaders(res, modelSubstitution(requestedModel, echoModel));
 
-    const rebuildLegacy = () => buildReceipt({
-      task, taskId, provider, mock, proverConfigured, proveAllowed,
-      mockReason: inference.raw?.reason, baseUrl, privateSpend,
-      payment: metering.payment,
-      requestedModel: model, resolvedModel: echoModel,
-      reqHost,
-    });
     if (stream) {
-      const shown = await releaseServedSalt(res, task, receipt, rebuildLegacy);
+      const shown = await releaseServedSalt(res, task, receipt);
       abortUnfinishedPaidIdempotency(req);
       abortServedReceipt(extractPaymentNonce(req));
       return streamCompletion(res, { id, created, model: catalogModel, content, receipt: shown || receipt });
     }
 
-    const shown = await releaseServedSalt(res, task, receipt, rebuildLegacy);
+    const shown = await releaseServedSalt(res, task, receipt);
     return finishPaidBody(res, req, 200, {
       id,
       object: 'chat.completion',
@@ -4007,7 +4000,7 @@ export function registerOpenAIRoutes(app, {
         content,
         toolCalls,
         model: echoModel,
-        route: echoModel,
+        route: catalogModel,
         responses: true,
       });
     } else {
@@ -4084,13 +4077,7 @@ export function registerOpenAIRoutes(app, {
     // Build Responses-shaped output
     const { output, output_text } = toResponsesOutput(content, toolCalls);
 
-    const shown = await releaseServedSalt(res, task, receipt, () => buildReceipt({
-      task, taskId, provider, mock, proverConfigured, proveAllowed,
-      mockReason: inference.raw?.reason, baseUrl, privateSpend,
-      payment: metering.payment,
-      requestedModel: model, resolvedModel: echoModel,
-      reqHost,
-    }));
+    const shown = await releaseServedSalt(res, task, receipt);
     return finishPaidBody(res, req, 200, {
       id,
       object: 'response',
@@ -4324,10 +4311,11 @@ function artifactHasServed(artifact) {
 
 /**
  * Set the salt header only when the artifact already carries the digest.
- * If that header is not set, a signed served object is replaced before the
- * body is written, so the buyer does not keep a commitment without the salt.
+ * A house statement whose header was not set is replaced with one that has
+ * no served object. A legacy receipt is not re-signed: buildReceipt reuses
+ * the stored JWS, so that signature can keep a served digest with no salt.
  */
-async function releaseServedSalt(res, task, artifact, rebuild) {
+async function releaseServedSalt(res, task, artifact) {
   discloseServedSalt(res, task, artifact);
   const header = res && typeof res.getHeader === 'function' ? res.getHeader(SERVED_HEADER) : null;
   if (header != null && header !== '') return artifact;
@@ -4340,19 +4328,13 @@ async function releaseServedSalt(res, task, artifact, rebuild) {
         if (plain.anchor_deadline != null) artifact.anchor_deadline = plain.anchor_deadline;
       }
     } catch { /* the stored statement stays if the replacement did not land */ }
-    return artifact;
   }
-  if (typeof rebuild !== 'function' || !task || !task.meta) return artifact;
-  const saved = task.meta.served;
-  delete task.meta.served;
-  task.meta.servedFault = true;
-  try {
-    const fresh = await rebuild();
-    return fresh || artifact;
-  } catch {
-    if (saved) task.meta.served = saved;
-    return artifact;
-  }
+  return artifact;
+}
+
+export async function releaseServedSaltForTests(res, task, artifact) {
+  if (!testSwitchesOn()) return artifact;
+  return releaseServedSalt(res, task, artifact);
 }
 
 export function discloseServedSaltForTests(res, task, artifact) {

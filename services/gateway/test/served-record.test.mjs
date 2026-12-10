@@ -603,7 +603,17 @@ test('SERVED_LEGACY_ENABLED refuses a bad boot value and does not throw later', 
   delete process.env.SERVED_LEGACY_ENABLED;
   resetServedLegacyFlagForTests();
   assert.equal(loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: 'true' }), true);
-  assert.equal(loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: 'false' }), true);
+  process.env.SERVED_LEGACY_ENABLED = 'false';
+  let cached = null;
+  let rereadThrew = false;
+  try {
+    cached = loadServedLegacyFlag({ SERVED_LEGACY_ENABLED: 'nope' });
+  } catch {
+    rereadThrew = true;
+  }
+  assert.equal(rereadThrew, false);
+  assert.equal(cached, true);
+  assert.equal(servedLegacyEnabled(), true);
   resetServedLegacyFlagForTests();
 });
 
@@ -802,6 +812,188 @@ test('a block a few seconds ahead clamps iat and does not open the key window ea
     delete process.env.PENDING_STATEMENT_ENABLED;
     resetPendingStatementFlagForTests();
     resetIssuerHistoryStore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a key retired one second before the hour refuses the clamped iat', async () => {
+  const { createPendingStatement, loadPendingStatementFlag, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  const { currentIssuerHistory, resetIssuerHistoryStore, retireOrRevokeIssuerKey } = await import('../src/issuer-history.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const hourStart = 1_699_999_200;
+  const blockTime = hourStart + 3;
+  const nowMs = (hourStart - 3) * 1000;
+  const realNow = Date.now;
+  const dir = mkdtempSync(join(tmpdir(), 'served-retire-'));
+  try {
+    setHouseIntakeDir(dir);
+    const encoded = encodeLine({
+      payment: { ...SAMPLE.payment, saltP: '44'.repeat(32), blockTime },
+      content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32) },
+      sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+    });
+    assert.equal(encoded.ok, true);
+    const line = new Uint8Array(encoded.line);
+    line.fill(0, LAYOUT.sigma, LAYOUT.sigma + LAYOUT.sigmaBytes);
+    const key = 'e6'.repeat(80);
+    const booked = bookLeaf(openIntake(dir), {
+      paymentRef: key,
+      line,
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      hourStart,
+      finality: 'pending',
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(booked.ok, true);
+    const pendingId = '0123456789abcdef0123456789abce60';
+    updateLeaf(dir, key, (row) => { row.pendingId = pendingId; });
+    Date.now = () => nowMs;
+    resetIssuerHistoryStore();
+    const first = await createPendingStatement(readIntakeLeaves(dir).leaves[0], `http://127.0.0.1:9/receipt/${pendingId}`);
+    assert.equal(typeof first.jws, 'string');
+    const hist = JSON.parse((await currentIssuerHistory()).body);
+    const live = hist.entries[hist.entries.length - 1];
+    await retireOrRevokeIssuerKey({
+      kid: live.kid,
+      not_before: live.not_before,
+      not_after: new Date((hourStart - 1) * 1000).toISOString(),
+      reason: 'test retire',
+    });
+    const earlyKey = 'e7'.repeat(80);
+    const earlyId = '0123456789abcdef0123456789abce61';
+    const again = bookLeaf(openIntake(dir), {
+      paymentRef: earlyKey,
+      line,
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      hourStart,
+      finality: 'pending',
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(again.ok, true);
+    updateLeaf(dir, earlyKey, (row) => { row.pendingId = earlyId; });
+    let signed = false;
+    let signThrew = false;
+    try {
+      await createPendingStatement(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === earlyKey), `http://127.0.0.1:9/receipt/${earlyId}`);
+      signed = true;
+    } catch {
+      signThrew = true;
+      signed = false;
+    }
+    const early = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === earlyKey);
+    assert.equal(signThrew, true);
+    assert.equal(signed, false);
+    assert.equal(typeof early.pendingStatement, 'undefined');
+  } finally {
+    Date.now = realNow;
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    resetIssuerHistoryStore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('replacing a statement drops served once, and a failed replace keeps the original', async () => {
+  const {
+    createPendingStatement, replaceStatementDroppingServed, replaceVisitsForTests,
+    loadPendingStatementFlag, resetPendingStatementFlagForTests,
+  } = await import('../src/pending-statement.js');
+  const { releaseServedSaltForTests } = await import('../src/openai-gateway.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const dir = mkdtempSync(join(tmpdir(), 'served-replace-'));
+  try {
+    setHouseIntakeDir(dir);
+    const key = 'e8'.repeat(80);
+    bookedLine(dir, key);
+    const pendingId = '0123456789abcdef0123456789abce80';
+    const fields = {
+      form: 'chit402-served-body-v1',
+      digest: 'ab'.repeat(32),
+      served_at: 10,
+      route: 'theta/qwen3',
+    };
+    updateLeaf(dir, key, (row) => {
+      row.pendingId = pendingId;
+      Object.assign(row, fields);
+    });
+    const envelope = await createPendingStatement(readIntakeLeaves(dir).leaves[0], `http://127.0.0.1:9/receipt/${pendingId}`);
+    assert.equal(JSON.parse(Buffer.from(envelope.jws.split('.')[1], 'base64url').toString('utf8')).served.digest, fields.digest);
+    const replaced = await replaceStatementDroppingServed(pendingId);
+    assert.equal(typeof replaced.jws, 'string');
+    assert.equal(JSON.parse(Buffer.from(replaced.jws.split('.')[1], 'base64url').toString('utf8')).served, undefined);
+    const cleaned = readIntakeLeaves(dir).leaves[0];
+    assert.equal(Object.hasOwn(cleaned, 'digest'), false);
+    assert.equal(Object.hasOwn(cleaned, 'form'), false);
+    assert.equal(Object.hasOwn(cleaned, 'served_at'), false);
+    assert.equal(Object.hasOwn(cleaned, 'route'), false);
+    const visits = replaceVisitsForTests();
+    const again = await replaceStatementDroppingServed(pendingId);
+    assert.equal(again.jws, replaced.jws);
+    assert.equal(replaceVisitsForTests(), visits + 1);
+    const plainKey = 'e9'.repeat(80);
+    bookedLine(dir, plainKey);
+    const plainId = '0123456789abcdef0123456789abce81';
+    updateLeaf(dir, plainKey, (row) => { row.pendingId = plainId; });
+    const plain = await createPendingStatement(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === plainKey), `http://127.0.0.1:9/receipt/${plainId}`);
+    const beforeVisits = replaceVisitsForTests();
+    const beforeBytes = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === plainKey).pendingStatement;
+    const res = { headers: {}, setHeader() {}, getHeader() { return undefined; } };
+    await releaseServedSaltForTests(res, { meta: {} }, plain);
+    assert.equal(replaceVisitsForTests(), beforeVisits);
+    assert.equal(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === plainKey).pendingStatement, beforeBytes);
+    const conflictKey = 'ea'.repeat(80);
+    bookedLine(dir, conflictKey);
+    const conflictId = '0123456789abcdef0123456789abce82';
+    updateLeaf(dir, conflictKey, (row) => {
+      row.pendingId = conflictId;
+      Object.assign(row, fields);
+      row.testReplaceConflict = true;
+    });
+    const conflictEnv = await createPendingStatement(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === conflictKey), `http://127.0.0.1:9/receipt/${conflictId}`);
+    const conflictBefore = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === conflictKey).pendingStatement;
+    let conflictResult = 'threw';
+    let conflictThrew = false;
+    try {
+      conflictResult = await replaceStatementDroppingServed(conflictId);
+    } catch {
+      conflictThrew = true;
+    }
+    const conflictRow = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === conflictKey);
+    assert.equal(conflictThrew, false);
+    assert.equal(conflictResult, null);
+    assert.equal(conflictRow.pendingStatement, `${conflictBefore} `);
+    assert.equal(conflictRow.digest, fields.digest);
+    assert.notEqual(conflictRow.pendingStatement, JSON.stringify(conflictEnv));
+    const failKey = 'eb'.repeat(80);
+    bookedLine(dir, failKey);
+    const failId = '0123456789abcdef0123456789abce83';
+    updateLeaf(dir, failKey, (row) => {
+      row.pendingId = failId;
+      Object.assign(row, fields);
+    });
+    await createPendingStatement(readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === failKey), `http://127.0.0.1:9/receipt/${failId}`);
+    updateLeaf(dir, failKey, (row) => { row.testBadServedShape = true; });
+    const failBefore = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === failKey);
+    const failStatement = failBefore.pendingStatement;
+    let failResult = 'threw';
+    let failThrew = false;
+    try {
+      failResult = await replaceStatementDroppingServed(failId);
+    } catch {
+      failThrew = true;
+    }
+    const failRow = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === failKey);
+    assert.equal(failThrew, false);
+    assert.equal(failResult, null);
+    assert.equal(failRow.pendingStatement, failStatement);
+    assert.equal(failRow.digest, fields.digest);
+  } finally {
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
     rmSync(dir, { recursive: true, force: true });
   }
 });

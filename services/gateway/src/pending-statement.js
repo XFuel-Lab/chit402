@@ -242,11 +242,13 @@ async function signPendingEnvelope(row, verifyUrl, extras = null) {
   const history = await currentIssuerHistory();
   const doc = JSON.parse(history.body);
   const kid = getIssuerKid();
-  // The signed iat may sit on the block hour when that hour is slightly ahead
-  // of this clock. The key window stays on the clock, so a clamp does not
-  // open a key whose not_before is still in the future.
-  const opened = issuerKeyWindow(doc, kid, nowSec);
-  if (!opened || opened.ok !== true) throw refused('statement_sign_failed');
+  // iat may sit on the block hour when that hour is slightly ahead of this
+  // clock. Both instants have to fall inside the key window: the clock must
+  // not open a key early, and the clamped iat must not sit after retirement.
+  const openedNow = issuerKeyWindow(doc, kid, nowSec);
+  if (!openedNow || openedNow.ok !== true) throw refused('statement_sign_failed');
+  const openedAt = issuerKeyWindow(doc, kid, iat);
+  if (!openedAt || openedAt.ok !== true) throw refused('statement_sign_failed');
   const payload = {
     schema: PENDING_SCHEMA,
     state: 'pending_anchor',
@@ -374,18 +376,39 @@ export async function createSupersedingStatement(row, dir) {
   return envelope;
 }
 
+function envelopeHasServed(envelope) {
+  try {
+    const jws = envelope && envelope.jws;
+    if (typeof jws !== 'string' || jws.split('.').length !== 3) return false;
+    const payload = JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString('utf8'));
+    return !!(payload && payload.served);
+  } catch {
+    return false;
+  }
+}
+
+let replaceVisits = 0;
+
+export function replaceVisitsForTests() {
+  if (!testSwitchesOn()) return 0;
+  return replaceVisits;
+}
+
 /**
  * The response did not disclose the salt. Replace the stored statement
  * with one that has no served object. The undisclosed statement is not kept.
+ * A statement that already has no served object is not signed again.
  */
 export async function replaceStatementDroppingServed(pendingId) {
   if (pendingStatementEnabled() !== true) return null;
+  replaceVisits += 1;
   const dir = houseIntakeDir();
   if (!dir || typeof pendingId !== 'string' || !/^[0-9a-f]{32}$/.test(pendingId)) return null;
   const row = findLeafByPendingId(dir, pendingId);
   if (!row || typeof row.paymentRef !== 'string' || typeof row.pendingStatement !== 'string') return null;
   let prior;
   try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (!envelopeHasServed(prior)) return prior;
   const verifyUrl = typeof prior?.verify_url === 'string' ? prior.verify_url : '';
   const copy = { ...row };
   delete copy.digest;
@@ -400,6 +423,13 @@ export async function replaceStatementDroppingServed(pendingId) {
   }
   const bytes = JSON.stringify(envelope);
   const priorBytes = row.pendingStatement;
+  if (testSwitchesOn() && row.testReplaceConflict === true) {
+    updateLeaf(dir, row.paymentRef, (target) => {
+      if (!target) return;
+      target.testReplaceConflict = false;
+      target.pendingStatement = `${priorBytes} `;
+    });
+  }
   const wrote = updateLeaf(dir, row.paymentRef, (target) => {
     if (!target || target.pendingStatement !== priorBytes) return;
     delete target.digest;

@@ -38,6 +38,7 @@ import {
   createSupersedingStatement,
   failNextServedBlockForTests,
   failNextSupersedeForTests,
+  loadPendingStatementFlag,
   resetPendingStatementFlagForTests,
 } from '../src/pending-statement.js';
 import { failNextHandlePersistForTests } from '../src/paid-idempotency.js';
@@ -469,9 +470,18 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
     assert.equal(nextPayload.served.served_at, servedAt);
     assert.equal(nextPayload.supersedes, createHash('sha256').update(priorJws, 'utf8').digest('hex'));
     const after = readIntakeLeaves(box.store.dir).leaves[0];
-    assert.equal(Array.isArray(after.statementHistory), true);
-    assert.equal(after.statementHistory.length, 1);
-    assert.equal(JSON.parse(after.statementHistory[0]).jws, priorJws);
+    let history = null;
+    let historyThrew = false;
+    try {
+      history = after.statementHistory;
+    } catch {
+      historyThrew = true;
+    }
+    assert.equal(historyThrew, false);
+    assert.equal(Array.isArray(history), true);
+    assert.equal(history.length, 1);
+    assert.equal(typeof history[0], 'string');
+    assert.equal(JSON.parse(history[0]).jws, priorJws);
     assert.equal(after.served_at, servedAt);
     const bare = { ...after, pendingStatement: '' };
     assert.equal(await createSupersedingStatement(bare, box.store.dir), null);
@@ -676,7 +686,10 @@ test('a throw after the record is built still returns the paid response without 
     const signed = await once(() => failNextSignedOutputForTests(), 'throw-signed', OUTSIDER);
     assert.equal(payloadOf(signed.body.xfuel.issuer_signature.jws).output.served, undefined);
     assert.equal(JSON.stringify(signed.body).includes('chit402-served-body-v1'), false);
-    await once(() => failNextSaltDiscloseForTests(), 'throw-salt', OUTSIDER);
+    const legacyGap = await once(() => failNextSaltDiscloseForTests(), 'throw-salt', OUTSIDER);
+    const gapServed = payloadOf(legacyGap.body.xfuel.issuer_signature.jws).output.served;
+    assert.equal(gapServed.form, 'chit402-served-body-v1');
+    assert.match(gapServed.digest, /^[0-9a-f]{64}$/);
     const houseSalt = await once(() => failNextSaltDiscloseForTests(), 'throw-house-salt');
     assert.equal(payloadOf(houseSalt.body.chit402_pending.jws).served, undefined);
     const generic = await once(() => failNextHouseContentForTests(true), 'throw-generic');
@@ -808,6 +821,87 @@ test('a rebook tick signs one superseding statement and retries a failed one', a
     assert.equal(stored(), later);
   } finally {
     setSupersedeClockForTests(null);
+    await gate.close();
+  }
+});
+
+test('a substituted model is the served model and the route stays the catalog route', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    setChatInferenceForTests(() => ({
+      content: CONTENT,
+      provider: 'openrouter',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: { model: 'qwen/qwen3-substituted' },
+    }));
+    const out = await pay(gate.base, 'substituted');
+    assert.equal(out.status, 200, out.text.slice(0, 300));
+    const payload = payloadOf(out.body.chit402_pending.jws);
+    const salt = out.headers.get('x-chit-served-salt');
+    assert.match(salt, /^[0-9a-f]{64}$/);
+    assert.equal(payload.served.route, 'theta/qwen3');
+    assert.equal(
+      digestFrom(salt, houseBinding(payload), 'qwen/qwen3-substituted', CONTENT),
+      payload.served.digest,
+    );
+    assert.notEqual(
+      digestFrom(salt, houseBinding(payload), 'theta/qwen3', CONTENT),
+      payload.served.digest,
+    );
+  } finally {
+    setChatInferenceForTests(null);
+    await gate.close();
+  }
+});
+
+test('supersede retry caps the wait, does not give up, and ignores a flag-off null', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 'rebook-cap');
+    assert.equal(out.status, 200, out.text.slice(0, 300));
+    const first = readIntakeLeaves(box.store.dir).leaves[0];
+    const ref = first.paymentRef;
+    const original = first.pendingStatement;
+    updateLeaf(box.store.dir, ref, (target) => { target.state = 'reorged'; });
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-one'));
+    const signed = readIntakeLeaves(box.store.dir).leaves[0].pendingStatement;
+    assert.notEqual(signed, original);
+    const park = (attempts, notBefore) => updateLeaf(box.store.dir, ref, (target) => {
+      target.state = 'pending_anchor';
+      target.pendingStatement = original;
+      target.supersedeAttempts = attempts;
+      target.supersedeNotBefore = notBefore;
+    });
+    const started = 1_700_000_000_000;
+    setSupersedeClockForTests(() => started);
+    park(30, started - 1);
+    failNextSupersedeForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-fail'));
+    const capped = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(capped.pendingStatement, original);
+    assert.equal(capped.supersedeNotBefore - started, 5 * 60 * 1000);
+    park(8, started - 1);
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-sign'));
+    const resigned = readIntakeLeaves(box.store.dir).leaves[0].pendingStatement;
+    assert.notEqual(resigned, original);
+    park(3, started + 10 * 60 * 1000);
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-off'));
+    const paused = readIntakeLeaves(box.store.dir).leaves[0];
+    assert.equal(paused.pendingStatement, original);
+    assert.equal(Object.hasOwn(paused, 'supersedeAttempts'), false);
+    assert.equal(Object.hasOwn(paused, 'supersedeNotBefore'), false);
+    process.env.PENDING_STATEMENT_ENABLED = 'true';
+    loadPendingStatementFlag(process.env);
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'cap-on'));
+    assert.notEqual(readIntakeLeaves(box.store.dir).leaves[0].pendingStatement, original);
+  } finally {
+    setSupersedeClockForTests(null);
+    process.env.PENDING_STATEMENT_ENABLED = 'true';
     await gate.close();
   }
 });

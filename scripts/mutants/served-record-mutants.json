@@ -202,7 +202,7 @@
     {
       "id": "stream_header_after_write",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "const shown = await releaseServedSalt\\(res, task, receipt, rebuildLegacy\\);\\n      abortUnfinishedPaidIdempotency\\(req\\);",
+      "find": "const shown = await releaseServedSalt\\(res, task, receipt\\);\\n      abortUnfinishedPaidIdempotency\\(req\\);",
       "replace": "const shown = receipt;\n      abortUnfinishedPaidIdempotency(req);",
       "nth": 1,
       "suite": "sr"
@@ -218,7 +218,7 @@
     {
       "id": "delete_header_call",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "await releaseServedSalt\\(res, task, envelope, null\\);\\n",
+      "find": "await releaseServedSalt\\(res, task, envelope\\);\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -299,7 +299,7 @@
       "id": "lone_low_surrogate",
       "file": "services/gateway/src/served-record.js",
       "find": "} else if \\(code >= 0xDC00 && code <= 0xDFFF\\) \\{\\n      return false;\\n    \\}",
-      "replace": "",
+      "replace": "}",
       "nth": 1,
       "suite": "sr"
     },
@@ -610,8 +610,80 @@
     {
       "id": "window_uses_clamped_iat",
       "file": "services/gateway/src/pending-statement.js",
-      "find": "const opened = issuerKeyWindow\\(doc, kid, nowSec\\);",
-      "replace": "const opened = issuerKeyWindow(doc, kid, iat);",
+      "find": "const openedNow = issuerKeyWindow\\(doc, kid, nowSec\\);",
+      "replace": "const openedNow = issuerKeyWindow(doc, kid, iat);",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "reread_legacy_flag",
+      "file": "services/gateway/src/receipt.js",
+      "find": "if \\(servedLegacyBooted\\) return servedLegacyOn;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_no_served_return",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(!artifactHasServed\\(artifact\\)\\) return artifact;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_replace_twice_guard",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(!envelopeHasServed\\(prior\\)\\) return prior;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_replace_cas",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(!target \\|\\| target\\.pendingStatement !== priorBytes\\) return;\\n",
+      "replace": "",
+      "nth": 2,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_replace_cleanup",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "delete target\\.digest;\\n    delete target\\.form;\\n    delete target\\.served_at;\\n    delete target\\.route;\\n    target\\.pendingStatement = bytes;",
+      "replace": "target.pendingStatement = bytes;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "supersede_give_up",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "if \\(Number\\.isSafeInteger\\(row\\.supersedeNotBefore\\) && now < row\\.supersedeNotBefore\\) continue;\\n",
+      "replace": "const attempts = Number.isSafeInteger(row.supersedeAttempts) ? row.supersedeAttempts : 0;\n    if (attempts >= 4) continue;\n    if (Number.isSafeInteger(row.supersedeNotBefore) && now < row.supersedeNotBefore) continue;\n",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "flag_off_null_counts",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "} else if \\(!signed\\) clearSupersedeWait\\(dir, row\\);",
+      "replace": "} else if (!signed) noteSupersedeFailure(dir, row);",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_backoff_cap",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "const delay = Math\\.min\\(raw, SUPERSEDE_BACKOFF_CAP_MS\\);",
+      "replace": "const delay = raw;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_window_iat",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const openedAt = issuerKeyWindow\\(doc, kid, iat\\);\\n  if \\(!openedAt \\|\\| openedAt\\.ok !== true\\) throw refused\\('statement_sign_failed'\\);\\n",
+      "replace": "",
       "nth": 1,
       "suite": "sr"
     }
