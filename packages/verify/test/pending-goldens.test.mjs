@@ -1,7 +1,7 @@
 /**
  * Flag-off pending bodies, captured from unmodified main before the
- * pending-statement reader. The 202 hold and the public pending body stay
- * byte-identical. The bare compact JWS file records what published verifiers
+ * pending-statement reader. Existing cases are byte-identical; new cases
+ * appended. The bare compact JWS file records what published verifiers
  * print; the reader changes that case in a later assertion.
  */
 import { test } from 'node:test';
