@@ -340,6 +340,7 @@ function safeCopy(value: string): string {
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue;
     out += ch;
     if (out.length >= COPY_CAP) break;
   }

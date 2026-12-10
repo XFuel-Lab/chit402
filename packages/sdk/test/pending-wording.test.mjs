@@ -48,6 +48,19 @@ test('pending statement copies drop C1 controls and line separators', () => {
   assert.match(text, /PAYMENT PROVEN/);
 });
 
+test('pending statement copies drop bidi overrides and isolates', () => {
+  const text = String(renderPendingStatement({
+    chit402_pending: {
+      pending_id: 'ab'.repeat(16),
+      anchor_deadline: 1700010000,
+      verify_url: 'https://example.test/\u202a\u202e\u2066PAYMENT PROVEN\u2069',
+    },
+  }));
+  assert.equal(/[\u202a-\u202e\u2066-\u2069]/.test(text), false);
+  assert.notEqual(text, 'PAYMENT PROVEN');
+  assert.match(text, /PAYMENT PROVEN/);
+});
+
 test('payment outcome held wording does not say verified', () => {
   const text = renderPaymentOutcomeHeld({ code: 'payment_outcome_held', pending_id: 'ab'.repeat(16) });
   assert.match(text, /do not pay again/);

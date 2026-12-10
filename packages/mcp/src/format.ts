@@ -14,6 +14,7 @@ function safeCopy(value: string): string {
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue;
     out += ch;
     if (out.length >= COPY_CAP) break;
   }
@@ -78,7 +79,7 @@ export function describeHold(data: unknown): string | null {
   }
   const refund = body.status === 'refund_owed';
   const url = typeof body.verify_url === 'string' ? body.verify_url : '';
-  const urlPart = url ? ` verify_url: ${url}.` : '';
+  const urlPart = url ? ` verify_url: ${safeCopy(url)}.` : '';
   return refund
     ? `Refund owed. Do not pay again. pending_id: ${pendingId}.${urlPart}`
     : `Payment is pending. Do not pay again. pending_id: ${pendingId}.${urlPart}`;
