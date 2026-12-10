@@ -2,10 +2,12 @@
  * Served record. A salted commitment to the response body Chit assembled.
  * Pure functions. No network, no disk, no environment reads.
  *
- * The binding id for a house line is `${chainId}:${txHash}` (decimal chain
- * id, 64 lowercase hex, no 0x). A verifier reads those two fields on the
- * signed statement (`payment.chain_id`, `payment.tx_hash`) and on the line
- * (`chainId`, `txHash`). Legacy receipts use `payment.ref`.
+ * The binding id for a house line is `${chainId}:${txHash}:${localLogIndex}`
+ * (decimal chain id, 64 lowercase hex, no 0x, then the transfer's index in
+ * that receipt). A verifier reads `payment.chain_id`, `payment.tx_hash`, and
+ * `payment.local_log_index` on the signed statement, and the same three
+ * fields on the line. The digest uses the index on the line that was booked.
+ * A legacy receipt has no local log index, so it keeps `payment.ref`.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -91,12 +93,14 @@ function rfcValue(value) {
 }
 
 /**
- * House binding id. Decimal chain id, colon, 64 lowercase hex of the tx hash.
+ * House binding id. Decimal chain id, colon, 64 lowercase hex of the tx
+ * hash, colon, local log index. The index is the one on the booked line.
  * @param {number|string|bigint|null} chainId
  * @param {string|null} txHash
+ * @param {number|null} localLogIndex
  * @returns {string|null}
  */
-export function houseBindingId(chainId, txHash) {
+export function houseBindingId(chainId, txHash, localLogIndex) {
   let chain = null;
   if (typeof chainId === 'bigint') {
     if (chainId < 0n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
@@ -112,7 +116,8 @@ export function houseBindingId(chainId, txHash) {
   if (chain == null) return null;
   const raw = String(txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
   if (!HEX64.test(raw || '')) return null;
-  return `${chain}:${raw}`;
+  if (!Number.isSafeInteger(localLogIndex) || localLogIndex < 0) return null;
+  return `${chain}:${raw}:${localLogIndex}`;
 }
 
 /**

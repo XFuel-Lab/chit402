@@ -195,7 +195,7 @@
     {
       "id": "stream_header_after_write",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "if \\(stream\\) \\{\\n      discloseServedSalt\\(res, task\\);\\n",
+      "find": "if \\(stream\\) \\{\\n      discloseServedSalt\\(res, task, receipt\\);\\n",
       "replace": "if (stream) {\n",
       "nth": 1,
       "suite": "sr"
@@ -211,7 +211,7 @@
     {
       "id": "delete_header_call",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "discloseServedSalt\\(res, task\\);\\n",
+      "find": "discloseServedSalt\\(res, task, envelope\\);\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"
@@ -220,6 +220,70 @@
       "id": "delete_persist_call",
       "file": "services/gateway/src/v13-issue.js",
       "find": "noteServedFields\\(intakeDirOf\\(input\\), key\\.hex, input\\.task && input\\.task\\.meta && input\\.task\\.meta\\.served\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "delete_rebook_supersede",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "await createSupersedingStatement\\(booked\\.row, dir\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_supersede_retry",
+      "file": "services/gateway/src/v13-anchor-scheduler.js",
+      "find": "await retrySupersedingStatements\\(session\\.sealer\\.store\\.dir, loaded\\.leaves\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "swap_binding_ids",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "const bindingId = v13\\n      \\? houseBindingId\\(payment\\.chainId, payment\\.observation\\?\\.txHash \\|\\| payment\\.txHash, payment\\.observation\\?\\.localLogIndex\\)\\n      : \\(typeof payment\\.ref === 'string' && payment\\.ref\\.length > 0 \\? payment\\.ref : null\\);",
+      "replace": "const bindingId = v13\n      ? (typeof payment.ref === 'string' && payment.ref.length > 0 ? payment.ref : null)\n      : houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash, payment.observation?.localLogIndex);",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "stream_cache_control_public",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(res\\.getHeader\\('Cache-Control'\\) == null\\) res\\.setHeader\\('Cache-Control', 'no-cache'\\);",
+      "replace": "res.setHeader('Cache-Control', 'no-cache');",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "salt_on_202",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "clearServedSalt\\(task\\);\\n    return false;",
+      "replace": "applyServedSaltHeader(res, 'cd'.repeat(32), { publicView: false });\n    return false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "skip_row_state_guard",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(row\\.state !== 'pending_anchor' \\|\\| typeof row\\.rebooked_from === 'string'\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "skip_line_digest_guard",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(lineContentDigest\\(row\\.line\\) !== fields\\.digest\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "supersede_when_flag_off",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(pendingStatementEnabled\\(\\) !== true\\) return null;\\n",
       "replace": "",
       "nth": 1,
       "suite": "sr"

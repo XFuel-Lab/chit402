@@ -31,6 +31,7 @@ import {
   readPaymentReceipts,
 } from '../../chit-sealer/rpc-base.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
+import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
 import { localTransferIndex } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
@@ -820,6 +821,35 @@ function markHashMismatches(session, point, leaves) {
         target.state = 'reorged';
       }, io);
     }
+  }
+}
+
+function statementLeafHex(row) {
+  try {
+    const env = JSON.parse(row.pendingStatement);
+    const payload = JSON.parse(Buffer.from(String(env.jws).split('.')[1], 'base64url').toString('utf8'));
+    return typeof payload.cs2_leaf_hash === 'string' ? payload.cs2_leaf_hash.replace(/^0x/, '').toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** A rebook whose superseding statement did not land is tried on a later tick. */
+async function retrySupersedingStatements(dir, leaves) {
+  if (!Array.isArray(leaves)) return;
+  for (let i = 0; i < leaves.length; i += 1) {
+    const row = leaves[i];
+    if (!row || typeof row.rebooked_from !== 'string' || row.rebooked_from.length === 0) continue;
+    if (typeof row.pendingStatement !== 'string' || row.pendingStatement.length === 0) continue;
+    if (typeof row.line !== 'string') continue;
+    let hashed = null;
+    try { hashed = leafHash(Buffer.from(row.line, 'hex')); } catch { hashed = null; }
+    if (!hashed || hashed.ok !== true) continue;
+    const current = Buffer.from(hashed.hash).toString('hex');
+    if (statementLeafHex(row) === current) continue;
+    try {
+      await createSupersedingStatement(row, dir);
+    } catch { /* the next tick tries this row again */ }
   }
 }
 
@@ -1661,6 +1691,7 @@ export async function runAnchorTick(session) {
       report(session.log, 'intake_unreadable');
       return finish(session, end(false, 'intake_unreadable'));
     }
+    await retrySupersedingStatements(session.sealer.store.dir, loaded.leaves);
     await reconcileReorged(session, loaded.leaves);
     const fresh = readIntakeLeaves(session.sealer.store.dir, session.sealer.store.io);
     const leaves = fresh.ok ? fresh.leaves : loaded.leaves;

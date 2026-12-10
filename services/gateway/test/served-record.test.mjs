@@ -12,7 +12,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { encodeLine, LAYOUT } from '../../../packages/cs2-core/line/index.mjs';
 import { SAMPLE } from '../../../packages/cs2-core/line/sample.mjs';
-import { bookLeaf, openIntake, readIntakeLeaves, setHouseIntakeDir, updateLeaf } from '../../chit-store/intake.js';
+import { acceptCoreLine } from '../../chit-sealer/lines.js';
+import { bookLeaf, noteServedFields, openIntake, readIntakeLeaves, setHouseIntakeDir, updateLeaf } from '../../chit-store/intake.js';
 
 process.env.NODE_ENV = 'test';
 process.env.HUB_CATALOG_OFFLINE = 'true';
@@ -21,6 +22,7 @@ process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
 process.env.ISSUER_KEY_NOT_BEFORE = '2020-01-01T00:00:00.000Z';
 delete process.env.PENDING_STATEMENT_ENABLED;
+delete process.env.SERVED_LEGACY_ENABLED;
 delete process.env.ISSUER_ROOT_ENABLED;
 
 const FIX = new URL('./fixtures/served-record/', import.meta.url);
@@ -130,14 +132,19 @@ test('golden pending statement payload stays byte-identical without a served rec
     const row = readIntakeLeaves(dir).leaves[0];
     const realNow = Date.now;
     Date.now = () => 1767225600 * 1000;
-    let envelope;
+    let envelope = null;
+    let refused = null;
     try {
       envelope = await createPendingStatement(row, `http://127.0.0.1:9/receipt/${pendingId}`);
+    } catch (err) {
+      refused = err;
     } finally {
       Date.now = realNow;
       delete process.env.PENDING_STATEMENT_ENABLED;
       resetPendingStatementFlagForTests();
     }
+    assert.equal(refused, null);
+    assert.equal(typeof envelope?.jws, 'string');
     const payload = Buffer.from(envelope.jws.split('.')[1], 'base64url');
     assert.deepEqual(payload, golden('pending-statement-payload.json'));
   } finally {
@@ -248,13 +255,25 @@ test('A2 an independent digest matches, and each input changes it', () => {
   assert.notEqual(independentDigest(salt, bindingId, body, 'other-form'), digest);
 });
 
-test('A2 house binding id is chain id and tx hash', () => {
-  const id = houseBindingId(8453, `0x${'ab'.repeat(32)}`);
-  assert.equal(id, `8453:${'ab'.repeat(32)}`);
-  assert.equal(houseBindingId(8453, 'ab'.repeat(31)), null);
-  assert.equal(houseBindingId(8453, 'ab'.repeat(32)), `8453:${'ab'.repeat(32)}`);
-  assert.equal(houseBindingId(8453, null), null);
-  assert.equal(houseBindingId(null, 'ab'.repeat(32)), null);
+test('A2 house binding id is chain, tx, and local log index', () => {
+  const tx = 'ab'.repeat(32);
+  assert.equal(houseBindingId(8453, `0x${tx}`, 0), `8453:${tx}:0`);
+  assert.equal(houseBindingId(8453, `base:0x${tx}`, 4), `8453:${tx}:4`);
+  assert.equal(houseBindingId(8453, tx, 0), `8453:${tx}:0`);
+  assert.equal(houseBindingId(8453, 'ab'.repeat(31), 0), null);
+  assert.equal(houseBindingId(8453, tx, null), null);
+  assert.equal(houseBindingId(8453, tx, -1), null);
+  assert.equal(houseBindingId(8453, tx, 1.5), null);
+  assert.equal(houseBindingId(null, tx, 0), null);
+});
+
+test('RFC 8785 sorts object keys and formats numbers', () => {
+  assert.equal(rfc8785Bytes({ b: 1, a: 2 }).toString(), '{"a":2,"b":1}');
+  assert.equal(rfc8785Bytes({ z: true, m: { b: 1, a: 2 } }).toString(), '{"m":{"a":2,"b":1},"z":true}');
+  assert.equal(rfc8785Bytes({ n: -0 }).toString(), '{"n":0}');
+  assert.equal(rfc8785Bytes({ n: 1.0 }).toString(), '{"n":1}');
+  assert.equal(rfc8785Bytes({ n: 1e21 }).toString(), '{"n":1e+21}');
+  assert.equal(rfc8785Bytes({ n: 0.000001 }).toString(), '{"n":0.000001}');
 });
 
 test('A4 a wordlist without the salt does not reproduce the digest', () => {
@@ -323,7 +342,13 @@ test('A4 public readers omit the unsigned served object', async () => {
   });
   const task = fixedTask();
   task.meta.served = built.record;
-  const receipt = await buildReceipt(task, { baseUrl: 'http://127.0.0.1:9' });
+  process.env.SERVED_LEGACY_ENABLED = 'true';
+  let receipt;
+  try {
+    receipt = await buildReceipt(task, { baseUrl: 'http://127.0.0.1:9' });
+  } finally {
+    delete process.env.SERVED_LEGACY_ENABLED;
+  }
   const claims = decodeReceiptClaims(receipt);
   assert.equal(claims.output.served.digest, built.record.digest);
   const redacted = redactPublicReceipt(JSON.parse(JSON.stringify(receipt)));
@@ -342,6 +367,84 @@ test('A4 public readers omit the unsigned served object', async () => {
   assert.equal(priv.includes(salt), false);
   assert.equal(priv.includes(built.record.digest), false);
   assert.equal(JSON.stringify(receipt).includes(salt), false);
+});
+
+function bookedLine(dir, key) {
+  const encoded = encodeLine({
+    payment: { ...SAMPLE.payment, saltP: '11'.repeat(32) },
+    content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32) },
+    sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+  });
+  assert.equal(encoded.ok, true);
+  const line = new Uint8Array(encoded.line);
+  line.fill(0, LAYOUT.sigma, LAYOUT.sigma + LAYOUT.sigmaBytes);
+  const intake = openIntake(dir);
+  const booked = bookLeaf(intake, {
+    paymentRef: key,
+    line,
+    caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+    hourStart: Math.floor(SAMPLE.payment.blockTime / 3600) * 3600,
+    finality: 'pending',
+    txHash: SAMPLE.payment.txHash,
+  });
+  assert.equal(booked.ok, true);
+  const accepted = acceptCoreLine(line);
+  assert.equal(accepted.ok, true);
+  return Buffer.from(accepted.content.contentDigest).toString('hex');
+}
+
+test('served fields are written only for a new booking whose line digest matches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'served-note-'));
+  try {
+    setHouseIntakeDir(dir);
+    const digest = bookedLine(dir, 'dd'.repeat(80));
+    const fields = { form: 'chit402-served-body-v1', digest, served_at: 1700000000, route: 'theta/qwen3' };
+    updateLeaf(dir, 'dd'.repeat(80), (row) => { row.state = 'retired'; });
+    noteServedFields(dir, 'dd'.repeat(80), fields);
+    assert.equal(Object.hasOwn(readIntakeLeaves(dir).leaves[0], 'digest'), false);
+    updateLeaf(dir, 'dd'.repeat(80), (row) => { row.state = 'refund_owed'; });
+    noteServedFields(dir, 'dd'.repeat(80), fields);
+    assert.equal(Object.hasOwn(readIntakeLeaves(dir).leaves[0], 'digest'), false);
+    updateLeaf(dir, 'dd'.repeat(80), (row) => { row.state = 'pending_anchor'; row.rebooked_from = 'ee'.repeat(32); });
+    noteServedFields(dir, 'dd'.repeat(80), fields);
+    assert.equal(Object.hasOwn(readIntakeLeaves(dir).leaves[0], 'digest'), false);
+    const other = bookedLine(dir, 'de'.repeat(80));
+    noteServedFields(dir, 'de'.repeat(80), { ...fields, digest: 'ab'.repeat(32) });
+    const mismatch = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === 'de'.repeat(80));
+    assert.equal(Object.hasOwn(mismatch, 'digest'), false);
+    noteServedFields(dir, 'de'.repeat(80), { ...fields, digest: other });
+    const wrote = readIntakeLeaves(dir).leaves.find((row) => row.paymentRef === 'de'.repeat(80));
+    assert.equal(wrote.digest, other);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a superseding statement is not signed while the pending-statement flag is off', async () => {
+  const { createPendingStatement, createSupersedingStatement, loadPendingStatementFlag, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const dir = mkdtempSync(join(tmpdir(), 'served-flag-off-'));
+  try {
+    setHouseIntakeDir(dir);
+    bookedLine(dir, 'df'.repeat(80));
+    const pendingId = '0123456789abcdef0123456789abcdf0';
+    updateLeaf(dir, 'df'.repeat(80), (row) => { row.pendingId = pendingId; });
+    const row = readIntakeLeaves(dir).leaves[0];
+    const envelope = await createPendingStatement(row, `http://127.0.0.1:9/receipt/${pendingId}`);
+    assert.equal(typeof envelope.jws, 'string');
+    const before = readIntakeLeaves(dir).leaves[0].pendingStatement;
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    const next = await createSupersedingStatement(readIntakeLeaves(dir).leaves[0], dir);
+    assert.equal(next, null);
+    assert.equal(readIntakeLeaves(dir).leaves[0].pendingStatement, before);
+  } finally {
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('A9 old verifier matrix does not run without an install root', () => {

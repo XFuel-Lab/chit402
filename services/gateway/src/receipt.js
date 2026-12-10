@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { isCanonicalCompactEs256 } from './jws-canonical.js';
 import { servedRecordShape } from './served-record.js';
+import { readClosedFlag } from './v13-flags.js';
+import { testSwitchesOn } from './test-switch.js';
 import { verifyMessage, getAddress, keccak256, toUtf8Bytes } from 'ethers';
 import { decodeBase58, encodeBase58, isSolanaSignature } from './payment-ref.js';
 import { computePaymentCommitment, computeInferenceBinding } from './payment-binding.js';
@@ -1294,9 +1296,23 @@ function clientRequestBinding(view) {
   return { request_preimage, request_digest };
 }
 
+/** Legacy mirror under the signed output claim. Default off. */
+export function servedLegacyEnabled(env = process.env) {
+  return readClosedFlag(env, 'SERVED_LEGACY_ENABLED') === true;
+}
+
+let outputDraftThrows = false;
+
+export function failNextOutputDraftForTests() {
+  if (!testSwitchesOn()) return;
+  outputDraftThrows = true;
+}
+
 function signedOutput(view) {
   const output = { hash: view.output?.hash ?? null };
-  if (!issuerRootActive() && servedRecordShape(view.output?.served)) output.served = view.output.served;
+  if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(view.output?.served)) {
+    output.served = view.output.served;
+  }
   return output;
 }
 
@@ -2582,7 +2598,25 @@ export function usageOf(task) {
  */
 function outputDraft(output, task) {
   const claim = { hash: output.value, kind: output.kind };
-  if (!issuerRootActive() && servedRecordShape(task?.meta?.served)) claim.served = task.meta.served;
+  try {
+    if (outputDraftThrows) {
+      outputDraftThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    // An issuer root signs a v11 payload. That payload has no served object,
+    // and the response then carries no salt.
+    if (!issuerRootActive() && servedLegacyEnabled() && servedRecordShape(task?.meta?.served)) {
+      claim.served = task.meta.served;
+    }
+  } catch {
+    delete claim.served;
+    if (task && typeof task === 'object') {
+      task.meta = task.meta || {};
+      task.meta.servedFault = true;
+    }
+  }
   return claim;
 }
 

@@ -10,6 +10,7 @@ import { settlementProofAllowed } from './prove-gate.js';
 import { settlementProofEnabled } from './settlement-proof-flag.js';
 import {
   buildVerifyUrl, baseUrlFromReq, buildReceipt as buildSignedReceipt, mergeReceiptView, privacyOf,
+  servedLegacyEnabled,
 } from './receipt.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
@@ -2070,6 +2071,7 @@ function xfuelReceiptEventData(receipt) {
 /** Possession headers. Never copied into the in-memory paid response. */
 const POSSESSION_REPLAY_DENY = new Set([
   BOOK_SESSION_HEADER,
+  `x-chit-${'served-salt'}`,
 ]);
 
 function possessionReplayHeader(name) {
@@ -2299,7 +2301,7 @@ async function sendPendingCompletion(res, req, metering, envelope, task, complet
     clearServedSalt(task);
     return false;
   }
-  discloseServedSalt(res, task);
+  discloseServedSalt(res, task, envelope);
   try {
     if (metering?.payment?.ref) {
       await setX402PaymentResponseHeaders(res, {
@@ -3554,13 +3556,13 @@ export function registerOpenAIRoutes(app, {
     applySubstitutionHeaders(res, modelSubstitution(requestedModel, echoModel));
 
     if (stream) {
-      discloseServedSalt(res, task);
+      discloseServedSalt(res, task, receipt);
       abortUnfinishedPaidIdempotency(req);
       abortServedReceipt(extractPaymentNonce(req));
       return streamCompletion(res, { id, created, model: catalogModel, content, receipt });
     }
 
-    discloseServedSalt(res, task);
+    discloseServedSalt(res, task, receipt);
     return finishPaidBody(res, req, 200, {
       id,
       object: 'chat.completion',
@@ -3983,6 +3985,7 @@ export function registerOpenAIRoutes(app, {
         toolCalls,
         model: echoModel,
         route: echoModel,
+        responses: true,
       });
     } else {
       ({ proverConfigured, task } = await registerTaskAndProve({
@@ -4058,7 +4061,7 @@ export function registerOpenAIRoutes(app, {
     // Build Responses-shaped output
     const { output, output_text } = toResponsesOutput(content, toolCalls);
 
-    discloseServedSalt(res, task);
+    discloseServedSalt(res, task, receipt);
     return finishPaidBody(res, req, 200, {
       id,
       object: 'response',
@@ -4218,11 +4221,17 @@ export function splitCompletionPieces(content) {
 
 const servedSalts = new WeakMap();
 let servedBuildThrows = false;
+let saltDiscloseThrows = false;
 let servedBuilds = 0;
 
 export function failNextServedBuildForTests() {
   if (!testSwitchesOn()) return;
   servedBuildThrows = true;
+}
+
+export function failNextSaltDiscloseForTests() {
+  if (!testSwitchesOn()) return;
+  saltDiscloseThrows = true;
 }
 
 export function servedBuildsForTests() {
@@ -4248,20 +4257,60 @@ export function applyServedSaltHeader(res, salt, { publicView = false } = {}) {
   res.setHeader(SERVED_HEADER, salt);
 }
 
-function discloseServedSalt(res, task) {
-  if (!task) return;
-  const salt = servedSalts.get(task);
-  clearServedSalt(task);
-  if (!salt) return;
-  applyServedSaltHeader(res, salt, { publicView: false });
+function servedCommitted(artifact, task) {
+  const want = task?.meta?.served?.digest;
+  if (typeof want !== 'string') return false;
+  const jws = artifact?.jws
+    || artifact?.issuer_signature?.jws
+    || artifact?.xfuel?.issuer_signature?.jws;
+  if (typeof jws !== 'string' || jws.split('.').length !== 3) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString('utf8'));
+    const served = payload.served || payload.output?.served;
+    return !!served && served.digest === want;
+  } catch {
+    return false;
+  }
+}
+
+function discloseServedSalt(res, task, artifact) {
+  try {
+    if (saltDiscloseThrows) {
+      saltDiscloseThrows = false;
+      const err = new Error(SERVED_NOT_BUILT);
+      err.code = SERVED_NOT_BUILT;
+      throw err;
+    }
+    if (task?.meta?.servedFault === true) {
+      task.meta.servedFault = false;
+      clearServedSalt(task);
+      logger.warn({ code: SERVED_NOT_BUILT }, 'served record was not built');
+      return;
+    }
+    if (!task || !servedCommitted(artifact, task)) {
+      clearServedSalt(task);
+      return;
+    }
+    const salt = servedSalts.get(task);
+    clearServedSalt(task);
+    if (!salt) return;
+    applyServedSaltHeader(res, salt, { publicView: task?.publicView === true });
+  } catch {
+    clearServedSalt(task);
+    logger.warn({ code: SERVED_NOT_BUILT }, 'served record was not built');
+  }
 }
 
 function attachServedRecord(task, req, payment, parts) {
   if (!task || !payment) return;
   const v13 = task.meta?.receiptTrack === 'v13';
   const stream = req?.body?.stream === true;
+  const toolStream = stream && Array.isArray(parts?.toolCalls) && parts.toolCalls.length > 0;
+  if (parts?.responses === true) return;
+  if (toolStream) return;
   if (v13 && stream) return;
   if (v13 && pendingStatementEnabled() !== true) return;
+  if (!v13 && servedLegacyEnabled() !== true) return;
   try {
     if (servedBuildThrows) {
       servedBuildThrows = false;
@@ -4270,7 +4319,7 @@ function attachServedRecord(task, req, payment, parts) {
       throw err;
     }
     const bindingId = v13
-      ? houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash)
+      ? houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash, payment.observation?.localLogIndex)
       : (typeof payment.ref === 'string' && payment.ref.length > 0 ? payment.ref : null);
     const built = buildServedRecord({
       model: parts.model,

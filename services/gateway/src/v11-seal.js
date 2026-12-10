@@ -625,7 +625,7 @@ function stripSensitive(value, drop) {
   }
   if (!value || typeof value !== 'object') return;
   for (const key of Object.keys(value)) {
-    if (drop.has(key) || key === 'salt' || key.toLowerCase() === 'x-chit-request-salt') {
+    if (drop.has(key) || key === 'salt' || key.toLowerCase() === 'x-chit-request-salt' || key.toLowerCase() === 'x-chit-served-salt') {
       delete value[key];
       continue;
     }

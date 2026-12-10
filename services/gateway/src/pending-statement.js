@@ -20,6 +20,7 @@ import { currentIssuerHistory, issuerKeyWindow } from './issuer-history.js';
 import { getIssuerKid, signJwsAsync } from './issuer-key.js';
 import { getIssuerSigner } from './issuer-signer.js';
 import { testSwitchesOn } from './test-switch.js';
+import logger from './logger.js';
 import { readClosedFlag } from './v13-flags.js';
 import { withLock } from './v13-issue.js';
 import { servedRecordShape } from './served-record.js';
@@ -154,17 +155,35 @@ function withSignTimeout(promise, ms) {
   });
 }
 
+let servedBlockThrows = false;
+
+export function failNextServedBlockForTests() {
+  if (!testSwitchesOn()) return;
+  servedBlockThrows = true;
+}
+
 function servedBlockFromRow(row) {
-  if (!row || typeof row.digest !== 'string') return null;
-  const block = {
-    form: row.form,
-    digest: row.digest,
-    served_at: row.served_at,
-    route: row.route,
-  };
-  if (!servedRecordShape(block)) return null;
-  if (JSON.stringify(block).includes('VALID')) return null;
-  return block;
+  try {
+    if (servedBlockThrows) {
+      servedBlockThrows = false;
+      const err = new Error('served_not_built');
+      err.code = 'served_not_built';
+      throw err;
+    }
+    if (!row || typeof row.digest !== 'string') return null;
+    const block = {
+      form: row.form,
+      digest: row.digest,
+      served_at: row.served_at,
+      route: row.route,
+    };
+    if (!servedRecordShape(block)) return null;
+    if (JSON.stringify(block).includes('VALID')) return null;
+    return block;
+  } catch {
+    logger.warn({ code: 'served_not_built' }, 'served record was not built');
+    return null;
+  }
 }
 
 function payloadAllowed(payload) {
@@ -306,7 +325,21 @@ export async function createPendingStatement(row, verifyUrl) {
  * @param {object} row
  * @param {string} dir
  */
+let supersedeThrows = false;
+
+export function failNextSupersedeForTests() {
+  if (!testSwitchesOn()) return;
+  supersedeThrows = true;
+}
+
 export async function createSupersedingStatement(row, dir) {
+  if (pendingStatementEnabled() !== true) return null;
+  if (testSwitchesOn() && supersedeThrows) {
+    supersedeThrows = false;
+    const err = new Error('served_not_built');
+    err.code = 'served_not_built';
+    throw err;
+  }
   if (!alreadyIssued(row)) return null;
   if (typeof dir !== 'string' || dir === '') return null;
   let prior;

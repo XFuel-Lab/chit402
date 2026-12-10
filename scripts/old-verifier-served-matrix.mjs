@@ -97,6 +97,7 @@ const built = served.buildServedRecord({
   now: 1700000000,
 });
 withServed.meta.served = built.record;
+process.env.SERVED_LEGACY_ENABLED = 'true';
 const opts = { baseUrl: 'http://127.0.0.1:9' };
 const withoutReceipt = await receipt.buildReceipt(plain, opts);
 const withReceipt = await receipt.buildReceipt(withServed, opts);

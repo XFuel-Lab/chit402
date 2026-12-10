@@ -17,20 +17,29 @@ import { openStore } from '../../chit-store/store.js';
 import { bookLeaf, noteServedFields, openIntake, readIntakeLeaves, updateLeaf } from '../../chit-store/intake.js';
 import { MAINNET_CHECKPOINT } from '../../chit-sealer/mainnet-pin.js';
 import { startLagRpc } from '../../chit-sealer/test/helpers/lag-rpc.mjs';
-import { rebuildHouseLine, resetHouseState, setV13Runtime } from '../src/v13-issue.js';
+import { failNextHouseContentForTests, rebuildHouseLine, resetHouseState, setV13Runtime } from '../src/v13-issue.js';
+import { runAnchorTick } from '../src/v13-anchor-scheduler.js';
 import { wireV13Runtime } from '../src/v13-boot.js';
 import { clearChainReaderForTests } from '../src/x402-chain.js';
 import {
+  failNextSaltDiscloseForTests,
   failNextServedBuildForTests,
   registerOpenAIRoutes,
   resetServedBuildsForTests,
   servedBuildsForTests,
   setChatInferenceForTests,
 } from '../src/openai-gateway.js';
+import { failNextOutputDraftForTests } from '../src/receipt.js';
 import { resetIssuerHistoryStore } from '../src/issuer-history.js';
 import { _resetIssuerKey } from '../src/issuer-key.js';
 import { _setIssuerSignerForTest } from '../src/issuer-signer.js';
-import { createSupersedingStatement, resetPendingStatementFlagForTests } from '../src/pending-statement.js';
+import {
+  createSupersedingStatement,
+  failNextServedBlockForTests,
+  failNextSupersedeForTests,
+  resetPendingStatementFlagForTests,
+} from '../src/pending-statement.js';
+import { failNextHandlePersistForTests } from '../src/paid-idempotency.js';
 import logger from '../src/logger.js';
 import { resetPaidIdempotencyForTests } from '../src/paid-idempotency.js';
 
@@ -153,7 +162,7 @@ function paymentHeader(label, payer = PAYER) {
   return Buffer.from(JSON.stringify(body)).toString('base64');
 }
 
-async function bootGateway(box, { flag = false, content = CONTENT } = {}) {
+async function bootGateway(box, { flag = false, legacy = false, content = CONTENT } = {}) {
   resetHouseState();
   resetIssuerHistoryStore();
   _resetIssuerKey();
@@ -167,6 +176,8 @@ async function bootGateway(box, { flag = false, content = CONTENT } = {}) {
   resetPaidIdempotencyForTests();
   if (flag) process.env.PENDING_STATEMENT_ENABLED = 'true';
   else delete process.env.PENDING_STATEMENT_ENABLED;
+  if (legacy) process.env.SERVED_LEGACY_ENABLED = 'true';
+  else delete process.env.SERVED_LEGACY_ENABLED;
   const lag = await startLagRpc({ lag: 450, latest: 1000, salt: 'sr' });
   const { default: config } = await import('../src/config.js');
   const express = (await import('express')).default;
@@ -250,6 +261,7 @@ async function bootGateway(box, { flag = false, content = CONTENT } = {}) {
         else process.env[name] = value;
       }
       delete process.env.PENDING_STATEMENT_ENABLED;
+      delete process.env.SERVED_LEGACY_ENABLED;
       resetPendingStatementFlagForTests();
       await new Promise((resolve) => server.close(resolve));
       await fac.close();
@@ -263,9 +275,63 @@ function payloadOf(jws) {
   return JSON.parse(Buffer.from(jws.split('.')[1], 'base64url').toString('utf8'));
 }
 
-async function pay(base, label, { payer = PAYER, stream = false, header = null, challengeNonce = null, path = '/v1/chat/completions', model = 'theta/qwen3' } = {}) {
+function jcs(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => jcs(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${jcs(value[key])}`).join(',')}}`;
+}
+
+function independentDigest(salt, bindingId, canonical) {
+  const id = Buffer.from(bindingId, 'utf8');
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64BE(BigInt(canonical.length));
+  return createHash('sha256')
+    .update(Buffer.from('chit402-served/v1', 'ascii'))
+    .update(Buffer.from([0]))
+    .update(salt)
+    .update(Buffer.from([id.length]))
+    .update(id)
+    .update(len)
+    .update(canonical)
+    .digest('hex');
+}
+
+function digestFrom(saltHex, bindingId, model, content, finish = 'stop') {
+  const canonical = Buffer.from(jcs({
+    profile: 'openai-chat-v1',
+    model_served: model,
+    choices: [{ index: 0, content, tool_calls: null, finish_reason: finish }],
+  }), 'utf8');
+  return independentDigest(Buffer.from(saltHex, 'hex'), bindingId, canonical);
+}
+
+function houseBinding(payload) {
+  const tx = String(payload.payment.tx_hash).toLowerCase().replace(/^0x/, '');
+  return `${payload.payment.chain_id}:${tx}:${payload.payment.local_log_index}`;
+}
+
+function assembledStream(text) {
+  let content = '';
+  let model = null;
+  let receipt = null;
+  for (const block of text.split('\n\n')) {
+    const data = block.split('\n').find((line) => line.startsWith('data: '));
+    if (!data || data === 'data: [DONE]') continue;
+    let json;
+    try { json = JSON.parse(data.slice(6)); } catch { continue; }
+    if (json.issuer_signature) receipt = json;
+    if (typeof json.model === 'string') model = json.model;
+    const piece = json.choices?.[0]?.delta?.content;
+    if (typeof piece === 'string') content += piece;
+  }
+  return { content, model, receipt };
+}
+
+async function pay(base, label, { payer = PAYER, stream = false, header = null, challengeNonce = null, path = '/v1/chat/completions', model = 'theta/qwen3', extra = null } = {}) {
   const chat = { model, messages: [{ role: 'user', content: 'pending' }], max_tokens: 8 };
   if (stream) chat.stream = true;
+  if (extra) Object.assign(chat, extra);
   if (path === '/v1/responses') {
     delete chat.messages;
     chat.input = 'pending';
@@ -331,7 +397,12 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
     assert.equal(payload.served.form, 'chit402-served-body-v1');
     assert.equal(Object.keys(payload).at(-1), 'served');
     const row = readIntakeLeaves(box.store.dir).leaves[0];
-    assert.equal(row.digest, payload.served.digest);
+    assert.equal(typeof row.digest, 'string');
+    assert.equal(row.digest, payload.served && payload.served.digest);
+    assert.equal(
+      digestFrom(salt, houseBinding(payload), out.body.model, out.body.choices[0].message.content),
+      payload.served.digest,
+    );
     assert.equal(row.served_at, payload.served.served_at);
     assert.equal(row.route, 'theta/qwen3');
     assert.equal(row.form, 'chit402-served-body-v1');
@@ -355,11 +426,12 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
     assert.equal(kept.digest, row.digest);
     assert.equal(kept.served_at, row.served_at);
     noteServedFields(box.store.dir, row.paymentRef, {
-      form: 'chit402-served-body-v1', digest: 'ab'.repeat(32), served_at: 1, route: 'other',
+      form: 'chit402-served-body-v1', digest: row.digest, served_at: 1, route: 'other',
     });
     const still = readIntakeLeaves(box.store.dir).leaves[0];
     assert.equal(still.digest, row.digest);
     assert.equal(still.served_at, row.served_at);
+    assert.equal(still.route, row.route);
     const servedAt = still.served_at;
     updateLeaf(box.store.dir, still.paymentRef, (target) => { target.state = 'reorged'; });
     const current = readIntakeLeaves(box.store.dir).leaves[0];
@@ -369,7 +441,7 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
       blockNumber: Number(priorLine.payment.blockNumber) + 1,
       blockTime: Number(priorLine.payment.blockTime),
       txIndex: 3,
-      localLogIndex: 4,
+      localLogIndex: Number(priorLine.payment.localLogIndex),
     });
     const oldSha = createHash('sha256').update(Buffer.from(current.line, 'hex')).digest('hex');
     const intake = openIntake(box.store.dir);
@@ -387,6 +459,7 @@ test('A3 A7 A8 A10 house completion binds the digest to the tx and chain', async
     assert.ok(next && next.jws);
     const nextPayload = payloadOf(next.jws);
     assert.equal(nextPayload.served.digest, row.digest);
+    assert.equal(nextPayload.payment.local_log_index, Number(priorLine.payment.localLogIndex));
     assert.equal(nextPayload.served.served_at, servedAt);
     assert.equal(nextPayload.supersedes, createHash('sha256').update(priorJws, 'utf8').digest('hex'));
     const after = readIntakeLeaves(box.store.dir).leaves[0];
@@ -408,6 +481,10 @@ test('A8 flag off leaves the house response without a served record', async () =
     const out = await pay(gate.base, 'house-off');
     assert.equal(out.headers.get('x-chit-served-salt'), null);
     assert.equal(out.text.includes('chit402-served-body-v1'), false);
+    const outsider = await pay(gate.base, 'outsider-off', { payer: OUTSIDER });
+    assert.equal(outsider.status, 200, outsider.text.slice(0, 300));
+    assert.equal(outsider.headers.get('x-chit-served-salt'), null);
+    assert.equal(outsider.text.includes('chit402-served-body-v1'), false);
     assert.equal(servedBuildsForTests(), 0);
     const row = readIntakeLeaves(box.store.dir).leaves[0];
     assert.equal(Object.hasOwn(row, 'digest'), false);
@@ -419,7 +496,7 @@ test('A8 flag off leaves the house response without a served record', async () =
 
 test('A3 A6 A10 A11 legacy paid response carries the salt once', async () => {
   const box = freshBox();
-  const gate = await bootGateway(box, { flag: false, content: `\n\n${CONTENT}` });
+  const gate = await bootGateway(box, { flag: false, legacy: true, content: `\n\n${CONTENT}` });
   const logs = [];
   const origWarn = logger.warn.bind(logger);
   logger.warn = (obj, msg) => {
@@ -435,11 +512,22 @@ test('A3 A6 A10 A11 legacy paid response carries the salt once', async () => {
     assert.equal(logs.join('').includes(salt), false);
     const claims = payloadOf(out.body.xfuel.issuer_signature.jws);
     assert.equal(claims.output.served.form, 'chit402-served-body-v1');
-    assert.equal(claims.output.served.digest.length, 64);
+    assert.equal(
+      digestFrom(salt, claims.payment.ref, out.body.model, out.body.choices[0].message.content),
+      claims.output.served.digest,
+    );
     assert.equal(saltHits(box.root, salt), 0);
     const streamed = await pay(gate.base, 'legacy-stream', { payer: OUTSIDER, stream: true });
     assert.equal(streamed.status, 200, streamed.text.slice(0, 300));
-    assert.match(streamed.headers.get('x-chit-served-salt'), /^[0-9a-f]{64}$/);
+    assert.equal(streamed.headers.get('cache-control'), 'private, no-store');
+    const streamSalt = streamed.headers.get('x-chit-served-salt');
+    assert.match(streamSalt, /^[0-9a-f]{64}$/);
+    const assembled = assembledStream(streamed.text);
+    const streamClaims = payloadOf(assembled.receipt.issuer_signature.jws);
+    assert.equal(
+      digestFrom(streamSalt, streamClaims.payment.ref, assembled.model, assembled.content),
+      streamClaims.output.served.digest,
+    );
     assert.equal(streamed.text.includes('\n\n'), true);
     assert.equal(streamed.text.includes(streamed.headers.get('x-chit-served-salt')), false);
     const image = await fetch(`${gate.base}/v1/models`);
@@ -475,6 +563,178 @@ test('A3 A6 A10 A11 legacy paid response carries the salt once', async () => {
     assert.equal(v13stream.text.includes('chit402-served-body-v1'), false);
   } finally {
     logger.warn = origWarn;
+    await gate.close();
+  }
+});
+
+test('a tool-call stream and a responses call build no record', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true, legacy: true });
+  try {
+    setChatInferenceForTests(() => ({
+      content: '',
+      provider: 'test',
+      mock: true,
+      resolvedModel: 'theta/qwen3',
+      raw: {},
+      toolCalls: [{ id: 'call_1', type: 'function', function: { name: 'sum', arguments: '{}' } }],
+    }));
+    const streamed = await pay(gate.base, 'tool-stream', { payer: OUTSIDER, stream: true });
+    assert.equal(streamed.status, 200, streamed.text.slice(0, 300));
+    assert.equal(streamed.headers.get('x-chit-served-salt'), null);
+    assert.equal(streamed.text.includes('sum'), false);
+    assert.equal(streamed.text.includes('chit402-served-body-v1'), false);
+    setChatInferenceForTests(() => ({
+      content: CONTENT, provider: 'test', mock: true, resolvedModel: 'theta/qwen3', raw: {},
+    }));
+    const responses = await pay(gate.base, 'responses', { payer: OUTSIDER, path: '/v1/responses' });
+    assert.equal(responses.status, 200, responses.text.slice(0, 400));
+    assert.equal(responses.headers.get('x-chit-served-salt'), null);
+    assert.equal(responses.text.includes('chit402-served-body-v1'), false);
+    const houseResponses = await pay(gate.base, 'house-responses', { path: '/v1/responses' });
+    assert.equal(houseResponses.headers.get('x-chit-served-salt'), null);
+    assert.equal(houseResponses.text.includes('chit402-served-body-v1'), false);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('a 202 hold sends no salt', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    failNextHandlePersistForTests();
+    const out = await pay(gate.base, 'hold-202', { extra: { idempotency_key: 'served-hold-1' } });
+    assert.equal(out.status, 202, out.text.slice(0, 400));
+    assert.equal(out.headers.get('x-chit-served-salt'), null);
+  } finally {
+    await gate.close();
+  }
+});
+
+test('a throw after the record is built still returns the paid response without a salt', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true, legacy: true });
+  const logs = [];
+  const origWarn = logger.warn.bind(logger);
+  logger.warn = (obj, msg) => {
+    logs.push(`${typeof obj === 'string' ? obj : JSON.stringify(obj)} ${msg || ''}`);
+    return origWarn(obj, msg);
+  };
+  try {
+    const once = async (arm, label, payer = PAYER) => {
+      logs.length = 0;
+      arm();
+      const out = await pay(gate.base, label, { payer });
+      assert.equal(out.status, 200, `${label} ${out.text.slice(0, 300)}`);
+      assert.equal(out.headers.get('x-chit-served-salt'), null);
+      const hits = logs.filter((item) => item.includes('served_not_built'));
+      assert.equal(hits.length, 1, logs.join('\n'));
+      return out;
+    };
+    const content = await once(() => failNextHouseContentForTests(), 'throw-content');
+    assert.equal(payloadOf(content.body.chit402_pending.jws).served, undefined);
+    const block = await once(() => failNextServedBlockForTests(), 'throw-block');
+    assert.equal(payloadOf(block.body.chit402_pending.jws).served, undefined);
+    const draft = await once(() => failNextOutputDraftForTests(), 'throw-draft', OUTSIDER);
+    assert.equal(payloadOf(draft.body.xfuel.issuer_signature.jws).output.served, undefined);
+    await once(() => failNextSaltDiscloseForTests(), 'throw-salt', OUTSIDER);
+  } finally {
+    logger.warn = origWarn;
+    await gate.close();
+  }
+});
+
+function paymentLeaf(row) {
+  const accepted = acceptCoreLine(Uint8Array.from(Buffer.from(row.line, 'hex')));
+  assert.equal(accepted.ok, true);
+  const pay = accepted.payment;
+  return {
+    blockNumber: pay.blockNumber,
+    blockTime: Number(pay.blockTime),
+    token: `0x${Buffer.from(pay.token).toString('hex')}`,
+    from: `0x${Buffer.from(pay.from).toString('hex')}`,
+    to: `0x${Buffer.from(pay.to).toString('hex')}`,
+    value: pay.value,
+  };
+}
+
+function rpcResult(result) {
+  const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result });
+  return { ok: true, text: async () => text, json: async () => JSON.parse(text) };
+}
+
+function anchorSession(box, leaf, tag) {
+  const dir = join(box.root, `anchor-${tag}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const blockHash = createHash('sha256').update(`reorg-${tag}`).digest('hex');
+  return {
+    dir,
+    env: {},
+    log() {},
+    lookup: async () => ({ ok: true }),
+    broadcaster: { async prepare() {} },
+    sealer: {
+      clock: () => Date.now(),
+      store: { dir: box.store.dir },
+      state: { commits: [] },
+    },
+    rpc: {
+      urls: ['http://127.0.0.1:9'],
+      timeoutMs: 2000,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        if (body.method === 'eth_getTransactionReceipt') {
+          return rpcResult({
+            status: '0x1',
+            blockNumber: `0x${(Number(leaf.blockNumber) + 3).toString(16)}`,
+            blockHash: `0x${blockHash}`,
+            transactionIndex: '0x2',
+            logs: [{
+              address: leaf.token,
+              topics: [TRANSFER, PAD(leaf.from), PAD(leaf.to)],
+              data: ethers.toBeHex(leaf.value, 32),
+            }],
+          });
+        }
+        if (body.method === 'eth_getBlockByHash') {
+          return rpcResult({ hash: `0x${blockHash}`, timestamp: `0x${leaf.blockTime.toString(16)}` });
+        }
+        return rpcResult(null);
+      },
+    },
+  };
+}
+
+test('a rebook tick signs one superseding statement and retries a failed one', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true });
+  try {
+    const out = await pay(gate.base, 'rebook-tick');
+    assert.equal(out.status, 200, out.text.slice(0, 300));
+    const first = readIntakeLeaves(box.store.dir).leaves[0];
+    const ref = first.paymentRef;
+    const mark = () => updateLeaf(box.store.dir, ref, (target) => { target.state = 'reorged'; });
+    const stored = () => readIntakeLeaves(box.store.dir).leaves[0].pendingStatement;
+    const supersedes = (bytes) => payloadOf(JSON.parse(bytes).jws).supersedes;
+    mark();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'one'));
+    const signed = stored();
+    assert.match(supersedes(signed), /^[0-9a-f]{64}$/);
+    mark();
+    failNextSupersedeForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'two'));
+    assert.equal(stored(), signed);
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'three'));
+    const retried = stored();
+    assert.notEqual(retried, signed);
+    assert.match(supersedes(retried), /^[0-9a-f]{64}$/);
+    mark();
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    await runAnchorTick(anchorSession(box, paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]), 'four'));
+    assert.equal(stored(), retried);
+  } finally {
     await gate.close();
   }
 });
