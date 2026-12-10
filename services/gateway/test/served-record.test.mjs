@@ -2,10 +2,12 @@
  * Served-record goldens captured from unmodified main.
  * Byte compares are un-normalized.
  */
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { encodeLine, LAYOUT } from '../../../packages/cs2-core/line/index.mjs';
@@ -342,11 +344,23 @@ test('A4 public readers omit the unsigned served object', async () => {
   assert.equal(JSON.stringify(receipt).includes(salt), false);
 });
 
-test('A9 old verifier matrix skips when no install root is given', (t) => {
-  if (!process.env.CHIT_OLD_VERIFIER_ROOT) {
-    t.skip('CHIT_OLD_VERIFIER_ROOT is not set');
+test('A9 old verifier matrix does not run without an install root', () => {
+  const repo = fileURLToPath(new URL('../../..', import.meta.url));
+  const script = join(repo, 'scripts', 'old-verifier-served-matrix.mjs');
+  const root = process.env.CHIT_OLD_VERIFIER_ROOT;
+  const args = root ? [script, '--dir', root] : [script];
+  const ran = spawnSync(process.execPath, args, {
+    cwd: repo,
+    encoding: 'utf8',
+    timeout: 120000,
+    env: { ...process.env, NO_COLOR: '1' },
+  });
+  if (!root) {
+    assert.equal(ran.status, 2);
+    assert.match(`${ran.stdout || ''}\n${ran.stderr || ''}`, /usage: old-verifier-served-matrix/);
     return;
   }
+  assert.equal(ran.status, 0, `${ran.stderr || ''}\n${ran.stdout || ''}`);
 });
 
 test('a public view does not receive the salt header', () => {
