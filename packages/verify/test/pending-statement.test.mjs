@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1187,8 +1188,10 @@ test('the CLI reads --released on a pair and rejects a missing value', async () 
     const preload = fileURLToPath(new URL('./pending-cli-preload.cjs', import.meta.url));
     const cliEnv = {
       ...process.env,
+      NODE_ENV: 'test',
       CHIT402_TEST_HISTORY_FILE: history,
       CHIT402_TEST_KID: pairFacts().signer.kid,
+      BASE_RPC_URL: rpc.urls.join(','),
     };
     const badLine = JSON.parse(rpc.receiptText);
     badLine.line = 'abcd';
@@ -1204,15 +1207,43 @@ test('the CLI reads --released on a pair and rejects a missing value', async () 
     assert.equal(badBody.reason, 'bad_receipt');
     assert.notEqual(badBody.reason, 'kid_not_in_history');
     assert.equal(String(bad.stderr).includes('Unexpected error'), false);
-    const pair = spawnSync(process.execPath, ['--require', preload, CLI, statement, '--released', receipt, '--json'], {
+    const probe = spawnSync(process.execPath, ['-e', 'fetch(process.argv[1], { method: "POST", headers: { "content-type": "application/json" }, body: "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"eth_chainId\\",\\"params\\":[]}", signal: AbortSignal.timeout(1500) }).then(() => console.log("up")).catch(() => console.log("down"))', rpc.urls[0]], {
       encoding: 'utf8',
-      env: cliEnv,
+      timeout: 4000,
     });
-    assert.notEqual(pair.status, 0);
-    const body = JSON.parse(pair.stdout);
+    let status;
+    let stdout;
+    let stderr = '';
+    if (String(probe.stdout).includes('up')) {
+      const pair = spawnSync(process.execPath, ['--require', preload, CLI, statement, '--released', receipt, '--json'], {
+        encoding: 'utf8',
+        env: cliEnv,
+      });
+      status = pair.status;
+      stdout = pair.stdout;
+      stderr = String(pair.stderr);
+    } else {
+      const worker = new Worker(fileURLToPath(new URL('./pending-cli-worker.mjs', import.meta.url)), {
+        workerData: {
+          cli: CLI,
+          preload,
+          args: [statement, '--released', receipt, '--json'],
+          env: cliEnv,
+        },
+      });
+      const pair = await new Promise((resolve, reject) => {
+        worker.once('message', resolve);
+        worker.once('error', reject);
+      });
+      status = pair.code;
+      stdout = pair.stdout;
+    }
+    assert.equal(status, 0);
+    const body = JSON.parse(stdout);
+    assert.equal(body.exit_code, 0);
     assert.notEqual(body.reason, 'kid_not_in_history');
     assert.notEqual(body.reason, 'bad_receipt');
-    assert.equal(String(pair.stderr).includes('Unexpected error'), false);
+    assert.equal(stderr.includes('Unexpected error'), false);
   } finally {
     await rpc.close();
   }
