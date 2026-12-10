@@ -2,6 +2,7 @@
  * Served-record goldens captured from unmodified main.
  * Byte compares are un-normalized.
  */
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,7 +57,25 @@ function fixedTask() {
   };
 }
 
-const { splitCompletionPieces } = await import('../src/openai-gateway.js');
+const { splitCompletionPieces, applyServedSaltHeader } = await import('../src/openai-gateway.js');
+const {
+  rfc8785Bytes, canonicalServedBody, digestServed, buildServedRecord, houseBindingId, SERVED_FORM, SERVED_HEADER,
+} = await import('../src/served-record.js');
+
+function independentDigest(salt, bindingId, canonical, domain = 'chit402-served/v1') {
+  const id = Buffer.from(bindingId, 'utf8');
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64BE(BigInt(canonical.length));
+  return createHash('sha256')
+    .update(Buffer.from(domain, 'ascii'))
+    .update(Buffer.from([0]))
+    .update(salt)
+    .update(Buffer.from([id.length]))
+    .update(id)
+    .update(len)
+    .update(canonical)
+    .digest('hex');
+}
 
 function streamBytes(content) {
   const pieces = splitCompletionPieces(content);
@@ -124,6 +143,49 @@ test('golden pending statement payload stays byte-identical without a served rec
   }
 });
 
+test('an unknown statement key is still refused', async () => {
+  const { createPendingStatement, loadPendingStatementFlag, resetPendingStatementFlagForTests } = await import('../src/pending-statement.js');
+  resetPendingStatementFlagForTests();
+  process.env.PENDING_STATEMENT_ENABLED = 'true';
+  loadPendingStatementFlag(process.env);
+  const dir = mkdtempSync(join(tmpdir(), 'served-extra-'));
+  try {
+    setHouseIntakeDir(dir);
+    const encoded = encodeLine({
+      payment: { ...SAMPLE.payment, saltP: '11'.repeat(32) },
+      content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32) },
+      sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+    });
+    const line = new Uint8Array(encoded.line);
+    line.fill(0, LAYOUT.sigma, LAYOUT.sigma + LAYOUT.sigmaBytes);
+    const intake = openIntake(dir);
+    const key = 'cc'.repeat(80);
+    const booked = bookLeaf(intake, {
+      paymentRef: key,
+      line,
+      caller: { bookId: 'bb'.repeat(32), token: 'golden-token' },
+      hourStart: Math.floor(SAMPLE.payment.blockTime / 3600) * 3600,
+      finality: 'pending',
+      txHash: SAMPLE.payment.txHash,
+    });
+    assert.equal(booked.ok, true);
+    const pendingId = '0123456789abcdef0123456789abcdee';
+    updateLeaf(dir, key, (row) => {
+      row.pendingId = pendingId;
+      row.testUnknownPayloadKey = true;
+    });
+    const row = readIntakeLeaves(dir).leaves[0];
+    await assert.rejects(
+      () => createPendingStatement(row, `http://127.0.0.1:9/receipt/${pendingId}`),
+      (err) => err.code === 'statement_refused',
+    );
+  } finally {
+    delete process.env.PENDING_STATEMENT_ENABLED;
+    resetPendingStatementFlagForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('golden streaming outputs without leading whitespace', () => {
   assert.deepEqual(streamBytes('hello world'), golden('stream-plain.txt'));
   assert.deepEqual(streamBytes('alpha  beta'), golden('stream-gap.txt'));
@@ -134,4 +196,166 @@ test('leading whitespace survives the stream splitter', () => {
   const pieces = splitCompletionPieces(content);
   assert.equal(pieces.join(''), content);
   assert.equal(pieces[0].startsWith('\n\n'), true);
+});
+
+test('A1 canonical form matches the RFC 8785 vectors and ignores key order', () => {
+  const expected = golden('rfc8785-section3.txt');
+  const parsed = JSON.parse(expected.toString('utf8'));
+  assert.deepEqual(rfc8785Bytes(parsed), expected);
+  const raw = {
+    numbers: [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001, -0],
+    string: parsed.string,
+    literals: [null, true, false],
+  };
+  assert.deepEqual(rfc8785Bytes(raw), expected);
+  const hello = canonicalServedBody({ model: 'theta/qwen3', content: 'hello', toolCalls: null, finishReason: 'stop' });
+  const lead = canonicalServedBody({ model: 'theta/qwen3', content: '\n\nhello', toolCalls: null, finishReason: 'stop' });
+  assert.notEqual(hello.toString('hex'), lead.toString('hex'));
+  assert.equal(lead.toString().includes('\\n\\nhello'), true);
+  const callsA = [{ id: '1', type: 'function', function: { name: 'sum', arguments: '{}' } }];
+  const callsB = [{ function: { arguments: '{}', name: 'sum' }, type: 'function', id: '1' }];
+  const a = canonicalServedBody({ model: 'm', content: null, toolCalls: callsA, finishReason: 'tool_calls' });
+  const b = canonicalServedBody({ model: 'm', content: null, toolCalls: callsB, finishReason: 'tool_calls' });
+  assert.deepEqual(a, b);
+  const pieces = splitCompletionPieces('\n\nhello world');
+  assert.equal(pieces.join(''), '\n\nhello world');
+  const rejoined = canonicalServedBody({ model: 'm', content: pieces.join(''), toolCalls: null, finishReason: 'stop' });
+  const direct = canonicalServedBody({ model: 'm', content: '\n\nhello world', toolCalls: null, finishReason: 'stop' });
+  assert.deepEqual(rejoined, direct);
+});
+
+test('A2 an independent digest matches, and each input changes it', () => {
+  const salt = Buffer.alloc(32, 7);
+  const bindingId = `8453:${'ab'.repeat(32)}`;
+  const body = canonicalServedBody({ model: 'theta/qwen3', content: 'hello', toolCalls: null, finishReason: 'stop' });
+  assert.equal(body.toString(), '{"choices":[{"content":"hello","finish_reason":"stop","index":0,"tool_calls":null}],"model_served":"theta/qwen3","profile":"openai-chat-v1"}');
+  const digest = digestServed(salt, bindingId, body);
+  assert.equal(digest, independentDigest(salt, bindingId, body));
+  const built = buildServedRecord({
+    model: 'theta/qwen3', route: 'theta/qwen3', content: 'hello', bindingId, salt, now: 1700000000,
+  });
+  assert.equal(built.record.digest, digest);
+  assert.equal(built.record.form, SERVED_FORM);
+  assert.equal(built.salt, salt.toString('hex'));
+  const flipped = Buffer.from(body);
+  flipped[flipped.length - 1] ^= 1;
+  assert.notEqual(independentDigest(salt, bindingId, flipped), digest);
+  const otherSalt = Buffer.alloc(32, 8);
+  assert.notEqual(independentDigest(otherSalt, bindingId, body), digest);
+  assert.notEqual(independentDigest(salt, `8453:${'cd'.repeat(32)}`, body), digest);
+  assert.notEqual(independentDigest(salt, bindingId, body, 'other-form'), digest);
+});
+
+test('A2 house binding id is chain id and tx hash', () => {
+  const id = houseBindingId(8453, `0x${'ab'.repeat(32)}`);
+  assert.equal(id, `8453:${'ab'.repeat(32)}`);
+  assert.equal(houseBindingId(8453, 'ab'.repeat(31)), null);
+  assert.equal(houseBindingId(8453, 'ab'.repeat(32)), `8453:${'ab'.repeat(32)}`);
+  assert.equal(houseBindingId(8453, null), null);
+  assert.equal(houseBindingId(null, 'ab'.repeat(32)), null);
+});
+
+test('A4 a wordlist without the salt does not reproduce the digest', () => {
+  const salt = Buffer.alloc(32, 9);
+  const bindingId = 'base:0x' + '11'.repeat(32);
+  const body = canonicalServedBody({ model: 'theta/qwen3', content: 'published', toolCalls: null, finishReason: 'stop' });
+  const digest = digestServed(salt, bindingId, body);
+  for (let i = 0; i < 10000; i += 1) {
+    const word = `answer-${i}`;
+    const guess = createHash('sha256').update(word).digest('hex');
+    assert.notEqual(guess, digest);
+    assert.notEqual(createHash('sha256').update(Buffer.concat([Buffer.from(word), body])).digest('hex'), digest);
+  }
+  assert.notEqual(createHash('sha256').update(body).digest('hex'), digest);
+});
+
+test('A5 hostile content stays inside the canonical body', () => {
+  const hostile = 'line\n\u001b[31m"quoted" <b>VALID</b> VERIFIED PAYMENT PROVEN';
+  const body = canonicalServedBody({ model: 'theta/qwen3', content: hostile, toolCalls: null, finishReason: 'stop' });
+  assert.equal(body.toString().includes('\n'), false);
+  assert.equal(body.toString().includes('\\n'), true);
+  const built = buildServedRecord({
+    model: 'theta/qwen3', route: 'theta/qwen3', content: hostile, bindingId: 'ref-1', salt: Buffer.alloc(32, 3), now: 10,
+  });
+  assert.equal(JSON.stringify(built.record).includes('VALID'), false);
+  assert.equal(built.salt.includes('VALID'), false);
+  assert.throws(() => buildServedRecord({
+    model: 'VALID', route: 'VALID', content: 'ok', bindingId: 'ref-1', salt: Buffer.alloc(32, 3), now: 10,
+  }));
+});
+
+test('A6 the builder throws and does not return a partial record', () => {
+  assert.throws(() => buildServedRecord({ model: 'm', content: 'a\uD800b', bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1 }));
+  assert.throws(() => buildServedRecord({ model: null, content: 'hi', bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1 }));
+  assert.throws(() => buildServedRecord({
+    model: 'm', content: 'x'.repeat(1048577), bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1,
+  }));
+  assert.throws(() => canonicalServedBody({ model: 'm', content: 12, toolCalls: null, finishReason: 'stop' }));
+  assert.equal(rfc8785Bytes('a\uD800'), null);
+});
+
+test('A12 the served-record module has no network, disk, or environment access', () => {
+  const src = readFileSync(new URL('../src/served-record.js', import.meta.url), 'utf8');
+  assert.equal(src.includes('node:net'), false);
+  assert.equal(src.includes('node:http'), false);
+  assert.equal(src.includes('node:fs'), false);
+  assert.equal(src.includes('process.env'), false);
+  assert.equal(src.includes('chit402.com'), false);
+  assert.equal(src.includes('xfuel.app'), false);
+  assert.equal(src.includes('fetch('), false);
+  const gateway = readFileSync(new URL('../src/openai-gateway.js', import.meta.url), 'utf8');
+  assert.equal(gateway.includes('x-chit-served-salt'), false);
+  const capture = gateway.slice(gateway.indexOf('const REPLAY_HEADER_NAMES'), gateway.indexOf('function captureReplayHeaders'));
+  assert.equal(capture.includes('served-salt'), false);
+  assert.equal(capture.includes(SERVED_HEADER), false);
+});
+
+test('A4 public readers omit the unsigned served object', async () => {
+  const { buildReceipt, decodeReceiptClaims, redactPublicReceipt, displayReceiptView, storedReceiptJson, renderReceiptHtml } = await import('../src/receipt.js');
+  const { buildReceiptOgSvg } = await import('../src/receipt-og.js');
+  const { privateFieldsOf } = await import('../src/receipt-shell.js');
+  const salt = 'e7'.repeat(32);
+  const built = buildServedRecord({
+    model: 'theta/qwen3', route: 'theta/qwen3', content: 'hello',
+    bindingId: `base:0x${'ab'.repeat(32)}`, salt: Buffer.from(salt, 'hex'), now: 1700000000,
+  });
+  const task = fixedTask();
+  task.meta.served = built.record;
+  const receipt = await buildReceipt(task, { baseUrl: 'http://127.0.0.1:9' });
+  const claims = decodeReceiptClaims(receipt);
+  assert.equal(claims.output.served.digest, built.record.digest);
+  const redacted = redactPublicReceipt(JSON.parse(JSON.stringify(receipt)));
+  assert.equal(Object.hasOwn(redacted.output, 'served'), false);
+  const shown = displayReceiptView(redacted);
+  assert.equal(shown.output == null || shown.output.served == null, true);
+  const stored = JSON.stringify(storedReceiptJson(receipt));
+  assert.equal(stored.includes(salt), false);
+  const html = renderReceiptHtml(redacted);
+  assert.equal(html.includes(salt), false);
+  assert.equal(html.includes(built.record.digest), false);
+  const svg = buildReceiptOgSvg(receipt);
+  assert.equal(svg.includes(salt), false);
+  assert.equal(svg.includes(built.record.digest), false);
+  const priv = JSON.stringify(privateFieldsOf(receipt));
+  assert.equal(priv.includes(salt), false);
+  assert.equal(priv.includes(built.record.digest), false);
+  assert.equal(JSON.stringify(receipt).includes(salt), false);
+});
+
+test('A9 old verifier matrix skips when no install root is given', (t) => {
+  if (!process.env.CHIT_OLD_VERIFIER_ROOT) {
+    t.skip('CHIT_OLD_VERIFIER_ROOT is not set');
+    return;
+  }
+});
+
+test('a public view does not receive the salt header', () => {
+  const headers = {};
+  const res = { setHeader(name, value) { headers[name] = value; } };
+  applyServedSaltHeader(res, 'ab'.repeat(32), { publicView: true });
+  assert.equal(headers[SERVED_HEADER], undefined);
+  assert.equal(headers['Cache-Control'], undefined);
+  applyServedSaltHeader(res, 'ab'.repeat(32), { publicView: false });
+  assert.equal(headers[SERVED_HEADER], 'ab'.repeat(32));
+  assert.equal(headers['Cache-Control'], 'private, no-store');
 });

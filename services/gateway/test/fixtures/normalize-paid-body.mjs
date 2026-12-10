@@ -14,6 +14,7 @@ function normString(value) {
     .replace(/xfuel-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, 'xfuel-<id>')
     .replace(/chatcmpl-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, 'chatcmpl-<id>')
     .replace(/"iat":\d+/g, '"iat":0')
+    .replace(/"served_at":\d+/g, '"served_at":0')
     .replace(/0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, '0x<hex64>')
     .replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, '<hex64>')
     .replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])/g, '<hex32>');

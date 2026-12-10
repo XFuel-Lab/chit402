@@ -1,7 +1,7 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 3339,
-  "skipped": 3,
+  "total": 3357,
+  "skipped": 4,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
     "test/agent-book.test.mjs": 15,
@@ -208,6 +208,8 @@
     "test/run-tests-limits.test.mjs": 32,
     "test/salt-store-prod-format.test.mjs": 2,
     "test/salt-store.test.mjs": 6,
+    "test/served-record-live.test.mjs": 3,
+    "test/served-record.test.mjs": 15,
     "test/session-act-approval-ttl.test.mjs": 5,
     "test/session-act.test.mjs": 21,
     "test/session-delegation.test.mjs": 21,

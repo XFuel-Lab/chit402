@@ -1,0 +1,228 @@
+{
+  "about": "Served-record mutants. Run with scripts/mutants/run-mutants.mjs --list this file.",
+  "timeoutSec": 180,
+  "suites": {
+    "sr": {
+      "cwd": "services/gateway",
+      "argv": ["node", "--test", "--test-concurrency=1", "--test-force-exit", "test/served-record.test.mjs", "test/served-record-live.test.mjs"],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "ISSUER_KEY_NOT_BEFORE": "2020-01-01T00:00:00.000Z",
+        "HUB_CATALOG_OFFLINE": "true",
+        "TASK_STORE_PERSIST": "false"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "drop_length_prefix",
+      "file": "services/gateway/src/served-record.js",
+      "find": "hash\\.update\\(Buffer\\.from\\(\\[id\\.length\\]\\)\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_domain_tag",
+      "file": "services/gateway/src/served-record.js",
+      "find": "hash\\.update\\(Buffer\\.from\\(SERVED_DOMAIN, 'ascii'\\)\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_separator",
+      "file": "services/gateway/src/served-record.js",
+      "find": "hash\\.update\\(Buffer\\.from\\(\\[0\\]\\)\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_binding_id",
+      "file": "services/gateway/src/served-record.js",
+      "find": "hash\\.update\\(id\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "hash_envelope_body",
+      "file": "services/gateway/src/served-record.js",
+      "find": "profile: SERVED_PROFILE,",
+      "replace": "profile: SERVED_PROFILE,\n    envelope: 'response',",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "use_chit402_jcs_v1",
+      "file": "services/gateway/src/served-record.js",
+      "find": "return JSON\\.stringify\\(value\\);",
+      "replace": "return '\"' + value.replace(/[\\u0000-\\u001f]/g, (ch) => '\\\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')) + '\"';",
+      "nth": 2,
+      "suite": "sr"
+    },
+    {
+      "id": "salt_in_log",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "task\\.meta\\.served = built\\.record;\\n",
+      "replace": "task.meta.served = built.record;\n    logger.warn({ code: SERVED_NOT_BUILT, salt: built.salt }, 'served record was not built');\n",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "salt_in_row",
+      "file": "services/chit-store/intake.js",
+      "find": "row\\.route = fields\\.route;\\n",
+      "replace": "row.route = fields.route;\n    row.salt = fields.digest;\n",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "salt_in_header_capture",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "'x-chit-model-substituted',\\n",
+      "replace": "'x-chit-model-substituted',\n  'x-chit-served-salt',\n",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "header_on_public_view",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(publicView === true\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_private_nostore",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "res\\.setHeader\\('Cache-Control', 'private, no-store'\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "builder_throw_fails_paid",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\} catch \\{\\n    logger\\.warn\\(\\{ code: SERVED_NOT_BUILT \\}, 'served record was not built'\\);\\n  \\}",
+      "replace": "} catch (err) {\n    logger.warn({ code: SERVED_NOT_BUILT }, 'served record was not built');\n    throw err;\n  }",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "record_when_build_failed",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\} catch \\{\\n    logger\\.warn\\(\\{ code: SERVED_NOT_BUILT \\}, 'served record was not built'\\);\\n  \\}",
+      "replace": "} catch {\n    task.meta = task.meta || {};\n    task.meta.served = { form: 'chit402-served-body-v1', digest: 'ab'.repeat(32), served_at: 1, route: 'x' };\n    logger.warn({ code: SERVED_NOT_BUILT }, 'served record was not built');\n  }",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "overwrite_stored_digest",
+      "file": "services/chit-store/intake.js",
+      "find": "if \\(!row \\|\\| typeof row\\.digest === 'string'\\) return;",
+      "replace": "if (!row) return;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "restamp_served_at",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "served_at: row\\.served_at,",
+      "replace": "served_at: 1,",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "rebook_without_supersedes",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
+      "replace": "const envelope = await signPendingEnvelope(row, verifyUrl, {});",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "silent_resign",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "const supersedes = createHash\\('sha256'\\)\\.update\\(Buffer\\.from\\(prior\\.jws, 'utf8'\\)\\)\\.digest\\('hex'\\);\\n  const envelope = await signPendingEnvelope\\(row, verifyUrl, \\{ supersedes \\}\\);",
+      "replace": "const envelope = prior;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "accept_unknown_key",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(rest\\.length !== 0\\) return false;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_optional_key_path",
+      "file": "services/gateway/src/pending-statement.js",
+      "find": "if \\(keys\\.length < base\\.length \\|\\| base\\.some\\(\\(key, i\\) => keys\\[i\\] !== key\\)\\) return false;",
+      "replace": "if (keys.length !== base.length + 1 || base.some((key, i) => keys[i] !== key)) return false;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "statement_digest_differs",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "if \\(typeof servedDigest === 'string' && /\\^\\[0-9a-f\\]\\{64\\}\\$/.test\\(servedDigest\\)\\) \\{\\n    content\\.contentDigest = servedDigest;\\n  \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "digest_in_line_when_flag_off",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(v13 && pendingStatementEnabled\\(\\) !== true\\) return;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "splitter_drops_lead",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(lead && lead\\[0\\]\\.length > 0\\) pieces\\[0\\] = lead\\[0\\] \\+ pieces\\[0\\];\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "stream_header_after_write",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "if \\(stream\\) \\{\\n      discloseServedSalt\\(res, task\\);\\n",
+      "replace": "if (stream) {\n",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "delete_attach_call",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "attachServedRecord\\(task, req, metering\\.payment, \\{",
+      "replace": "void 0; if (false) attachServedRecord(task, req, metering.payment, {",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "delete_header_call",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "discloseServedSalt\\(res, task\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "delete_persist_call",
+      "file": "services/gateway/src/v13-issue.js",
+      "find": "noteServedFields\\(intakeDirOf\\(input\\), key\\.hex, input\\.task && input\\.task\\.meta && input\\.task\\.meta\\.served\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    }
+  ]
+}
