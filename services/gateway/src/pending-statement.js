@@ -4,6 +4,7 @@
  * This module does not log the statement, the line, the transaction, or the payer.
  */
 
+import { createHash } from 'node:crypto';
 import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import {
@@ -21,6 +22,7 @@ import { getIssuerSigner } from './issuer-signer.js';
 import { testSwitchesOn } from './test-switch.js';
 import { readClosedFlag } from './v13-flags.js';
 import { withLock } from './v13-issue.js';
+import { servedRecordShape } from './served-record.js';
 
 export const PENDING_STATEMENT_FLAG = 'PENDING_STATEMENT_ENABLED';
 export const PENDING_SCHEMA = 'chit402.cs2.pending.v1';
@@ -152,10 +154,33 @@ function withSignTimeout(promise, ms) {
   });
 }
 
+function servedBlockFromRow(row) {
+  if (!row || typeof row.digest !== 'string') return null;
+  const block = {
+    form: row.form,
+    digest: row.digest,
+    served_at: row.served_at,
+    route: row.route,
+  };
+  if (!servedRecordShape(block)) return null;
+  if (JSON.stringify(block).includes('VALID')) return null;
+  return block;
+}
+
 function payloadAllowed(payload) {
   const keys = Object.keys(payload);
-  const want = ['schema', 'state', 'pending_id', 'payment', 'finality', 'cs2_leaf_hash', 'hour_start', 'anchor_deadline', 'iat'];
-  if (keys.length !== want.length || want.some((key, i) => keys[i] !== key)) return false;
+  const base = ['schema', 'state', 'pending_id', 'payment', 'finality', 'cs2_leaf_hash', 'hour_start', 'anchor_deadline', 'iat'];
+  if (keys.length < base.length || base.some((key, i) => keys[i] !== key)) return false;
+  let rest = keys.slice(base.length);
+  if (rest[0] === 'served') {
+    if (!servedRecordShape(payload.served)) return false;
+    rest = rest.slice(1);
+  }
+  if (rest[0] === 'supersedes') {
+    if (typeof payload.supersedes !== 'string' || !/^[0-9a-f]{64}$/.test(payload.supersedes)) return false;
+    rest = rest.slice(1);
+  }
+  if (rest.length !== 0) return false;
   if (FORBIDDEN_PAYLOAD_KEYS.some((key) => Object.prototype.hasOwnProperty.call(payload, key))) return false;
   const paymentKeys = Object.keys(payload.payment || {});
   const paymentWant = ['chain_id', 'tx_hash', 'local_log_index', 'amount', 'pay_to'];
@@ -166,7 +191,7 @@ function payloadAllowed(payload) {
   return true;
 }
 
-async function signPendingEnvelope(row, verifyUrl) {
+async function signPendingEnvelope(row, verifyUrl, extras = null) {
   const lineBytes = lineBytesFromBookedRow(row);
   if (!lineBytes) throw refused('statement_refused');
   const hashed = leafHash(lineBytes);
@@ -216,6 +241,10 @@ async function signPendingEnvelope(row, verifyUrl) {
     anchor_deadline: anchorDeadline,
     iat,
   };
+  const served = servedBlockFromRow(row);
+  if (served) payload.served = served;
+  if (extras && typeof extras.supersedes === 'string') payload.supersedes = extras.supersedes;
+  if (testSwitchesOn() && row && row.testUnknownPayloadKey === true) payload.extra = 'x';
   if (!payloadAllowed(payload)) throw refused('statement_refused');
   let typ = PENDING_TYP;
   if (testSwitchesOn()) {
@@ -268,6 +297,33 @@ export async function createPendingStatement(row, verifyUrl) {
   const stored = storePendingStatement(dir, row.paymentRef, bytes);
   if (!stored || stored.ok !== true || stored.reason !== 'stored') throw refused('statement_not_stored');
   if (stored.row?.pendingStatement !== bytes) throw refused('statement_not_stored');
+  return envelope;
+}
+
+/**
+ * One new statement after a rebook. The previous statement stays in history.
+ * served_at is the stored value. This does not reserve a second signature.
+ * @param {object} row
+ * @param {string} dir
+ */
+export async function createSupersedingStatement(row, dir) {
+  if (!alreadyIssued(row)) return null;
+  if (typeof dir !== 'string' || dir === '') return null;
+  let prior;
+  try { prior = JSON.parse(row.pendingStatement); } catch { return null; }
+  if (typeof prior?.jws !== 'string' || prior.jws.split('.').length !== 3) return null;
+  const verifyUrl = typeof prior.verify_url === 'string' ? prior.verify_url : '';
+  const supersedes = createHash('sha256').update(Buffer.from(prior.jws, 'utf8')).digest('hex');
+  const envelope = await signPendingEnvelope(row, verifyUrl, { supersedes });
+  const bytes = JSON.stringify(envelope);
+  const priorBytes = row.pendingStatement;
+  const wrote = updateLeaf(dir, row.paymentRef, (target) => {
+    if (!target || target.pendingStatement !== priorBytes) return;
+    if (!Array.isArray(target.statementHistory)) target.statementHistory = [];
+    target.statementHistory.push(priorBytes);
+    target.pendingStatement = bytes;
+  });
+  if (!wrote || wrote.ok !== true || wrote.row?.pendingStatement !== bytes) return null;
   return envelope;
 }
 
