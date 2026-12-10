@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Old-verifier matrix for a legacy receipt that carries a served record.
+ * Old-verifier matrix for a legacy receipt and a pending statement that carry a served record.
  *
  * Installs chit402-verify 0.4.11, 0.3.5, and 0.1.0 into a temp root when
  * --install is set. Committed tests skip when no root is given.
@@ -207,6 +207,77 @@ function compareTarget(version, target) {
   };
 }
 
+function statementBody(withRecord) {
+  const body = {
+    schema: 'chit402.cs2.pending.v1',
+    state: 'pending_anchor',
+    pending_id: 'ab'.repeat(16),
+    payment: {
+      chain_id: 84532,
+      tx_hash: `0x${'ab'.repeat(32)}`,
+      local_log_index: 1,
+      amount: '2000',
+      pay_to: '0x2222222222222222222222222222222222222222',
+    },
+    finality: 'pending',
+    cs2_leaf_hash: 'cd'.repeat(32),
+    hour_start: 1700000000,
+    anchor_deadline: 1700007200,
+    iat: 1700000060,
+  };
+  if (withRecord) {
+    body.served = {
+      form: 'chit402-served-body-v1',
+      digest: 'ee'.repeat(32),
+      served_at: 1700000000,
+      route: 'theta/qwen3',
+    };
+  }
+  return body;
+}
+
+function statementEnvelope(withRecord) {
+  const body = statementBody(withRecord);
+  const signed = issuer.signJws(body, { typ: 'chit402-pending-anchor+jwt' });
+  return {
+    schema: body.schema,
+    pending_id: body.pending_id,
+    state: body.state,
+    anchor_deadline: body.anchor_deadline,
+    verify_url: 'http://127.0.0.1:9/pending',
+    jws: signed.jws,
+  };
+}
+
+const plainStatement = path.join(work, 'statement-plain.json');
+const servedStatement = path.join(work, 'statement-served.json');
+writeFileSync(plainStatement, JSON.stringify(statementEnvelope(false)));
+writeFileSync(servedStatement, JSON.stringify(statementEnvelope(true)));
+
+function compareStatement(version, target) {
+  const flags = flagsFor(version, jwksFile, kid, false);
+  const run = (file) => spawnSync(process.execPath, [target.bin, file, ...flags], {
+    cwd: target.cwd,
+    encoding: 'utf8',
+    env,
+    timeout: 60000,
+  });
+  const plainRun = run(plainStatement);
+  const servedRun = run(servedStatement);
+  const same = plainRun.status === servedRun.status && servedRun.status !== 0 && plainRun.status !== 0;
+  return {
+    version: `${target.label} statement`,
+    same,
+    humanSame: same,
+    jsonSame: same,
+    plainStatus: plainRun.status,
+    servedStatus: servedRun.status,
+    signatureValid: false,
+    plainOverall: '',
+    note: 'statement',
+  };
+}
+
 const rows = [];
 let failed = false;
 let controlOk = false;
@@ -222,6 +293,9 @@ for (const version of VERSIONS) {
     if (!row.same) failed = true;
     if (row.signatureValid || row.plainStatus === 0) controlOk = true;
     rows.push(row);
+    const statementRow = compareStatement(version, target);
+    if (!statementRow.same) failed = true;
+    rows.push(statementRow);
   }
 }
 
