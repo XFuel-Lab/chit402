@@ -5,6 +5,11 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 
 ## Unreleased
 
+### Added: pending statement
+- A document with schema `chit402.cs2.pending.v1`, or a body carrying `chit402_pending` with that schema, is read as a signed promise. It is not a receipt. The statement alone is exit 2 (`pending_anchor`, or `anchor_overdue` after the signed deadline). Exit 0 is the released v13 receipt passed with `--released`, when that receipt verifies on its own and the statement leaf matches. A late anchor stays exit 0 and adds `anchored_late`.
+- The statement signature is required and the only accepted algorithm is ES256. A stripped signature is exit 1. Any other algorithm is exit 2. The kid is resolved through the same issuer history and key window as a receipt, at the statement's signed `iat`.
+- `verify_url` is shown as an unsigned copy and is not fetched. A statement alone does not search for an anchor. Version stays `0.5.0-pre.0`. Not published. Publishable only after the issuer-history ceremony.
+
 ### Fixed: already-served outer possession `session`
 - A top-level outer `session` that is 64 lowercase hex, while the signed `session` claim is JSON `null`, is reported as `not_covered_by_signature` instead of `claim_mismatch`. The exit code is whatever the other checks give. The label does not turn a 1 or a 2 into 0. Nothing else is tolerated.
 - Human output adds `session: not covered by signature (unsigned possession field; ignored for this verdict)` after the verdict line. The session value is not printed.

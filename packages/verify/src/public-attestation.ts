@@ -162,7 +162,9 @@ export function parsePublicAttestation(jws: unknown): ParsedPublicAttestation {
   }
   if (!plainObject(header) || !exactKeys(header, PUBLIC_RECEIPT_HEADER_KEYS)) return fail('invalid_jws', 'header keys');
   if (header.alg !== 'ES256') return fail('invalid_jws', 'alg');
-  if (header.typ !== PUBLIC_RECEIPT_TYP) return fail('invalid_jws', 'typ');
+  if (header.typ !== PUBLIC_RECEIPT_TYP) {
+    return fail(header.typ === 'chit402-pending-anchor+jwt' ? 'typ_mismatch' : 'invalid_jws', 'typ');
+  }
   if (typeof header.kid !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(header.kid)) return fail('invalid_jws', 'kid');
   const payloadBytes = Buffer.from(payloadB64, 'base64url');
   if (payloadBytes.toString('base64url') !== payloadB64) return fail('invalid_jws', 'payload encoding');

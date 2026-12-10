@@ -46,8 +46,8 @@ test('flag-off public pending body stays the public-shell could-not-check', () =
   pin('public-pending', `${dir}public-pending.json`);
 });
 
-test('bare compact JWS before the reader is exit 1 Error reading receipt', () => {
-  pin('bare-jws', `${dir}bare-jws.txt`);
+test('bare compact JWS capture from unmodified main is exit 1 Error reading receipt', () => {
   assert.equal(readFileSync(`${dir}bare-jws.human.status`, 'utf8'), '1');
   assert.match(readFileSync(`${dir}bare-jws.human.stderr`, 'utf8'), /Error reading receipt/);
+  assert.equal(readFileSync(`${dir}bare-jws.json.status`, 'utf8'), '1');
 });
