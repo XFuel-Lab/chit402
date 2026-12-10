@@ -1,0 +1,29 @@
+{
+  "result": "could_not_check",
+  "exit_code": 2,
+  "reason": "signed_receipt_unavailable",
+  "message": "This document is the public shell. The signed receipt is on the owner view.",
+  "next_step": "Pass the signed receipt from the owner view.",
+  "receipt_id": null,
+  "display_id": null,
+  "payload_version": null,
+  "checks": {
+    "signature": "could_not_check",
+    "key_window": "could_not_check",
+    "payment_binding": "could_not_check",
+    "log_inclusion": "could_not_check",
+    "anchor": "could_not_check",
+    "shape": "pass"
+  },
+  "history": {
+    "source": "bundled",
+    "head_hash": "349d7bb495bad55aaa25d05ee91134575e6e7d300795b37b41f4bcf29af80f0e",
+    "entry_count": 1,
+    "as_of": "2026-10-14"
+  },
+  "log": null,
+  "verifier": {
+    "name": "chit402-verify",
+    "version": "0.5.0-pre.0"
+  }
+}
