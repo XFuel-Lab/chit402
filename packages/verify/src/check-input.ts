@@ -966,6 +966,10 @@ async function logTimeCheck(
   });
 }
 
+function isPendingStatementList(value: unknown): value is unknown[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => pendingSchemaOf(item) != null);
+}
+
 function servedOptions(options: CheckReceiptOptions) {
   return {
     servedResponseText: options.servedResponseText ?? null,
@@ -1003,15 +1007,6 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
         };
       }
       if (Array.isArray(parsed)) {
-        if (!parsed.every((item) => pendingSchemaOf(item))) {
-          return {
-            verdict: stderrVerdict('unreadable'),
-            lines: [],
-            report: 'stderr',
-            message: `Error reading receipt: ${target}`,
-            reason: 'unreadable',
-          };
-        }
         receipt = parsed as unknown as XFuelReceipt;
         receiptOrigin = null;
         rawText = body;
@@ -1056,7 +1051,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   }
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
-  if (Array.isArray(receipt)) {
+  if (isPendingStatementList(receipt)) {
     const verdict = await verifyStatementList(receipt, rawText, {
       version: packageVersion(),
       now: options.now,
