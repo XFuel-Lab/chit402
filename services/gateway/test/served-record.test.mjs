@@ -286,16 +286,64 @@ test('A2 an independent digest matches, and each input changes it', () => {
   assert.notEqual(independentDigest(salt, bindingId, body, 'other-form'), digest);
 });
 
-test('A2 house binding id is chain, tx, and local log index', () => {
+test('A2 house binding id is chain and tx', () => {
   const tx = 'ab'.repeat(32);
-  assert.equal(houseBindingId(8453, `0x${tx}`, 0), `8453:${tx}:0`);
-  assert.equal(houseBindingId(8453, `base:0x${tx}`, 4), `8453:${tx}:4`);
-  assert.equal(houseBindingId(8453, tx, 0), `8453:${tx}:0`);
-  assert.equal(houseBindingId(8453, 'ab'.repeat(31), 0), null);
-  assert.equal(houseBindingId(8453, tx, null), null);
-  assert.equal(houseBindingId(8453, tx, -1), null);
-  assert.equal(houseBindingId(8453, tx, 1.5), null);
-  assert.equal(houseBindingId(null, tx, 0), null);
+  assert.equal(houseBindingId(8453, `0x${tx}`), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, `base:0x${tx}`), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, tx), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, 'ab'.repeat(31)), null);
+  assert.equal(houseBindingId(null, tx), null);
+});
+
+test('houseBindingId rejects a negative chain id', () => {
+  const tx = 'ab'.repeat(32);
+  assert.equal(houseBindingId(-1, tx), null);
+  assert.equal(houseBindingId(-1n, tx), null);
+  assert.equal(houseBindingId('-1', tx), null);
+});
+
+test('local_log_index has no effect on the served digest', () => {
+  const tx = 'ab'.repeat(32);
+  const salt = Buffer.alloc(32, 7);
+  const body = canonicalServedBody({ model: 'theta/qwen3', content: 'hello', toolCalls: null, finishReason: 'stop' });
+  const bound = houseBindingId(8453, tx);
+  assert.equal(bound, `8453:${tx}`);
+  const digest = digestServed(salt, bound, body);
+  assert.equal(digestServed(salt, houseBindingId(8453, `0x${tx}`), body), digest);
+  assert.notEqual(digestServed(salt, `${bound}:1`, body), digest);
+  assert.notEqual(digestServed(salt, `${bound}:3`, body), digest);
+  assert.notEqual(digestServed(salt, `${bound}:1`, body), digestServed(salt, `${bound}:3`, body));
+});
+
+test('each served record takes a fresh salt for the same chain and tx', () => {
+  const bindingId = houseBindingId(8453, 'cd'.repeat(32));
+  const fields = { model: 'theta/qwen3', route: 'theta/qwen3', bindingId, now: 1700000000 };
+  const left = buildServedRecord({ ...fields, content: 'alpha' });
+  const right = buildServedRecord({ ...fields, content: 'beta' });
+  const again = buildServedRecord({ ...fields, content: 'alpha' });
+  assert.match(left.salt, /^[0-9a-f]{64}$/);
+  assert.match(right.salt, /^[0-9a-f]{64}$/);
+  assert.notEqual(left.salt, right.salt);
+  assert.notEqual(left.salt, again.salt);
+  assert.notEqual(left.record.digest, right.record.digest);
+  assert.notEqual(left.record.digest, again.record.digest);
+  const derived = createHash('sha256').update(bindingId).digest('hex');
+  assert.notEqual(left.salt, derived);
+  assert.notEqual(right.salt, derived);
+  assert.notEqual(again.salt, derived);
+  const bodyLeft = canonicalServedBody({ model: 'theta/qwen3', content: 'alpha', toolCalls: null, finishReason: 'stop' });
+  const bodyRight = canonicalServedBody({ model: 'theta/qwen3', content: 'beta', toolCalls: null, finishReason: 'stop' });
+  const saltLeft = Buffer.from(left.salt, 'hex');
+  const saltRight = Buffer.from(right.salt, 'hex');
+  const saltAgain = Buffer.from(again.salt, 'hex');
+  assert.equal(digestServed(saltLeft, bindingId, bodyLeft), left.record.digest);
+  assert.equal(digestServed(saltRight, bindingId, bodyRight), right.record.digest);
+  assert.equal(digestServed(saltAgain, bindingId, bodyLeft), again.record.digest);
+  assert.notEqual(digestServed(saltRight, bindingId, bodyLeft), left.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyRight), left.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyRight), right.record.digest);
+  assert.notEqual(digestServed(saltRight, bindingId, bodyLeft), right.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyLeft), again.record.digest);
 });
 
 test('RFC 8785 sorts object keys and formats numbers', () => {
@@ -520,7 +568,7 @@ test('output shape guards reject a lone surrogate, a long salt, and a long bindi
     model: 'm', content: '\uDC00', bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1,
   }));
   const tx = 'AB'.repeat(32);
-  assert.equal(houseBindingId(8453, `0x${tx}`, 2), `8453:${tx.toLowerCase()}:2`);
+  assert.equal(houseBindingId(8453, `0x${tx}`), `8453:${tx.toLowerCase()}`);
   const salt = Buffer.alloc(32, 4);
   const body = Buffer.from('{}');
   assert.equal(digestServed(Buffer.alloc(31, 4), 'ref', body), null);

@@ -2,12 +2,12 @@
  * Served record. A salted commitment to the response body Chit assembled.
  * Pure functions. No network, no disk, no environment reads.
  *
- * The binding id for a house line is `${chainId}:${txHash}:${localLogIndex}`
- * (decimal chain id, 64 lowercase hex, no 0x, then the transfer's index in
- * that receipt). A verifier reads `payment.chain_id`, `payment.tx_hash`, and
- * `payment.local_log_index` on the signed statement, and the same three
- * fields on the line. The digest uses the index on the line that was booked.
- * A legacy receipt has no local log index, so it keeps `payment.ref`.
+ * The binding id for a house line is `${chainId}:${txHash}` (decimal chain
+ * id, 64 lowercase hex, no 0x). A verifier reads `payment.chain_id` and
+ * `payment.tx_hash` on the signed statement, and the same two fields on the
+ * line. Amount and pay_to are signed and compared on their own. The local
+ * log index can move when the same transfer is rebooked, so the digest
+ * leaves it out. A legacy receipt keeps `payment.ref`.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -93,14 +93,12 @@ function rfcValue(value) {
 }
 
 /**
- * House binding id. Decimal chain id, colon, 64 lowercase hex of the tx
- * hash, colon, local log index. The index is the one on the booked line.
+ * House binding id. Decimal chain id, colon, 64 lowercase hex of the tx hash.
  * @param {number|string|bigint|null} chainId
  * @param {string|null} txHash
- * @param {number|null} localLogIndex
  * @returns {string|null}
  */
-export function houseBindingId(chainId, txHash, localLogIndex) {
+export function houseBindingId(chainId, txHash) {
   let chain = null;
   if (typeof chainId === 'bigint') {
     if (chainId < 0n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
@@ -116,8 +114,7 @@ export function houseBindingId(chainId, txHash, localLogIndex) {
   if (chain == null) return null;
   const raw = String(txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
   if (!HEX64.test(raw || '')) return null;
-  if (!Number.isSafeInteger(localLogIndex) || localLogIndex < 0) return null;
-  return `${chain}:${raw}:${localLogIndex}`;
+  return `${chain}:${raw}`;
 }
 
 /**
