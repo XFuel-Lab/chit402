@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkReceiptInput } from '../dist/check-input.js';
-import { chainBody, verifyPendingDocument } from '../dist/pending-statement.js';
+import { chainBody, houseBindingId, verifyPendingDocument } from '../dist/pending-statement.js';
 import { openPairRpc, pairAuthority, pairFacts, releasedText } from './pending-v13-scene.mjs';
 
 spawnSync('ip', ['addr', 'add', '127.0.0.2/8', 'dev', 'lo'], { stdio: 'ignore' });
@@ -622,6 +622,79 @@ test('the compared statement body is the copied fields', () => {
       pay_to: facts.payTo,
     },
   });
+});
+
+// houseBindingId from services/gateway/src/served-record.js at 60f11e50 (draft PR 756).
+function partAHouseBindingId(chainId, txHash) {
+  let chain = null;
+  if (typeof chainId === 'bigint') {
+    if (chainId < 0n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    chain = Number(chainId);
+  } else if (typeof chainId === 'number') {
+    if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
+    chain = chainId;
+  } else if (typeof chainId === 'string' && /^[0-9]+$/.test(chainId)) {
+    const n = Number(chainId);
+    if (!Number.isSafeInteger(n) || n < 0) return null;
+    chain = n;
+  }
+  if (chain == null) return null;
+  const raw = String(txHash || '').toLowerCase().split(':').pop().replace(/^0x/, '');
+  if (!/^[0-9a-f]{64}$/.test(raw || '')) return null;
+  return `${chain}:${raw}`;
+}
+
+test('the served binding id matches the gateway binding id', async () => {
+  const tx = 'ab'.repeat(32);
+  const mixed = 'aB'.repeat(32);
+  const cases = [
+    [8453, `0x${tx}`],
+    [8453, `base:0x${tx}`],
+    [8453, tx],
+    [8453, 'ab'.repeat(31)],
+    [null, tx],
+    [8453, `0x${mixed}`],
+    [8453, `BASE:0X${mixed}`],
+    [8453, `eip155:8453:0x${mixed}`],
+    [8453, mixed],
+    [0, `0x${tx}`],
+    [1, tx],
+    [84532, `0x${tx}`],
+    [11155111, `0x${tx}`],
+    [Number.MAX_SAFE_INTEGER, tx],
+    ['8453', `0x${tx}`],
+    ['0', tx],
+    [8453n, `0x${tx}`],
+    [0n, tx],
+    [-1, tx],
+    [1.5, tx],
+    [Number.NaN, tx],
+    [Number.POSITIVE_INFINITY, tx],
+    [Number.MAX_SAFE_INTEGER + 1, tx],
+    [BigInt(Number.MAX_SAFE_INTEGER) + 1n, tx],
+    [-1n, tx],
+    ['', tx],
+    ['8453 ', tx],
+    ['0x2105', tx],
+    [undefined, tx],
+    [true, tx],
+    [8453, null],
+    [8453, undefined],
+    [8453, ''],
+    [8453, 'zz'.repeat(32)],
+    [8453, `${tx}aa`],
+  ];
+  const gateway = await import(new URL('../../../services/gateway/src/served-record.js', import.meta.url).href);
+  const live = gateway.houseBindingId;
+  for (const [chain, hash] of cases) {
+    const want = partAHouseBindingId(chain, hash);
+    assert.equal(houseBindingId(chain, hash), want);
+    if (live.length === 2) assert.equal(live(chain, hash), want);
+  }
+  assert.equal(houseBindingId(8453, `0x${mixed}`), `8453:${tx}`);
+  assert.equal(houseBindingId(0, tx), `0:${tx}`);
+  assert.equal(houseBindingId(-1, tx), null);
+  assert.equal(houseBindingId(8453, null), null);
 });
 
 test('a chain that moves only the log index stays pending and matches', async () => {
