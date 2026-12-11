@@ -689,11 +689,26 @@ function rfc8785Bytes(value: unknown): Buffer | null {
   return Buffer.from(text, 'utf8');
 }
 
-function houseBindingId(chainId: number, txHash: string): string | null {
-  if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
+export function houseBindingId(
+  chainId: number | string | bigint | null | undefined,
+  txHash: string | null | undefined,
+): string | null {
+  let chain: number | null = null;
+  if (typeof chainId === 'bigint') {
+    if (chainId < 0n || chainId > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    chain = Number(chainId);
+  } else if (typeof chainId === 'number') {
+    if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
+    chain = chainId;
+  } else if (typeof chainId === 'string' && /^[0-9]+$/.test(chainId)) {
+    const n = Number(chainId);
+    if (!Number.isSafeInteger(n) || n < 0) return null;
+    chain = n;
+  }
+  if (chain == null) return null;
   const raw = String(txHash || '').toLowerCase().split(':').pop()?.replace(/^0x/, '') ?? '';
   if (!LEAF_HEX.test(raw)) return null;
-  return `${chainId}:${raw}`;
+  return `${chain}:${raw}`;
 }
 
 function digestServed(salt: Buffer, bindingId: string, canonical: Buffer): string | null {
