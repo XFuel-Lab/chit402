@@ -286,16 +286,28 @@ test('A2 an independent digest matches, and each input changes it', () => {
   assert.notEqual(independentDigest(salt, bindingId, body, 'other-form'), digest);
 });
 
-test('A2 house binding id is chain, tx, and local log index', () => {
+test('A2 house binding id is chain and tx', () => {
   const tx = 'ab'.repeat(32);
-  assert.equal(houseBindingId(8453, `0x${tx}`, 0), `8453:${tx}:0`);
-  assert.equal(houseBindingId(8453, `base:0x${tx}`, 4), `8453:${tx}:4`);
-  assert.equal(houseBindingId(8453, tx, 0), `8453:${tx}:0`);
-  assert.equal(houseBindingId(8453, 'ab'.repeat(31), 0), null);
-  assert.equal(houseBindingId(8453, tx, null), null);
-  assert.equal(houseBindingId(8453, tx, -1), null);
-  assert.equal(houseBindingId(8453, tx, 1.5), null);
-  assert.equal(houseBindingId(null, tx, 0), null);
+  assert.equal(houseBindingId(8453, `0x${tx}`), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, `base:0x${tx}`), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, tx), `8453:${tx}`);
+  assert.equal(houseBindingId(8453, 'ab'.repeat(31)), null);
+  assert.equal(houseBindingId(null, tx), null);
+});
+
+test('local_log_index has no effect on the served digest', () => {
+  const tx = 'ab'.repeat(32);
+  const salt = Buffer.alloc(32, 7);
+  const body = canonicalServedBody({ model: 'theta/qwen3', content: 'hello', toolCalls: null, finishReason: 'stop' });
+  const bound = houseBindingId(8453, tx);
+  const digest = digestServed(salt, bound, body);
+  for (const index of [0, 1, 3, null, -1, 1.5]) {
+    assert.equal(houseBindingId(8453, `0x${tx}`, index), bound);
+    assert.equal(digestServed(salt, houseBindingId(8453, tx, index), body), digest);
+  }
+  assert.notEqual(digestServed(salt, `${bound}:1`, body), digest);
+  assert.notEqual(digestServed(salt, `${bound}:3`, body), digest);
+  assert.notEqual(digestServed(salt, `${bound}:1`, body), digestServed(salt, `${bound}:3`, body));
 });
 
 test('RFC 8785 sorts object keys and formats numbers', () => {
@@ -520,7 +532,7 @@ test('output shape guards reject a lone surrogate, a long salt, and a long bindi
     model: 'm', content: '\uDC00', bindingId: 'ref', salt: Buffer.alloc(32, 1), now: 1,
   }));
   const tx = 'AB'.repeat(32);
-  assert.equal(houseBindingId(8453, `0x${tx}`, 2), `8453:${tx.toLowerCase()}:2`);
+  assert.equal(houseBindingId(8453, `0x${tx}`, 2), `8453:${tx.toLowerCase()}`);
   const salt = Buffer.alloc(32, 4);
   const body = Buffer.from('{}');
   assert.equal(digestServed(Buffer.alloc(31, 4), 'ref', body), null);

@@ -133,17 +133,35 @@ function freshBox() {
   return { root: dir, store, bind, book, file };
 }
 
-function receiptFor(tx, nonce, blockNumber, payer) {
+function receiptFor(tx, nonce, blockNumber, payer, transferAt = 0) {
+  const logs = [];
+  for (let i = 0; i < transferAt; i += 1) {
+    logs.push({
+      address: `0x${'22'.repeat(20)}`,
+      topics: [`0x${'ee'.repeat(32)}`],
+      data: '0x',
+      logIndex: `0x${i.toString(16)}`,
+    });
+  }
+  logs.push({
+    address: USDC,
+    topics: [TRANSFER, PAD(payer), PAD(PAY_TO)],
+    data: ethers.toBeHex(BigInt(AMOUNT), 32),
+    logIndex: `0x${transferAt.toString(16)}`,
+  });
+  logs.push({
+    address: USDC,
+    topics: [AUTH_USED, PAD(payer), PAD(nonce)],
+    data: '0x',
+    logIndex: `0x${(transferAt + 1).toString(16)}`,
+  });
   return {
     txHash: tx,
     transactionIndex: '0x4',
     blockNumber,
     from: payer,
     status: '0x1',
-    logs: [
-      { address: USDC, topics: [TRANSFER, PAD(payer), PAD(PAY_TO)], data: ethers.toBeHex(BigInt(AMOUNT), 32), logIndex: '0x0' },
-      { address: USDC, topics: [AUTH_USED, PAD(payer), PAD(nonce)], data: '0x', logIndex: '0x1' },
-    ],
+    logs,
   };
 }
 
@@ -164,7 +182,7 @@ function paymentHeader(label, payer = PAYER) {
   return Buffer.from(JSON.stringify(body)).toString('base64');
 }
 
-async function bootGateway(box, { flag = false, legacy = false, content = CONTENT } = {}) {
+async function bootGateway(box, { flag = false, legacy = false, content = CONTENT, transferAt = 0 } = {}) {
   resetHouseState();
   resetIssuerHistoryStore();
   _resetIssuerKey();
@@ -206,7 +224,7 @@ async function bootGateway(box, { flag = false, legacy = false, content = CONTEN
         const nonce = auth.nonce || `0x${'ab'.repeat(32)}`;
         const payer = auth.from || PAYER;
         const tx = `0x${createHash('sha256').update(`tx:${nonce}`).digest('hex')}`;
-        if (!String(req.url || '').endsWith('/verify')) lag.putReceipt(receiptFor(tx, nonce, lag.latest, payer));
+        if (!String(req.url || '').endsWith('/verify')) lag.putReceipt(receiptFor(tx, nonce, lag.latest, payer, transferAt));
         const payload = String(req.url || '').endsWith('/verify')
           ? { isValid: true, valid: true, payer }
           : { success: true, settled: true, transaction: tx, txRef: tx, network: 'base', payer };
@@ -312,7 +330,7 @@ function digestFrom(saltHex, bindingId, model, content, finish = 'stop') {
 
 function houseBinding(payload) {
   const tx = String(payload.payment.tx_hash).toLowerCase().replace(/^0x/, '');
-  return `${payload.payment.chain_id}:${tx}:${payload.payment.local_log_index}`;
+  return `${payload.payment.chain_id}:${tx}`;
 }
 
 function assembledStream(text) {
@@ -725,10 +743,23 @@ function rpcResult(result) {
   return { ok: true, text: async () => text, json: async () => JSON.parse(text) };
 }
 
-function anchorSession(box, leaf, tag) {
+function anchorSession(box, leaf, tag, transferAt = 0) {
   const dir = join(box.root, `anchor-${tag}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const blockHash = createHash('sha256').update(`reorg-${tag}`).digest('hex');
+  const logs = [];
+  for (let i = 0; i < transferAt; i += 1) {
+    logs.push({
+      address: `0x${'22'.repeat(20)}`,
+      topics: [`0x${'ee'.repeat(32)}`],
+      data: '0x',
+    });
+  }
+  logs.push({
+    address: leaf.token,
+    topics: [TRANSFER, PAD(leaf.from), PAD(leaf.to)],
+    data: ethers.toBeHex(leaf.value, 32),
+  });
   return {
     dir,
     env: {},
@@ -751,11 +782,7 @@ function anchorSession(box, leaf, tag) {
             blockNumber: `0x${(Number(leaf.blockNumber) + 3).toString(16)}`,
             blockHash: `0x${blockHash}`,
             transactionIndex: '0x2',
-            logs: [{
-              address: leaf.token,
-              topics: [TRANSFER, PAD(leaf.from), PAD(leaf.to)],
-              data: ethers.toBeHex(leaf.value, 32),
-            }],
+            logs,
           });
         }
         if (body.method === 'eth_getBlockByHash') {
@@ -766,6 +793,44 @@ function anchorSession(box, leaf, tag) {
     },
   };
 }
+
+test('a rebook that moves the local log index keeps the served digest', async () => {
+  const box = freshBox();
+  const gate = await bootGateway(box, { flag: true, transferAt: 1 });
+  try {
+    const out = await pay(gate.base, 'rebook-index');
+    assert.equal(out.status, 200, out.text.slice(0, 300));
+    const salt = out.headers.get('x-chit-served-salt');
+    assert.match(salt, /^[0-9a-f]{64}$/);
+    const payload = payloadOf(out.body.chit402_pending.jws);
+    const content = out.body.choices[0].message.content;
+    const model = out.body.model;
+    assert.equal(payload.payment.local_log_index, 1);
+    assert.equal(digestFrom(salt, houseBinding(payload), model, content), payload.served.digest);
+    const first = readIntakeLeaves(box.store.dir).leaves[0];
+    updateLeaf(box.store.dir, first.paymentRef, (target) => { target.state = 'reorged'; });
+    const leaf = paymentLeaf(readIntakeLeaves(box.store.dir).leaves[0]);
+    await runAnchorTick(anchorSession(box, leaf, 'index-move', 3));
+    const row = readIntakeLeaves(box.store.dir).leaves[0];
+    const next = payloadOf(JSON.parse(row.pendingStatement).jws);
+    assert.equal(next.payment.local_log_index, 3);
+    assert.equal(next.payment.chain_id, payload.payment.chain_id);
+    assert.equal(next.payment.tx_hash, payload.payment.tx_hash);
+    assert.equal(next.payment.amount, payload.payment.amount);
+    assert.equal(next.payment.pay_to, payload.payment.pay_to);
+    assert.equal(next.served.digest, payload.served.digest);
+    assert.equal(next.served.served_at, payload.served.served_at);
+    assert.equal(digestFrom(salt, houseBinding(next), model, content), next.served.digest);
+    assert.notEqual(digestFrom(salt, `${houseBinding(next)}:1`, model, content), next.served.digest);
+    assert.notEqual(digestFrom(salt, `${houseBinding(next)}:3`, model, content), next.served.digest);
+    const accepted = acceptCoreLine(Uint8Array.from(Buffer.from(row.line, 'hex')));
+    assert.equal(accepted.ok, true);
+    assert.equal(Number(accepted.payment.localLogIndex), 3);
+    assert.equal(Buffer.from(accepted.content.contentDigest).toString('hex'), next.served.digest);
+  } finally {
+    await gate.close();
+  }
+});
 
 test('a rebook tick signs one superseding statement and retries a failed one', async () => {
   const box = freshBox();
