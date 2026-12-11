@@ -343,7 +343,7 @@ test('a superseding chain shares the record, and a changed digest, time, binding
   const ok = await run(JSON.stringify([first, linked]));
   assert.equal(ok.verdict.exit_code, 2, ok.verdict.message);
   assert.equal(ok.verdict.reason, 'pending_anchor');
-  assert.equal(hasLine(ok, 'served: not_checked (predecessor_not_supplied)'), false);
+  assert.equal(hasLine(ok, 'served: not_checked (salt_and_response_not_supplied)'), false);
   const changed = signStatement(payload({
     served: served('cd'.repeat(32)),
     iat: hour + 120,
@@ -370,7 +370,7 @@ test('a superseding chain shares the record, and a changed digest, time, binding
   }));
   const bindBreak = await run(JSON.stringify([first, moved]));
   assert.equal(bindBreak.verdict.exit_code, 1);
-  assert.match(bindBreak.verdict.message, /payment binding/);
+  assert.match(bindBreak.verdict.message, /same payment transaction/);
   const broken = signStatement(payload({
     served: served(digest),
     iat: hour + 120,
@@ -379,12 +379,12 @@ test('a superseding chain shares the record, and a changed digest, time, binding
   const hashBreak = await run(JSON.stringify([first, broken]));
   assert.equal(hashBreak.verdict.exit_code, 1);
   assert.match(hashBreak.verdict.message, /previous statement/);
-  assert.equal(hasLine(hashBreak, 'served: not_checked (predecessor_not_supplied)'), false);
+  assert.equal(hasLine(hashBreak, 'served: not_checked (salt_and_response_not_supplied)'), false);
   const alone = await run(signStatement(payload({ supersedes: 'ee'.repeat(32) })));
   assert.equal(alone.verdict.exit_code, 2);
   assert.equal(alone.verdict.reason, 'pending_anchor');
   assert.equal(alone.lines.filter((line) => line.startsWith('served:')).length, 1);
-  assert.equal(hasLine(alone, 'served: not_checked (predecessor_not_supplied)'), true);
+  assert.equal(hasLine(alone, 'served: not_checked (salt_and_response_not_supplied)'), true);
   const aloneServed = await run(signStatement(payload({
     served: served(digest),
     supersedes: 'ee'.repeat(32),
@@ -392,7 +392,7 @@ test('a superseding chain shares the record, and a changed digest, time, binding
   assert.equal(aloneServed.verdict.exit_code, 2);
   assert.deepEqual(
     aloneServed.lines.filter((line) => line.startsWith('served:')),
-    ['served: not_checked (predecessor_not_supplied)'],
+    ['served: not_checked (salt_and_response_not_supplied)'],
   );
 });
 
@@ -526,7 +526,7 @@ test('prior statements are read from the priorStatements option', async () => {
   });
   assert.equal(out.exit_code, 1);
   assert.match(out.message, /served digest/);
-  assert.equal((out.prints || []).includes('served: not_checked (predecessor_not_supplied)'), false);
+  assert.equal((out.prints || []).includes('served: not_checked (salt_and_response_not_supplied)'), false);
 });
 
 const COPIED_FIELDS = [
@@ -583,7 +583,7 @@ test('a moved chain id stays a binding failure', async () => {
   }));
   const out = await run(JSON.stringify([first, second]));
   assert.equal(out.verdict.exit_code, 1, out.verdict.message);
-  assert.match(out.verdict.message, /payment binding/);
+  assert.match(out.verdict.message, /same payment transaction/);
 });
 
 test('a superseding chain that changes payment.tx_hash is exit 1', async () => {
@@ -597,7 +597,7 @@ test('a superseding chain that changes payment.tx_hash is exit 1', async () => {
   }));
   const out = await run(JSON.stringify([first, second]));
   assert.equal(out.verdict.exit_code, 1, out.verdict.message);
-  assert.match(out.verdict.message, /payment binding/);
+  assert.match(out.verdict.message, /same payment transaction/);
 });
 
 test('the compared statement body is the copied fields', () => {
@@ -624,7 +624,7 @@ test('the compared statement body is the copied fields', () => {
   });
 });
 
-// houseBindingId from services/gateway/src/served-record.js at 60f11e50 (draft PR 756).
+// houseBindingId from services/gateway/src/served-record.js at 7366fc70 (byte-identical to 60f11e50, draft PR 756).
 function partAHouseBindingId(chainId, txHash) {
   let chain = null;
   if (typeof chainId === 'bigint') {
@@ -683,18 +683,23 @@ test('the served binding id matches the gateway binding id', async () => {
     [8453, ''],
     [8453, 'zz'.repeat(32)],
     [8453, `${tx}aa`],
+    [(BigInt(Number.MAX_SAFE_INTEGER) + 2n).toString(), tx],
   ];
   const gateway = await import(new URL('../../../services/gateway/src/served-record.js', import.meta.url).href);
   const live = gateway.houseBindingId;
   for (const [chain, hash] of cases) {
     const want = partAHouseBindingId(chain, hash);
     assert.equal(houseBindingId(chain, hash), want);
+    // The on-disk gateway compare runs only once #756 is on main.
     if (live.length === 2) assert.equal(live(chain, hash), want);
   }
   assert.equal(houseBindingId(8453, `0x${mixed}`), `8453:${tx}`);
   assert.equal(houseBindingId(0, tx), `0:${tx}`);
   assert.equal(houseBindingId(-1, tx), null);
   assert.equal(houseBindingId(8453, null), null);
+  const above = (BigInt(Number.MAX_SAFE_INTEGER) + 2n).toString();
+  assert.equal(partAHouseBindingId(above, tx), null);
+  assert.equal(houseBindingId(above, tx), null);
 });
 
 test('a chain that moves only the log index stays pending and matches', async () => {
@@ -731,7 +736,7 @@ test('a lone successor matches when the supplied response and salt rebuild the r
   });
   assert.equal(out.verdict.exit_code, 2, out.verdict.message);
   assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
-  assert.equal(hasLine(out, 'served: not_checked (predecessor_not_supplied)'), false);
+  assert.equal(hasLine(out, 'served: not_checked (salt_and_response_not_supplied)'), false);
 });
 
 test('a lone successor does not print matched when the supplied response differs', async () => {
@@ -748,7 +753,7 @@ test('a lone successor does not print matched when the supplied response differs
   assert.equal(out.verdict.exit_code, 2, out.verdict.message);
   assert.equal(hasLine(out, 'served: does not match what you supplied'), true);
   assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
-  assert.equal(hasLine(out, 'served: not_checked (predecessor_not_supplied)'), false);
+  assert.equal(hasLine(out, 'served: not_checked (salt_and_response_not_supplied)'), false);
 });
 
 test('a rebook chain may change the leaf, the hour, the deadline, and finality', async () => {
