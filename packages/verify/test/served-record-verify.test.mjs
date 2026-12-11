@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkReceiptInput } from '../dist/check-input.js';
-import { verifyPendingDocument } from '../dist/pending-statement.js';
+import { chainBody, verifyPendingDocument } from '../dist/pending-statement.js';
 import { openPairRpc, pairAuthority, pairFacts, releasedText } from './pending-v13-scene.mjs';
 
 spawnSync('ip', ['addr', 'add', '127.0.0.2/8', 'dev', 'lo'], { stdio: 'ignore' });
@@ -112,7 +112,7 @@ function canonicalBody(model, content) {
 }
 
 function bindingOf(facts) {
-  return `84532:${facts.tx.slice(2).toLowerCase()}:1`;
+  return `84532:${facts.tx.slice(2).toLowerCase()}`;
 }
 
 function chatResponse(model, content) {
@@ -586,11 +586,11 @@ test('a moved chain id stays a binding failure', async () => {
   assert.match(out.verdict.message, /payment binding/);
 });
 
-test('a moved log index stays a binding failure', async () => {
+test('a superseding chain that changes payment.tx_hash is exit 1', async () => {
   const hour = pairFacts().hour;
   const first = signStatement(payload({ served: served('ab'.repeat(32)), iat: hour + 60 }));
   const second = signStatement(payload({
-    payment: { local_log_index: 2 },
+    payment: { tx_hash: `0x${'44'.repeat(32)}` },
     served: served('ab'.repeat(32)),
     iat: hour + 120,
     supersedes: jwsHash(first.jws),
@@ -598,6 +598,84 @@ test('a moved log index stays a binding failure', async () => {
   const out = await run(JSON.stringify([first, second]));
   assert.equal(out.verdict.exit_code, 1, out.verdict.message);
   assert.match(out.verdict.message, /payment binding/);
+});
+
+test('the compared statement body is the copied fields', () => {
+  const facts = pairFacts();
+  const body = payload({
+    payment: { local_log_index: 9 },
+    finality: 'final',
+    cs2_leaf_hash: '12'.repeat(32),
+    hour_start: facts.hour,
+    anchor_deadline: facts.hour + 10800,
+    iat: facts.hour + 60,
+    served: served('ab'.repeat(32)),
+  });
+  assert.deepEqual(chainBody(body), {
+    schema: 'chit402.cs2.pending.v1',
+    state: 'pending_anchor',
+    pending_id: 'ab'.repeat(16),
+    payment: {
+      chain_id: 84532,
+      tx_hash: facts.tx,
+      amount: facts.amount,
+      pay_to: facts.payTo,
+    },
+  });
+});
+
+test('a chain that moves only the log index stays pending and matches', async () => {
+  const facts = pairFacts();
+  const content = streamContent();
+  const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
+  const hour = facts.hour;
+  const first = signStatement(payload({ served: served(digest), iat: hour + 60 }));
+  const second = signStatement(payload({
+    payment: { local_log_index: 2 },
+    served: served(digest),
+    iat: hour + 120,
+    supersedes: jwsHash(first.jws),
+  }));
+  const out = await run(JSON.stringify([first, second]), {
+    servedResponseText: chatResponse('theta/qwen3', content),
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(out.verdict.reason, 'pending_anchor');
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+});
+
+test('a lone successor matches when the supplied response and salt rebuild the record', async () => {
+  const facts = pairFacts();
+  const content = streamContent();
+  const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
+  const out = await run(signStatement(payload({
+    served: served(digest),
+    supersedes: 'ee'.repeat(32),
+  })), {
+    servedResponseText: chatResponse('theta/qwen3', content),
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
+  assert.equal(hasLine(out, 'served: not_checked (predecessor_not_supplied)'), false);
+});
+
+test('a lone successor does not print matched when the supplied response differs', async () => {
+  const facts = pairFacts();
+  const content = streamContent();
+  const digest = independentDigest(SALT, bindingOf(facts), canonicalBody('theta/qwen3', content));
+  const out = await run(signStatement(payload({
+    served: served(digest),
+    supersedes: 'ee'.repeat(32),
+  })), {
+    servedResponseText: chatResponse('theta/qwen3', 'other words'),
+    servedSalt: SALT.toString('hex'),
+  });
+  assert.equal(out.verdict.exit_code, 2, out.verdict.message);
+  assert.equal(hasLine(out, 'served: does not match what you supplied'), true);
+  assert.equal(hasLine(out, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), false);
+  assert.equal(hasLine(out, 'served: not_checked (predecessor_not_supplied)'), false);
 });
 
 test('a rebook chain may change the leaf, the hour, the deadline, and finality', async () => {
