@@ -114,6 +114,29 @@ function post(path, body, headers = {}) {
   });
 }
 
+async function assertServedAgrees(out, modelId) {
+  const view = mergeReceiptView(out.json.xfuel);
+  assert.equal(view.route.model, modelId);
+  assert.notEqual(view.route.model, LLAMA);
+  assert.equal(out.json.xfuel.usage_settled.model, modelId);
+  assert.equal(out.json.xfuel.usage_settled.hub, 'akash');
+  const agentId = out.json.xfuel.agent_id ?? out.json.xfuel.usage_settled.agent_id;
+  const session = out.res.headers.get('x-xfuel-book-session');
+  assert.equal(typeof session, 'string');
+  const bookRes = await fetch(`${base}/v1/agents/${agentId}/book`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session }),
+  });
+  const bookText = await bookRes.text();
+  assert.equal(bookRes.status, 200, bookText);
+  const book = JSON.parse(bookText);
+  const row = (book.entries || []).find((entry) => entry.task_id === view.task_id) || book.entries?.[0];
+  assert.ok(row, bookText);
+  assert.equal(row.route.model, modelId);
+  assert.equal(row.route.hub, 'akash');
+}
+
 async function paid(path, body) {
   const probe = await post(path, body);
   const probeText = await probe.text();
@@ -156,9 +179,7 @@ test('paid auto retries once onto an affordable model and stamps that model', as
   assert.equal(out.json.chit.served_model, DEEPSEEK);
   assert.equal(out.json.chit.requested_model, 'gpt');
   assert.equal(out.json.chit.substituted, true);
-  const view = mergeReceiptView(out.json.xfuel);
-  assert.equal(view.route.model, DEEPSEEK);
-  assert.notEqual(view.route.model, LLAMA);
+  await assertServedAgrees(out, DEEPSEEK);
   assert.equal(out.res.headers.get('x-chit-requested-model'), 'gpt');
   assert.equal(out.res.headers.get('x-chit-served-model'), DEEPSEEK);
   assert.equal(out.res.headers.get('x-chit-model-substituted'), 'true');
@@ -184,6 +205,86 @@ test('paid auto does not retry when the next model costs more than settled', asy
   assert.equal(out.text.includes('served-by-second'), false);
 });
 
+test('paid /v1/responses auto retries once and the book matches the receipt', async () => {
+  setAkashInferForTests(async (opts) => {
+    calls.push({ model: opts.model, timeoutMs: opts.timeoutMs });
+    if (calls.length === 1) return { ok: false, reason: 'timeout', model: opts.model };
+    return okInfer(opts.model);
+  });
+  const out = await paid('/v1/responses', {
+    model: 'gpt',
+    input: 'hello',
+    max_output_tokens: 32,
+  });
+  assert.equal(out.res.status, 200, out.text);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].model, LLAMA_ALIAS);
+  assert.equal(calls[1].model, DEEPSEEK_ALIAS);
+  assert.equal(calls[0].timeoutMs, 20_000);
+  assert.equal(out.json.model, DEEPSEEK);
+  assert.equal(out.json.output_text, 'served-by-second');
+  assert.equal(facServer.settleCount, out.settlesBefore + 1);
+  await assertServedAgrees(out, DEEPSEEK);
+  assert.equal(out.res.headers.get('x-chit-served-model'), DEEPSEEK);
+});
+
+test('paid failure after a retry names the model that last failed', async () => {
+  const out = await paid('/v1/chat/completions', {
+    model: 'gpt',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 32,
+  });
+  assert.equal(calls.length, 2, out.text);
+  assert.equal(calls[0].model, LLAMA_ALIAS);
+  assert.equal(calls[1].model, DEEPSEEK_ALIAS);
+  assert.equal(out.res.status, 503, out.text);
+  assert.equal(out.json.xfuel.refund.refund_status, 'owed');
+  assert.equal(out.res.headers.get('x-chit-requested-model'), 'gpt');
+  assert.equal(out.res.headers.get('x-chit-served-model'), DEEPSEEK);
+  assert.equal(out.res.headers.get('x-chit-model-substituted'), 'true');
+  const view = mergeReceiptView(out.json.xfuel);
+  assert.equal(view.route.model, DEEPSEEK);
+});
+
+test('paid auto skips a GLM candidate when the output budget is below 256', async () => {
+  const { default: config } = await import('../src/config.js');
+  const prices = config.x402.usdcPrices;
+  const saved = { ...prices };
+  prices[DEEPSEEK] = '999999';
+  prices['akash/openai/gpt-oss-120b'] = '999999';
+  prices['akash/Qwen/Qwen3.8-27B'] = '999999';
+  prices['akash/Qwen/Qwen3.6-35B-A3B'] = '999999';
+  prices[GLM] = '5000';
+  try {
+    const chat = await paid('/v1/chat/completions', {
+      model: 'gpt',
+      messages: [{ role: 'user', content: 'hello' }],
+      max_tokens: 32,
+    });
+    assert.equal(calls.length, 1, chat.text);
+    assert.equal(calls[0].model, LLAMA_ALIAS);
+    assert.equal(chat.res.status, 503, chat.text);
+    assert.equal(chat.json.xfuel.refund.refund_status, 'owed');
+    assert.equal(facServer.settleCount, chat.settlesBefore + 1);
+
+    calls.length = 0;
+    const responses = await paid('/v1/responses', {
+      model: 'gpt',
+      input: 'hello',
+      max_output_tokens: 32,
+    });
+    assert.equal(calls.length, 1, responses.text);
+    assert.equal(calls[0].model, LLAMA_ALIAS);
+    assert.equal(responses.res.status, 503, responses.text);
+    assert.equal(responses.json.xfuel.refund.refund_status, 'owed');
+  } finally {
+    for (const key of Object.keys(prices)) {
+      if (Object.prototype.hasOwnProperty.call(saved, key)) prices[key] = saved[key];
+      else delete prices[key];
+    }
+  }
+});
+
 test('a named model timeout does not retry', async () => {
   const body = {
     model: LLAMA,
@@ -207,7 +308,7 @@ test('a paid result with provider mock is a failure, never a 200 echo', async ()
     provider: 'mock',
     mock: true,
     resolvedModel: LLAMA,
-    raw: {},
+    raw: { reason: 'upstream-debug-detail' },
   }));
   const body = {
     model: LLAMA,
@@ -218,6 +319,7 @@ test('a paid result with provider mock is a failure, never a 200 echo', async ()
   assert.notEqual(out.res.status, 200);
   assert.equal(out.res.status, 503, out.text);
   assert.equal(out.text.includes('[Chit mock]'), false);
+  assert.equal(out.text.includes('upstream-debug-detail'), false);
   assert.equal(out.json.choices, undefined);
   assert.equal(out.json.xfuel.status, 'failed');
   assert.equal(out.json.xfuel.refund.refund_status, 'owed');

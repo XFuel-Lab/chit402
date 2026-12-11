@@ -208,12 +208,21 @@ function openRouterForRequest(req, requestedModel, isAuthorised) {
   });
 }
 
+/**
+ * Body the exact scheme quotes: the caller's body, clamped `max_tokens`, then
+ * the Attest premium fields. Retry affordability uses this same body and only
+ * swaps `model` / `model_id`.
+ */
+function pricedRequestBody(req, privacyCtx) {
+  const body = { ...(req.body || {}) };
+  if (body.max_tokens != null || MAX_TOKENS_CAP > 0) body.max_tokens = clampMaxTokens(body.max_tokens);
+  return bodyForPrivacyPricing(body, privacyCtx);
+}
+
 async function attachQuotedPricing(task, req, privacyCtx, quoteOpts = null) {
   if (!task) return;
   try {
-    const body = { ...(req.body || {}) };
-    if (body.max_tokens != null || MAX_TOKENS_CAP > 0) body.max_tokens = clampMaxTokens(body.max_tokens);
-    const quote = await quoteResolved(bodyForPrivacyPricing(body, privacyCtx), config.x402, quoteOpts || {});
+    const quote = await quoteResolved(pricedRequestBody(req, privacyCtx), config.x402, quoteOpts || {});
     task.meta = task.meta || {};
     task.meta.pricing = {
       platform_fee: quote.platform_fee,
@@ -363,13 +372,11 @@ async function worstCaseForRequest(req, registry, quoteOpts) {
   const floorRaw = config.x402?.usdcFloor || config.x402?.usdcPriceDefault || String(DEFAULT_FLOOR_UNITS);
   let quoted = null;
   try {
-    const body = { ...(req.body || {}) };
-    if (body.max_tokens != null || MAX_TOKENS_CAP > 0) body.max_tokens = clampMaxTokens(body.max_tokens);
     const privacyCtx = resolvePrivateSpendContext(req, {
       privateSpendCfg: config.privateSpend,
       isPrivateSpendSession: (r) => isPrivateSpendSession(r, registry),
     });
-    quoted = await priceUSDCResolved(bodyForPrivacyPricing(body, privacyCtx), config.x402, quoteOpts);
+    quoted = await priceUSDCResolved(pricedRequestBody(req, privacyCtx), config.x402, quoteOpts);
   } catch {
     quoted = null;
   }
@@ -639,13 +646,11 @@ async function meterV1Request(req, res, {
   }
 
   try {
-    const body = { ...(req.body || {}) };
-    if (body.max_tokens != null || MAX_TOKENS_CAP > 0) body.max_tokens = clampMaxTokens(body.max_tokens);
     const privacyCtx = resolvePrivateSpendContext(req, {
       privateSpendCfg: config.privateSpend,
       isPrivateSpendSession: (r) => isPrivateSpendSession(r, registry),
     });
-    const pricedBody = bodyForPrivacyPricing(body, privacyCtx);
+    const pricedBody = pricedRequestBody(req, privacyCtx);
 
     const baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
     const path = resourcePath.startsWith('/') ? resourcePath : `/${resourcePath}`;
@@ -742,6 +747,31 @@ function applySubstitutionHeaders(res, sub) {
   res.set('X-Chit-Requested-Model', headerSafe(sub.requested_model));
   res.set('X-Chit-Served-Model', headerSafe(sub.served_model));
   res.set('X-Chit-Model-Substituted', 'true');
+}
+
+/**
+ * Paid failure after a retry: the early stamp names the first route. Replace it
+ * with the model that last failed. When that id is not a substitution, drop the
+ * served-model header so the first route does not stay on the response.
+ */
+function stampPaidFailureModel(res, requested, served) {
+  if (served == null || served === '') return;
+  const sub = modelSubstitution(requested, served);
+  if (sub.substituted) {
+    applySubstitutionHeaders(res, sub);
+    return;
+  }
+  res.removeHeader('X-Chit-Requested-Model');
+  res.removeHeader('X-Chit-Served-Model');
+  res.removeHeader('X-Chit-Model-Substituted');
+}
+
+/** Output budget the caller sent. Responses name it `max_output_tokens`. */
+function outputBudgetOf(body) {
+  if (!body || typeof body !== 'object') return null;
+  if (body.max_tokens != null && body.max_tokens !== '') return body.max_tokens;
+  if (body.max_output_tokens != null && body.max_output_tokens !== '') return body.max_output_tokens;
+  return null;
 }
 
 function chitDisclosure(requested, served) {
@@ -993,7 +1023,7 @@ function quoteWithinSettled(quote, settled) {
  * Next auto-route Akash row after `failedId` whose quote fits the settled amount.
  * One candidate. Null when none qualifies.
  */
-async function nextAffordableAuto(models, failedId, shape, settledAmount, priceBody) {
+async function nextAffordableAuto(models, failedId, shape, settledAmount, priceBody, quoteOpts = {}) {
   const routable = (models || []).filter(isRoutable);
   const live = routable.length ? routable : (models || []);
   const picks = [];
@@ -1004,15 +1034,19 @@ async function nextAffordableAuto(models, failedId, shape, settledAmount, priceB
   }
   const at = picks.findIndex((row) => row.id === failedId);
   const rest = at >= 0 ? picks.slice(at + 1) : picks.filter((row) => row.id !== failedId);
+  const budget = outputBudgetOf(priceBody);
   for (const cand of rest) {
     if (cand.hub !== 'akash') continue;
+    // GLM returns nothing below 256 output tokens. Do not retry onto a row the
+    // pre-settle budget check would have refused.
+    if (akashReasoningBudgetTooSmall(cand, budget)) continue;
     let quote;
     try {
       quote = await priceUSDCResolved({
         ...priceBody,
         model: cand.id,
         model_id: cand.id,
-      });
+      }, config.x402, quoteOpts || {});
     } catch {
       continue;
     }
@@ -1032,6 +1066,7 @@ async function runChatInference({
   tools = null, tool_choice = null, strict = false,
   openrouterKey = '', openrouterMode = 'missing', openrouterUser = null,
   paid = false, settledAmount = null,
+  priceBody = null, quoteOpts = null,
 }) {
   if (chatInferenceForTests) return chatInferenceForTests();
   const { models } = await getHubCatalog();
@@ -1187,7 +1222,8 @@ async function runChatInference({
         active.id,
         requestShape({ tools, messages }),
         settledAmount,
-        { messages, max_tokens, tools },
+        priceBody || { messages, max_tokens, tools },
+        quoteOpts || {},
       );
       if (retry) {
         recordFailure(active.id, { reason: result.reason });
@@ -2417,6 +2453,9 @@ async function maybeServePaidReplay(req, res, metering) {
 
 export const PAID_REFUND_MESSAGE = 'Payment collected; refund owed. Do not pay again.';
 
+/** Public text for a paid mock result. Never the provider's raw reason. */
+const PAID_MOCK_FAILURE_MESSAGE = 'Inference failed after payment was collected.';
+
 /** Remember a non-200 paid body, or drop the slot. A 200 is never stored. */
 export function applyPaidBodyIdempotency(req, res, status, body) {
   const code = body?.code || body?.error?.code;
@@ -2707,6 +2746,19 @@ function stampServedRoute(task, { requested, served, provider }) {
   if (provider) task.meta.provider = provider;
 }
 
+/**
+ * The settle-time book row names the model routed before inference. After a
+ * retry the receipt names the model that served (or last failed). Point the
+ * row at that same id so GET book and the receipt agree.
+ */
+function alignBookedModel(settleRecord, servedModel) {
+  const entry = settleRecord?.entry;
+  const served = servedModel != null ? String(servedModel) : '';
+  if (!entry || !served) return;
+  entry.model = served;
+  if (served.includes('/')) entry.hub = served.split('/')[0] || entry.hub;
+}
+
 async function respondPaidV1Failure(res, {
   task, taskId, payment, baseUrl, privateSpend = false,
   statusCode = 503, message, code = 'inference_failed',
@@ -2715,6 +2767,8 @@ async function respondPaidV1Failure(res, {
   ledger = null, registry = null, agentId = null, req = null,
   settleRecord = null,
 }) {
+  stampPaidFailureModel(res, requestedModel, resolvedModel);
+  alignBookedModel(settleRecord, resolvedModel);
   if (task) {
     task.status = 'failed';
     task.updatedAt = Date.now();
@@ -3516,6 +3570,8 @@ export function registerOpenAIRoutes(app, {
         openrouterUser: orUser,
         paid: !!metering.payment,
         settledAmount: metering.payment?.settledAmount ?? metering.payment?.amount ?? null,
+        priceBody: pricedRequestBody(req, privacyCtx),
+        quoteOpts: openRouterQuoteOpts(req, isAuthorised),
       });
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'POST /v1/chat/completions inference error');
@@ -3581,7 +3637,7 @@ export function registerOpenAIRoutes(app, {
         baseUrl,
         privateSpend,
         statusCode: 503,
-        message: inference.raw?.reason || 'Inference failed after payment was collected.',
+        message: PAID_MOCK_FAILURE_MESSAGE,
         code: 'provider_unavailable',
         requestedModel: model,
         resolvedModel: inference.resolvedModel,
@@ -3709,6 +3765,7 @@ export function registerOpenAIRoutes(app, {
       await startTaskProof(task, proveAllowed);
     }
 
+    alignBookedModel(settleRecord, echoModel);
     const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
     const receipt = await paidReceipt(req, res, metering, settleRecord, task, async () => await buildReceipt({
       task, taskId, provider, mock, proverConfigured, proveAllowed,
@@ -4087,6 +4144,8 @@ export function registerOpenAIRoutes(app, {
         openrouterUser: orUser,
         paid: !!metering.payment,
         settledAmount: metering.payment?.settledAmount ?? metering.payment?.amount ?? null,
+        priceBody: pricedRequestBody(req, privacyCtx),
+        quoteOpts: openRouterQuoteOpts(req, isAuthorised),
       });
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'POST /v1/responses inference error');
@@ -4152,7 +4211,7 @@ export function registerOpenAIRoutes(app, {
         baseUrl,
         privateSpend,
         statusCode: 503,
-        message: inference.raw?.reason || 'Inference failed after payment was collected.',
+        message: PAID_MOCK_FAILURE_MESSAGE,
         code: 'provider_unavailable',
         requestedModel: model,
         resolvedModel: inference.resolvedModel,
@@ -4243,6 +4302,7 @@ export function registerOpenAIRoutes(app, {
     });
     await startTaskProof(task, proveAllowed);
 
+    alignBookedModel(settleRecord, echoModel);
     const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
     const receipt = await paidReceipt(req, res, metering, settleRecord, task, async () => await buildReceipt({
       task, taskId, provider, mock, proverConfigured, proveAllowed,
