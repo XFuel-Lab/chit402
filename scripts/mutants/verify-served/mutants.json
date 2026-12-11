@@ -115,7 +115,7 @@
     {
       "id": "drop_chain",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "return `\\$\\{chainId\\}:\\$\\{raw\\}`;",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
       "replace": "return `${raw}`;",
       "nth": 1,
       "suite": "verify"
@@ -123,8 +123,8 @@
     {
       "id": "drop_tx",
       "file": "packages/verify/src/pending-statement.ts",
-      "find": "return `\\$\\{chainId\\}:\\$\\{raw\\}`;",
-      "replace": "return `${chainId}`;",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return `${chain}`;",
       "nth": 1,
       "suite": "verify"
     },
