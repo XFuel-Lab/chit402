@@ -2,7 +2,7 @@
   "about": "Served record on a pending statement. Each mutant is killed by a behavior assertion in test/served-record-verify.test.mjs or the MCP and SDK wording tests.",
   "timeoutSec": 180,
   "equivalents": [
-    "skip_lowercase_binding: TX_HASH accepts only lowercase, so a mixed-case hash fails the schema before the binding id is lowercased."
+    "skip_lowercase_binding: equivalent on the statement path. TX_HASH accepts only lowercase, so a mixed-case hash fails the schema before the binding id is lowercased. houseBindingId is exported and still lowercases a direct call."
   ],
   "suites": {
     "verify": {
