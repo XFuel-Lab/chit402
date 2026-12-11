@@ -877,7 +877,7 @@ const MATCHED_LINE = 'served: matched (Chit committed to these bytes at serve ti
 const MISMATCH_LINE = 'served: does not match what you supplied';
 const RECEIVED_LINE = 'received: not_signed';
 const VERDICT_INVALID_LINE = 'served: not_checked (verdict_invalid)';
-const PREDECESSOR_LINE = 'served: not_checked (predecessor_not_supplied)';
+const SALT_AND_RESPONSE_LINE = 'served: not_checked (salt_and_response_not_supplied)';
 const CHAIN_LINK = 'A superseding statement does not name the hash of the previous statement.';
 const CHAIN_BODY = 'The superseding statements do not share the copied statement fields.';
 const STATEMENT_LIST_CAP = 32;
@@ -1015,7 +1015,7 @@ function chainMessage(
       return 'The superseding statements do not share one served time.';
     }
     if (statementBinding(item.payload) !== binding) {
-      return 'The superseding statements do not share one payment binding.';
+      return 'The superseding statements do not name the same payment transaction (chain and tx hash).';
     }
   }
   const oldest = unique.filter((item) => {
@@ -1737,7 +1737,7 @@ async function finishPendingDocument(
     && !(saltGiven && responseGiven)
   ) {
     const kept = (noted.prints ?? []).filter((line) => !line.startsWith('served:'));
-    noted = { ...noted, prints: [...kept, PREDECESSOR_LINE] };
+    noted = { ...noted, prints: [...kept, SALT_AND_RESPONSE_LINE] };
   }
   return noted;
 }
