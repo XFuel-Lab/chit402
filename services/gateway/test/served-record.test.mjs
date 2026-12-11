@@ -310,6 +310,37 @@ test('local_log_index has no effect on the served digest', () => {
   assert.notEqual(digestServed(salt, `${bound}:1`, body), digestServed(salt, `${bound}:3`, body));
 });
 
+test('each served record takes a fresh salt for the same chain and tx', () => {
+  const bindingId = houseBindingId(8453, 'cd'.repeat(32));
+  const fields = { model: 'theta/qwen3', route: 'theta/qwen3', bindingId, now: 1700000000 };
+  const left = buildServedRecord({ ...fields, content: 'alpha' });
+  const right = buildServedRecord({ ...fields, content: 'beta' });
+  const again = buildServedRecord({ ...fields, content: 'alpha' });
+  assert.match(left.salt, /^[0-9a-f]{64}$/);
+  assert.match(right.salt, /^[0-9a-f]{64}$/);
+  assert.notEqual(left.salt, right.salt);
+  assert.notEqual(left.salt, again.salt);
+  assert.notEqual(left.record.digest, right.record.digest);
+  assert.notEqual(left.record.digest, again.record.digest);
+  const derived = createHash('sha256').update(bindingId).digest('hex');
+  assert.notEqual(left.salt, derived);
+  assert.notEqual(right.salt, derived);
+  assert.notEqual(again.salt, derived);
+  const bodyLeft = canonicalServedBody({ model: 'theta/qwen3', content: 'alpha', toolCalls: null, finishReason: 'stop' });
+  const bodyRight = canonicalServedBody({ model: 'theta/qwen3', content: 'beta', toolCalls: null, finishReason: 'stop' });
+  const saltLeft = Buffer.from(left.salt, 'hex');
+  const saltRight = Buffer.from(right.salt, 'hex');
+  const saltAgain = Buffer.from(again.salt, 'hex');
+  assert.equal(digestServed(saltLeft, bindingId, bodyLeft), left.record.digest);
+  assert.equal(digestServed(saltRight, bindingId, bodyRight), right.record.digest);
+  assert.equal(digestServed(saltAgain, bindingId, bodyLeft), again.record.digest);
+  assert.notEqual(digestServed(saltRight, bindingId, bodyLeft), left.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyRight), left.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyRight), right.record.digest);
+  assert.notEqual(digestServed(saltRight, bindingId, bodyLeft), right.record.digest);
+  assert.notEqual(digestServed(saltLeft, bindingId, bodyLeft), again.record.digest);
+});
+
 test('RFC 8785 sorts object keys and formats numbers', () => {
   assert.equal(rfc8785Bytes({ b: 1, a: 2 }).toString(), '{"a":2,"b":1}');
   assert.equal(rfc8785Bytes({ z: true, m: { b: 1, a: 2 } }).toString(), '{"m":{"a":2,"b":1},"z":true}');
