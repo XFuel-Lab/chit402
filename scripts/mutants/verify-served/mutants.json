@@ -1,0 +1,340 @@
+{
+  "about": "Served record on a pending statement. Each mutant is killed by a behavior assertion in test/served-record-verify.test.mjs or the MCP and SDK wording tests.",
+  "timeoutSec": 180,
+  "equivalents": [
+    "skip_lowercase_binding: equivalent on the statement path. TX_HASH accepts only lowercase, so a mixed-case hash fails the schema before the binding id is lowercased. houseBindingId is exported and still lowercases a direct call."
+  ],
+  "suites": {
+    "verify": {
+      "cwd": "packages/verify",
+      "argv": [
+        "sh",
+        "-c",
+        "./node_modules/.bin/tsc -p . --pretty false && node --test --test-concurrency=1 --test-reporter=spec test/served-record-verify.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    },
+    "mcp": {
+      "cwd": "packages/mcp",
+      "argv": [
+        "sh",
+        "-c",
+        "node --import tsx --test --test-concurrency=1 --test-reporter=spec src/__tests__/format.test.ts"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    },
+    "sdk": {
+      "cwd": "packages/sdk",
+      "argv": [
+        "sh",
+        "-c",
+        "npx tsc -p . --pretty false && node --test --test-concurrency=1 --test-reporter=spec test/pending-wording.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "drop_served_key",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(rest\\[0\\] === 'served'\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "accept_trailing_extra",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(rest\\.length !== 0\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "mismatch_looks_matched",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(digest == null \\|\\| digest !== record\\.digest\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "mismatch_fails_receipt",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[MISMATCH_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return { ...verdict, exit_code: 1, prints: [...(verdict.prints ?? []), MISMATCH_LINE, RECEIVED_LINE] };",
+      "nth": 2,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_line_digest",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(lineDigest == null \\|\\| lineDigest !== servedDigest\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "line_digest_zero",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return Buffer\\.from\\(line\\.subarray\\(start, start \\+ size\\)\\)\\.toString\\('hex'\\);",
+      "replace": "return '00'.repeat(32);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_served_time",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(item\\.payload\\.served\\?\\.served_at \\?\\? null\\) !== servedAt\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_served_digest_link",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(item\\.payload\\.served\\?\\.digest \\?\\? null\\) !== digest\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "readd_log_index",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return houseBindingId\\(payload\\.payment\\.chain_id, payload\\.payment\\.tx_hash\\);",
+      "replace": "return houseBindingId(payload.payment.chain_id, payload.payment.tx_hash) + ':' + String(payload.payment.local_log_index);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_chain",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return `${raw}`;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_tx",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return `${chain}`;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "change_served_prefix",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const SERVED_DOMAIN = 'chit402-served/v1';",
+      "replace": "const SERVED_DOMAIN = 'chit402-served/v2';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_binding_link",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(statementBinding\\(item\\.payload\\) !== binding\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "lone_supersedes_ok",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(priors\\.length === 0\\) return null;",
+      "replace": "if (false) return null;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "bad_salt_accepted",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof salt === 'string' && salt\\.length > 0 && !LEAF_HEX\\.test\\(salt\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "unknown_form_ignored",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof responseText === 'string' && !servedResponseKnown\\(responseText\\)\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_bidi_verify",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_received_line",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const RECEIVED_LINE = 'received: not_signed';",
+      "replace": "const RECEIVED_LINE = 'served: received';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "array_not_json",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "if \\(input\\.startsWith\\('\\{'\\) \\|\\| input\\.startsWith\\('\\['\\)\\)",
+      "replace": "if (input.startsWith('{'))",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_bidi_mcp",
+      "file": "packages/mcp/src/format.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "mcp"
+    },
+    {
+      "id": "drop_bidi_sdk",
+      "file": "packages/sdk/src/receipt.ts",
+      "find": "if \\(\\(code >= 0x202a && code <= 0x202e\\) \\|\\| \\(code >= 0x2066 && code <= 0x2069\\)\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "sdk"
+    },
+    {
+      "id": "skip_chain_body",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(text == null \\|\\| text !== firstText\\) return CHAIN_BODY;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_chain_iat",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(current\\.payload\\.iat < earlier\\.payload\\.iat\\) return CHAIN_LINK;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_statement_cap",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(items\\.length > STATEMENT_LIST_CAP\\)",
+      "replace": "if (false)",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "matched_on_exit_1",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[VERDICT_INVALID_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return withPrints(verdict, [MATCHED_LINE, RECEIVED_LINE]);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "always_verdict_invalid",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return withPrints\\(verdict, \\[MISMATCH_LINE, RECEIVED_LINE\\]\\);",
+      "replace": "return withPrints(verdict, [VERDICT_INVALID_LINE, RECEIVED_LINE]);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_prior_statements",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const priors = options.priorStatements \\?\\? \\[\\];",
+      "replace": "const priors: readonly unknown[] = [];",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "non_statement_array",
+      "file": "packages/verify/src/check-input.ts",
+      "find": "value.every\\(\\(item\\) => pendingSchemaOf\\(item\\) != null\\)",
+      "replace": "true",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_duplicate_hash",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(hashes\\.has\\(hash\\)\\) return CHAIN_LINK;",
+      "replace": "if (false) return CHAIN_LINK;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "skip_tool_calls_finish",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": ": \\(toolCalls \\? 'tool_calls' : 'stop'\\);",
+      "replace": ": 'stop';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "served_fifth_key",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(keys\\.length !== 4\\) return false;",
+      "replace": "if (false) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "served_at_not_integer",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(!safeInt\\(row\\.served_at\\)\\) return false;",
+      "replace": "if (false) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "empty_route_ok",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof row\\.route !== 'string' \\|\\| row\\.route\\.length === 0 \\|\\| row\\.route\\.length > 300\\) return false;",
+      "replace": "if (typeof row.route !== 'string' || row.route.length > 300) return false;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "supersedes_not_hex",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(typeof row\\.supersedes !== 'string' \\|\\| !LEAF_HEX\\.test\\(row\\.supersedes\\)\\)",
+      "replace": "if (typeof row.supersedes !== 'string')",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_format_verify",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_format_mcp",
+      "file": "packages/mcp/src/format.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "mcp"
+    },
+    {
+      "id": "drop_format_sdk",
+      "file": "packages/sdk/src/receipt.ts",
+      "find": "if \\(\\(code >= 0x200b && code <= 0x200f\\) \\|\\| code === 0x061c \\|\\| code === 0xfeff\\) continue;",
+      "replace": "if (false) continue;",
+      "nth": 1,
+      "suite": "sdk"
+    }
+  ]
+}

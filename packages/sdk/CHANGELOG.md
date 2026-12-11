@@ -6,7 +6,7 @@ All notable changes to the Chit402 SDK are documented here. This project adheres
 ## 0.6.1
 
 ### Added
-- `renderPendingStatement` shows a body that carries `chit402_pending` as a signed promise that is still awaiting an anchor, with the unsigned copies of `pending_id`, the deadline, and `verify_url`. `renderPaymentOutcomeHeld` is the 409 `payment_outcome_held` sentence: the payment was received, the completion cannot be resent, do not pay again, and fetch the statement from `verify_url` with the original payment header. `submitTaskWithPayment` uses that sentence before the generic pending hold. Not published.
+- `renderPendingStatement` shows a body that carries `chit402_pending` as a signed promise that is still awaiting an anchor, with the unsigned copies of `pending_id`, the deadline, and `verify_url`. `renderPaymentOutcomeHeld` is the 409 `payment_outcome_held` sentence: the payment was received, the completion cannot be resent, do not pay again, and fetch the statement from `verify_url` with the original payment header. `submitTaskWithPayment` uses that sentence before the generic pending hold. Unsigned copies also drop bidi overrides and isolates, and U+200B through U+200F, U+061C, and U+FEFF. Not published.
 
 ### Changed
 - Version bump so `xfuel-mcp` can depend on `xfuel-sdk` ^0.6.1. The package already published as `xfuel-sdk` 0.6.0 is a different build and is not this release. `DEFAULT_BASE_URL` stays `https://api.chit402.com`. The MCP server does not read that constant. Publish this before `xfuel-mcp` 0.6.0. Not published from this change.

@@ -14,6 +14,8 @@ function safeCopy(value: string): string {
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) continue;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue;
+    if ((code >= 0x200b && code <= 0x200f) || code === 0x061c || code === 0xfeff) continue;
     out += ch;
     if (out.length >= COPY_CAP) break;
   }
@@ -72,13 +74,13 @@ export function describeHold(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null;
   const body = data as { pending_id?: unknown; verify_url?: unknown; status?: unknown; message?: unknown; code?: unknown };
   if (body.code === 'payment_outcome_held') return HELD_LINE;
-  const pendingId = typeof body.pending_id === 'string' ? body.pending_id : '';
+  const pendingId = typeof body.pending_id === 'string' ? safeCopy(body.pending_id) : '';
   if (!pendingId) {
     return body.message === 'Do not pay again.' ? 'Do not pay again.' : null;
   }
   const refund = body.status === 'refund_owed';
   const url = typeof body.verify_url === 'string' ? body.verify_url : '';
-  const urlPart = url ? ` verify_url: ${url}.` : '';
+  const urlPart = url ? ` verify_url: ${safeCopy(url)}.` : '';
   return refund
     ? `Refund owed. Do not pay again. pending_id: ${pendingId}.${urlPart}`
     : `Payment is pending. Do not pay again. pending_id: ${pendingId}.${urlPart}`;

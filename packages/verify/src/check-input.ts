@@ -9,7 +9,10 @@ import {
   barePendingVerdict,
   isBarePendingJws,
   pendingSchemaOf,
+  servedUsageVerdict,
   verifyPendingDocument,
+  verifyStatementList,
+  annotateServed,
 } from './pending-statement.js';
 import {
   verifyReceipt,
@@ -135,7 +138,7 @@ export function receiptUrlAllowed(raw: string): boolean {
 export function classifyReceiptInput(raw: string): ReceiptInputKind {
   const input = String(raw ?? '').trim();
   if (input === '-') return 'stdin';
-  if (input.startsWith('{')) return 'json';
+  if (input.startsWith('{') || input.startsWith('[')) return 'json';
   if (/^https?:\/\//i.test(input)) return 'url';
   if (RECEIPT_ID_RE.test(input)) return 'id';
   return 'other';
@@ -882,6 +885,10 @@ export interface CheckReceiptOptions {
   releasedPath?: string | null;
   /** Library form of the released receipt. A `{` string is JSON, not a path. */
   releasedText?: string | null;
+  /** Saved response JSON. The CLI reads `--served-response`. */
+  servedResponseText?: string | null;
+  /** 64 lowercase hex from `--served-salt`. */
+  servedSalt?: string | null;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -959,7 +966,20 @@ async function logTimeCheck(
   });
 }
 
+function isPendingStatementList(value: unknown): value is unknown[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => pendingSchemaOf(item) != null);
+}
+
+function servedOptions(options: CheckReceiptOptions) {
+  return {
+    servedResponseText: options.servedResponseText ?? null,
+    servedSalt: options.servedSalt ?? null,
+  };
+}
+
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
+  const usage = servedUsageVerdict(packageVersion(), options.servedSalt, options.servedResponseText);
+  if (usage) return linesOutcome(usage);
   const publicInput = options.publicInput === true;
   const target = publicInput ? String(raw ?? '').trim() : String(raw ?? '');
   if (isBarePendingJws(target)) {
@@ -986,7 +1006,11 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
           reason: failure.reason,
         };
       }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (Array.isArray(parsed)) {
+        receipt = parsed as unknown as XFuelReceipt;
+        receiptOrigin = null;
+        rawText = body;
+      } else if (!parsed || typeof parsed !== 'object') {
         return {
           verdict: stderrVerdict('unreadable'),
           lines: [],
@@ -1027,6 +1051,23 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   }
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
+  if (isPendingStatementList(receipt)) {
+    const verdict = await verifyStatementList(receipt, rawText, {
+      version: packageVersion(),
+      now: options.now,
+      releasedPath: options.releasedPath ?? null,
+      releasedText: options.releasedText ?? null,
+      issuerHistoryBytes: options.issuerHistoryBytes ?? null,
+      trustedKids,
+      rpcUrl: options.rpcUrl,
+      rpcUrls: options.rpcUrls,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      snapshotOptions: options,
+      ...servedOptions(options),
+    });
+    return linesOutcome(verdict);
+  }
   if (pendingSchemaOf(receipt)) {
     const verdict = await verifyPendingDocument(receipt, rawText, {
       version: packageVersion(),
@@ -1040,6 +1081,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       env: options.env,
       fetchImpl: options.fetchImpl,
       snapshotOptions: options,
+      ...servedOptions(options),
     });
     return linesOutcome(verdict);
   }
@@ -1230,7 +1272,29 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     };
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
-  return linesOutcome(noteNonPending(verdict, receipt, options));
+  return linesOutcome(noteNonPending(annotateLegacyServed(verdict, result, options), receipt, options));
+}
+
+function annotateLegacyServed(
+  verdict: VerifyVerdict,
+  result: { issuer_signature?: { valid?: boolean; payload?: Record<string, unknown> } },
+  options: CheckReceiptOptions,
+): VerifyVerdict {
+  const payload = result.issuer_signature?.valid === true ? result.issuer_signature.payload : null;
+  const output = payload && typeof payload.output === 'object' && payload.output
+    ? payload.output as { served?: unknown }
+    : null;
+  const payment = payload && typeof payload.payment === 'object' && payload.payment
+    ? payload.payment as { ref?: unknown }
+    : null;
+  const binding = typeof payment?.ref === 'string' ? payment.ref : null;
+  return annotateServed(verdict, {
+    record: output?.served ?? null,
+    bindingId: binding,
+    responseText: options.servedResponseText,
+    salt: options.servedSalt,
+    legacy: true,
+  });
 }
 
 function stderrVerdict(reason: string): VerifyVerdict {
