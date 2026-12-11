@@ -250,8 +250,8 @@
     {
       "id": "swap_binding_ids",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "const bindingId = v13\\n      \\? houseBindingId\\(payment\\.chainId, payment\\.observation\\?\\.txHash \\|\\| payment\\.txHash, payment\\.observation\\?\\.localLogIndex\\)\\n      : \\(typeof payment\\.ref === 'string' && payment\\.ref\\.length > 0 \\? payment\\.ref : null\\);",
-      "replace": "const bindingId = v13\n      ? (typeof payment.ref === 'string' && payment.ref.length > 0 ? payment.ref : null)\n      : houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash, payment.observation?.localLogIndex);",
+      "find": "const bindingId = v13\\n      \\? houseBindingId\\(payment\\.chainId, payment\\.observation\\?\\.txHash \\|\\| payment\\.txHash\\)\\n      : \\(typeof payment\\.ref === 'string' && payment\\.ref\\.length > 0 \\? payment\\.ref : null\\);",
+      "replace": "const bindingId = v13\n      ? (typeof payment.ref === 'string' && payment.ref.length > 0 ? payment.ref : null)\n      : houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash);",
       "nth": 1,
       "suite": "sr"
     },
@@ -716,6 +716,38 @@
       "file": "services/gateway/src/v13-anchor-scheduler.js",
       "find": "if \\(!attemptsSet && !notBeforeSet\\) return;\\n",
       "replace": "",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "readd_local_log_index",
+      "file": "services/gateway/src/served-record.js",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return `${chain}:${raw}:${arguments[2]}`;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_chain_from_binding",
+      "file": "services/gateway/src/served-record.js",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return raw;",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "drop_tx_from_binding",
+      "file": "services/gateway/src/served-record.js",
+      "find": "return `\\$\\{chain\\}:\\$\\{raw\\}`;",
+      "replace": "return String(chain);",
+      "nth": 1,
+      "suite": "sr"
+    },
+    {
+      "id": "change_domain_prefix",
+      "file": "services/gateway/src/served-record.js",
+      "find": "export const SERVED_DOMAIN = 'chit402-served/v1';",
+      "replace": "export const SERVED_DOMAIN = 'chit402-served/v2';",
       "nth": 1,
       "suite": "sr"
     }
