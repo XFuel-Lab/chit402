@@ -38,6 +38,7 @@ const { registerBoardRoutes } = await import('../src/board-routes.js');
 const { registerBoardJobRoutes } = await import('../src/board-job-routes.js');
 const { BoardPostStore } = await import('../src/board-posts.js');
 const { BoardJobStore } = await import('../src/board-jobs.js');
+const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { AgentRegistry } = await import('../src/agent-registry.js');
 const { UsageSettledLedger } = await import('../src/usage-settled.js');
 const { bindBookVerifier } = await import('../src/agent-book.js');
@@ -70,6 +71,12 @@ async function post(url, { headers = {}, body = {}, payment = undefined, nonce =
 }
 
 before(async () => {
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   setForeignIngestVerifyForTests(async (args) => ({
     valid: true,
     payer: args?.payer || WALLET_A,

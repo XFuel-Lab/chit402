@@ -55,7 +55,7 @@ const { sendCheckpointKms } = await import('../src/checkpoint-kms.js');
 const { createS3Client } = await import('../src/receipt-log-s3.js');
 const { KMSClient } = await import('@aws-sdk/client-kms');
 const { ethereumAddress } = await import('../../../packages/cs2-core/ecdsa/index.js');
-const { buildReceipt: buildV1Receipt, meteringPaymentFromDecision, registerOpenAIRoutes } = await import('../src/openai-gateway.js');
+const { buildReceipt: buildV1Receipt, meteringPaymentFromDecision, registerOpenAIRoutes, setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { checkMainnetPack, createAddress, checkpointDomain } = await import('../../../deploy/chit-simple/mainnet-pack/check-deploy.mjs');
 const {
   POST_HARDENING_RUNTIME_HASHES,
@@ -1207,6 +1207,12 @@ test('B8 a paid hook throw is retryable JSON, 202 with a hold and 503 without', 
   config.x402.baseRpcUrl = rpc.url;
   config.x402.apiKey = 'testkey';
   installEchoChainReader();
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   let server;
   try {
     const app = express();
@@ -1295,6 +1301,7 @@ test('B8 a paid hook throw is retryable JSON, 202 with a hold and 503 without', 
     assert.equal(held.text.toLowerCase().includes('retry-after'), false);
     assert.equal(pendingOpen(held.body.pending_id), false);
   } finally {
+    setChatInferenceForTests(null);
     setV13Runtime(null);
     clearChainReaderForTests();
     Object.assign(config.x402, prev);

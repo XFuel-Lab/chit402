@@ -190,7 +190,13 @@ async function bootGateway(box) {
   const lag = await startLagRpc({ lag: 450, latest: 1000, salt: 'fa' });
   const { default: config } = await import('../src/config.js');
   const express = (await import('express')).default;
-  const { registerOpenAIRoutes } = await import('../src/openai-gateway.js');
+  const { registerOpenAIRoutes, setChatInferenceForTests } = await import('../src/openai-gateway.js');
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   const prev = { ...config.x402 };
   config.x402.enabled = true;
   config.x402.meterV1 = true;

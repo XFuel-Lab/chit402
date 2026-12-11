@@ -112,6 +112,7 @@ const { encodeX402PaymentResponseHeader } = await import('../src/x402-adapter.js
 const { toCaip2Network } = await import('../src/x402-facilitator.js');
 const { initAIListener } = await import('../src/ai-listener.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
+const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { verifyReceiptEcdsaWithJwks, decodeReceiptClaims } = await import('../src/receipt.js');
 
 test('encodeX402PaymentResponseHeader matches the settle-response shape for Base and Solana', async () => {
@@ -151,6 +152,12 @@ const chatBody = {
 };
 
 before(async () => {
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   resetHubCatalogCache();
   await initAIListener();
   const app = await createApp();

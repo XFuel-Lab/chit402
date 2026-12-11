@@ -933,22 +933,33 @@ export function isRoutable(m) {
  *   and house-resale familiar names still resolve. `openrouter/*` is never a substitution.
  * @returns {{ ok: true, model: CatalogModel, requested: string } | { ok: false, reason: string, requested: string, hint?: string, available?: string[] }}
  */
+/**
+ * True when the caller asked for automatic routing: `xfuel/auto`, the same
+ * names the auto branch accepts, or an alias-table row whose target is auto.
+ * Strict mode ignores the alias table.
+ * @param {string} modelId
+ * @param {{ strict?: boolean }} [opts]
+ */
+export function isAutoModelRequest(modelId, { strict = false } = {}) {
+  const requested = String(modelId || '').trim() || 'xfuel/auto';
+  const lower = requested.toLowerCase();
+  const tableAlias = strict ? null : matchModelAlias(requested);
+  return requested === 'xfuel/auto'
+    || lower === 'chit/auto'
+    || lower === 'chit-auto'
+    || lower === 'auto'
+    || lower === 'xfuel-auto'
+    || lower === 'default'
+    || tableAlias?.target === AUTO_ALIAS_TARGET;
+}
+
 export function resolveCatalogModel(modelId, models, opts = {}) {
   const requested = String(modelId || '').trim() || 'xfuel/auto';
   const modality = opts.modality || null;
   const strict = opts.strict === true;
   const lower = requested.toLowerCase();
 
-  const tableAlias = strict ? null : matchModelAlias(requested);
-  if (
-    requested === 'xfuel/auto'
-    || lower === 'chit/auto'
-    || lower === 'chit-auto'
-    || lower === 'auto'
-    || lower === 'xfuel-auto'
-    || lower === 'default'
-    || tableAlias?.target === AUTO_ALIAS_TARGET
-  ) {
+  if (isAutoModelRequest(requested, { strict })) {
     // Never auto-route to a model the hub says has no workers. theta/qwen3 is
     // also omitted from autoPreferenceFor — it often reports workers yet 409s.
     // Explicit `theta/qwen3` still resolves; only the automatic choice is filtered.

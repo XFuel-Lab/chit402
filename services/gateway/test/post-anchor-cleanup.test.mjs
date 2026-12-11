@@ -18,6 +18,7 @@ import {
   openPaidHouseTask,
   registerOpenAIRoutes,
   rememberV13Target,
+  setChatInferenceForTests,
   v13PaidHookFailure,
 } from '../src/openai-gateway.js';
 import { PersistentTaskStore } from '../src/task-store.js';
@@ -31,6 +32,12 @@ import { ANCHOR_TICK_MS, runAnchorTick, startV13AnchorScheduler, stopV13AnchorSc
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
+setChatInferenceForTests(() => ({
+  content: 'ok',
+  provider: 'theta-edgecloud',
+  mock: false,
+  raw: {},
+}));
 
 // The mutant runner reads a pipe. Block until the first lock and retire
 // assertions have been written, then the slow tests turn this off.

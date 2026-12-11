@@ -30,7 +30,10 @@ import {
   acceptDelegationProof,
 } from './session-delegation.js';
 import { apiKeyHashFromReq, cacheNamespace } from './buyer-attr.js';
-import { getHubCatalog, resolveCatalogModel, requestShape, toOpenAIList, modelSubstitution } from './hub-catalog.js';
+import {
+  getHubCatalog, resolveCatalogModel, requestShape, toOpenAIList, modelSubstitution,
+  isAutoModelRequest, autoPreferenceFor, pickAutoPreference, isRoutable,
+} from './hub-catalog.js';
 import { recordSuccess, recordFailure } from './provider-health.js';
 import {
   inferEdgeCloud,
@@ -913,6 +916,7 @@ async function getRouterHandler() {
 }
 
 let chatInferenceForTests = null;
+let akashInferForTests = null;
 
 /** Test-only. Production refuses the override. */
 export function setChatInferenceForTests(fn) {
@@ -920,6 +924,101 @@ export function setChatInferenceForTests(fn) {
     throw new Error('chat inference override is test-only');
   }
   chatInferenceForTests = typeof fn === 'function' ? fn : null;
+}
+
+/** Test-only stand-in for inferAkashML. Production refuses the override. */
+export function setAkashInferForTests(fn) {
+  if (!testSwitchesOn()) {
+    throw new Error('akash infer override is test-only');
+  }
+  akashInferForTests = typeof fn === 'function' ? fn : null;
+}
+
+/**
+ * Paid AkashML budget. Free calls omit timeoutMs so inferAkashML keeps its default.
+ * OPENAI_GATEWAY_PAID_AKASH_TIMEOUT_MS overrides; unset uses 20000.
+ */
+function paidAkashTimeoutMs(env = process.env) {
+  const n = parseInt(env.OPENAI_GATEWAY_PAID_AKASH_TIMEOUT_MS, 10);
+  return Number.isFinite(n) && n > 0 ? n : 20_000;
+}
+
+/** Akash GLM rows return no answer below this output budget. */
+const REASONING_MIN_OUTPUT_TOKENS = 256;
+
+function akashReasoningBudgetTooSmall(cat, maxTokens) {
+  if (!cat || cat.hub !== 'akash') return false;
+  const hay = `${cat.id} ${cat.alias || ''}`;
+  if (!/(?:zai-org\/)?GLM-\d|glm_\d/i.test(hay)) return false;
+  const n = Number(maxTokens);
+  return Number.isFinite(n) && n > 0 && n < REASONING_MIN_OUTPUT_TOKENS;
+}
+
+function sendMaxTokensTooSmall(res, cat, maxTokens) {
+  return res.status(400).json({
+    error: {
+      message: `akash/${cat.alias} is a reasoning model: max_tokens=${maxTokens} was consumed by `
+        + 'internal reasoning before any answer was emitted. Raise max_tokens and retry.',
+      type: 'invalid_request_error',
+      code: 'max_tokens_too_small',
+    },
+  });
+}
+
+/** True when a paid caller mistake is the GLM output budget. Sends the 400 and returns true. */
+function rejectPaidReasoningBudget(res, cat, maxTokens, paymentHeader) {
+  if (!paymentHeader || !akashReasoningBudgetTooSmall(cat, maxTokens)) return false;
+  sendMaxTokensTooSmall(res, cat, maxTokens);
+  return true;
+}
+
+function upstreamRetryable(reason) {
+  const code = String(reason || '');
+  if (code === 'timeout' || code === 'network_error') return true;
+  const http = /^http_(\d{3})$/.exec(code);
+  if (!http) return false;
+  const status = Number(http[1]);
+  return status >= 500 && status <= 599;
+}
+
+function quoteWithinSettled(quote, settled) {
+  try {
+    return BigInt(quote) <= BigInt(settled);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Next auto-route Akash row after `failedId` whose quote fits the settled amount.
+ * One candidate. Null when none qualifies.
+ */
+async function nextAffordableAuto(models, failedId, shape, settledAmount, priceBody) {
+  const routable = (models || []).filter(isRoutable);
+  const live = routable.length ? routable : (models || []);
+  const picks = [];
+  for (const pref of autoPreferenceFor(shape)) {
+    const cand = pickAutoPreference(pref, live);
+    if (!cand || picks.some((row) => row.id === cand.id)) continue;
+    picks.push(cand);
+  }
+  const at = picks.findIndex((row) => row.id === failedId);
+  const rest = at >= 0 ? picks.slice(at + 1) : picks.filter((row) => row.id !== failedId);
+  for (const cand of rest) {
+    if (cand.hub !== 'akash') continue;
+    let quote;
+    try {
+      quote = await priceUSDCResolved({
+        ...priceBody,
+        model: cand.id,
+        model_id: cand.id,
+      });
+    } catch {
+      continue;
+    }
+    if (quoteWithinSettled(quote, settledAmount)) return cand;
+  }
+  return null;
 }
 
 /**
@@ -932,6 +1031,7 @@ async function runChatInference({
   model, messages, max_tokens, temperature, allowFallback: fb, cacheNs = null,
   tools = null, tool_choice = null, strict = false,
   openrouterKey = '', openrouterMode = 'missing', openrouterUser = null,
+  paid = false, settledAmount = null,
 }) {
   if (chatInferenceForTests) return chatInferenceForTests();
   const { models } = await getHubCatalog();
@@ -1003,7 +1103,7 @@ async function runChatInference({
       { hub: 'theta', model: cat.alias, reason: result.reason, fallback: fb },
       'openai-gateway: preferred hub miss',
     );
-    if (!fb) {
+    if (!fb || paid) {
       return {
         content: '',
         provider: 'theta-edgecloud',
@@ -1021,67 +1121,102 @@ async function runChatInference({
 
   // AkashML hub — OpenAI-compatible chat only.
   if (cat.hub === 'akash' && akashmlApiKey()) {
-    const result = await inferAkashML({
-      model: cat.alias,
-      messages,
-      max_tokens,
-      temperature,
-      tools,
-      tool_choice,
-      cacheNamespace: cacheNs,
-    });
-    if (result.ok) {
-      recordSuccess(cat.id);
+    const runAkash = (entry) => {
+      const opts = {
+        model: entry.alias,
+        messages,
+        max_tokens,
+        temperature,
+        tools,
+        tool_choice,
+        cacheNamespace: cacheNs,
+      };
+      if (paid) opts.timeoutMs = paidAkashTimeoutMs();
+      const infer = akashInferForTests || inferAkashML;
+      return infer(opts);
+    };
+    const akashAnswer = (modelId, result) => {
+      recordSuccess(modelId);
       return {
         content: result.output,
         toolCalls: result.toolCalls || null,
         provider: 'akash-network',
         mock: false,
-        resolvedModel,
+        resolvedModel: modelId,
         raw: result,
       };
-    }
-    // Truncation means the provider worked and the request was under-budgeted.
-    // Failing over would bill a second provider for the same mistake, and a mock
-    // blaming "transient capacity" hides the real cause — so answer honestly
-    // whether or not fallback is allowed.
-    if (result.reason === 'truncated') {
+    };
+    const akashTruncated = (entry, modelId, result) => {
       logger.warn(
-        { hub: 'akash', model: cat.alias, finish_reason: result.finish_reason, usage: result.usage },
+        { hub: 'akash', model: entry.alias, finish_reason: result.finish_reason, usage: result.usage },
         'openai-gateway: max_tokens too small for a reasoning model — not failing over',
       );
       return {
         content: '',
         provider: 'akash-network',
         mock: true,
-        resolvedModel,
+        resolvedModel: modelId,
         raw: result,
         error: {
           status: 400,
           code: 'max_tokens_too_small',
-          message: `akash/${cat.alias} is a reasoning model: max_tokens=${max_tokens} was consumed by `
+          message: `akash/${entry.alias} is a reasoning model: max_tokens=${max_tokens} was consumed by `
             + 'internal reasoning before any answer was emitted. Raise max_tokens and retry.',
         },
       };
+    };
+
+    let active = cat;
+    let activeModel = resolvedModel;
+    let result = await runAkash(active);
+    if (result.ok) return akashAnswer(activeModel, result);
+    // Truncation means the provider worked and the request was under-budgeted.
+    // Failing over would bill a second provider for the same mistake, and a mock
+    // blaming "transient capacity" hides the real cause — so answer honestly
+    // whether or not fallback is allowed.
+    if (result.reason === 'truncated') return akashTruncated(active, activeModel, result);
+
+    // One retry, only for an auto route that is not in strict mode, and only
+    // onto a later preference whose quote fits the amount already settled.
+    const autoRoute = paid && !strict && settledAmount != null && settledAmount !== ''
+      && isAutoModelRequest(model, { strict: false })
+      && upstreamRetryable(result.reason);
+    if (autoRoute) {
+      const retry = await nextAffordableAuto(
+        models,
+        active.id,
+        requestShape({ tools, messages }),
+        settledAmount,
+        { messages, max_tokens, tools },
+      );
+      if (retry) {
+        recordFailure(active.id, { reason: result.reason });
+        active = retry;
+        activeModel = retry.id;
+        result = await runAkash(active);
+        if (result.ok) return akashAnswer(activeModel, result);
+        if (result.reason === 'truncated') return akashTruncated(active, activeModel, result);
+      }
     }
+
     // A truncation is the caller's budget, not the provider's health, and is
     // returned above — so anything reaching here is the provider failing us.
-    recordFailure(cat.id, { reason: result.reason });
+    recordFailure(active.id, { reason: result.reason });
     logger.warn(
-      { hub: 'akash', model: cat.alias, reason: result.reason, fallback: fb },
+      { hub: 'akash', model: active.alias, reason: result.reason, fallback: fb },
       'openai-gateway: preferred hub miss',
     );
-    if (!fb) {
+    if (!fb || paid) {
       return {
         content: '',
         provider: 'akash-network',
         mock: true,
-        resolvedModel,
+        resolvedModel: activeModel,
         raw: result,
         error: {
           status: 503,
           code: 'provider_unavailable',
-          message: `akash/${cat.alias} failed (${result.reason}). Set allow_fallback or retry.`,
+          message: `akash/${active.alias} failed (${result.reason}). Set allow_fallback or retry.`,
         },
       };
     }
@@ -1154,7 +1289,8 @@ async function runChatInference({
   }
 
   // Optional multi-tier fallthrough (Web2 / other DePIN) when allowed.
-  if (fb) {
+  // Paid calls never take the mock echo below.
+  if (fb && !paid) {
     let providerConfigured = false;
     try {
       const handler = await getRouterHandler();
@@ -1191,6 +1327,21 @@ async function runChatInference({
       : 'No DePIN provider is configured (set THETA_EDGECLOUD_API_KEY, AKASHML_API_KEY, or a fallback tier).';
     const content = `[Chit mock] ${reason} Echoing prompt: ${messagesToText(messages).slice(0, 200)}`;
     return { content, provider: 'mock', mock: true, resolvedModel, raw: { mock: true, providerConfigured, reason } };
+  }
+
+  if (paid) {
+    return {
+      content: '',
+      provider: 'mock',
+      mock: true,
+      resolvedModel,
+      raw: { mock: true },
+      error: {
+        status: 503,
+        code: 'provider_unavailable',
+        message: 'Preferred hub unavailable.',
+      },
+    };
   }
 
   return {
@@ -3217,6 +3368,9 @@ export function registerOpenAIRoutes(app, {
     if (wantsTools && chatRoute.model.hub === 'theta') {
       return sendToolsUnsupported(res, chatRoute.model.id);
     }
+    if (rejectPaidReasoningBudget(res, chatRoute.model, clampMaxTokens(max_tokens), paymentHeader)) {
+      return undefined;
+    }
     const servedModel = chatRoute.model.id;
     const requestedModel = namedModel(model) || 'xfuel/auto';
     applySubstitutionHeaders(res, modelSubstitution(requestedModel, servedModel));
@@ -3360,6 +3514,8 @@ export function registerOpenAIRoutes(app, {
         openrouterKey: orAccess.apiKey,
         openrouterMode: orAccess.mode,
         openrouterUser: orUser,
+        paid: !!metering.payment,
+        settledAmount: metering.payment?.settledAmount ?? metering.payment?.amount ?? null,
       });
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'POST /v1/chat/completions inference error');
@@ -3414,6 +3570,26 @@ export function registerOpenAIRoutes(app, {
           type: 'invalid_request_error',
           code: inference.error.code,
         },
+      });
+    }
+
+    if (metering.payment && inference.provider === 'mock') {
+      return await respondPaidV1Failure(res, {
+        task: paidTask,
+        taskId,
+        payment: metering.payment,
+        baseUrl,
+        privateSpend,
+        statusCode: 503,
+        message: inference.raw?.reason || 'Inference failed after payment was collected.',
+        code: 'provider_unavailable',
+        requestedModel: model,
+        resolvedModel: inference.resolvedModel,
+        provider: 'mock',
+        ledger,
+        registry,
+        req,
+        settleRecord,
       });
     }
 
@@ -3546,6 +3722,7 @@ export function registerOpenAIRoutes(app, {
       return undefined;
     }
     if (receipt.chit402Pending) {
+      applySubstitutionHeaders(res, modelSubstitution(requestedModel, echoModel));
       const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, task, {
         id,
         object: 'chat.completion',
@@ -3776,6 +3953,9 @@ export function registerOpenAIRoutes(app, {
     if (wantsTools && chatRoute.model.hub === 'theta') {
       return sendToolsUnsupported(res, chatRoute.model.id);
     }
+    if (rejectPaidReasoningBudget(res, chatRoute.model, clampMaxTokens(max_output_tokens), paymentHeader)) {
+      return undefined;
+    }
     const servedModel = chatRoute.model.id;
     const requestedModel = namedModel(model) || 'xfuel/auto';
     applySubstitutionHeaders(res, modelSubstitution(requestedModel, servedModel));
@@ -3905,6 +4085,8 @@ export function registerOpenAIRoutes(app, {
         openrouterKey: orAccess.apiKey,
         openrouterMode: orAccess.mode,
         openrouterUser: orUser,
+        paid: !!metering.payment,
+        settledAmount: metering.payment?.settledAmount ?? metering.payment?.amount ?? null,
       });
     } catch (err) {
       logger.error({ err, reqId: req.id }, 'POST /v1/responses inference error');
@@ -3959,6 +4141,26 @@ export function registerOpenAIRoutes(app, {
           type: 'invalid_request_error',
           code: inference.error.code,
         },
+      });
+    }
+
+    if (metering.payment && inference.provider === 'mock') {
+      return await respondPaidV1Failure(res, {
+        task: paidTask,
+        taskId,
+        payment: metering.payment,
+        baseUrl,
+        privateSpend,
+        statusCode: 503,
+        message: inference.raw?.reason || 'Inference failed after payment was collected.',
+        code: 'provider_unavailable',
+        requestedModel: model,
+        resolvedModel: inference.resolvedModel,
+        provider: 'mock',
+        ledger,
+        registry,
+        req,
+        settleRecord,
       });
     }
 
@@ -4054,6 +4256,7 @@ export function registerOpenAIRoutes(app, {
       return undefined;
     }
     if (receipt.chit402Pending) {
+      applySubstitutionHeaders(res, modelSubstitution(requestedModel, echoModel));
       const shaped = toResponsesOutput(content, toolCalls);
       const sent = await sendPendingCompletion(res, req, metering, receipt.chit402Pending, task, {
         id,
