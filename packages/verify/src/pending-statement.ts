@@ -689,12 +689,11 @@ function rfc8785Bytes(value: unknown): Buffer | null {
   return Buffer.from(text, 'utf8');
 }
 
-function houseBindingId(chainId: number, txHash: string, localLogIndex: number): string | null {
+function houseBindingId(chainId: number, txHash: string): string | null {
   if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
   const raw = String(txHash || '').toLowerCase().split(':').pop()?.replace(/^0x/, '') ?? '';
   if (!LEAF_HEX.test(raw)) return null;
-  if (!Number.isSafeInteger(localLogIndex) || localLogIndex < 0) return null;
-  return `${chainId}:${raw}:${localLogIndex}`;
+  return `${chainId}:${raw}`;
 }
 
 function digestServed(salt: Buffer, bindingId: string, canonical: Buffer): string | null {
@@ -896,7 +895,7 @@ function payloadFromTrusted(value: unknown, verdict: VerifyVerdict): StatementPa
 }
 
 function statementBinding(payload: StatementPayload): string | null {
-  return houseBindingId(payload.payment.chain_id, payload.payment.tx_hash, payload.payment.local_log_index);
+  return houseBindingId(payload.payment.chain_id, payload.payment.tx_hash);
 }
 
 export function annotateServed(
@@ -949,7 +948,7 @@ function jwsHash(jws: string): string {
   return createHash('sha256').update(Buffer.from(jws, 'utf8')).digest('hex');
 }
 
-function chainBody(payload: StatementPayload): Record<string, unknown> {
+export function chainBody(payload: StatementPayload): Record<string, unknown> {
   return {
     schema: payload.schema,
     state: payload.state,
@@ -1714,10 +1713,13 @@ async function finishPendingDocument(
     legacy: false,
   });
   const priors = options.priorStatements ?? [];
+  const saltGiven = typeof options.servedSalt === 'string' && options.servedSalt.length > 0;
+  const responseGiven = typeof options.servedResponseText === 'string';
   if (
     options.chainCheck !== false
     && typeof payload.supersedes === 'string'
     && priors.length === 0
+    && !(saltGiven && responseGiven)
   ) {
     const kept = (noted.prints ?? []).filter((line) => !line.startsWith('served:'));
     noted = { ...noted, prints: [...kept, PREDECESSOR_LINE] };
