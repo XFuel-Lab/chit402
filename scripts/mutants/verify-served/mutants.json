@@ -105,6 +105,38 @@
       "suite": "verify"
     },
     {
+      "id": "readd_log_index",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return houseBindingId\\(payload\\.payment\\.chain_id, payload\\.payment\\.tx_hash\\);",
+      "replace": "return houseBindingId(payload.payment.chain_id, payload.payment.tx_hash) + ':' + String(payload.payment.local_log_index);",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_chain",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return `\\$\\{chainId\\}:\\$\\{raw\\}`;",
+      "replace": "return `${raw}`;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "drop_tx",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "return `\\$\\{chainId\\}:\\$\\{raw\\}`;",
+      "replace": "return `${chainId}`;",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
+      "id": "change_served_prefix",
+      "file": "packages/verify/src/pending-statement.ts",
+      "find": "const SERVED_DOMAIN = 'chit402-served/v1';",
+      "replace": "const SERVED_DOMAIN = 'chit402-served/v2';",
+      "nth": 1,
+      "suite": "verify"
+    },
+    {
       "id": "skip_binding_link",
       "file": "packages/verify/src/pending-statement.ts",
       "find": "if \\(statementBinding\\(item\\.payload\\) !== binding\\)",
