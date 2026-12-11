@@ -184,6 +184,100 @@ const CHAT_COMPLETIONS_OUTPUT_EXAMPLE = {
   xfuel: { verify_url: 'https://api.chit402.com/receipt/chit-abc123' },
 };
 
+/** Example POST /v1/responses body advertised to Bazaar buyers. */
+const RESPONSES_BODY_EXAMPLE = {
+  model: 'xfuel/auto',
+  input: 'Hello',
+  max_output_tokens: 500,
+};
+
+/**
+ * JSON Schema for the Responses API POST body (bazaar.schema).
+ * Mirrors RESPONSES_INPUT_SCHEMA in x402-discovery.js.
+ */
+const RESPONSES_BODY_SCHEMA = {
+  type: 'object',
+  properties: {
+    model: {
+      type: 'string',
+      example: 'xfuel/auto',
+      description: 'Model id; xfuel/auto aliases to a live catalog route',
+    },
+    input: {
+      oneOf: [
+        { type: 'string', description: 'A single prompt string' },
+        {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              role: { type: 'string', enum: ['system', 'user', 'assistant'] },
+              content: { type: 'string' },
+            },
+            required: ['role', 'content'],
+          },
+          description: 'Array of message objects',
+        },
+      ],
+      description: 'Prompt string or array of messages',
+    },
+    max_output_tokens: { type: 'integer', description: 'Maximum tokens to generate' },
+    temperature: { type: 'number', minimum: 0, maximum: 2 },
+  },
+  required: ['input'],
+};
+
+/**
+ * Example POST /v1/responses 200 body. Same top-level keys as the live
+ * Responses result: id, object, created_at, model, status, output, output_text,
+ * usage, chit, and xfuel.verify_url. No task-request settlement fields.
+ */
+const RESPONSES_OUTPUT_EXAMPLE = {
+  id: 'resp_abc123',
+  object: 'response',
+  created_at: 1700000000,
+  model: 'xfuel/auto',
+  status: 'completed',
+  output: [{
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'Hello!' }],
+  }],
+  output_text: 'Hello!',
+  usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  chit: {
+    requested_model: 'xfuel/auto',
+    served_model: 'xfuel/auto',
+    substituted: false,
+  },
+  xfuel: { verify_url: 'https://api.chit402.com/receipt/chit-resp-abc123' },
+};
+
+/** 402 resource.description for the exact /v1/responses door. */
+const RESPONSES_RESOURCE_DESCRIPTION = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
+
+const RESPONSES_PATH = '/v1/responses';
+
+/**
+ * True only when the resource URL pathname is exactly /v1/responses.
+ * Query and hash are ignored. A trailing slash is not a match.
+ * Same pathname check isChatCompletionsResource uses for the chat door.
+ * @param {string} resourceUrl
+ * @returns {boolean}
+ */
+function isResponsesResource(resourceUrl) {
+  if (resourceUrl == null || resourceUrl === '') return false;
+  const raw = String(resourceUrl).trim();
+  try {
+    const url = raw.includes('://')
+      ? new URL(raw)
+      : new URL(raw, 'http://listing.invalid');
+    return url.pathname === RESPONSES_PATH;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build the bazaar discovery extension for XFuel's /task-request resource.
  *
@@ -1053,26 +1147,38 @@ export async function buildPaymentChallenge(p, opts = {}) {
   const resourceUrl = p.resource || (baseUrl ? `${baseUrl}${resourcePath}` : resourcePath);
   const isV1Chat = resourceUrl.includes('/v1/chat/completions')
     || resourceUrl.includes('/a2a-message');
+  const responsesDoor = isResponsesResource(resourceUrl);
 
   const serviceName = 'Chit402';
   const tags = BAZAAR_DISCOVERY_TAGS;
   const iconUrl = buildIconUrl(baseUrl);
 
   // Update description when both networks are available.
+  // /v1/responses has its own line. Chat, /a2a-message, and /task-request
+  // keep the strings below.
   const solanaEnabled = p.solana?.enabled && p.solana?.payTo;
-  const description = p.description || (solanaEnabled
-    ? 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-      + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
-      + 'Paying this host is real mainnet USDC.'
-    : 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-      + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
-      + 'Paying this host is real mainnet USDC.');
+  const description = p.description || (responsesDoor
+    ? RESPONSES_RESOURCE_DESCRIPTION
+    : (solanaEnabled
+      ? 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+        + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+        + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
+        + 'Paying this host is real mainnet USDC.'
+      : 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+        + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+        + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
+        + 'Paying this host is real mainnet USDC.'));
 
   const includeBazaar = p.includeBazaar !== false;
   let bazaarOpts;
-  if (isV1Chat) {
+  if (responsesDoor) {
+    bazaarOpts = {
+      method: 'POST',
+      exampleBody: RESPONSES_BODY_EXAMPLE,
+      bodySchema: RESPONSES_BODY_SCHEMA,
+      outputExample: RESPONSES_OUTPUT_EXAMPLE,
+    };
+  } else if (isV1Chat) {
     bazaarOpts = {
       method: 'POST',
       exampleBody: CHAT_COMPLETIONS_BODY_EXAMPLE,

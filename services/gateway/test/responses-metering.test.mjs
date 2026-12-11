@@ -52,6 +52,25 @@ test('unauth POST /v1/responses with {} is 402, not 400 (x402scan probe)', async
   assert.equal(body.x402Version, 2);
   assert.equal(body.accepts[0].amount, '2000', 'runtime 402 amount stays atomic USDC');
   assert.match(body.resource.url, /\/v1\/responses/);
+  const example = body.extensions?.bazaar?.info?.output?.example;
+  assert.equal(example.object, 'response');
+  assert.equal(example.id, 'resp_abc123');
+  assert.ok(example.xfuel.verify_url);
+  assert.equal(body.extensions.bazaar.info.input.body.input, 'Hello');
+  assert.equal(body.extensions.bazaar.info.input.body.max_output_tokens, 500);
+  for (const key of ['task_id', 'fee_amount', 'net_amount']) {
+    assert.equal(Object.hasOwn(example, key), false, key);
+  }
+  assert.equal(
+    body.resource.description,
+    'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.',
+  );
+  const header = res.headers.get('payment-required');
+  const decoded = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+  assert.deepEqual(decoded.extensions.bazaar.info.output.example, example);
+  assert.equal(Object.hasOwn(decoded.extensions.bazaar.info.output.example, 'task_id'), false);
+  assert.equal(Object.hasOwn(decoded.extensions.bazaar.info.output.example, 'fee_amount'), false);
+  assert.equal(Object.hasOwn(decoded.extensions.bazaar.info.output.example, 'net_amount'), false);
 });
 
 test('unauth GET /v1/responses is the same 402 as POST {}', async () => {
