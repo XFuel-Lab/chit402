@@ -4408,7 +4408,7 @@ function attachServedRecord(task, req, payment, parts) {
       throw err;
     }
     const bindingId = v13
-      ? houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash, payment.observation?.localLogIndex)
+      ? houseBindingId(payment.chainId, payment.observation?.txHash || payment.txHash)
       : (typeof payment.ref === 'string' && payment.ref.length > 0 ? payment.ref : null);
     const built = buildServedRecord({
       model: parts.model,
