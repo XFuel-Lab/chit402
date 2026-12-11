@@ -242,9 +242,28 @@ test('unpaid POST /v1/chat/completions 402 is Variant B with the PNG icon', asyn
   assert.ok(body.accepts.some((a) => String(a.network).startsWith('solana')));
 });
 
+test('unpaid POST /v1/responses 402 describes the Responses route', async () => {
+  const res = await fetch(`${base}/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(res.status, 402);
+  const body = await res.json();
+  const description = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
+  assert.equal(body.resource.description, description);
+  assert.notEqual(body.resource.description, LISTING_VARIANT_B);
+  assert.equal(EM.test(body.resource.description), false);
+  assert.equal(body.resource.description.includes('POST /v1/chat/completions is the x402 USDC door'), false);
+  assert.equal(body.extensions.bazaar.info.output.example.object, 'response');
+  assert.equal(Object.hasOwn(body.extensions.bazaar.info.output.example, 'task_id'), false);
+  assert.ok(body.resource.iconUrl.endsWith('/chit402-icon.png'));
+  assert.equal(body.accepts[0].amount, '2000');
+  assert.deepEqual(stableAccepts(body.accepts), [baseAccept(), solAccept()]);
+});
+
 test('other paid doors keep the default description', async () => {
   const posts = [
-    ['/v1/responses', 'POST'],
     ['/a2a-message', 'POST'],
     ['/task-request', 'GET'],
   ];

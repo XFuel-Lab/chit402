@@ -142,6 +142,229 @@ test('buildPaymentChallenge: /v1/chat/completions resource catalogs OpenAI bazaa
   );
 });
 
+const RESPONSES_DESCRIPTION = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
+
+const RESPONSES_INPUT_EXAMPLE = {
+  model: 'xfuel/auto',
+  input: 'Hello',
+  max_output_tokens: 500,
+};
+
+const RESPONSES_OUTPUT_EXAMPLE = {
+  id: 'resp_abc123',
+  object: 'response',
+  created_at: 1700000000,
+  model: 'xfuel/auto',
+  status: 'completed',
+  output: [{
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'Hello!' }],
+  }],
+  output_text: 'Hello!',
+  usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  chit: {
+    requested_model: 'xfuel/auto',
+    served_model: 'xfuel/auto',
+    substituted: false,
+  },
+  xfuel: { verify_url: 'https://api.chit402.com/receipt/chit-resp-abc123' },
+};
+
+const CHAT_OUTPUT_EXAMPLE = {
+  id: 'chatcmpl-abc123',
+  object: 'chat.completion',
+  created: 1700000000,
+  model: 'xfuel/auto',
+  choices: [{
+    index: 0,
+    message: { role: 'assistant', content: 'Hello!' },
+    finish_reason: 'stop',
+  }],
+  usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  xfuel: { verify_url: 'https://api.chit402.com/receipt/chit-abc123' },
+};
+
+const TASK_OUTPUT_EXAMPLE = {
+  task_id: 'ai-task-12345',
+  status: 'accepted',
+  payment_rail: 'usdc',
+  payment_ref: 'base:0x...',
+  verify_url: 'https://api.chit402.com/receipt/chit-ai-task-12345',
+  gross_amount: '50000',
+  fee_amount: '250',
+  net_amount: '49750',
+};
+
+const DEFAULT_BASE_DESCRIPTION = 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+  + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+  + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
+  + 'Paying this host is real mainnet USDC.';
+
+const DEFAULT_SOLANA_DESCRIPTION = 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+  + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+  + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
+  + 'Paying this host is real mainnet USDC.';
+
+function decodePaymentRequired(headers) {
+  return JSON.parse(Buffer.from(headers['PAYMENT-REQUIRED'], 'base64').toString('utf8'));
+}
+
+function assertNoTaskSettlementKeys(example) {
+  for (const key of ['task_id', 'fee_amount', 'net_amount']) {
+    assert.equal(Object.hasOwn(example, key), false, key);
+  }
+}
+
+test('buildPaymentChallenge: /v1/responses advertises a Responses bazaar example', async () => {
+  const store = new ChallengeStore();
+  const { body, headers } = await buildPaymentChallenge({
+    taskId: 'resp-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/v1/responses',
+  }, { store });
+
+  assert.equal(body.resource.url, 'https://api.chit402.com/v1/responses');
+  assert.equal(body.resource.description, RESPONSES_DESCRIPTION);
+  assert.equal(/[\u2014\u2013]/.test(body.resource.description), false);
+  assert.equal(
+    body.resource.description.includes('POST /v1/chat/completions is the x402 USDC door'),
+    false,
+  );
+
+  const bazaar = body.extensions.bazaar;
+  assert.deepEqual(bazaar.info.input.body, RESPONSES_INPUT_EXAMPLE);
+  assert.deepEqual(bazaar.info.output.example, RESPONSES_OUTPUT_EXAMPLE);
+  assert.ok(bazaar.info.output.example.xfuel.verify_url);
+  assertNoTaskSettlementKeys(bazaar.info.output.example);
+
+  const bodySchema = bazaar.schema.properties.input.properties.body;
+  assert.deepEqual(bodySchema.required, ['input']);
+  assert.equal(bodySchema.properties.input.description, 'Prompt string or array of messages');
+  assert.equal(bodySchema.properties.max_output_tokens.type, 'integer');
+  assert.equal(bodySchema.properties.model.example, 'xfuel/auto');
+  assert.equal(bodySchema.properties.message_type, undefined);
+  assert.equal(bodySchema.properties.messages, undefined);
+
+  const decoded = decodePaymentRequired(headers);
+  assert.equal(decoded.resource.description, RESPONSES_DESCRIPTION);
+  assert.deepEqual(decoded.extensions.bazaar.info.input.body, RESPONSES_INPUT_EXAMPLE);
+  assert.deepEqual(decoded.extensions.bazaar.info.output.example, RESPONSES_OUTPUT_EXAMPLE);
+  assert.ok(decoded.extensions.bazaar.info.output.example.xfuel);
+  assertNoTaskSettlementKeys(decoded.extensions.bazaar.info.output.example);
+
+  const stored = store.get(body.accepts[0].extra.nonce);
+  assert.equal(stored.description, RESPONSES_DESCRIPTION);
+  assert.deepEqual(stored.extensions.bazaar.info.input.body, RESPONSES_INPUT_EXAMPLE);
+  assert.deepEqual(stored.extensions.bazaar.info.output.example, RESPONSES_OUTPUT_EXAMPLE);
+});
+
+test('buildPaymentChallenge: /v1/responses bazaar match is the exact pathname', async () => {
+  async function challenge(resource) {
+    const { body, headers } = await buildPaymentChallenge({
+      taskId: 'resp-path',
+      maxAmountRequired: '2000',
+      resource,
+    });
+    return { body, decoded: decodePaymentRequired(headers) };
+  }
+
+  for (const resource of [
+    '/v1/responses',
+    'https://api.chit402.com/v1/responses',
+    'https://api.chit402.com/v1/responses?x=1',
+    'https://api.chit402.com/v1/responses#frag',
+  ]) {
+    const { body, decoded } = await challenge(resource);
+    assert.deepEqual(body.extensions.bazaar.info.input.body, RESPONSES_INPUT_EXAMPLE, resource);
+    assert.deepEqual(body.extensions.bazaar.info.output.example, RESPONSES_OUTPUT_EXAMPLE, resource);
+    assert.deepEqual(decoded.extensions.bazaar.info.output.example, RESPONSES_OUTPUT_EXAMPLE, resource);
+    assert.equal(body.resource.description, RESPONSES_DESCRIPTION, resource);
+    assertNoTaskSettlementKeys(body.extensions.bazaar.info.output.example);
+  }
+
+  for (const resource of [
+    'https://api.chit402.com/v1/responses/',
+    'https://api.chit402.com/v1/responses/extra',
+    'https://api.chit402.com/v1/responses-extra',
+  ]) {
+    const { body } = await challenge(resource);
+    assert.deepEqual(body.extensions.bazaar.info.output.example, TASK_OUTPUT_EXAMPLE, resource);
+    assert.equal(body.extensions.bazaar.info.input.body.message_type, 'inference_request', resource);
+    assert.equal(body.resource.description, DEFAULT_BASE_DESCRIPTION, resource);
+  }
+});
+
+test('buildPaymentChallenge: chat, a2a, and task-request bazaar examples stay put', async () => {
+  const chat = await buildPaymentChallenge({
+    taskId: 'chat-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/v1/chat/completions',
+  });
+  const a2a = await buildPaymentChallenge({
+    taskId: 'a2a-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/a2a-message',
+  });
+  const task = await buildPaymentChallenge({
+    taskId: 'task-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+  });
+  const taskSol = await buildPaymentChallenge({
+    taskId: 'task-sol',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    solana: { enabled: true, payTo: 'SolanaATAaddress123', network: 'solana' },
+  });
+
+  assert.deepEqual(chat.body.extensions.bazaar.info.output.example, CHAT_OUTPUT_EXAMPLE);
+  assert.deepEqual(a2a.body.extensions.bazaar.info.output.example, CHAT_OUTPUT_EXAMPLE);
+  assert.deepEqual(chat.body.extensions.bazaar.info.input.body, {
+    model: 'xfuel/auto',
+    messages: [{ role: 'user', content: 'Hello' }],
+    max_tokens: 500,
+  });
+  assert.deepEqual(
+    a2a.body.extensions.bazaar.info.input.body,
+    chat.body.extensions.bazaar.info.input.body,
+  );
+  assert.ok(chat.body.extensions.bazaar.schema.properties.input.properties.body.properties.messages);
+  assert.equal(
+    chat.body.extensions.bazaar.schema.properties.input.properties.body.properties.input,
+    undefined,
+  );
+
+  assert.deepEqual(task.body.extensions.bazaar.info.output.example, TASK_OUTPUT_EXAMPLE);
+  assert.deepEqual(taskSol.body.extensions.bazaar.info.output.example, TASK_OUTPUT_EXAMPLE);
+  assert.equal(task.body.extensions.bazaar.info.input.body.sender, '0xYourWalletAddress');
+  assert.equal(task.body.extensions.bazaar.info.input.body.model_id, 'xfuel/auto');
+  assert.equal(taskSol.body.extensions.bazaar.info.input.body.sender, 'YourSolanaWalletPubkey');
+  assert.equal(taskSol.body.extensions.bazaar.info.input.body.chain_id, 'base');
+  assert.ok(task.body.extensions.bazaar.schema.properties.input.properties.body.properties.message_type);
+
+  assert.equal(chat.body.resource.description, DEFAULT_BASE_DESCRIPTION);
+  assert.equal(a2a.body.resource.description, DEFAULT_BASE_DESCRIPTION);
+  assert.equal(task.body.resource.description, DEFAULT_BASE_DESCRIPTION);
+  assert.equal(taskSol.body.resource.description, DEFAULT_SOLANA_DESCRIPTION);
+
+  assert.deepEqual(
+    decodePaymentRequired(chat.headers).extensions.bazaar.info.output.example,
+    CHAT_OUTPUT_EXAMPLE,
+  );
+  assert.deepEqual(
+    decodePaymentRequired(a2a.headers).extensions.bazaar.info.output.example,
+    CHAT_OUTPUT_EXAMPLE,
+  );
+  assert.deepEqual(
+    decodePaymentRequired(task.headers).extensions.bazaar.info.output.example,
+    TASK_OUTPUT_EXAMPLE,
+  );
+});
+
 test('buildPaymentChallenge: falls back to relative path when no baseUrl', async () => {
   const { body } = await buildPaymentChallenge({
     taskId: 'task-xyz',
