@@ -295,6 +295,13 @@ test('A2 house binding id is chain and tx', () => {
   assert.equal(houseBindingId(null, tx), null);
 });
 
+test('houseBindingId rejects a negative chain id', () => {
+  const tx = 'ab'.repeat(32);
+  assert.equal(houseBindingId(-1, tx), null);
+  assert.equal(houseBindingId(-1n, tx), null);
+  assert.equal(houseBindingId('-1', tx), null);
+});
+
 test('local_log_index has no effect on the served digest', () => {
   const tx = 'ab'.repeat(32);
   const salt = Buffer.alloc(32, 7);
