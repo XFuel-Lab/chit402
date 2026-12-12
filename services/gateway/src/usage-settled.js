@@ -408,6 +408,152 @@ function samePaymentId(a, b) {
   return left != null && left === right;
 }
 
+/**
+ * Append-only state updates. A later change to a book row is a new line in
+ * the same file. The original row line is never rewritten. Replay applies
+ * the allowlist after every row is indexed and signed.
+ */
+const STATE_UPDATE_ENVELOPE = new Set(['record_kind', 'v', 'task_id', 'at', 'set']);
+const STATE_UPDATE_DIGIT = /^\d{1,40}$/;
+const STATE_UPDATE_TEXT = /^[^\n\r]{1,300}$/;
+const PHASE2_EVIDENCE = new Set([
+  BOOK_EVIDENCE.COLLECTED,
+  BOOK_EVIDENCE.RECORDED_BY_SETTLE,
+  BOOK_EVIDENCE.ARRIVAL_UNVERIFIED,
+]);
+const ARRIVAL_STATUS_VALUES = new Set(Object.values(ARRIVAL_STATUS));
+
+function entryIsRefundOwed(entry) {
+  return entry?.refund_status === 'owed' || entry?.evidence === BOOK_EVIDENCE.REFUND_OWED;
+}
+
+function stateUpdateText(value) {
+  return typeof value === 'string' && STATE_UPDATE_TEXT.test(value);
+}
+
+function jsonByteLength(value) {
+  try {
+    return Buffer.byteLength(JSON.stringify(value));
+  } catch {
+    return Infinity;
+  }
+}
+
+/** Plain JSON object, bounded, no array. Invalid values are dropped, not coerced. */
+function stateUpdateObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (jsonByteLength(value) > 4096) return null;
+  return value;
+}
+
+/**
+ * Apply one allowlisted set onto a row already in memory.
+ * An invalid value for an allowed key drops that key. Unknown keys are ignored.
+ * collected:true is never applied. evidence "collected" is not applied over a refund-owed row.
+ * @param {object} entry
+ * @param {object} set
+ */
+export function applyStateUpdateSet(entry, set) {
+  if (!entry || typeof entry !== 'object' || !set || typeof set !== 'object' || Array.isArray(set)) return;
+  if (set.refund_status === 'owed') entry.refund_status = 'owed';
+  if (set.collected === false) entry.collected = false;
+  // collected:true is outside the allowlist. It is dropped, including on a refund-owed row.
+  if (set.evidence === BOOK_EVIDENCE.REFUND_OWED) {
+    entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
+  } else if (typeof set.evidence === 'string' && PHASE2_EVIDENCE.has(set.evidence)) {
+    const refundOwed = entryIsRefundOwed(entry);
+    if (!(refundOwed && set.evidence === BOOK_EVIDENCE.COLLECTED)) {
+      if (!refundOwed) entry.evidence = set.evidence;
+    }
+  }
+  if (set.refund && typeof set.refund === 'object' && !Array.isArray(set.refund) && set.refund.refund_status === 'owed') {
+    const refund = { refund_status: 'owed', amount: null, payer: null, payment_ref: null };
+    if (typeof set.refund.amount === 'string' && STATE_UPDATE_DIGIT.test(set.refund.amount)) refund.amount = set.refund.amount;
+    else if (set.refund.amount == null) refund.amount = null;
+    if (stateUpdateText(set.refund.payer)) refund.payer = set.refund.payer;
+    else if (set.refund.payer == null) refund.payer = null;
+    if (stateUpdateText(set.refund.payment_ref)) refund.payment_ref = set.refund.payment_ref;
+    else if (set.refund.payment_ref == null) refund.payment_ref = null;
+    entry.refund = refund;
+  }
+  if (typeof set.amount === 'string' && STATE_UPDATE_DIGIT.test(set.amount)) entry.amount = set.amount;
+  if (stateUpdateText(set.payer) && !entry.payer) entry.payer = set.payer;
+  if (stateUpdateText(set.payment_ref) && !entry.payment_ref) entry.payment_ref = set.payment_ref;
+  if (stateUpdateText(set.model)) entry.model = set.model;
+  if (stateUpdateText(set.hub)) entry.hub = set.hub;
+  if (set.fulfillment_closed === true) entry.fulfillment_closed = true;
+  if (typeof set.arrival_status === 'string' && ARRIVAL_STATUS_VALUES.has(set.arrival_status)) {
+    entry.arrival_status = set.arrival_status;
+  }
+  if (set.recorded_by === 'settle') entry.recorded_by = 'settle';
+  const commitment = stateUpdateObject(set.issuance_commitment);
+  if (commitment) entry.issuance_commitment = commitment;
+  else if (stateUpdateText(set.issuance_commitment)) entry.issuance_commitment = set.issuance_commitment;
+  const dispute = stateUpdateObject(set.dispute_window);
+  if (dispute) entry.dispute_window = dispute;
+  else if (stateUpdateText(set.dispute_window)) entry.dispute_window = set.dispute_window;
+  if (set.receipt_track === 'v13') entry.receipt_track = 'v13';
+}
+
+function readStateUpdate(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  if (row.record_kind !== 'state_update') return null;
+  for (const key of Object.keys(row)) {
+    if (!STATE_UPDATE_ENVELOPE.has(key)) return null;
+  }
+  if (row.v !== 1) return null;
+  if (typeof row.task_id !== 'string' || row.task_id.length < 1 || row.task_id.length > 200) return null;
+  if (typeof row.at !== 'string' || row.at.length < 1 || row.at.length > 40) return null;
+  if (!row.set || typeof row.set !== 'object' || Array.isArray(row.set)) return null;
+  return { taskId: row.task_id, set: row.set };
+}
+
+function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null } = {}) {
+  const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
+  const set = {
+    refund_status: 'owed',
+    collected: false,
+    evidence: BOOK_EVIDENCE.REFUND_OWED,
+    refund: {
+      refund_status: 'owed',
+      amount: nextAmount != null ? nextAmount : (entry.amount ?? null),
+      payer: payer || entry.payer || null,
+      payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+    },
+  };
+  if (nextAmount != null && STATE_UPDATE_DIGIT.test(nextAmount)) set.amount = nextAmount;
+  if (payer && !entry.payer) set.payer = String(payer);
+  if (paymentRef && !entry.payment_ref) set.payment_ref = String(paymentRef);
+  return set;
+}
+
+/**
+ * In-memory refund mark. No disk write.
+ * Callers use this only after markRefundOwed throws persist_failed, so this
+ * process can still return the failure receipt. A restart will not see the
+ * mark, because the append did not land.
+ */
+export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = null, paymentRef = null } = {}) {
+  if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
+    return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };
+  }
+  const entry = ledger.findByTask(String(taskId));
+  if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
+  entry.refund_status = 'owed';
+  entry.collected = false;
+  entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
+  if (amount != null && String(amount) !== '') entry.amount = String(amount);
+  if (payer && !entry.payer) entry.payer = payer;
+  if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
+  entry.refund = {
+    refund_status: 'owed',
+    amount: entry.amount ?? (amount != null ? String(amount) : null),
+    payer: payer || entry.payer || null,
+    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+  };
+  return { ok: true, entry };
+}
+
 export class UsageSettledLedger {
   /**
    * @param {{ dir?: string|null, persist?: boolean }} [opts]
@@ -455,9 +601,31 @@ export class UsageSettledLedger {
     try {
       const text = fs.readFileSync(this._file(), 'utf8');
       const deferred = [];
+      /** @type {Map<string, object[]>} updates held until every row is indexed and signed */
+      const pending = new Map();
+      let malformed = 0;
       for (const line of text.split('\n')) {
         if (!line.trim()) continue;
-        const row = JSON.parse(line);
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          if (/"record_kind"\s*:\s*"state_update"/.test(line)) {
+            malformed += 1;
+            continue;
+          }
+          throw new SyntaxError('usage-settled: bad jsonl line');
+        }
+        if (row && row.record_kind === 'state_update') {
+          const update = readStateUpdate(row);
+          if (!update) malformed += 1;
+          else {
+            const list = pending.get(update.taskId) || [];
+            list.push(update.set);
+            pending.set(update.taskId, list);
+          }
+          continue;
+        }
         const id = Number(row?.agent_id);
         const needsSign = Number.isInteger(id) && id >= 1
           && (row.seq == null || row.seq === '' || !row.book_chain);
@@ -471,6 +639,21 @@ export class UsageSettledLedger {
         else this._rememberLoaded(row);
       }
       await this._indexDeferred(deferred);
+      let unknown = 0;
+      for (const [taskId, sets] of pending) {
+        const entry = this.findByTask(taskId);
+        if (!entry) {
+          unknown += 1;
+          continue;
+        }
+        for (const set of sets) applyStateUpdateSet(entry, set);
+      }
+      if (unknown > 0 || malformed > 0) {
+        logger.warn(
+          { unknown, malformed, code: 'state_update_skipped' },
+          'usage-settled: state updates skipped',
+        );
+      }
       if (this.refCollisionCount > 0) {
         logger.warn(
           { count: this.refCollisionCount },
@@ -731,6 +914,33 @@ export class UsageSettledLedger {
       fs.appendFileSync(this._file(), `${JSON.stringify(scrubLedgerRow(row, { body_commitment, request_digest }))}\n`);
     } catch (err) {
       throw err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: append failed');
+    }
+  }
+
+  /**
+   * Append one state_update line. No book identity fields. A ledger that is
+   * not persisting returns without touching disk. A failed append throws
+   * persist_failed and does not rewrite the file.
+   * @param {string} taskId
+   * @param {object} set
+   */
+  persistStateUpdate(taskId, set) {
+    if (!this.persist) return;
+    const task_id = typeof taskId === 'string' ? taskId : (taskId != null ? String(taskId) : '');
+    if (!task_id) {
+      throw persistFailed(new Error('missing task_id'), 'usage-settled: state update append failed');
+    }
+    const line = {
+      record_kind: 'state_update',
+      v: 1,
+      task_id,
+      at: new Date().toISOString(),
+      set: set && typeof set === 'object' && !Array.isArray(set) ? set : {},
+    };
+    try {
+      fs.appendFileSync(this._file(), `${JSON.stringify(line)}\n`);
+    } catch (err) {
+      throw err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
     }
   }
 
@@ -1750,19 +1960,18 @@ export function markRefundOwed(ledger, { taskId, amount = null, payer = null, pa
   }
   const entry = ledger.findByTask(String(taskId));
   if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
-  entry.refund_status = 'owed';
-  entry.collected = false;
-  entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
-  if (amount != null && String(amount) !== '') entry.amount = String(amount);
-  if (payer && !entry.payer) entry.payer = payer;
-  if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
-  entry.refund = {
-    refund_status: 'owed',
-    amount: entry.amount ?? (amount != null ? String(amount) : null),
-    payer: payer || entry.payer || null,
-    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
-  };
-  return { ok: true, entry };
+  try {
+    // The persist flag is checked inside persistStateUpdate. Calling it here
+    // means a ledger that is not persisting still returns before any write.
+    if (typeof ledger.persistStateUpdate === 'function') {
+      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef }));
+    }
+  } catch (err) {
+    const wrapped = err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
+    if (entry.payment_ref && wrapped.payment_ref == null) wrapped.payment_ref = String(entry.payment_ref);
+    throw wrapped;
+  }
+  return applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef });
 }
 
 /**

@@ -73,7 +73,7 @@ import { measureCogs, rateForModel } from './provider-rates.js';
 import { publishedPrice, DEFAULT_FLOOR_UNITS } from './pricing.js';
 import { getFloatManager } from './provider-float.js';
 import { freeTierBucket, checkFreeAllowance, recordFreeSpend, usd as cogsUsd } from './free-tier.js';
-import { recordCollectedSpend, recordSettleBookRow, markRefundOwed as markUsageRefundOwed } from './usage-settled.js';
+import { recordCollectedSpend, recordSettleBookRow, markRefundOwed as markUsageRefundOwed, applyRefundOwedMemory } from './usage-settled.js';
 import { receiptLaneForEntry } from './receipt-lane.js';
 import { getReceiptMerkleTree } from './receipt-merkle.js';
 import {
@@ -2805,12 +2805,25 @@ async function respondPaidV1Failure(res, {
       const prev = task.meta?.refund && typeof task.meta.refund === 'object' ? task.meta.refund : {};
       task.meta = { ...(task.meta || {}), refund: { ...prev, ...refund } };
     }
-    markUsageRefundOwed(ledger, {
-      taskId,
-      amount: refund.amount,
-      payer: refund.payer,
-      paymentRef: refund.payment_ref,
-    });
+    try {
+      markUsageRefundOwed(ledger, {
+        taskId,
+        amount: refund.amount,
+        payer: refund.payer,
+        paymentRef: refund.payment_ref,
+      });
+    } catch (err) {
+      if (err?.code !== 'persist_failed') throw err;
+      // The append did not land. Keep the in-memory mark so this response
+      // still carries the failure receipt. A restart will not see it.
+      logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+      applyRefundOwedMemory(ledger, {
+        taskId,
+        amount: refund.amount,
+        payer: refund.payer,
+        paymentRef: refund.payment_ref,
+      });
+    }
   }
   const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
   const reuseId = resolvePaidClaimAgent({

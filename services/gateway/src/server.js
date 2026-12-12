@@ -32,7 +32,7 @@ import { serveSolanaHold, stopBaseAwaitingSweep } from './x402-settle.js';
 import { bootChallengeSweeps } from './x402-boot.js';
 import { challengeStorePlan, getActiveChallengeStore, assertReserveTxInstances } from './x402-durable-store.js';
 import { findLatePublicReceipt, listLateIssueOwnerView, startLateIssueResolver } from './late-issue.js';
-import { holdPageForReceiptId, holdPagePayload, terminalStampHold } from './hold-handle.js';
+import { collectedStampHold, holdPageForReceiptId, holdPagePayload, terminalStampHold } from './hold-handle.js';
 import { readHeadBlock, probeConfiguredSettlementRpcs, startSettlementRpcRecheck } from './x402-chain.js';
 import { evmRpcUrlFor } from './arc-rail.js';
 import { buildDidDocument, didHostFromRequest } from './offer-receipt.js';
@@ -1112,6 +1112,20 @@ export function requestHitsBookPostOnlySubroute(pathname) {
  * Build and return a configured Express app.
  * Called from `startServer()` or directly in tests.
  */
+/**
+ * Register paid a stamp and then failed to persist the refund-owed book row.
+ * Log one bounded code and return the same hold shape as a refused stamp,
+ * so the payer gets a pending id or the non-402 fallback instead of a bare 500.
+ * @param {unknown} err
+ * @param {string} baseUrl
+ */
+export function registerRefundPersistHold(err, baseUrl) {
+  if (!err || err.code !== 'persist_failed') return null;
+  logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+  const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
+  return collectedStampHold('stamp_underpaid', paymentRef, { publicBaseUrl: baseUrl || '' });
+}
+
 export async function createApp() {
   const saltStore = bootSaltStore(process.env, process.env.ISSUER_PRIVATE_KEY);
   setSaltStore(saltStore);
@@ -5092,6 +5106,11 @@ export async function createApp() {
       }
       return res.status(result.status).json(result.body);
     } catch (err) {
+      const held = registerRefundPersistHold(err, baseUrl);
+      if (held) {
+        setHoldRetryAfter(res, held.retryAfter);
+        return res.status(held.status).json(stampFailureBody(held));
+      }
       return sendPublicInternal(res, err, 'POST /v1/agents/register error', 'agent_register_failed', req);
     }
   });
