@@ -527,6 +527,16 @@ function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null
   return set;
 }
 
+function closeUpdateSet(entry) {
+  const set = { fulfillment_closed: true };
+  const refundOwed = entryIsRefundOwed(entry);
+  if (!refundOwed) {
+    set.arrival_status = ARRIVAL_STATUS.CONFIRMED;
+    set.evidence = BOOK_EVIDENCE.COLLECTED;
+  }
+  return set;
+}
+
 /**
  * In-memory refund mark. No disk write.
  * Callers use this only after markRefundOwed throws persist_failed, so this
@@ -2080,14 +2090,22 @@ export async function recordCollectedSpend(receipt, {
       && existing.recorded_by === 'settle'
       && existing.fulfillment_closed !== true;
     if (closingOwnSettle) {
+      const set = closeUpdateSet(existing);
+      try {
+        if (typeof ledger.persistStateUpdate === 'function') {
+          ledger.persistStateUpdate(existing.task_id, set);
+        }
+      } catch (err) {
+        if (err?.code !== 'persist_failed') throw err;
+        logger.error({ code: 'close_state_persist_failed' }, 'book close state was not durable');
+      }
       existing.fulfillment_closed = true;
       // The paid call finished. A Chit settle never grows a separate ingress
       // receipt, so this close is what makes the row citable. A refund-owed
-      // row stays unusable for posts and confirms.
-      if (existing.refund_status !== 'owed' && existing.evidence !== BOOK_EVIDENCE.REFUND_OWED) {
-        existing.arrival_status = ARRIVAL_STATUS.CONFIRMED;
-        existing.evidence = BOOK_EVIDENCE.COLLECTED;
-      }
+      // row stays unusable for posts and confirms. Assign from the set so a
+      // close that names collected evidence cannot hide a refund.
+      if (set.arrival_status) existing.arrival_status = set.arrival_status;
+      if (set.evidence) existing.evidence = set.evidence;
       const identity = typeof registry.get === 'function' ? registry.get(existing.agent_id) : null;
       return {
         ok: true,

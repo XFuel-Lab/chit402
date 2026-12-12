@@ -215,6 +215,85 @@ test('T2 restart-model', async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+async function openSettle(ledger, taskId) {
+  const ref = paymentRef(taskId);
+  const opened = await recordSettleBookRow({
+    taskId,
+    paymentRef: ref,
+    amount: '2000',
+    payer: PAYER,
+    model: 'openai/gpt-4o-mini',
+    hub: 'openai',
+    ledger,
+    registry: registry(),
+    agentId: 1,
+  });
+  assert.equal(opened.ok, true, opened.reason);
+  return { taskId, ref };
+}
+
+test('T3 refund-then-close-restart', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await openSettle(ledger, 'refund-closed');
+  markRefundOwed(ledger, { taskId: row.taskId, amount: '2000', payer: PAYER, paymentRef: row.ref });
+  const closed = await recordCollectedSpend(receiptFor(row.taskId, row.ref), {
+    ledger,
+    registry: registry(),
+    payer: PAYER,
+    agentId: 1,
+    closeSettle: true,
+  });
+  assert.equal(closed.ok, true, closed.reason);
+  const live = ledger.findByTask(row.taskId);
+  assert.equal(live.evidence, 'refund_owed');
+  assert.equal(live.collected, false);
+  assert.equal(live.fulfillment_closed, true);
+  assert.equal(entryQualifiesForTotals(live), false);
+  assert.equal(entryQualifiesForCap(live), false);
+  fs.appendFileSync(fileOf(dir), `${JSON.stringify({
+    record_kind: 'state_update',
+    v: 1,
+    task_id: row.taskId,
+    at: '2026-06-15T12:00:00.000Z',
+    set: { collected: true, evidence: 'collected' },
+  })}\n`);
+  const again = await reload(dir);
+  const loaded = again.findByTask(row.taskId);
+  assert.equal(loaded.evidence, 'refund_owed');
+  assert.equal(loaded.refund_status, 'owed');
+  assert.equal(loaded.collected, false);
+  assert.equal(loaded.fulfillment_closed, true);
+  assert.equal(entryQualifiesForTotals(loaded), false);
+  assert.equal(entryQualifiesForCap(loaded), false);
+  assert.equal(totalsOf(again.entries).count, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T4 restart-closed', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await openSettle(ledger, 'closed');
+  const closed = await recordCollectedSpend(receiptFor(row.taskId, row.ref), {
+    ledger,
+    registry: registry(),
+    payer: PAYER,
+    agentId: 1,
+    closeSettle: true,
+  });
+  assert.equal(closed.ok, true, closed.reason);
+  const again = await reload(dir);
+  const loaded = again.findByTask(row.taskId);
+  assert.equal(loaded.fulfillment_closed, true);
+  assert.equal(loaded.arrival_status, 'confirmed');
+  assert.equal(loaded.evidence, 'collected');
+  assert.equal(entryQualifiesForTotals(loaded), true);
+  assert.equal(entryQualifiesForCap(loaded), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('T11 no-extra-line', async () => {
   const dir = privateDir();
   const ledger = new UsageSettledLedger({ dir, persist: true });
