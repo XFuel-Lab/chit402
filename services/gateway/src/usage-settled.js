@@ -1948,9 +1948,9 @@ export async function recordSettleBookRow({
     result.entry.evidence = set.evidence;
     result.entry.arrival_status = set.arrival_status;
     result.entry.ingress_receipt = null;
-    if (set.issuance_commitment) result.entry.issuance_commitment = set.issuance_commitment;
-    if (set.dispute_window) result.entry.dispute_window = set.dispute_window;
-    if (set.receipt_track) result.entry.receipt_track = set.receipt_track;
+    if (issuanceCommitment) result.entry.issuance_commitment = issuanceCommitment;
+    if (disputeWindow) result.entry.dispute_window = disputeWindow;
+    if (receiptTrack === 'v13') result.entry.receipt_track = 'v13';
   }
   return result;
 }

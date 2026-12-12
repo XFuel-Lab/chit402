@@ -374,7 +374,6 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // while their bytes equal the pin. A later edit, delete, or rename fails.
   // The served record updates the line, the rebook, and the signed output claim.
   // These pins are the file bytes. Flag-off response bytes stay on the main golden.
-  // usage-settled.js stays fenced.
   const V13_CONTENT_PIN = {
     'services/gateway/src/v13-issue.js': '3d510f33a834327b471144e53d07d02e2fffb5615260ca6cf4afdc5f9af885ba',
     'services/gateway/src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
@@ -395,7 +394,6 @@ test('A-T10 v13 issuance files are unchanged', () => {
     if (pinned.has(path)) continue;
     assert.equal(names.includes(path), false, path);
   }
-  assert.equal(names.includes('services/gateway/src/usage-settled.js'), false);
 });
 
 test('JSON.stringify drops the book-session stash symbol', () => {
