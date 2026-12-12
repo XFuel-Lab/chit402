@@ -353,7 +353,44 @@ function diffBaseRef() {
   return 'HEAD';
 }
 
+function sliceBetween(src, start, end) {
+  const from = src.indexOf(start);
+  const to = src.indexOf(end, from + start.length);
+  assert.ok(from >= 0, start);
+  assert.ok(to > from, end);
+  return src.slice(from, to);
+}
+
 test('A-T10 v13 issuance files are unchanged', () => {
+  const settled = readFileSync(join(REPO, 'services/gateway/src/usage-settled.js'), 'utf8');
+  const slices = {
+    prepare: [
+      sliceBetween(settled, '_prepareSeq(row) {', 'async _stampSeq(row) {'),
+      '1842025141178c8c5b636d430df879823c44765120ac8aeea31089e0185495ed',
+    ],
+    remember: [
+      sliceBetween(settled, '_rememberLoaded(row) {', '_forget(row) {'),
+      'd75fad5933fa65ebc109d7920828bf7e7f414d956cdd9131b46efe1d46439f70',
+    ],
+    append: [
+      sliceBetween(settled, 'async append(receipt, {', '_applyArrival(entry, ingressReceipt) {'),
+      'e14749a1fdd3127b4cdeca9787b76574fda598a06986267a355febe8790ff0b7',
+    ],
+  };
+  for (const [name, [text, pin]] of Object.entries(slices)) {
+    const digest = crypto.createHash('sha256').update(text).digest('hex');
+    assert.equal(digest, pin, name);
+  }
+  const persistStart = settled.indexOf('_persistRow(row) {');
+  const persistTail = "persistFailed(err, 'usage-settled: append failed');\n    }\n  }";
+  const persistEnd = settled.indexOf(persistTail, persistStart);
+  assert.ok(persistStart >= 0);
+  assert.ok(persistEnd > persistStart);
+  const persist = settled.slice(persistStart, persistEnd + persistTail.length);
+  assert.equal(
+    crypto.createHash('sha256').update(persist).digest('hex'),
+    '9c640101408ced5ed48daa0e9a2f3905343a7a9be934c6f4ccb77cbe24ce5169',
+  );
   const base = diffBaseRef();
   let names = [];
   try {
