@@ -460,9 +460,9 @@ test('T16 last-wins and idempotent', async () => {
       set,
     })}\n`);
   };
-  write(row.taskId, { model: 'first/model', hub: 'first' });
   fs.appendFileSync(file, '{"record_kind":"state_update",\n');
   write('task-does-not-exist', { model: 'nope/model', hub: 'nope' });
+  write(row.taskId, { model: 'first/model', hub: 'first' });
   write(row.taskId, { model: 'second/model', hub: 'second' });
   const logs = [];
   const original = logger.warn;
