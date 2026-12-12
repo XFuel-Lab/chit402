@@ -148,7 +148,7 @@ function runSuite(name) {
   const env = { ...process.env, ...(s.env || {}), TMPDIR: tmp };
   const cmd = useUnshare ? 'unshare' : s.argv[0];
   const argv = useUnshare
-    ? ['-rn', 'sh', '-c', 'ip link set lo up 2>/dev/null; exec "$@"', 'sh', ...s.argv]
+    ? ['-rn', 'sh', '-c', 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || /usr/sbin/ifconfig lo up 2>/dev/null; exec "$@"', 'sh', ...s.argv]
     : s.argv.slice(1);
   return spawnSuite({ cmd, argv, cwd: join(root, s.cwd), env, timeoutMs, tmp });
 }
