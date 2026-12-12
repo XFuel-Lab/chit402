@@ -93,6 +93,7 @@ const { BookPolicyStore, POLICY_TYPES, enforcePolicy, currentHourStartUTC } = aw
 const { extractIntentMeta, resolveIntentFields } = await import('../src/intent-meta.js');
 const { createApp } = await import('../src/server.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
+const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 
 const chatBody = {
   model: 'theta/qwen3',
@@ -121,6 +122,12 @@ let server;
 let base;
 
 before(async () => {
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   resetHubCatalogCache();
   const app = await createApp();
   await new Promise((resolve) => {

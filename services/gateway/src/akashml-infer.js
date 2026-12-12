@@ -210,8 +210,9 @@ export async function inferAkashML({
       elapsed_ms: elapsed,
     };
   } catch (err) {
-    logger.warn({ model, err: err.message }, 'akashml-infer: failed');
-    return { ok: false, reason: 'network_error', model, detail: err.message };
+    const timedOut = controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    logger.warn({ model, err: err.message }, timedOut ? 'akashml-infer: timeout' : 'akashml-infer: failed');
+    return { ok: false, reason: timedOut ? 'timeout' : 'network_error', model, detail: err.message };
   } finally {
     clearTimeout(timeout);
   }

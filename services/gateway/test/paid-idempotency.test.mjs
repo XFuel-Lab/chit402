@@ -974,6 +974,12 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
       max_tokens: 8,
     };
 
+    setChatInferenceForTests(() => ({
+      content: 'ok',
+      provider: 'theta-edgecloud',
+      mock: false,
+      raw: {},
+    }));
     const beforeModels = settles;
     const models = await fetch(`${base}/v1/models`);
     assert.equal(models.status, 200);
@@ -1226,8 +1232,8 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
 
     setChatInferenceForTests(async () => ({
       content: 'streamed',
-      provider: 'mock',
-      mock: true,
+      provider: 'theta-edgecloud',
+      mock: false,
       resolvedModel: 'theta/qwen3',
       raw: {},
     }));
@@ -1243,7 +1249,12 @@ test('T-ID1 to T-ID10 paid chat does not settle a second authorization', async (
     const streamedAgain = await pay(streamBody, PAYER_C, 'stream-key');
     assert.equal(streamedAgain.status, 200, streamedAgain.text.slice(0, 200));
     assert.equal(settles, streamSettles + 1);
-    setChatInferenceForTests(null);
+    setChatInferenceForTests(() => ({
+      content: 'ok',
+      provider: 'theta-edgecloud',
+      mock: false,
+      raw: {},
+    }));
 
     const unsentBody = {
       model: 'theta/qwen3',

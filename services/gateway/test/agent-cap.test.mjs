@@ -89,6 +89,7 @@ installEchoChainReader();
 
 const { createApp } = await import('../src/server.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
+const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { AgentRegistry } = await import('../src/agent-registry.js');
 const { UsageSettledLedger, recordCollectedSpend } = await import('../src/usage-settled.js');
 const {
@@ -116,6 +117,12 @@ let base;
 /** Shared registry/ledger are process-scoped via createApp — use HTTP surface. */
 
 before(async () => {
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   resetHubCatalogCache();
   const app = await createApp();
   await new Promise((resolve) => {

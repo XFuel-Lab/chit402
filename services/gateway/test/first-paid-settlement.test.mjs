@@ -33,6 +33,7 @@ const { paidFulfillmentRuns, resetPaidFulfillmentRuns } = await import('../src/p
 const { initAIListener } = await import('../src/ai-listener.js');
 const { buildAuditorExport, renderAuditorHtml } = await import('../src/receipt.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
+const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 
 let server;
 let base;
@@ -45,6 +46,12 @@ const chatBody = {
 };
 
 before(async () => {
+  setChatInferenceForTests(() => ({
+    content: 'ok',
+    provider: 'theta-edgecloud',
+    mock: false,
+    raw: {},
+  }));
   resetHubCatalogCache();
   await initAIListener();
   app = await createApp();
