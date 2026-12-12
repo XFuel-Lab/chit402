@@ -145,7 +145,7 @@
     {
       "id": "M12",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "  if \\(set\\.refund_status === 'owed'\\) entry\\.refund_status = 'owed';\n  if \\(set\\.collected === false\\) entry\\.collected = false;\n  // collected:true is outside the allowlist\\. It is dropped, including on a refund-owed row\\.\n  if \\(set\\.evidence === BOOK_EVIDENCE\\.REFUND_OWED\\) \\{\n    entry\\.evidence = BOOK_EVIDENCE\\.REFUND_OWED;\n  \\} else if \\(typeof set\\.evidence === 'string' && PHASE2_EVIDENCE\\.has\\(set\\.evidence\\)\\) \\{\n    const refundOwed = entryIsRefundOwed\\(entry\\);\n    if \\(!\\(refundOwed && set\\.evidence === BOOK_EVIDENCE\\.COLLECTED\\)\\) \\{\n      if \\(!refundOwed\\) entry\\.evidence = set\\.evidence;\n    \\}\n  \\}\n  if \\(set\\.refund && typeof set\\.refund === 'object' && !Array\\.isArray\\(set\\.refund\\) && set\\.refund\\.refund_status === 'owed'\\) \\{\n    const refund = \\{ refund_status: 'owed', amount: null, payer: null, payment_ref: null \\};\n    if \\(typeof set\\.refund\\.amount === 'string' && STATE_UPDATE_DIGIT\\.test\\(set\\.refund\\.amount\\)\\) refund\\.amount = set\\.refund\\.amount;\n    else if \\(set\\.refund\\.amount == null\\) refund\\.amount = null;\n    if \\(stateUpdateText\\(set\\.refund\\.payer\\)\\) refund\\.payer = set\\.refund\\.payer;\n    else if \\(set\\.refund\\.payer == null\\) refund\\.payer = null;\n    if \\(stateUpdateText\\(set\\.refund\\.payment_ref\\)\\) refund\\.payment_ref = set\\.refund\\.payment_ref;\n    else if \\(set\\.refund\\.payment_ref == null\\) refund\\.payment_ref = null;\n    entry\\.refund = refund;\n  \\}\n  if \\(typeof set\\.amount === 'string' && STATE_UPDATE_DIGIT\\.test\\(set\\.amount\\)\\) entry\\.amount = set\\.amount;\n  if \\(stateUpdateText\\(set\\.payer\\) && !entry\\.payer\\) entry\\.payer = set\\.payer;\n  if \\(stateUpdateText\\(set\\.payment_ref\\) && !entry\\.payment_ref\\) entry\\.payment_ref = set\\.payment_ref;\n  if \\(stateUpdateText\\(set\\.model\\)\\) entry\\.model = set\\.model;\n  if \\(stateUpdateText\\(set\\.hub\\)\\) entry\\.hub = set\\.hub;\n  if \\(set\\.fulfillment_closed === true\\) entry\\.fulfillment_closed = true;\n  if \\(typeof set\\.arrival_status === 'string' && ARRIVAL_STATUS_VALUES\\.has\\(set\\.arrival_status\\)\\) \\{\n    entry\\.arrival_status = set\\.arrival_status;\n  \\}\n  if \\(set\\.recorded_by === 'settle'\\) entry\\.recorded_by = 'settle';\n  const commitment = stateUpdateObject\\(set\\.issuance_commitment\\);\n  if \\(commitment\\) entry\\.issuance_commitment = commitment;\n  else if \\(stateUpdateText\\(set\\.issuance_commitment\\)\\) entry\\.issuance_commitment = set\\.issuance_commitment;\n  const dispute = stateUpdateObject\\(set\\.dispute_window\\);\n  if \\(dispute\\) entry\\.dispute_window = dispute;\n  else if \\(stateUpdateText\\(set\\.dispute_window\\)\\) entry\\.dispute_window = set\\.dispute_window;\n  if \\(set\\.receipt_track === 'v13'\\) entry\\.receipt_track = 'v13';\n",
+      "find": "\\ \\ if\\ \\(set\\.refund_status\\ ===\\ 'owed'\\)\\ entry\\.refund_status\\ =\\ 'owed';\\\n\\ \\ //\\ collected:false\\ applies\\ only\\ together\\ with\\ refund_status\\ owed\\.\\\n\\ \\ //\\ collected:true\\ is\\ outside\\ the\\ allowlist\\ and\\ is\\ dropped\\.\\\n\\ \\ if\\ \\(set\\.collected\\ ===\\ false\\ \\&\\&\\ set\\.refund_status\\ ===\\ 'owed'\\)\\ entry\\.collected\\ =\\ false;\\\n\\ \\ if\\ \\(set\\.evidence\\ ===\\ BOOK_EVIDENCE\\.REFUND_OWED\\)\\ \\{\\\n\\ \\ \\ \\ entry\\.evidence\\ =\\ BOOK_EVIDENCE\\.REFUND_OWED;\\\n\\ \\ \\}\\ else\\ if\\ \\(typeof\\ set\\.evidence\\ ===\\ 'string'\\ \\&\\&\\ PHASE2_EVIDENCE\\.has\\(set\\.evidence\\)\\)\\ \\{\\\n\\ \\ \\ \\ const\\ refundOwed\\ =\\ entryIsRefundOwed\\(entry\\);\\\n\\ \\ \\ \\ if\\ \\(!\\(refundOwed\\ \\&\\&\\ set\\.evidence\\ ===\\ BOOK_EVIDENCE\\.COLLECTED\\)\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ if\\ \\(!refundOwed\\)\\ entry\\.evidence\\ =\\ set\\.evidence;\\\n\\ \\ \\ \\ \\}\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.refund_status\\ ===\\ 'owed'\\)\\ \\{\\\n\\ \\ \\ \\ const\\ capped\\ =\\ capRefundDigits\\(entry,\\ set\\.amount\\);\\\n\\ \\ \\ \\ if\\ \\(capped\\ !=\\ null\\)\\ entry\\.amount\\ =\\ capped;\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.refund\\ \\&\\&\\ typeof\\ set\\.refund\\ ===\\ 'object'\\ \\&\\&\\ !Array\\.isArray\\(set\\.refund\\)\\ \\&\\&\\ set\\.refund\\.refund_status\\ ===\\ 'owed'\\)\\ \\{\\\n\\ \\ \\ \\ const\\ refund\\ =\\ \\{\\ refund_status:\\ 'owed',\\ amount:\\ null,\\ payer:\\ null,\\ payment_ref:\\ null\\ \\};\\\n\\ \\ \\ \\ const\\ refundAmount\\ =\\ capRefundDigits\\(entry,\\ set\\.refund\\.amount\\);\\\n\\ \\ \\ \\ if\\ \\(refundAmount\\ !=\\ null\\)\\ refund\\.amount\\ =\\ refundAmount;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.amount\\ ==\\ null\\)\\ refund\\.amount\\ =\\ null;\\\n\\ \\ \\ \\ if\\ \\(stateUpdateText\\(set\\.refund\\.payer\\)\\)\\ refund\\.payer\\ =\\ set\\.refund\\.payer;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.payer\\ ==\\ null\\)\\ refund\\.payer\\ =\\ null;\\\n\\ \\ \\ \\ if\\ \\(stateUpdateText\\(set\\.refund\\.payment_ref\\)\\)\\ refund\\.payment_ref\\ =\\ set\\.refund\\.payment_ref;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.payment_ref\\ ==\\ null\\)\\ refund\\.payment_ref\\ =\\ null;\\\n\\ \\ \\ \\ entry\\.refund\\ =\\ refund;\\\n\\ \\ \\}\\\n\\ \\ //\\ A\\ later\\ update\\ must\\ not\\ replace\\ the\\ payer\\ already\\ on\\ the\\ row\\.\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.payer\\)\\ \\&\\&\\ !entry\\.payer\\)\\ entry\\.payer\\ =\\ set\\.payer;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.payment_ref\\)\\ \\&\\&\\ !entry\\.payment_ref\\)\\ entry\\.payment_ref\\ =\\ set\\.payment_ref;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.model\\)\\)\\ entry\\.model\\ =\\ set\\.model;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.hub\\)\\)\\ entry\\.hub\\ =\\ set\\.hub;\\\n\\ \\ if\\ \\(set\\.fulfillment_closed\\ ===\\ true\\)\\ entry\\.fulfillment_closed\\ =\\ true;\\\n\\ \\ if\\ \\(typeof\\ set\\.arrival_status\\ ===\\ 'string'\\ \\&\\&\\ ARRIVAL_STATUS_VALUES\\.has\\(set\\.arrival_status\\)\\)\\ \\{\\\n\\ \\ \\ \\ entry\\.arrival_status\\ =\\ set\\.arrival_status;\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.recorded_by\\ ===\\ 'settle'\\)\\ entry\\.recorded_by\\ =\\ 'settle';\\\n\\ \\ const\\ commitment\\ =\\ stateUpdateObject\\(set\\.issuance_commitment\\);\\\n\\ \\ if\\ \\(commitment\\)\\ entry\\.issuance_commitment\\ =\\ commitment;\\\n\\ \\ else\\ if\\ \\(stateUpdateText\\(set\\.issuance_commitment\\)\\)\\ entry\\.issuance_commitment\\ =\\ set\\.issuance_commitment;\\\n\\ \\ const\\ dispute\\ =\\ stateUpdateObject\\(set\\.dispute_window\\);\\\n\\ \\ if\\ \\(dispute\\)\\ entry\\.dispute_window\\ =\\ dispute;\\\n\\ \\ else\\ if\\ \\(stateUpdateText\\(set\\.dispute_window\\)\\)\\ entry\\.dispute_window\\ =\\ set\\.dispute_window;\\\n\\ \\ if\\ \\(set\\.receipt_track\\ ===\\ 'v13'\\)\\ entry\\.receipt_track\\ =\\ 'v13';\\\n",
       "replace": "  Object.assign(entry, set);\n",
       "nth": 1,
       "suite": "state",
@@ -208,7 +208,7 @@
     {
       "id": "M19",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "    try \\{\n      markUsageRefundOwed\\(ledger, \\{\n        taskId,\n        amount: refund\\.amount,\n        payer: refund\\.payer,\n        paymentRef: refund\\.payment_ref,\n      \\}\\);\n    \\} catch \\(err\\) \\{\n      if \\(err\\?\\.code !== 'persist_failed'\\) throw err;\n      // The append did not land\\. Keep the in-memory mark so this response\n      // still carries the failure receipt\\. A restart will not see it\\.\n      logger\\.error\\(\\{ code: 'refund_state_persist_failed' \\}, 'book refund state was not durable'\\);\n      applyRefundOwedMemory\\(ledger, \\{\n        taskId,\n        amount: refund\\.amount,\n        payer: refund\\.payer,\n        paymentRef: refund\\.payment_ref,\n      \\}\\);\n    \\}\n",
+      "find": "\\ \\ \\ \\ let\\ refundSaved\\ =\\ false;\\\n\\ \\ \\ \\ for\\ \\(let\\ attempt\\ =\\ 0;\\ attempt\\ <\\ 2\\ \\&\\&\\ !refundSaved;\\ attempt\\ \\+=\\ 1\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ try\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ markUsageRefundOwed\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ refundSaved\\ =\\ true;\\\n\\ \\ \\ \\ \\ \\ \\}\\ catch\\ \\(err\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ if\\ \\(err\\?\\.code\\ !==\\ 'persist_failed'\\)\\ throw\\ err;\\\n\\ \\ \\ \\ \\ \\ \\ \\ noteRefundPersistFailure\\(\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ if\\ \\(attempt\\ ===\\ 0\\)\\ continue;\\\n\\ \\ \\ \\ \\ \\ \\ \\ //\\ The\\ append\\ did\\ not\\ land\\.\\ Keep\\ the\\ in\\-memory\\ mark\\ so\\ this\\ response\\\n\\ \\ \\ \\ \\ \\ \\ \\ //\\ still\\ carries\\ the\\ failure\\ receipt\\.\\ A\\ restart\\ will\\ not\\ see\\ it\\.\\\n\\ \\ \\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'refund_state_persist_failed'\\ \\},\\ 'book\\ refund\\ state\\ was\\ not\\ durable'\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ applyRefundOwedMemory\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n\\ \\ \\ \\ \\ \\ \\}\\\n\\ \\ \\ \\ \\}\\\n",
       "replace": "    markUsageRefundOwed(ledger, {\n      taskId,\n      amount: refund.amount,\n      payer: refund.payer,\n      paymentRef: refund.payment_ref,\n    });\n",
       "nth": 1,
       "suite": "state",
@@ -217,8 +217,8 @@
     {
       "id": "M20",
       "file": "services/gateway/src/openai-gateway.js",
-      "find": "      logger\\.error\\(\\{ code: 'refund_state_persist_failed' \\}, 'book refund state was not durable'\\);\n      applyRefundOwedMemory\\(ledger, \\{\n        taskId,\n        amount: refund\\.amount,\n        payer: refund\\.payer,\n        paymentRef: refund\\.payment_ref,\n      \\}\\);\n",
-      "replace": "      logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');\n",
+      "find": "\\ \\ \\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'refund_state_persist_failed'\\ \\},\\ 'book\\ refund\\ state\\ was\\ not\\ durable'\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ applyRefundOwedMemory\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n",
+      "replace": "        logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');\n",
       "nth": 1,
       "suite": "state",
       "note": "persist failure skips the in-memory refund mark"
@@ -258,6 +258,69 @@
       "nth": 1,
       "suite": "state",
       "note": "delete the settle-marker persist call"
+    },
+    {
+      "id": "X1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'model_state_persist_failed'\\ \\},\\ 'book\\ model\\ state\\ was\\ not\\ durable'\\);\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure logs nothing"
+    },
+    {
+      "id": "X2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ \\ \\ if\\ \\(err\\?\\.code\\ !==\\ 'persist_failed'\\)\\ throw\\ err;\\\n\\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'model_state_persist_failed'\\ \\},\\ 'book\\ model\\ state\\ was\\ not\\ durable'\\);\\\n",
+      "replace": "      throw err;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure escapes the paid route"
+    },
+    {
+      "id": "X3",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ entry\\.model\\ =\\ served;\\\n\\ \\ if\\ \\(served\\.includes\\('/'\\)\\)\\ entry\\.hub\\ =\\ served\\.split\\('/'\\)\\[0\\]\\ \\|\\|\\ entry\\.hub;\\\n",
+      "replace": "  if (served.includes('/')) entry.hub = served.split('/')[0] || entry.hub;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure leaves the booked model in memory"
+    },
+    {
+      "id": "X5",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ for\\ \\(const\\ key\\ of\\ Object\\.keys\\(row\\)\\)\\ \\{\\\n\\ \\ \\ \\ if\\ \\(!STATE_UPDATE_ENVELOPE\\.has\\(key\\)\\)\\ return\\ null;\\\n\\ \\ \\}\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an extra envelope key is accepted"
+    },
+    {
+      "id": "X6",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(row\\.v\\ !==\\ 1\\)\\ return\\ null;\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an unknown update version is accepted"
+    },
+    {
+      "id": "X10",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(stateUpdateText\\(set\\.payer\\)\\ \\&\\&\\ !entry\\.payer\\)\\ entry\\.payer\\ =\\ set\\.payer;\\\n",
+      "replace": "  if (stateUpdateText(set.payer)) entry.payer = set.payer;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "replay overwrites the payer"
+    },
+    {
+      "id": "X11",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(jsonByteLength\\(value\\)\\ >\\ 4096\\)\\ return\\ null;\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an oversized commitment is applied"
     }
   ]
 }
