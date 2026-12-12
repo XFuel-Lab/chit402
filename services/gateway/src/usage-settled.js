@@ -1975,6 +1975,33 @@ export function markRefundOwed(ledger, { taskId, amount = null, payer = null, pa
 }
 
 /**
+ * Point a booked row at the model that actually served.
+ * A line is written only when the model string changes. The in-memory
+ * assignment happens after the append, so a failed append leaves the row.
+ * @param {UsageSettledLedger|null} ledger
+ * @param {string} taskId
+ * @param {string} servedModel
+ */
+export function alignRowModel(ledger, taskId, servedModel) {
+  if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) return null;
+  const entry = ledger.findByTask(String(taskId));
+  const served = servedModel != null ? String(servedModel) : '';
+  if (!entry || !served) return entry || null;
+  if (entry.model === served) return entry;
+  const set = { model: served };
+  if (served.includes('/')) {
+    const hub = served.split('/')[0];
+    if (hub) set.hub = hub;
+  }
+  if (typeof ledger.persistStateUpdate === 'function') {
+    ledger.persistStateUpdate(entry.task_id, set);
+  }
+  entry.model = served;
+  if (set.hub) entry.hub = set.hub;
+  return entry;
+}
+
+/**
  * Record a collected /v1 or /a2a-message settle into UsageSettled.
  * Allocates agent_id + session up front so GET|POST book can read the row
  * without POST /v1/agents/register. Idempotent on payment.ref / task_id.

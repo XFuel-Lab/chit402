@@ -45,6 +45,7 @@ const {
   recordCollectedSpend,
   recordSettleBookRow,
   markRefundOwed,
+  alignRowModel,
   deriveEvidence,
   entryQualifiesForTotals,
   entryQualifiesForCap,
@@ -197,6 +198,33 @@ test('T1 restart-refund', async () => {
   assert.equal(bookRowHash(disk), disk.row_hash);
   assert.equal(again.findByTask(refund.taskId).row_hash, disk.row_hash);
   assert.equal(verifyBookSeq(again.findByTask(refund.taskId).book_chain).valid, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T2 restart-model', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'align');
+  const served = 'deepseek/deepseek-chat-v3';
+  alignRowModel(ledger, row.taskId, served);
+  const again = await reload(dir);
+  const loaded = again.findByTask(row.taskId);
+  assert.equal(loaded.model, served);
+  assert.equal(loaded.hub, 'deepseek');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T11 no-extra-line', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'same-model');
+  const updates = () => readLines(dir).filter((line) => line.record_kind === 'state_update').length;
+  const before = updates();
+  alignRowModel(ledger, row.taskId, 'openai/gpt-4o-mini');
+  assert.equal(updates(), before);
+  assert.equal(ledger.findByTask(row.taskId).model, 'openai/gpt-4o-mini');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

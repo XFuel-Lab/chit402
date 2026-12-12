@@ -4,6 +4,13 @@
  */
 import { test, before, after, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const retryStore = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-book-'));
+fs.chmodSync(retryStore, 0o700);
+process.env.TASK_STORE_DIR = path.join(retryStore, 'tasks');
 
 process.env.NODE_ENV = 'test';
 process.env.HUB_CATALOG_OFFLINE = 'true';
@@ -26,7 +33,7 @@ process.env.X402_FACILITATOR_API_KEY = 'testkey';
 process.env.RECEIPT_SIGNING_SECRET = 'test-receipt-secret';
 process.env.OPENAI_GATEWAY_ALLOW_FALLBACK = 'false';
 process.env.AKASHML_API_KEY = 'akml-test-key';
-process.env.TASK_STORE_PERSIST = 'false';
+process.env.TASK_STORE_PERSIST = 'true';
 delete process.env.OPENAI_GATEWAY_PAID_AKASH_TIMEOUT_MS;
 delete process.env.THETA_EDGECLOUD_API_KEY;
 delete process.env.THETA_EDGE_URL;
@@ -49,6 +56,7 @@ const {
   PAID_REFUND_MESSAGE,
 } = await import('../src/openai-gateway.js');
 const { inferAkashML } = await import('../src/akashml-infer.js');
+const { UsageSettledLedger } = await import('../src/usage-settled.js');
 
 const LLAMA = 'akash/meta-llama/Llama-3.3-70B-Instruct';
 const DEEPSEEK = 'akash/deepseek-ai/DeepSeek-V4-Flash-0731';
@@ -94,6 +102,7 @@ after(async () => {
   setChatInferenceForTests(null);
   await closeFac();
   await new Promise((resolve) => server.close(resolve));
+  fs.rmSync(retryStore, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -471,4 +480,34 @@ test('free path omits timeoutMs so Akash keeps the 60000 default', async () => {
     mock.timers.reset();
   }
   assert.equal(facServer.settleCount, settlesBefore);
+});
+
+test('T9 real-path-align', async () => {
+  const gw = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '../src/openai-gateway.js'), 'utf8');
+  const chatStart = gw.indexOf('async function handlePaidChatPost');
+  const responsesStart = gw.indexOf("resourcePath: '/v1/responses'");
+  const chat = gw.slice(chatStart, responsesStart);
+  const responses = gw.slice(responsesStart);
+  assert.ok(/alignBookedModel\(settleRecord, resolvedModel, ledger\)/.test(gw), 'failure align passes ledger');
+  assert.ok(/alignBookedModel\(settleRecord, echoModel, ledger\)/.test(chat), 'chat align passes ledger');
+  assert.ok(/alignBookedModel\(settleRecord, echoModel, ledger\)/.test(responses), 'responses align passes ledger');
+  setAkashInferForTests(async (opts) => {
+    calls.push({ model: opts.model, timeoutMs: opts.timeoutMs });
+    if (calls.length === 1) return { ok: false, reason: 'timeout', model: opts.model };
+    return okInfer(opts.model);
+  });
+  const out = await paid('/v1/chat/completions', {
+    model: 'gpt',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 32,
+  });
+  assert.equal(out.res.status, 200, out.text);
+  const view = mergeReceiptView(out.json.xfuel);
+  assert.equal(view.route.model, DEEPSEEK);
+  const again = new UsageSettledLedger({ dir: path.join(retryStore, 'agents'), persist: true });
+  await again.ready;
+  const row = again.findByTask(view.task_id);
+  assert.ok(row);
+  assert.equal(row.model, view.route.model);
+  assert.equal(row.hub, 'akash');
 });
