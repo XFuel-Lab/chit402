@@ -24,7 +24,9 @@ For the gateway suite, `packages/verify/dist` must be built.
 3. Each suite run is `unshare -rn` (network namespace, loopback up) with a private `TMPDIR`, a 180 s timeout (SIGKILL → TIMEOUT) and the suite env from `mutants.json`. The gateway env is `NODE_ENV=test ISSUER_HISTORY_TEST_ROTATION=true ISSUER_TEST_KEY=1 HUB_CATALOG_OFFLINE=true`, with `--test-concurrency=1`.
 4. Restores on SIGINT/SIGTERM, and checks every touched file's sha256 against the start at the end (exit 4 if anything is still dirty).
 
-Output lines: `BASELINE <suite> PASS`, `MUT <id> KILLED|SURVIVED|TIMEOUT|NOT_APPLIED <note>`, `TALLY {...} RESTORED yes`.
+Output lines: `BASELINE <suite> PASS`, `MUT <id> KILLED|SURVIVED|TIMEOUT|NOT_APPLIED|EQUIVALENT <note>`, `TALLY {...} RESTORED yes`.
+
+A list may set `"killOn": "ERR_ASSERTION"`. That mode is off unless the list says so. A mutant is KILLED only when a TAP test fails with `code: ERR_ASSERTION`, and the report names that test. Timeouts, thrown errors, syntax errors, and module-load errors stay ERROR or TIMEOUT. A mutant with `"equivalent": true` and a `reason` is skipped and printed EQUIVALENT. The run holds `flock` on `$MUTANT_LOCK` (default `/tmp/mutant.lock`) until it exits. The assertion gate is 90% of the non-equivalent mutants.
 
 ## Mutant naming
 - `G*`, `X*`: the spec groups and the checkpoint extras.
