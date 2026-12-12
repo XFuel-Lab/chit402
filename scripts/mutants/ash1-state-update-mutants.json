@@ -321,6 +321,15 @@
       "nth": 1,
       "suite": "state",
       "note": "an oversized commitment is applied"
+    },
+    {
+      "id": "Y1",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    if \\(lineIsJson\\(buf\\.subarray\\(start\\)\\.toString\\('utf8'\\)\\)\\) \\{\n      fs\\.writeSync\\(fd, Buffer\\.from\\('\\\\n'\\), 0, 1, stat\\.size\\);\n      return;\n    \\}\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "a complete last line missing its newline is dropped"
     }
   ]
 }

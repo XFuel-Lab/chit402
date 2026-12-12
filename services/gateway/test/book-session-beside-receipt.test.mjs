@@ -365,8 +365,8 @@ test('A-T10 v13 issuance files are unchanged', () => {
   const settled = readFileSync(join(REPO, 'services/gateway/src/usage-settled.js'), 'utf8');
   const slices = {
     prepare: [
-      sliceBetween(settled, '_prepareSeq(row) {', 'async _stampSeq(row) {'),
-      '1842025141178c8c5b636d430df879823c44765120ac8aeea31089e0185495ed',
+      sliceBetween(settled, '_prepareSeq(row) {', '_noteFork(agentId, info) {'),
+      '7a86826d17b099353132b910dcc5e132ea10c525a45aea7567fa8f98861800f2',
     ],
     remember: [
       sliceBetween(settled, '_rememberLoaded(row) {', '_forget(row) {'),

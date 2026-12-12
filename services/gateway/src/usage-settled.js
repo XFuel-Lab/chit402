@@ -636,9 +636,32 @@ function noteBookLoadFailed(err) {
   );
 }
 
+/** A line in the middle of the file that does not parse. Boot stays up and says so. */
+function noteCorruptBookLine() {
+  bookLoadDegraded = true;
+  logger.error(
+    { code: 'book_load_failed' },
+    'usage-settled: corrupt line skipped',
+  );
+}
+
+/** True when the text is one complete JSON value. A fragment returns false. */
+function lineIsJson(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * A crash can leave a partial line with no trailing newline.
- * Drop those bytes before the next append so the next line is not glued on.
+ * A crash can leave the last line without a trailing newline.
+ * A complete JSON line is kept: the missing newline is appended.
+ * A fragment is dropped back to the previous newline so the next line is not glued on.
  * A file that already ends in a newline is left untouched.
  */
 function repairTornTail(file) {
@@ -654,7 +677,12 @@ function repairTornTail(file) {
     const buf = Buffer.alloc(stat.size);
     fs.readSync(fd, buf, 0, stat.size, 0);
     const nl = buf.lastIndexOf(0x0a);
-    fs.ftruncateSync(fd, nl < 0 ? 0 : nl + 1);
+    const start = nl < 0 ? 0 : nl + 1;
+    if (lineIsJson(buf.subarray(start).toString('utf8'))) {
+      fs.writeSync(fd, Buffer.from('\n'), 0, 1, stat.size);
+      return;
+    }
+    fs.ftruncateSync(fd, start);
   } catch {
     // A directory or an unreadable path stays as it is. The append still fails.
   } finally {
@@ -722,12 +750,14 @@ export class UsageSettledLedger {
       let malformed = 0;
       let unknownKind = 0;
       const text = buf.text == null ? '' : buf.text;
-      // A torn trailing line has no newline. Skip it so it cannot abort replay.
+      // A trailing line with no newline is kept when it is complete JSON.
+      // A fragment is skipped so it cannot abort replay.
       const torn = text.length > 0 && !text.endsWith('\n');
       const lines = text.split('\n');
       if (torn) {
-        lines.pop();
-        malformed += 1;
+        const tail = lines.pop();
+        if (lineIsJson(tail)) lines.push(tail);
+        else malformed += 1;
       }
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -736,6 +766,7 @@ export class UsageSettledLedger {
           row = JSON.parse(line);
         } catch {
           malformed += 1;
+          noteCorruptBookLine();
           continue;
         }
         if (row && row.record_kind === 'state_update') {
@@ -746,6 +777,14 @@ export class UsageSettledLedger {
             list.push(update.set);
             pending.set(update.taskId, list);
           }
+          continue;
+        }
+        if (row && Object.prototype.hasOwnProperty.call(row, 'record_kind') && typeof row.record_kind !== 'string') {
+          unknownKind += 1;
+          logger.error(
+            { code: 'unknown_record_kind' },
+            'usage-settled: skipped a line with a non-string record_kind',
+          );
           continue;
         }
         if (row && typeof row.record_kind === 'string' && row.record_kind !== 'state_update') {

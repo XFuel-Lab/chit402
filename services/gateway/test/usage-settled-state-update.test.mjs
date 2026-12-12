@@ -867,6 +867,54 @@ test('torn tail then a later append keeps the refund owed', async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('a complete tail without a newline is kept and a torn tail is dropped', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const kept = await appendRow(ledger, 'tail-kept', '2000');
+  const file = fileOf(dir);
+  const buf = fs.readFileSync(file);
+  assert.equal(buf[buf.length - 1], 0x0a);
+  fs.writeFileSync(file, buf.subarray(0, buf.length - 1));
+  const loaded = await reload(dir);
+  assert.equal(loaded.findByTask(kept.taskId).task_id, kept.taskId);
+  assert.equal(loaded.entries.length, 1);
+  const next = await appendRow(loaded, 'tail-next', '2000');
+  const text = fs.readFileSync(file, 'utf8');
+  assert.equal(text.endsWith('\n'), true);
+  const lines = text.split('\n').filter((line) => line.trim());
+  assert.equal(lines.length, 2);
+  assert.equal(JSON.parse(lines[0]).task_id, kept.taskId);
+  assert.equal(JSON.parse(lines[1]).task_id, next.taskId);
+  const again = await reload(dir);
+  assert.equal(again.findByTask(kept.taskId).task_id, kept.taskId);
+  assert.ok(again.findByTask(next.taskId));
+  assert.equal(again.entries.length, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  const tornDir = privateDir();
+  const tornLedger = new UsageSettledLedger({ dir: tornDir, persist: true });
+  await tornLedger.ready;
+  const baseRow = await appendRow(tornLedger, 'torn-base', '2000');
+  fs.appendFileSync(fileOf(tornDir), '{"task_id":"zzz-fragment');
+  const tornLoaded = await reload(tornDir);
+  assert.equal(tornLoaded.entries.length, 1);
+  assert.equal(tornLoaded.findByTask(baseRow.taskId).task_id, baseRow.taskId);
+  assert.equal(tornLoaded.findByTask('zzz-fragment'), null);
+  await appendRow(tornLoaded, 'torn-next', '2000');
+  const tornText = fs.readFileSync(fileOf(tornDir), 'utf8');
+  assert.equal(tornText.includes('zzz-fragment'), false);
+  assert.equal(tornText.endsWith('\n'), true);
+  for (const line of tornText.split('\n')) {
+    if (!line.trim()) continue;
+    assert.doesNotThrow(() => JSON.parse(line));
+  }
+  const tornAgain = await reload(tornDir);
+  assert.equal(tornAgain.entries.length, 2);
+  assert.ok(tornAgain.findByTask(baseRow.taskId));
+  fs.rmSync(tornDir, { recursive: true, force: true });
+});
+
 test('a lone collected false does not drop a collected row', async () => {
   const dir = privateDir();
   const ledger = new UsageSettledLedger({ dir, persist: true });
@@ -995,6 +1043,67 @@ test('an unknown record kind is not a row', async () => {
   assert.equal(skipped.length, 1);
   assert.equal(skipped[0].obj.kind >= 1, true);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a non-string record kind is not a row', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'kind-row');
+  fs.appendFileSync(fileOf(dir), `${JSON.stringify({ record_kind: 1, task_id: 'numeric-kind' })}\n`);
+  fs.appendFileSync(fileOf(dir), `${JSON.stringify({ record_kind: null, task_id: 'null-kind' })}\n`);
+  const logs = [];
+  const original = logger.error;
+  mock.method(logger, 'error', (obj, msg) => {
+    logs.push({ obj, msg });
+    return original.call(logger, obj, msg);
+  });
+  let again;
+  try {
+    again = await reload(dir);
+  } finally {
+    logger.error.mock.restore();
+  }
+  assert.equal(again.entries.length, 1);
+  assert.equal(again.findByTask('numeric-kind'), null);
+  assert.equal(again.findByTask('null-kind'), null);
+  assert.equal(again.findByTask(row.taskId).task_id, row.taskId);
+  const skipped = logs.filter((line) => line.obj && line.obj.code === 'unknown_record_kind');
+  assert.equal(skipped.length, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a corrupt line in the middle degrades book load', async () => {
+  resetUsageSettledHealthForTest();
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'corrupt-middle');
+  fs.appendFileSync(fileOf(dir), '{not-json\n');
+  writeUpdate(dir, row.taskId, { hub: 'after-corrupt' });
+  const logs = [];
+  const original = logger.error;
+  mock.method(logger, 'error', (obj, msg) => {
+    logs.push({ obj, msg });
+    return original.call(logger, obj, msg);
+  });
+  try {
+    const again = await reload(dir);
+    assert.equal(again.findByTask(row.taskId).hub, 'after-corrupt');
+    assert.equal(again.entries.length, 1);
+    assert.equal(bookLoadStatus(), 'degraded');
+    const failed = logs.filter((line) => line.obj && line.obj.code === 'book_load_failed');
+    assert.equal(failed.length, 1);
+    const health = await fetch(`${base}/health`);
+    const body = await health.json();
+    assert.equal(health.status, 200);
+    assert.equal(body.status, 'degraded');
+    assert.equal(body.book_load, 'degraded');
+  } finally {
+    logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a load failure is an error and a health flag', async () => {
@@ -1186,12 +1295,23 @@ test('register route persist failure is a terminal hold and a retry finds the ro
     assert.equal(fullHeld.code, 'book_persist_failed');
     assert.equal(fullHeld.status, 409);
     assert.notEqual(fullHeld.status, 402);
-    assert.equal(ledger.findByRef(fullRef).collected, false);
-    assert.equal(entryQualifiesForTotals(ledger.findByRef(fullRef)), false);
+    const fullRow = ledger.findByRef(fullRef);
+    assert.equal(fullRow.collected, true);
+    assert.notEqual(fullRow.refund_status, 'owed');
+    assert.equal(entryQualifiesForTotals(fullRow), true);
+    assert.equal(entryQualifiesForCap(fullRow), true);
   } finally {
     fs.appendFileSync.mock.restore();
   }
 
+  resetUsageSettledHealthForTest();
+  const failsBefore = refundPersistFailureCount();
+  const owedLogs = [];
+  const originalError = logger.error;
+  mock.method(logger, 'error', (obj, msg) => {
+    owedLogs.push({ obj, msg });
+    return originalError.call(logger, obj, msg);
+  });
   const signer = Wallet.createRandom();
   const open = await fetch(`${base}/v1/agents/register`, {
     method: 'POST',
@@ -1225,6 +1345,12 @@ test('register route persist failure is a terminal hold and a retry finds the ro
     assert.notEqual(paid.status, 402, JSON.stringify(paidBody));
     assert.equal(paid.status, 409, JSON.stringify(paidBody));
     assert.equal(paidBody.code, 'book_persist_failed');
+    assert.equal(refundPersistFailureCount() - failsBefore >= 1, true);
+    assert.equal(owedLogs.filter((line) => line.obj && line.obj.code === 'refund_state_persist_failed').length >= 1, true);
+    const health = await fetch(`${base}/health`);
+    const healthBody = await health.json();
+    assert.equal(health.status, 200);
+    assert.equal(healthBody.refund_persist_failures >= 1, true);
     const afterFirst = facServer.settleCount || 0;
     assert.equal(afterFirst, settlesBefore + 1);
     const retry = await fetch(`${base}/v1/agents/register`, {
@@ -1239,10 +1365,37 @@ test('register route persist failure is a terminal hold and a retry finds the ro
     const retryBody = await retry.json();
     assert.notEqual(retry.status, 500, JSON.stringify(retryBody));
     assert.notEqual(retry.status, 402, JSON.stringify(retryBody));
+    assert.equal(retry.status, 409, JSON.stringify(retryBody));
     assert.equal(facServer.settleCount || 0, afterFirst);
   } finally {
     fs.appendFileSync.mock.restore();
+    logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
   }
+});
+
+test('a register hold does not mark a fully paid row owed', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'full-paid-hold', '2000');
+  const err = new Error('usage-settled: append failed');
+  err.code = 'persist_failed';
+  err.payment_ref = row.ref;
+  const held = registerRefundPersistHold(err, 'http://127.0.0.1', {
+    ledger,
+    agentWallet: PAYER,
+  });
+  assert.equal(held.status, 409);
+  assert.notEqual(held.status, 402);
+  assert.equal(held.code, 'book_persist_failed');
+  const kept = ledger.findByRef(row.ref);
+  assert.equal(kept.collected, true);
+  assert.notEqual(kept.refund_status, 'owed');
+  assert.equal(kept.evidence, 'collected');
+  assert.equal(entryQualifiesForTotals(kept), true);
+  assert.equal(entryQualifiesForCap(kept), true);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 async function signedRegister(wallet) {

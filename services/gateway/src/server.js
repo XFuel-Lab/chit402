@@ -123,7 +123,7 @@ function loadChit402IconPng() {
 const CHIT402_ICON_PNG = loadChit402IconPng();
 import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
-import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount } from './usage-settled.js';
+import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, noteRefundPersistFailure } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
 import {
   TRACK_ORPHAN_HTML,
@@ -1136,14 +1136,25 @@ function registerPersistReason(row, agentWallet) {
   return 'book_persist_failed';
 }
 
+/**
+ * A row the payer already settled in full, still collected, is not a refund.
+ * The hold must not flip that row to owed.
+ */
+function registerRowStaysCollected(row, agentWallet) {
+  if (!row || row.collected === false) return false;
+  if (row.refund_status === 'owed' || row.evidence === 'refund_owed') return false;
+  return registerPersistReason(row, agentWallet) === 'book_persist_failed';
+}
+
 export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWallet = null } = {}) {
   if (!err || err.code !== 'persist_failed') return null;
+  noteRefundPersistFailure();
   logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
   const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
   const row = paymentRef && ledger && typeof ledger.findByRef === 'function'
     ? ledger.findByRef(paymentRef)
     : null;
-  if (row && row.task_id && row.collected !== false) {
+  if (row && row.task_id && !registerRowStaysCollected(row, agentWallet)) {
     applyRefundOwedMemory(ledger, {
       taskId: row.task_id,
       amount: row.amount,
