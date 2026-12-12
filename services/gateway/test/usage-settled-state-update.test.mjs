@@ -45,6 +45,7 @@ const {
   recordCollectedSpend,
   recordSettleBookRow,
   markRefundOwed,
+  markArrivalUnverified,
   alignRowModel,
   deriveEvidence,
   entryQualifiesForTotals,
@@ -291,6 +292,28 @@ test('T4 restart-closed', async () => {
   assert.equal(loaded.evidence, 'collected');
   assert.equal(entryQualifiesForTotals(loaded), true);
   assert.equal(entryQualifiesForCap(loaded), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T5 restart-settle-markers', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await openSettle(ledger, 'settle-markers');
+  const unverified = await openSettle(ledger, 'arrival-unverified');
+  const marked = markArrivalUnverified(ledger, unverified.taskId, 1);
+  assert.equal(marked.ok, true, marked.reason);
+  const again = await reload(dir);
+  const loaded = again.findByTask(row.taskId);
+  assert.equal(loaded.recorded_by, 'settle');
+  assert.equal(loaded.arrival_status, 'pending');
+  assert.equal(loaded.evidence, 'RECORDED_BY_SETTLE');
+  assert.equal(loaded.fulfillment_closed, undefined);
+  assert.equal(entryQualifiesForTotals(loaded), false);
+  assert.equal(entryQualifiesForCap(loaded), true);
+  const omitted = again.findByTask(unverified.taskId);
+  assert.equal(omitted.arrival_status, 'unverified');
+  assert.equal(omitted.evidence, 'ARRIVAL_UNVERIFIED');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

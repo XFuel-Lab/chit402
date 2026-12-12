@@ -527,6 +527,18 @@ function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null
   return set;
 }
 
+function settleMarkerSet({ issuanceCommitment, disputeWindow, receiptTrack } = {}) {
+  const set = {
+    recorded_by: 'settle',
+    evidence: BOOK_EVIDENCE.RECORDED_BY_SETTLE,
+    arrival_status: ARRIVAL_STATUS.PENDING,
+  };
+  if (issuanceCommitment) set.issuance_commitment = issuanceCommitment;
+  if (disputeWindow) set.dispute_window = disputeWindow;
+  if (receiptTrack === 'v13') set.receipt_track = 'v13';
+  return set;
+}
+
 function closeUpdateSet(entry) {
   const set = { fulfillment_closed: true };
   const refundOwed = entryIsRefundOwed(entry);
@@ -1923,13 +1935,22 @@ export async function recordSettleBookRow({
   });
   if (!result.ok) return result;
   if (result.entry && !result.duplicate) {
-    result.entry.recorded_by = 'settle';
-    result.entry.evidence = BOOK_EVIDENCE.RECORDED_BY_SETTLE;
-    result.entry.arrival_status = ARRIVAL_STATUS.PENDING;
+    const set = settleMarkerSet({ issuanceCommitment, disputeWindow, receiptTrack });
+    try {
+      if (ledger && typeof ledger.persistStateUpdate === 'function') {
+        ledger.persistStateUpdate(result.entry.task_id, set);
+      }
+    } catch (err) {
+      if (err?.code !== 'persist_failed') throw err;
+      logger.error({ code: 'settle_state_persist_failed' }, 'book settle state was not durable');
+    }
+    result.entry.recorded_by = set.recorded_by;
+    result.entry.evidence = set.evidence;
+    result.entry.arrival_status = set.arrival_status;
     result.entry.ingress_receipt = null;
-    if (issuanceCommitment) result.entry.issuance_commitment = issuanceCommitment;
-    if (disputeWindow) result.entry.dispute_window = disputeWindow;
-    if (receiptTrack === 'v13') result.entry.receipt_track = 'v13';
+    if (set.issuance_commitment) result.entry.issuance_commitment = set.issuance_commitment;
+    if (set.dispute_window) result.entry.dispute_window = set.dispute_window;
+    if (set.receipt_track) result.entry.receipt_track = set.receipt_track;
   }
   return result;
 }
@@ -1953,8 +1974,15 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
   if (hasArrivalEvidence(entry)) {
     return { ok: false, reason: 'arrival already confirmed', code: 'already_confirmed' };
   }
-  entry.arrival_status = ARRIVAL_STATUS.UNVERIFIED;
-  entry.evidence = BOOK_EVIDENCE.ARRIVAL_UNVERIFIED;
+  const set = {
+    arrival_status: ARRIVAL_STATUS.UNVERIFIED,
+    evidence: BOOK_EVIDENCE.ARRIVAL_UNVERIFIED,
+  };
+  if (typeof ledger.persistStateUpdate === 'function') {
+    ledger.persistStateUpdate(entry.task_id, set);
+  }
+  entry.arrival_status = set.arrival_status;
+  entry.evidence = set.evidence;
   return { ok: true, entry };
 }
 
