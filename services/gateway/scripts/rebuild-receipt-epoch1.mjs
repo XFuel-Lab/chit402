@@ -82,7 +82,8 @@ try {
 const rows = fs.readFileSync(jsonl, 'utf8')
   .split('\n')
   .filter((line) => line.trim())
-  .map((line) => JSON.parse(line));
+  .map((line) => JSON.parse(line))
+  .filter((row) => !row || !row.record_kind);
 
 let rebuilt;
 try {

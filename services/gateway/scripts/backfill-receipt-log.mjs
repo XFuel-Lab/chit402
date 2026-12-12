@@ -55,7 +55,8 @@ if (!jsonl || !dir) {
 const rows = fs.readFileSync(jsonl, 'utf8')
   .split('\n')
   .filter((line) => line.trim())
-  .map((line) => JSON.parse(line));
+  .map((line) => JSON.parse(line))
+  .filter((row) => !row || !row.record_kind);
 
 const abs = path.resolve(dir);
 const journalPath = path.join(abs, JOURNAL_NAME);

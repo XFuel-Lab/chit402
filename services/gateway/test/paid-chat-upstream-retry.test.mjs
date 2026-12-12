@@ -57,6 +57,7 @@ const {
 } = await import('../src/openai-gateway.js');
 const { inferAkashML } = await import('../src/akashml-infer.js');
 const { UsageSettledLedger } = await import('../src/usage-settled.js');
+const logger = (await import('../src/logger.js')).default;
 
 const LLAMA = 'akash/meta-llama/Llama-3.3-70B-Instruct';
 const DEEPSEEK = 'akash/deepseek-ai/DeepSeek-V4-Flash-0731';
@@ -84,11 +85,12 @@ function okInfer(model) {
 
 let server;
 let base;
+let app;
 
 before(async () => {
   resetHubCatalogCache();
   await initAIListener();
-  const app = await createApp();
+  app = await createApp();
   await new Promise((resolve) => {
     server = app.listen(0, () => {
       base = `http://127.0.0.1:${server.address().port}`;
@@ -510,4 +512,49 @@ test('T9 real-path-align', async () => {
   assert.ok(row);
   assert.equal(row.model, view.route.model);
   assert.equal(row.hub, 'akash');
+});
+
+test('a model persist failure stays on the paid response', async () => {
+  setAkashInferForTests(async (opts) => {
+    calls.push({ model: opts.model, timeoutMs: opts.timeoutMs });
+    if (calls.length === 1) return { ok: false, reason: 'timeout', model: opts.model };
+    return okInfer(opts.model);
+  });
+  const original = fs.appendFileSync;
+  const originalError = logger.error;
+  const logs = [];
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    const text = String(data);
+    if (text.includes('"record_kind":"state_update"') && text.includes(DEEPSEEK)) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  mock.method(logger, 'error', (obj, msg) => {
+    logs.push({ obj, msg });
+    return originalError.call(logger, obj, msg);
+  });
+  try {
+    const out = await paid('/v1/chat/completions', {
+      model: 'gpt',
+      messages: [{ role: 'user', content: 'hello' }],
+      max_tokens: 32,
+    });
+    assert.notEqual(out.res.status, 500, out.text);
+    assert.equal(out.res.status, 200, out.text);
+    assert.ok(out.json && out.json.xfuel);
+    const taskId = out.json.task_id || out.json.xfuel.task_id;
+    const live = app.locals.__test.usageSettled.findByTask(taskId);
+    assert.ok(live);
+    assert.equal(live.model, DEEPSEEK);
+    const modelLogs = logs.filter((line) => line.obj && line.obj.code === 'model_state_persist_failed');
+    assert.equal(modelLogs.length, 1);
+    assert.equal(JSON.stringify(modelLogs).includes(taskId), false);
+  } finally {
+    fs.appendFileSync.mock.restore();
+    logger.error.mock.restore();
+    setAkashInferForTests(null);
+  }
 });

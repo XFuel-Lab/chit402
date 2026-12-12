@@ -21,6 +21,7 @@ for (const line of text.split('\n')) {
   if (!line.trim()) continue;
   let row;
   try { row = JSON.parse(line); } catch { continue; }
+  if (row && row.record_kind) continue;
   rows += 1;
   const ref = String(row.payment_ref || '');
   if (!ref || ref.endsWith(':unknown')) unknownRef += 1;

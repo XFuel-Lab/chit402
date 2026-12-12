@@ -73,6 +73,8 @@ export function publicHealthBody({
   anchorStall = null,
   legacyUnreleased = 0,
   v13Anchor = null,
+  bookLoad = null,
+  refundPersistFailures = 0,
 } = {}) {
   const body = {
     status: degraded ? 'degraded' : 'ok',
@@ -115,6 +117,10 @@ export function publicHealthBody({
   }
   const anchor = v13AnchorFields(v13Anchor);
   if (anchor) body.v13_anchor = anchor;
+  if (bookLoad === 'degraded') body.book_load = 'degraded';
+  if (Number.isSafeInteger(refundPersistFailures) && refundPersistFailures > 0) {
+    body.refund_persist_failures = refundPersistFailures;
+  }
   return body;
 }
 

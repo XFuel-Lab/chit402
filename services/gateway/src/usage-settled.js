@@ -431,6 +431,11 @@ function stateUpdateText(value) {
   return typeof value === 'string' && STATE_UPDATE_TEXT.test(value);
 }
 
+/** True when a model or hub string is one replay will keep. */
+export function bookStateTextOk(value) {
+  return stateUpdateText(value);
+}
+
 function jsonByteLength(value) {
   try {
     return Buffer.byteLength(JSON.stringify(value));
@@ -447,6 +452,23 @@ function stateUpdateObject(value) {
 }
 
 /**
+ * A refund amount is a digit string no larger than the row amount.
+ * Anything else is dropped. A missing row amount keeps a valid digit string.
+ */
+function capRefundDigits(entry, amount) {
+  if (typeof amount !== 'string' || !STATE_UPDATE_DIGIT.test(amount)) return null;
+  const current = entry && entry.amount != null ? String(entry.amount) : null;
+  if (current != null && STATE_UPDATE_DIGIT.test(current)) {
+    try {
+      if (BigInt(amount) > BigInt(current)) return current;
+    } catch {
+      return null;
+    }
+  }
+  return amount;
+}
+
+/**
  * Apply one allowlisted set onto a row already in memory.
  * An invalid value for an allowed key drops that key. Unknown keys are ignored.
  * collected:true is never applied. evidence "collected" is not applied over a refund-owed row.
@@ -456,8 +478,9 @@ function stateUpdateObject(value) {
 export function applyStateUpdateSet(entry, set) {
   if (!entry || typeof entry !== 'object' || !set || typeof set !== 'object' || Array.isArray(set)) return;
   if (set.refund_status === 'owed') entry.refund_status = 'owed';
-  if (set.collected === false) entry.collected = false;
-  // collected:true is outside the allowlist. It is dropped, including on a refund-owed row.
+  // collected:false applies only together with refund_status owed.
+  // collected:true is outside the allowlist and is dropped.
+  if (set.collected === false && set.refund_status === 'owed') entry.collected = false;
   if (set.evidence === BOOK_EVIDENCE.REFUND_OWED) {
     entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
   } else if (typeof set.evidence === 'string' && PHASE2_EVIDENCE.has(set.evidence)) {
@@ -466,9 +489,14 @@ export function applyStateUpdateSet(entry, set) {
       if (!refundOwed) entry.evidence = set.evidence;
     }
   }
+  if (set.refund_status === 'owed') {
+    const capped = capRefundDigits(entry, set.amount);
+    if (capped != null) entry.amount = capped;
+  }
   if (set.refund && typeof set.refund === 'object' && !Array.isArray(set.refund) && set.refund.refund_status === 'owed') {
     const refund = { refund_status: 'owed', amount: null, payer: null, payment_ref: null };
-    if (typeof set.refund.amount === 'string' && STATE_UPDATE_DIGIT.test(set.refund.amount)) refund.amount = set.refund.amount;
+    const refundAmount = capRefundDigits(entry, set.refund.amount);
+    if (refundAmount != null) refund.amount = refundAmount;
     else if (set.refund.amount == null) refund.amount = null;
     if (stateUpdateText(set.refund.payer)) refund.payer = set.refund.payer;
     else if (set.refund.payer == null) refund.payer = null;
@@ -476,7 +504,7 @@ export function applyStateUpdateSet(entry, set) {
     else if (set.refund.payment_ref == null) refund.payment_ref = null;
     entry.refund = refund;
   }
-  if (typeof set.amount === 'string' && STATE_UPDATE_DIGIT.test(set.amount)) entry.amount = set.amount;
+  // A later update must not replace the payer already on the row.
   if (stateUpdateText(set.payer) && !entry.payer) entry.payer = set.payer;
   if (stateUpdateText(set.payment_ref) && !entry.payment_ref) entry.payment_ref = set.payment_ref;
   if (stateUpdateText(set.model)) entry.model = set.model;
@@ -510,18 +538,19 @@ function readStateUpdate(row) {
 
 function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null } = {}) {
   const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
+  const cappedAmount = capRefundDigits(entry, nextAmount);
   const set = {
     refund_status: 'owed',
     collected: false,
     evidence: BOOK_EVIDENCE.REFUND_OWED,
     refund: {
       refund_status: 'owed',
-      amount: nextAmount != null ? nextAmount : (entry.amount ?? null),
+      amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
       payer: payer || entry.payer || null,
       payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
     },
   };
-  if (nextAmount != null && STATE_UPDATE_DIGIT.test(nextAmount)) set.amount = nextAmount;
+  if (cappedAmount != null) set.amount = cappedAmount;
   if (payer && !entry.payer) set.payer = String(payer);
   if (paymentRef && !entry.payment_ref) set.payment_ref = String(paymentRef);
   return set;
@@ -576,6 +605,65 @@ export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = n
   return { ok: true, entry };
 }
 
+let bookLoadDegraded = false;
+let refundPersistFailures = 0;
+
+/** `ok` or `degraded`. A failed book load must not look like a clean boot. */
+export function bookLoadStatus() {
+  return bookLoadDegraded ? 'degraded' : 'ok';
+}
+
+/** Count of refund saves that failed to append. The in-memory mark can still stand. */
+export function refundPersistFailureCount() {
+  return refundPersistFailures;
+}
+
+export function noteRefundPersistFailure() {
+  refundPersistFailures += 1;
+}
+
+/** Test seam. Production boot does not call this. */
+export function resetUsageSettledHealthForTest() {
+  bookLoadDegraded = false;
+  refundPersistFailures = 0;
+}
+
+function noteBookLoadFailed(err) {
+  bookLoadDegraded = true;
+  logger.error(
+    { err: err && err.message ? err.message : 'load_failed', code: 'book_load_failed' },
+    'usage-settled: load failed',
+  );
+}
+
+/**
+ * A crash can leave a partial line with no trailing newline.
+ * Drop those bytes before the next append so the next line is not glued on.
+ * A file that already ends in a newline is left untouched.
+ */
+function repairTornTail(file) {
+  let stat;
+  try { stat = fs.statSync(file); } catch { return; }
+  if (!stat.isFile() || stat.size === 0) return;
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r+');
+    const last = Buffer.alloc(1);
+    fs.readSync(fd, last, 0, 1, stat.size - 1);
+    if (last[0] === 0x0a) return;
+    const buf = Buffer.alloc(stat.size);
+    fs.readSync(fd, buf, 0, stat.size, 0);
+    const nl = buf.lastIndexOf(0x0a);
+    fs.ftruncateSync(fd, nl < 0 ? 0 : nl + 1);
+  } catch {
+    // A directory or an unreadable path stays as it is. The append still fails.
+  } finally {
+    if (fd != null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
 export class UsageSettledLedger {
   /**
    * @param {{ dir?: string|null, persist?: boolean }} [opts]
@@ -621,22 +709,34 @@ export class UsageSettledLedger {
     this._indexingLoad = true;
     this.refCollisionCount = 0;
     try {
-      const text = fs.readFileSync(this._file(), 'utf8');
+      const buf = { text: null };
+      try {
+        const text = fs.readFileSync(this._file(), 'utf8');
+        buf.text = text;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
       const deferred = [];
       /** @type {Map<string, object[]>} updates held until every row is indexed and signed */
       const pending = new Map();
       let malformed = 0;
-      for (const line of text.split('\n')) {
+      let unknownKind = 0;
+      const text = buf.text == null ? '' : buf.text;
+      // A torn trailing line has no newline. Skip it so it cannot abort replay.
+      const torn = text.length > 0 && !text.endsWith('\n');
+      const lines = text.split('\n');
+      if (torn) {
+        lines.pop();
+        malformed += 1;
+      }
+      for (const line of lines) {
         if (!line.trim()) continue;
         let row;
         try {
           row = JSON.parse(line);
         } catch {
-          if (/"record_kind"\s*:\s*"state_update"/.test(line)) {
-            malformed += 1;
-            continue;
-          }
-          throw new SyntaxError('usage-settled: bad jsonl line');
+          malformed += 1;
+          continue;
         }
         if (row && row.record_kind === 'state_update') {
           const update = readStateUpdate(row);
@@ -648,17 +748,26 @@ export class UsageSettledLedger {
           }
           continue;
         }
-        const id = Number(row?.agent_id);
-        const needsSign = Number.isInteger(id) && id >= 1
-          && (row.seq == null || row.seq === '' || !row.book_chain);
-        const kms = String(process.env.ISSUER_SIGNER || '').trim() === 'kms';
-        if (needsSign && !kms && row.seq != null && row.seq !== '') {
-          this._prepareSeq(row);
-          this._noteExistingSeq(row, id);
-          if (!row.book_chain) row.book_chain = signBookSeqSync(row);
-          this._remember(row, { persist: false, notify: false });
-        } else if (needsSign) deferred.push(row);
-        else this._rememberLoaded(row);
+        if (row && typeof row.record_kind === 'string' && row.record_kind !== 'state_update') {
+          unknownKind += 1;
+          continue;
+        }
+        try {
+          const id = Number(row?.agent_id);
+          const needsSign = Number.isInteger(id) && id >= 1
+            && (row.seq == null || row.seq === '' || !row.book_chain);
+          const kms = String(process.env.ISSUER_SIGNER || '').trim() === 'kms';
+          if (needsSign && !kms && row.seq != null && row.seq !== '') {
+            this._prepareSeq(row);
+            this._noteExistingSeq(row, id);
+            if (!row.book_chain) row.book_chain = signBookSeqSync(row);
+            this._remember(row, { persist: false, notify: false });
+          } else if (needsSign) deferred.push(row);
+          else this._rememberLoaded(row);
+        } catch {
+          // A later line must not drop updates already read.
+          malformed += 1;
+        }
       }
       await this._indexDeferred(deferred);
       let unknown = 0;
@@ -670,9 +779,9 @@ export class UsageSettledLedger {
         }
         for (const set of sets) applyStateUpdateSet(entry, set);
       }
-      if (unknown > 0 || malformed > 0) {
+      if (unknown > 0 || malformed > 0 || unknownKind > 0) {
         logger.warn(
-          { unknown, malformed, code: 'state_update_skipped' },
+          { unknown, malformed, kind: unknownKind, code: 'state_update_skipped' },
           'usage-settled: state updates skipped',
         );
       }
@@ -683,9 +792,7 @@ export class UsageSettledLedger {
         );
       }
     } catch (err) {
-      if (err.code !== 'ENOENT') {
-        logger.warn({ err: err.message }, 'usage-settled: load failed');
-      }
+      noteBookLoadFailed(err);
     } finally {
       this._indexingLoad = false;
     }
@@ -959,9 +1066,11 @@ export class UsageSettledLedger {
       at: new Date().toISOString(),
       set: set && typeof set === 'object' && !Array.isArray(set) ? set : {},
     };
+    repairTornTail(this._file());
     try {
       fs.appendFileSync(this._file(), `${JSON.stringify(line)}\n`);
     } catch (err) {
+      repairTornTail(this._file());
       throw err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
     }
   }
@@ -1868,6 +1977,19 @@ export class UsageSettledLedger {
   }
 }
 
+const persistRowUnwrapped = UsageSettledLedger.prototype._persistRow;
+UsageSettledLedger.prototype._persistRow = function persistRowWithNewlineGuard(row) {
+  if (!this.persist) return;
+  const file = this._file();
+  repairTornTail(file);
+  try {
+    return persistRowUnwrapped.call(this, row);
+  } catch (err) {
+    repairTornTail(file);
+    throw err;
+  }
+};
+
 /**
  * Write a book/ledger row at x402 settle time (before inference completes).
  * Stable task_id bound to payment.ref; payer_wallet stored when present.
@@ -2026,10 +2148,13 @@ export function alignRowModel(ledger, taskId, servedModel) {
   const served = servedModel != null ? String(servedModel) : '';
   if (!entry || !served) return entry || null;
   if (entry.model === served) return entry;
+  // Replay drops a model or hub outside the 300-character text rule.
+  // Leave memory on the previous value so a restart agrees with this process.
+  if (!stateUpdateText(served)) return entry;
   const set = { model: served };
   if (served.includes('/')) {
     const hub = served.split('/')[0];
-    if (hub) set.hub = hub;
+    if (hub && stateUpdateText(hub)) set.hub = hub;
   }
   if (typeof ledger.persistStateUpdate === 'function') {
     ledger.persistStateUpdate(entry.task_id, set);
