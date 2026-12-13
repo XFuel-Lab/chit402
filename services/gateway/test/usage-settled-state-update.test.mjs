@@ -54,6 +54,7 @@ const {
   bookLoadStatus,
   refundPersistFailureCount,
   resetUsageSettledHealthForTest,
+  applyRefundOwedMemory,
 } = await import('../src/usage-settled.js');
 const { bookRowHash, verifyBookSeq, analyzeSeq } = await import('../src/book-seq.js');
 const { totalsOf, buildBookExportCsv } = await import('../src/agent-book.js');
@@ -915,6 +916,216 @@ test('a complete tail without a newline is kept and a torn tail is dropped', asy
   fs.rmSync(tornDir, { recursive: true, force: true });
 });
 
+test('refund memory amount matches the capped persisted amount', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const over = await appendRow(ledger, 'cap-memory-over', '2000');
+  const under = await appendRow(ledger, 'cap-memory-under', '2000');
+  const junk = await appendRow(ledger, 'cap-memory-junk', '2000');
+  markRefundOwed(ledger, {
+    taskId: over.taskId,
+    amount: '999999',
+    payer: PAYER,
+    paymentRef: over.ref,
+  });
+  markRefundOwed(ledger, {
+    taskId: under.taskId,
+    amount: '500',
+    payer: PAYER,
+    paymentRef: under.ref,
+  });
+  markRefundOwed(ledger, {
+    taskId: junk.taskId,
+    amount: '12ab',
+    payer: PAYER,
+    paymentRef: junk.ref,
+  });
+  const liveOver = ledger.findByTask(over.taskId);
+  const liveUnder = ledger.findByTask(under.taskId);
+  const liveJunk = ledger.findByTask(junk.taskId);
+  assert.equal(liveOver.amount, '2000');
+  assert.equal(liveOver.refund.amount, '2000');
+  assert.equal(liveUnder.amount, '500');
+  assert.equal(liveUnder.refund.amount, '500');
+  assert.equal(liveJunk.amount, '2000');
+  assert.equal(liveJunk.refund.amount, '2000');
+  const again = await reload(dir);
+  assert.equal(again.findByTask(over.taskId).amount, liveOver.amount);
+  assert.equal(again.findByTask(over.taskId).refund.amount, liveOver.refund.amount);
+  assert.equal(again.findByTask(under.taskId).amount, liveUnder.amount);
+  assert.equal(again.findByTask(under.taskId).refund.amount, liveUnder.refund.amount);
+  assert.equal(again.findByTask(junk.taskId).amount, liveJunk.amount);
+  assert.equal(again.findByTask(junk.taskId).refund.amount, liveJunk.refund.amount);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a replayed payment ref is indexed for findByRef', async () => {
+  const ref = paymentRef('replay-ref');
+  const memDir = privateDir();
+  fs.writeFileSync(fileOf(memDir), `${JSON.stringify({
+    task_id: 'mem-ref',
+    agent_id: 1,
+    seq: 1,
+    book_chain: { seq: 1 },
+    amount: '2000',
+  })}\n`);
+  const mem = await reload(memDir);
+  assert.equal(mem.findByRef(ref), null);
+  const marked = applyRefundOwedMemory(mem, {
+    taskId: 'mem-ref',
+    amount: '2000',
+    payer: PAYER,
+    paymentRef: ref,
+  });
+  assert.equal(marked.ok, true);
+  assert.equal(mem.findByRef(ref)?.task_id, 'mem-ref');
+
+  const dir = privateDir();
+  fs.writeFileSync(fileOf(dir), `${JSON.stringify({
+    task_id: 'replay-ref',
+    agent_id: 1,
+    seq: 1,
+    book_chain: { seq: 1 },
+    amount: '2000',
+  })}\n`);
+  writeUpdate(dir, 'replay-ref', { payment_ref: ref });
+  const again = await reload(dir);
+  assert.equal(again.findByTask('replay-ref').payment_ref, ref);
+  assert.equal(again.findByRef(ref)?.task_id, 'replay-ref');
+  fs.rmSync(memDir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a throw while indexing a book row degrades book load', async () => {
+  resetUsageSettledHealthForTest();
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'index-throw-ok');
+  fs.appendFileSync(fileOf(dir), `${JSON.stringify({
+    task_id: 'index-throw',
+    agent_id: 1,
+    seq: 2,
+    amount: '2000',
+  })}\n`);
+  writeUpdate(dir, row.taskId, { hub: 'after-throw' });
+  const originalPrepare = UsageSettledLedger.prototype._prepareSeq;
+  mock.method(UsageSettledLedger.prototype, '_prepareSeq', function prepare(entry) {
+    if (entry && entry.task_id === 'index-throw') throw new Error('sign failed');
+    return originalPrepare.call(this, entry);
+  });
+  try {
+    const again = await reload(dir);
+    assert.equal(again.findByTask(row.taskId).hub, 'after-throw');
+    assert.equal(again.findByTask('index-throw'), null);
+    assert.equal(bookLoadStatus(), 'degraded');
+    const health = await fetch(`${base}/health`);
+    const body = await health.json();
+    assert.equal(health.status, 200);
+    assert.equal(body.status, 'degraded');
+    assert.equal(body.book_load, 'degraded');
+  } finally {
+    UsageSettledLedger.prototype._prepareSeq.mock.restore();
+    resetUsageSettledHealthForTest();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('arrival unverified keeps refund owed evidence', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await openSettle(ledger, 'arrival-refund');
+  markRefundOwed(ledger, {
+    taskId: row.taskId,
+    amount: '2000',
+    payer: PAYER,
+    paymentRef: row.ref,
+  });
+  const before = ledger.findByTask(row.taskId);
+  assert.equal(before.evidence, 'refund_owed');
+  assert.equal(before.refund_status, 'owed');
+  const refundCopy = { ...before.refund };
+  const marked = markArrivalUnverified(ledger, row.taskId, 1);
+  assert.equal(marked.ok, true, marked.reason);
+  const live = marked.entry;
+  assert.equal(live.arrival_status, 'unverified');
+  assert.equal(live.evidence, 'refund_owed');
+  assert.equal(live.refund_status, 'owed');
+  assert.equal(live.collected, false);
+  assert.equal(live.refund.amount, refundCopy.amount);
+  assert.equal(live.refund.payer, refundCopy.payer);
+  assert.equal(live.refund.payment_ref, refundCopy.payment_ref);
+  assert.equal(live.refund.refund_status, 'owed');
+  const again = await reload(dir);
+  const loaded = again.findByTask(row.taskId);
+  assert.equal(loaded.evidence, live.evidence);
+  assert.equal(loaded.refund_status, live.refund_status);
+  assert.equal(loaded.collected, live.collected);
+  assert.equal(loaded.arrival_status, 'unverified');
+  assert.equal(loaded.refund.amount, live.refund.amount);
+  assert.equal(loaded.refund.payer, live.refund.payer);
+  assert.equal(loaded.refund.payment_ref, live.refund.payment_ref);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an empty object tail is dropped and a task id or known row shape is kept', async () => {
+  const emptyDir = privateDir();
+  const ledger = new UsageSettledLedger({ dir: emptyDir, persist: true });
+  await ledger.ready;
+  const kept = await appendRow(ledger, 'empty-tail-base', '2000');
+  fs.appendFileSync(fileOf(emptyDir), '{}');
+  const loaded = await reload(emptyDir);
+  assert.equal(loaded.entries.length, 1);
+  assert.equal(loaded.findByTask(kept.taskId).task_id, kept.taskId);
+  await appendRow(loaded, 'empty-tail-next', '2000');
+  const text = fs.readFileSync(fileOf(emptyDir), 'utf8');
+  assert.equal(text.includes('{}'), false);
+  assert.equal(text.endsWith('\n'), true);
+  const lines = text.split('\n').filter((line) => line.trim());
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    const parsed = JSON.parse(line);
+    assert.equal(typeof parsed.task_id, 'string');
+  }
+  fs.rmSync(emptyDir, { recursive: true, force: true });
+
+  const shapeDir = privateDir();
+  const shapeLedger = new UsageSettledLedger({ dir: shapeDir, persist: true });
+  await shapeLedger.ready;
+  const baseRow = await appendRow(shapeLedger, 'shape-base', '2000');
+  const shapeRef = paymentRef('shape-tail');
+  const shapeFile = fileOf(shapeDir);
+  fs.appendFileSync(shapeFile, JSON.stringify({
+    agent_id: 1,
+    seq: 2,
+    book_chain: { seq: 2 },
+    payment_ref: shapeRef,
+    amount: '2000',
+  }));
+  const shapeLoaded = await reload(shapeDir);
+  assert.equal(shapeLoaded.findByTask(baseRow.taskId).task_id, baseRow.taskId);
+  assert.equal(shapeLoaded.findByRef(shapeRef)?.payment_ref, shapeRef);
+  assert.equal(shapeLoaded.entries.length, 2);
+  fs.rmSync(shapeDir, { recursive: true, force: true });
+
+  const updDir = privateDir();
+  const updLedger = new UsageSettledLedger({ dir: updDir, persist: true });
+  await updLedger.ready;
+  const upd = await appendRow(updLedger, 'upd-tail', '2000');
+  fs.appendFileSync(fileOf(updDir), JSON.stringify({
+    record_kind: 'state_update',
+    v: 1,
+    task_id: upd.taskId,
+    at: '2026-06-15T12:00:00.000Z',
+    set: { hub: 'tail-hub' },
+  }));
+  const updLoaded = await reload(updDir);
+  assert.equal(updLoaded.findByTask(upd.taskId).hub, 'tail-hub');
+  fs.rmSync(updDir, { recursive: true, force: true });
+});
+
 test('a non-object json tail is dropped', async () => {
   const tails = ['123', '"hello"', '[]', 'null'];
   for (const [index, tail] of tails.entries()) {
@@ -1397,6 +1608,56 @@ test('register route persist failure is a terminal hold and a retry finds the ro
   } finally {
     fs.appendFileSync.mock.restore();
     logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
+  }
+});
+
+test('register route hold prefers agentWallet when both wallet fields are sent', async () => {
+  const ledger = app.locals.__test.usageSettled;
+  const wallet = Wallet.createRandom();
+  const other = Wallet.createRandom();
+  assert.notEqual(wallet.address.toLowerCase(), other.address.toLowerCase());
+  const timestamp = Math.floor(Date.now() / 1000);
+  const wallet_signature = await wallet.signMessage(canonicalRegisterPayMessage(wallet.address, timestamp));
+  const body = {
+    agentWallet: wallet.address,
+    agent_wallet: other.address,
+    wallet_signature,
+    signature_timestamp: timestamp,
+  };
+  const ref = paymentRef('route-both-wallets');
+  setRegisterStampForTests(async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: ref, amount: '2000', payerWallet: other.address },
+  }));
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  try {
+    const paid = await fetch(`${base}/v1/agents/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const paidBody = await paid.json();
+    assert.equal(paid.status, 409, JSON.stringify(paidBody));
+    assert.notEqual(paid.status, 402, JSON.stringify(paidBody));
+    assert.equal(paidBody.code, 'payer_mismatch', JSON.stringify(paidBody));
+    const row = ledger.findByRef(ref);
+    assert.ok(row, 'row was written before the state update failed');
+    assert.equal(row.collected, false);
+    assert.equal(row.refund_status, 'owed');
+    assert.equal(row.evidence, 'refund_owed');
+  } finally {
+    fs.appendFileSync.mock.restore();
+    setRegisterStampForTests(null);
     resetUsageSettledHealthForTest();
   }
 });
