@@ -645,14 +645,14 @@ function noteCorruptBookLine() {
   );
 }
 
-/** True when the text is one complete JSON value. A fragment returns false. */
+/** True when the text is one complete JSON object. An array, number, string, null, or fragment returns false. */
 function lineIsJson(text) {
   if (typeof text !== 'string') return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
   try {
-    JSON.parse(trimmed);
-    return true;
+    const value = JSON.parse(trimmed);
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
   } catch {
     return false;
   }
@@ -660,7 +660,7 @@ function lineIsJson(text) {
 
 /**
  * A crash can leave the last line without a trailing newline.
- * A complete JSON line is kept: the missing newline is appended.
+ * A complete JSON object is kept: the missing newline is appended.
  * A fragment is dropped back to the previous newline so the next line is not glued on.
  * A file that already ends in a newline is left untouched.
  */
@@ -750,8 +750,8 @@ export class UsageSettledLedger {
       let malformed = 0;
       let unknownKind = 0;
       const text = buf.text == null ? '' : buf.text;
-      // A trailing line with no newline is kept when it is complete JSON.
-      // A fragment is skipped so it cannot abort replay.
+      // A trailing line with no newline is kept when it is a JSON object.
+      // A fragment, or JSON that is not an object, is skipped so it cannot abort replay.
       const torn = text.length > 0 && !text.endsWith('\n');
       const lines = text.split('\n');
       if (torn) {

@@ -189,7 +189,7 @@ import { registerBoardRoutes } from './board-routes.js';
 import { registerBoardJobRoutes } from './board-job-routes.js';
 import { ingestForeignX402, getBaseProvider, buildPublicForeignIngestReceipt, resolveForeignIngestVerify } from './foreign-x402-ingest.js';
 import { peekStampWaiver, commitStampWaiver, configureStampWaiverPersistence } from './stamp-waiver.js';
-import { aawpReaders } from './agent-wallet.js';
+import { aawpReaders, bindAgentWallet } from './agent-wallet.js';
 import { computeUsageStats } from './telemetry.js';
 import { bootSaltStore, assertV11IssuanceAllowed, setSaltStore } from './salt-store.js';
 import { openOwnerStore, resolveOwnerStorePath } from './owner-store.js';
@@ -1144,6 +1144,17 @@ function registerRowStaysCollected(row, agentWallet) {
   if (!row || row.collected === false) return false;
   if (row.refund_status === 'owed' || row.evidence === 'refund_owed') return false;
   return registerPersistReason(row, agentWallet) === 'book_persist_failed';
+}
+
+/**
+ * Tests set this so the register route can be driven past the handshake.
+ * The route consults it only while test switches are on.
+ * @type {null | (() => Promise<object>)}
+ */
+let registerStampForTests = null;
+
+export function setRegisterStampForTests(fn) {
+  registerStampForTests = typeof fn === 'function' ? fn : null;
 }
 
 export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWallet = null } = {}) {
@@ -5035,6 +5046,9 @@ export async function createApp() {
       baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
       const resource = `${String(baseUrl || '').replace(/\/$/, '')}/v1/agents/register`;
       const ensureRegisterStamp = async () => {
+        if (testSwitchesOn() && typeof registerStampForTests === 'function') {
+          return registerStampForTests();
+        }
         if (!config.x402?.enabled) {
           return {
             ok: false,
@@ -5149,9 +5163,21 @@ export async function createApp() {
       }
       return res.status(result.status).json(result.body);
     } catch (err) {
+      const rawWallet = (req.body && (req.body.agentWallet || req.body.agent_wallet)) || null;
+      let agentWallet = rawWallet;
+      if (rawWallet) {
+        try {
+          const bound = await bindAgentWallet(rawWallet, {
+            apiKey: req.headers['x-api-key'] || null,
+            provider: aawp.provider,
+            identity: aawp.identity,
+          });
+          if (bound && bound.ok && bound.address) agentWallet = bound.address;
+        } catch { /* the body wallet still classifies the hold */ }
+      }
       const held = registerRefundPersistHold(err, baseUrl, {
         ledger: usageSettled,
-        agentWallet: req.body && req.body.agentWallet,
+        agentWallet,
       });
       if (held) {
         setHoldRetryAfter(res, held.retryAfter);

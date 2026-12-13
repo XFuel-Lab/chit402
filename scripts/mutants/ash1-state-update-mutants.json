@@ -330,6 +330,24 @@
       "nth": 1,
       "suite": "state",
       "note": "a complete last line missing its newline is dropped"
+    },
+    {
+      "id": "Y2",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    return value !== null && typeof value === 'object' && !Array\\.isArray\\(value\\);\\n",
+      "replace": "    return true;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "any JSON value is treated as a complete object tail"
+    },
+    {
+      "id": "Y3",
+      "file": "services/gateway/src/server.js",
+      "find": "      const rawWallet = \\(req\\.body && \\(req\\.body\\.agentWallet \\|\\| req\\.body\\.agent_wallet\\)\\) \\|\\| null;\\n",
+      "replace": "      const rawWallet = (req.body && req.body.agentWallet) || null;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "the register hold ignores a snake_case wallet"
     }
   ]
 }

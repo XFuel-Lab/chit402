@@ -59,7 +59,7 @@ const { bookRowHash, verifyBookSeq, analyzeSeq } = await import('../src/book-seq
 const { totalsOf, buildBookExportCsv } = await import('../src/agent-book.js');
 const { initIssuerSigner, _setIssuerSignerForTest } = await import('../src/issuer-signer.js');
 const { AgentRegistry, registerAgent, canonicalRegisterPayMessage } = await import('../src/agent-registry.js');
-const { registerRefundPersistHold, createApp } = await import('../src/server.js');
+const { registerRefundPersistHold, setRegisterStampForTests, createApp } = await import('../src/server.js');
 const { initAIListener } = await import('../src/ai-listener.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const logger = (await import('../src/logger.js')).default;
@@ -915,6 +915,33 @@ test('a complete tail without a newline is kept and a torn tail is dropped', asy
   fs.rmSync(tornDir, { recursive: true, force: true });
 });
 
+test('a non-object json tail is dropped', async () => {
+  const tails = ['123', '"hello"', '[]', 'null'];
+  for (const [index, tail] of tails.entries()) {
+    const dir = privateDir();
+    const ledger = new UsageSettledLedger({ dir, persist: true });
+    await ledger.ready;
+    const kept = await appendRow(ledger, `plain-tail-${index}`, '2000');
+    const file = fileOf(dir);
+    fs.appendFileSync(file, tail);
+    const loaded = await reload(dir);
+    assert.equal(loaded.entries.length, 1, tail);
+    assert.equal(loaded.findByTask(kept.taskId).task_id, kept.taskId, tail);
+    await appendRow(loaded, `plain-next-${index}`, '2000');
+    const text = fs.readFileSync(file, 'utf8');
+    const lines = text.split('\n').filter((line) => line.trim());
+    assert.equal(lines.length, 2, tail);
+    assert.equal(text.endsWith('\n'), true, tail);
+    for (const line of lines) {
+      const parsed = JSON.parse(line);
+      assert.equal(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed), true, tail);
+      assert.equal(typeof parsed.task_id, 'string', tail);
+    }
+    assert.equal(lines.some((line) => JSON.parse(line).task_id === kept.taskId), true, tail);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a lone collected false does not drop a collected row', async () => {
   const dir = privateDir();
   const ledger = new UsageSettledLedger({ dir, persist: true });
@@ -1370,6 +1397,70 @@ test('register route persist failure is a terminal hold and a retry finds the ro
   } finally {
     fs.appendFileSync.mock.restore();
     logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
+  }
+});
+
+test('register route holds an owed row when agent_wallet mismatches and the state write fails', async () => {
+  const ledger = app.locals.__test.usageSettled;
+  const wallet = Wallet.createRandom();
+  const other = Wallet.createRandom();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const wallet_signature = await wallet.signMessage(canonicalRegisterPayMessage(wallet.address, timestamp));
+  const body = { agent_wallet: wallet.address, wallet_signature, signature_timestamp: timestamp };
+  assert.equal(Object.prototype.hasOwnProperty.call(body, 'agentWallet'), false);
+  const ref = paymentRef('route-snake-mismatch');
+  const settlesBefore = facServer.settleCount || 0;
+  setRegisterStampForTests(async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: ref, amount: '2000', payerWallet: other.address },
+  }));
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  try {
+    const paid = await fetch(`${base}/v1/agents/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const paidBody = await paid.json();
+    assert.notEqual(paid.status, 500, JSON.stringify(paidBody));
+    assert.notEqual(paid.status, 402, JSON.stringify(paidBody));
+    assert.equal(paid.status, 409, JSON.stringify(paidBody));
+    assert.equal(paidBody.code, 'payer_mismatch', JSON.stringify(paidBody));
+    const row = ledger.findByRef(ref);
+    assert.ok(row, 'row was written before the state update failed');
+    assert.equal(row.collected, false);
+    assert.equal(row.refund_status, 'owed');
+    assert.equal(row.evidence, 'refund_owed');
+    const afterFirst = facServer.settleCount || 0;
+    assert.equal(afterFirst, settlesBefore);
+    const retry = await fetch(`${base}/v1/agents/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const retryBody = await retry.json();
+    assert.notEqual(retry.status, 500, JSON.stringify(retryBody));
+    assert.notEqual(retry.status, 402, JSON.stringify(retryBody));
+    assert.equal(retry.status, 409, JSON.stringify(retryBody));
+    assert.equal(retryBody.code, 'payer_mismatch', JSON.stringify(retryBody));
+    assert.equal(facServer.settleCount || 0, afterFirst);
+    assert.equal(ledger.entries.filter((entry) => entry.payment_ref === ref).length, 1);
+    const held = ledger.findByRef(ref);
+    assert.equal(held.collected, false);
+    assert.equal(held.refund_status, 'owed');
+  } finally {
+    fs.appendFileSync.mock.restore();
+    setRegisterStampForTests(null);
     resetUsageSettledHealthForTest();
   }
 });
