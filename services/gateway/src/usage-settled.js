@@ -408,6 +408,290 @@ function samePaymentId(a, b) {
   return left != null && left === right;
 }
 
+/**
+ * Append-only state updates. A later change to a book row is a new line in
+ * the same file. The original row line is never rewritten. Replay applies
+ * the allowlist after every row is indexed and signed.
+ */
+const STATE_UPDATE_ENVELOPE = new Set(['record_kind', 'v', 'task_id', 'at', 'set']);
+const STATE_UPDATE_DIGIT = /^\d{1,40}$/;
+const STATE_UPDATE_TEXT = /^[^\n\r]{1,300}$/;
+const PHASE2_EVIDENCE = new Set([
+  BOOK_EVIDENCE.COLLECTED,
+  BOOK_EVIDENCE.RECORDED_BY_SETTLE,
+  BOOK_EVIDENCE.ARRIVAL_UNVERIFIED,
+]);
+const ARRIVAL_STATUS_VALUES = new Set(Object.values(ARRIVAL_STATUS));
+
+function entryIsRefundOwed(entry) {
+  return entry?.refund_status === 'owed' || entry?.evidence === BOOK_EVIDENCE.REFUND_OWED;
+}
+
+function stateUpdateText(value) {
+  return typeof value === 'string' && STATE_UPDATE_TEXT.test(value);
+}
+
+/** True when a model or hub string is one replay will keep. */
+export function bookStateTextOk(value) {
+  return stateUpdateText(value);
+}
+
+function jsonByteLength(value) {
+  try {
+    return Buffer.byteLength(JSON.stringify(value));
+  } catch {
+    return Infinity;
+  }
+}
+
+/** Plain JSON object, bounded, no array. Invalid values are dropped, not coerced. */
+function stateUpdateObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (jsonByteLength(value) > 4096) return null;
+  return value;
+}
+
+/**
+ * A refund amount is a digit string no larger than the row amount.
+ * Anything else is dropped. A missing row amount keeps a valid digit string.
+ */
+function capRefundDigits(entry, amount) {
+  if (typeof amount !== 'string' || !STATE_UPDATE_DIGIT.test(amount)) return null;
+  const current = entry && entry.amount != null ? String(entry.amount) : null;
+  if (current != null && STATE_UPDATE_DIGIT.test(current)) {
+    try {
+      if (BigInt(amount) > BigInt(current)) return current;
+    } catch {
+      return null;
+    }
+  }
+  return amount;
+}
+
+/**
+ * Apply one allowlisted set onto a row already in memory.
+ * An invalid value for an allowed key drops that key. Unknown keys are ignored.
+ * collected:true is never applied. evidence "collected" is not applied over a refund-owed row.
+ * @param {object} entry
+ * @param {object} set
+ */
+export function applyStateUpdateSet(entry, set) {
+  if (!entry || typeof entry !== 'object' || !set || typeof set !== 'object' || Array.isArray(set)) return;
+  if (set.refund_status === 'owed') entry.refund_status = 'owed';
+  // collected:false applies only together with refund_status owed.
+  // collected:true is outside the allowlist and is dropped.
+  if (set.collected === false && set.refund_status === 'owed') entry.collected = false;
+  if (set.evidence === BOOK_EVIDENCE.REFUND_OWED) {
+    entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
+  } else if (typeof set.evidence === 'string' && PHASE2_EVIDENCE.has(set.evidence)) {
+    const refundOwed = entryIsRefundOwed(entry);
+    if (!(refundOwed && set.evidence === BOOK_EVIDENCE.COLLECTED)) {
+      if (!refundOwed) entry.evidence = set.evidence;
+    }
+  }
+  if (set.refund_status === 'owed') {
+    const capped = capRefundDigits(entry, set.amount);
+    if (capped != null) entry.amount = capped;
+  }
+  if (set.refund && typeof set.refund === 'object' && !Array.isArray(set.refund) && set.refund.refund_status === 'owed') {
+    const refund = { refund_status: 'owed', amount: null, payer: null, payment_ref: null };
+    const refundAmount = capRefundDigits(entry, set.refund.amount);
+    if (refundAmount != null) refund.amount = refundAmount;
+    else if (set.refund.amount == null) refund.amount = null;
+    if (stateUpdateText(set.refund.payer)) refund.payer = set.refund.payer;
+    else if (set.refund.payer == null) refund.payer = null;
+    if (stateUpdateText(set.refund.payment_ref)) refund.payment_ref = set.refund.payment_ref;
+    else if (set.refund.payment_ref == null) refund.payment_ref = null;
+    entry.refund = refund;
+  }
+  // A later update must not replace the payer already on the row.
+  if (stateUpdateText(set.payer) && !entry.payer) entry.payer = set.payer;
+  if (stateUpdateText(set.payment_ref) && !entry.payment_ref) entry.payment_ref = set.payment_ref;
+  if (stateUpdateText(set.model)) entry.model = set.model;
+  if (stateUpdateText(set.hub)) entry.hub = set.hub;
+  if (set.fulfillment_closed === true) entry.fulfillment_closed = true;
+  if (typeof set.arrival_status === 'string' && ARRIVAL_STATUS_VALUES.has(set.arrival_status)) {
+    entry.arrival_status = set.arrival_status;
+  }
+  if (set.recorded_by === 'settle') entry.recorded_by = 'settle';
+  const commitment = stateUpdateObject(set.issuance_commitment);
+  if (commitment) entry.issuance_commitment = commitment;
+  else if (stateUpdateText(set.issuance_commitment)) entry.issuance_commitment = set.issuance_commitment;
+  const dispute = stateUpdateObject(set.dispute_window);
+  if (dispute) entry.dispute_window = dispute;
+  else if (stateUpdateText(set.dispute_window)) entry.dispute_window = set.dispute_window;
+  if (set.receipt_track === 'v13') entry.receipt_track = 'v13';
+}
+
+function readStateUpdate(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  if (row.record_kind !== 'state_update') return null;
+  for (const key of Object.keys(row)) {
+    if (!STATE_UPDATE_ENVELOPE.has(key)) return null;
+  }
+  if (row.v !== 1) return null;
+  if (typeof row.task_id !== 'string' || row.task_id.length < 1 || row.task_id.length > 200) return null;
+  if (typeof row.at !== 'string' || row.at.length < 1 || row.at.length > 40) return null;
+  if (!row.set || typeof row.set !== 'object' || Array.isArray(row.set)) return null;
+  return { taskId: row.task_id, set: row.set };
+}
+
+function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null } = {}) {
+  const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
+  const cappedAmount = capRefundDigits(entry, nextAmount);
+  const set = {
+    refund_status: 'owed',
+    collected: false,
+    evidence: BOOK_EVIDENCE.REFUND_OWED,
+    refund: {
+      refund_status: 'owed',
+      amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
+      payer: payer || entry.payer || null,
+      payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+    },
+  };
+  if (cappedAmount != null) set.amount = cappedAmount;
+  if (payer && !entry.payer) set.payer = String(payer);
+  if (paymentRef && !entry.payment_ref) set.payment_ref = String(paymentRef);
+  return set;
+}
+
+function settleMarkerSet({ issuanceCommitment, disputeWindow, receiptTrack } = {}) {
+  const set = {
+    recorded_by: 'settle',
+    evidence: BOOK_EVIDENCE.RECORDED_BY_SETTLE,
+    arrival_status: ARRIVAL_STATUS.PENDING,
+  };
+  if (issuanceCommitment) set.issuance_commitment = issuanceCommitment;
+  if (disputeWindow) set.dispute_window = disputeWindow;
+  if (receiptTrack === 'v13') set.receipt_track = 'v13';
+  return set;
+}
+
+function closeUpdateSet(entry) {
+  const set = { fulfillment_closed: true };
+  const refundOwed = entryIsRefundOwed(entry);
+  if (!refundOwed) {
+    set.arrival_status = ARRIVAL_STATUS.CONFIRMED;
+    set.evidence = BOOK_EVIDENCE.COLLECTED;
+  }
+  return set;
+}
+
+/**
+ * In-memory refund mark. No disk write.
+ * Callers use this only after markRefundOwed throws persist_failed, so this
+ * process can still return the failure receipt. A restart will not see the
+ * mark, because the append did not land.
+ */
+export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = null, paymentRef = null } = {}) {
+  if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
+    return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };
+  }
+  const entry = ledger.findByTask(String(taskId));
+  if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
+  entry.refund_status = 'owed';
+  entry.collected = false;
+  entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
+  if (amount != null && String(amount) !== '') entry.amount = String(amount);
+  if (payer && !entry.payer) entry.payer = payer;
+  if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
+  entry.refund = {
+    refund_status: 'owed',
+    amount: entry.amount ?? (amount != null ? String(amount) : null),
+    payer: payer || entry.payer || null,
+    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+  };
+  return { ok: true, entry };
+}
+
+let bookLoadDegraded = false;
+let refundPersistFailures = 0;
+
+/** `ok` or `degraded`. A failed book load must not look like a clean boot. */
+export function bookLoadStatus() {
+  return bookLoadDegraded ? 'degraded' : 'ok';
+}
+
+/** Count of refund saves that failed to append. The in-memory mark can still stand. */
+export function refundPersistFailureCount() {
+  return refundPersistFailures;
+}
+
+export function noteRefundPersistFailure() {
+  refundPersistFailures += 1;
+}
+
+/** Test seam. Production boot does not call this. */
+export function resetUsageSettledHealthForTest() {
+  bookLoadDegraded = false;
+  refundPersistFailures = 0;
+}
+
+function noteBookLoadFailed(err) {
+  bookLoadDegraded = true;
+  logger.error(
+    { err: err && err.message ? err.message : 'load_failed', code: 'book_load_failed' },
+    'usage-settled: load failed',
+  );
+}
+
+/** A line in the middle of the file that does not parse. Boot stays up and says so. */
+function noteCorruptBookLine() {
+  bookLoadDegraded = true;
+  logger.error(
+    { code: 'book_load_failed' },
+    'usage-settled: corrupt line skipped',
+  );
+}
+
+/** True when the text is one complete JSON object. An array, number, string, null, or fragment returns false. */
+function lineIsJson(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  try {
+    const value = JSON.parse(trimmed);
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A crash can leave the last line without a trailing newline.
+ * A complete JSON object is kept: the missing newline is appended.
+ * A fragment is dropped back to the previous newline so the next line is not glued on.
+ * A file that already ends in a newline is left untouched.
+ */
+function repairTornTail(file) {
+  let stat;
+  try { stat = fs.statSync(file); } catch { return; }
+  if (!stat.isFile() || stat.size === 0) return;
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r+');
+    const last = Buffer.alloc(1);
+    fs.readSync(fd, last, 0, 1, stat.size - 1);
+    if (last[0] === 0x0a) return;
+    const buf = Buffer.alloc(stat.size);
+    fs.readSync(fd, buf, 0, stat.size, 0);
+    const nl = buf.lastIndexOf(0x0a);
+    const start = nl < 0 ? 0 : nl + 1;
+    if (lineIsJson(buf.subarray(start).toString('utf8'))) {
+      fs.writeSync(fd, Buffer.from('\n'), 0, 1, stat.size);
+      return;
+    }
+    fs.ftruncateSync(fd, start);
+  } catch {
+    // A directory or an unreadable path stays as it is. The append still fails.
+  } finally {
+    if (fd != null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
 export class UsageSettledLedger {
   /**
    * @param {{ dir?: string|null, persist?: boolean }} [opts]
@@ -453,24 +737,93 @@ export class UsageSettledLedger {
     this._indexingLoad = true;
     this.refCollisionCount = 0;
     try {
-      const text = fs.readFileSync(this._file(), 'utf8');
+      const buf = { text: null };
+      try {
+        const text = fs.readFileSync(this._file(), 'utf8');
+        buf.text = text;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
       const deferred = [];
-      for (const line of text.split('\n')) {
+      /** @type {Map<string, object[]>} updates held until every row is indexed and signed */
+      const pending = new Map();
+      let malformed = 0;
+      let unknownKind = 0;
+      const text = buf.text == null ? '' : buf.text;
+      // A trailing line with no newline is kept when it is a JSON object.
+      // A fragment, or JSON that is not an object, is skipped so it cannot abort replay.
+      const torn = text.length > 0 && !text.endsWith('\n');
+      const lines = text.split('\n');
+      if (torn) {
+        const tail = lines.pop();
+        if (lineIsJson(tail)) lines.push(tail);
+        else malformed += 1;
+      }
+      for (const line of lines) {
         if (!line.trim()) continue;
-        const row = JSON.parse(line);
-        const id = Number(row?.agent_id);
-        const needsSign = Number.isInteger(id) && id >= 1
-          && (row.seq == null || row.seq === '' || !row.book_chain);
-        const kms = String(process.env.ISSUER_SIGNER || '').trim() === 'kms';
-        if (needsSign && !kms && row.seq != null && row.seq !== '') {
-          this._prepareSeq(row);
-          this._noteExistingSeq(row, id);
-          if (!row.book_chain) row.book_chain = signBookSeqSync(row);
-          this._remember(row, { persist: false, notify: false });
-        } else if (needsSign) deferred.push(row);
-        else this._rememberLoaded(row);
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          malformed += 1;
+          noteCorruptBookLine();
+          continue;
+        }
+        if (row && row.record_kind === 'state_update') {
+          const update = readStateUpdate(row);
+          if (!update) malformed += 1;
+          else {
+            const list = pending.get(update.taskId) || [];
+            list.push(update.set);
+            pending.set(update.taskId, list);
+          }
+          continue;
+        }
+        if (row && Object.prototype.hasOwnProperty.call(row, 'record_kind') && typeof row.record_kind !== 'string') {
+          unknownKind += 1;
+          logger.error(
+            { code: 'unknown_record_kind' },
+            'usage-settled: skipped a line with a non-string record_kind',
+          );
+          continue;
+        }
+        if (row && typeof row.record_kind === 'string' && row.record_kind !== 'state_update') {
+          unknownKind += 1;
+          continue;
+        }
+        try {
+          const id = Number(row?.agent_id);
+          const needsSign = Number.isInteger(id) && id >= 1
+            && (row.seq == null || row.seq === '' || !row.book_chain);
+          const kms = String(process.env.ISSUER_SIGNER || '').trim() === 'kms';
+          if (needsSign && !kms && row.seq != null && row.seq !== '') {
+            this._prepareSeq(row);
+            this._noteExistingSeq(row, id);
+            if (!row.book_chain) row.book_chain = signBookSeqSync(row);
+            this._remember(row, { persist: false, notify: false });
+          } else if (needsSign) deferred.push(row);
+          else this._rememberLoaded(row);
+        } catch {
+          // A later line must not drop updates already read.
+          malformed += 1;
+        }
       }
       await this._indexDeferred(deferred);
+      let unknown = 0;
+      for (const [taskId, sets] of pending) {
+        const entry = this.findByTask(taskId);
+        if (!entry) {
+          unknown += 1;
+          continue;
+        }
+        for (const set of sets) applyStateUpdateSet(entry, set);
+      }
+      if (unknown > 0 || malformed > 0 || unknownKind > 0) {
+        logger.warn(
+          { unknown, malformed, kind: unknownKind, code: 'state_update_skipped' },
+          'usage-settled: state updates skipped',
+        );
+      }
       if (this.refCollisionCount > 0) {
         logger.warn(
           { count: this.refCollisionCount },
@@ -478,9 +831,7 @@ export class UsageSettledLedger {
         );
       }
     } catch (err) {
-      if (err.code !== 'ENOENT') {
-        logger.warn({ err: err.message }, 'usage-settled: load failed');
-      }
+      noteBookLoadFailed(err);
     } finally {
       this._indexingLoad = false;
     }
@@ -731,6 +1082,35 @@ export class UsageSettledLedger {
       fs.appendFileSync(this._file(), `${JSON.stringify(scrubLedgerRow(row, { body_commitment, request_digest }))}\n`);
     } catch (err) {
       throw err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: append failed');
+    }
+  }
+
+  /**
+   * Append one state_update line. No book identity fields. A ledger that is
+   * not persisting returns without touching disk. A failed append throws
+   * persist_failed and does not rewrite the file.
+   * @param {string} taskId
+   * @param {object} set
+   */
+  persistStateUpdate(taskId, set) {
+    if (!this.persist) return;
+    const task_id = typeof taskId === 'string' ? taskId : (taskId != null ? String(taskId) : '');
+    if (!task_id) {
+      throw persistFailed(new Error('missing task_id'), 'usage-settled: state update append failed');
+    }
+    const line = {
+      record_kind: 'state_update',
+      v: 1,
+      task_id,
+      at: new Date().toISOString(),
+      set: set && typeof set === 'object' && !Array.isArray(set) ? set : {},
+    };
+    repairTornTail(this._file());
+    try {
+      fs.appendFileSync(this._file(), `${JSON.stringify(line)}\n`);
+    } catch (err) {
+      repairTornTail(this._file());
+      throw err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
     }
   }
 
@@ -1636,6 +2016,19 @@ export class UsageSettledLedger {
   }
 }
 
+const persistRowUnwrapped = UsageSettledLedger.prototype._persistRow;
+UsageSettledLedger.prototype._persistRow = function persistRowWithNewlineGuard(row) {
+  if (!this.persist) return;
+  const file = this._file();
+  repairTornTail(file);
+  try {
+    return persistRowUnwrapped.call(this, row);
+  } catch (err) {
+    repairTornTail(file);
+    throw err;
+  }
+};
+
 /**
  * Write a book/ledger row at x402 settle time (before inference completes).
  * Stable task_id bound to payment.ref; payer_wallet stored when present.
@@ -1703,9 +2096,18 @@ export async function recordSettleBookRow({
   });
   if (!result.ok) return result;
   if (result.entry && !result.duplicate) {
-    result.entry.recorded_by = 'settle';
-    result.entry.evidence = BOOK_EVIDENCE.RECORDED_BY_SETTLE;
-    result.entry.arrival_status = ARRIVAL_STATUS.PENDING;
+    const set = settleMarkerSet({ issuanceCommitment, disputeWindow, receiptTrack });
+    try {
+      if (ledger && typeof ledger.persistStateUpdate === 'function') {
+        ledger.persistStateUpdate(result.entry.task_id, set);
+      }
+    } catch (err) {
+      if (err?.code !== 'persist_failed') throw err;
+      logger.error({ code: 'settle_state_persist_failed' }, 'book settle state was not durable');
+    }
+    result.entry.recorded_by = set.recorded_by;
+    result.entry.evidence = set.evidence;
+    result.entry.arrival_status = set.arrival_status;
     result.entry.ingress_receipt = null;
     if (issuanceCommitment) result.entry.issuance_commitment = issuanceCommitment;
     if (disputeWindow) result.entry.dispute_window = disputeWindow;
@@ -1733,8 +2135,15 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
   if (hasArrivalEvidence(entry)) {
     return { ok: false, reason: 'arrival already confirmed', code: 'already_confirmed' };
   }
-  entry.arrival_status = ARRIVAL_STATUS.UNVERIFIED;
-  entry.evidence = BOOK_EVIDENCE.ARRIVAL_UNVERIFIED;
+  const set = {
+    arrival_status: ARRIVAL_STATUS.UNVERIFIED,
+    evidence: BOOK_EVIDENCE.ARRIVAL_UNVERIFIED,
+  };
+  if (typeof ledger.persistStateUpdate === 'function') {
+    ledger.persistStateUpdate(entry.task_id, set);
+  }
+  entry.arrival_status = set.arrival_status;
+  entry.evidence = set.evidence;
   return { ok: true, entry };
 }
 
@@ -1750,19 +2159,48 @@ export function markRefundOwed(ledger, { taskId, amount = null, payer = null, pa
   }
   const entry = ledger.findByTask(String(taskId));
   if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
-  entry.refund_status = 'owed';
-  entry.collected = false;
-  entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
-  if (amount != null && String(amount) !== '') entry.amount = String(amount);
-  if (payer && !entry.payer) entry.payer = payer;
-  if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
-  entry.refund = {
-    refund_status: 'owed',
-    amount: entry.amount ?? (amount != null ? String(amount) : null),
-    payer: payer || entry.payer || null,
-    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
-  };
-  return { ok: true, entry };
+  try {
+    // The persist flag is checked inside persistStateUpdate. Calling it here
+    // means a ledger that is not persisting still returns before any write.
+    if (typeof ledger.persistStateUpdate === 'function') {
+      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef }));
+    }
+  } catch (err) {
+    const wrapped = err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
+    if (entry.payment_ref && wrapped.payment_ref == null) wrapped.payment_ref = String(entry.payment_ref);
+    throw wrapped;
+  }
+  return applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef });
+}
+
+/**
+ * Point a booked row at the model that actually served.
+ * A line is written only when the model string changes. The in-memory
+ * assignment happens after the append, so a failed append leaves the row.
+ * @param {UsageSettledLedger|null} ledger
+ * @param {string} taskId
+ * @param {string} servedModel
+ */
+export function alignRowModel(ledger, taskId, servedModel) {
+  if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) return null;
+  const entry = ledger.findByTask(String(taskId));
+  const served = servedModel != null ? String(servedModel) : '';
+  if (!entry || !served) return entry || null;
+  if (entry.model === served) return entry;
+  // Replay drops a model or hub outside the 300-character text rule.
+  // Leave memory on the previous value so a restart agrees with this process.
+  if (!stateUpdateText(served)) return entry;
+  const set = { model: served };
+  if (served.includes('/')) {
+    const hub = served.split('/')[0];
+    if (hub && stateUpdateText(hub)) set.hub = hub;
+  }
+  if (typeof ledger.persistStateUpdate === 'function') {
+    ledger.persistStateUpdate(entry.task_id, set);
+  }
+  entry.model = served;
+  if (set.hub) entry.hub = set.hub;
+  return entry;
 }
 
 /**
@@ -1844,14 +2282,22 @@ export async function recordCollectedSpend(receipt, {
       && existing.recorded_by === 'settle'
       && existing.fulfillment_closed !== true;
     if (closingOwnSettle) {
+      const set = closeUpdateSet(existing);
+      try {
+        if (typeof ledger.persistStateUpdate === 'function') {
+          ledger.persistStateUpdate(existing.task_id, set);
+        }
+      } catch (err) {
+        if (err?.code !== 'persist_failed') throw err;
+        logger.error({ code: 'close_state_persist_failed' }, 'book close state was not durable');
+      }
       existing.fulfillment_closed = true;
       // The paid call finished. A Chit settle never grows a separate ingress
       // receipt, so this close is what makes the row citable. A refund-owed
-      // row stays unusable for posts and confirms.
-      if (existing.refund_status !== 'owed' && existing.evidence !== BOOK_EVIDENCE.REFUND_OWED) {
-        existing.arrival_status = ARRIVAL_STATUS.CONFIRMED;
-        existing.evidence = BOOK_EVIDENCE.COLLECTED;
-      }
+      // row stays unusable for posts and confirms. Assign from the set so a
+      // close that names collected evidence cannot hide a refund.
+      if (set.arrival_status) existing.arrival_status = set.arrival_status;
+      if (set.evidence) existing.evidence = set.evidence;
       const identity = typeof registry.get === 'function' ? registry.get(existing.agent_id) : null;
       return {
         ok: true,

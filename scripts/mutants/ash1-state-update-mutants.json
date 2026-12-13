@@ -1,0 +1,353 @@
+{
+  "killOn": "ERR_ASSERTION",
+  "suites": {
+    "state": {
+      "cwd": "services/gateway",
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "--test-skip-pattern",
+        "^(T19 |T20 )",
+        "test/usage-settled-state-update.test.mjs",
+        "test/paid-chat-upstream-retry.test.mjs",
+        "test/openai-settle-failure.test.mjs",
+        "test/register-paid-rail.test.mjs",
+        "test/usage-settled-serial.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "HUB_CATALOG_OFFLINE": "true"
+      }
+    },
+    "golden": {
+      "cwd": "services/gateway",
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "--test-name-pattern",
+        "^T19 ",
+        "test/usage-settled-state-update.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "HUB_CATALOG_OFFLINE": "true"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "M01",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef \\}\\)\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "delete the refund persist call"
+    },
+    {
+      "id": "M02",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  try \\{\n    // The persist flag is checked inside persistStateUpdate\\. Calling it here\n    // means a ledger that is not persisting still returns before any write\\.\n    if \\(typeof ledger\\.persistStateUpdate === 'function'\\) \\{\n      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef \\}\\)\\);\n    \\}\n  \\} catch \\(err\\) \\{\n    const wrapped = err\\?\\.code === 'persist_failed' \\? err : persistFailed\\(err, 'usage-settled: state update append failed'\\);\n    if \\(entry\\.payment_ref && wrapped\\.payment_ref == null\\) wrapped\\.payment_ref = String\\(entry\\.payment_ref\\);\n    throw wrapped;\n  \\}\n  return applyRefundOwedMemory\\(ledger, \\{ taskId, amount, payer, paymentRef \\}\\);\n",
+      "replace": "  const marked = applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef });\n  try {\n    if (typeof ledger.persistStateUpdate === 'function') {\n      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef }));\n    }\n  } catch {\n    return marked;\n  }\n  return marked;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "mutate memory first and swallow the append error"
+    },
+    {
+      "id": "M03",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    collected: false,\n    evidence: BOOK_EVIDENCE\\.REFUND_OWED,\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "refund update drops collected false and evidence"
+    },
+    {
+      "id": "M04",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(typeof ledger\\.persistStateUpdate === 'function'\\) \\{\n    ledger\\.persistStateUpdate\\(entry\\.task_id, set\\);\n  \\}\n  entry\\.model = served;\n",
+      "replace": "  entry.model = served;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "delete the model persist call"
+    },
+    {
+      "id": "M05",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(entry\\.model === served\\) return entry;\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "write a model line even when the model is unchanged"
+    },
+    {
+      "id": "M06",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "    alignBookedModel\\(settleRecord, echoModel, ledger\\);",
+      "replace": "    alignBookedModel(settleRecord, echoModel);",
+      "nth": 1,
+      "suite": "state",
+      "note": "remove the ledger argument at the chat align call"
+    },
+    {
+      "id": "M07",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "        for \\(const set of sets\\) applyStateUpdateSet\\(entry, set\\);",
+      "replace": "        void sets;",
+      "nth": 1,
+      "suite": "state",
+      "note": "ignore state_update lines on load"
+    },
+    {
+      "id": "M08",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "        for \\(const set of sets\\) applyStateUpdateSet\\(entry, set\\);",
+      "replace": "        applyStateUpdateSet(entry, sets[0]);",
+      "nth": 1,
+      "suite": "state",
+      "note": "first-wins instead of last-wins"
+    },
+    {
+      "id": "M09",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "          pending\\.set\\(update\\.taskId, list\\);\n          \\}\n          continue;\n",
+      "replace": "          pending.set(update.taskId, list);\n          }\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "an update line also enters the row index"
+    },
+    {
+      "id": "M10",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      await this\\._indexDeferred\\(deferred\\);\n      let unknown = 0;\n      for \\(const \\[taskId, sets\\] of pending\\) \\{\n        const entry = this\\.findByTask\\(taskId\\);\n        if \\(!entry\\) \\{\n          unknown \\+= 1;\n          continue;\n        \\}\n        for \\(const set of sets\\) applyStateUpdateSet\\(entry, set\\);\n      \\}\n",
+      "replace": "      let unknown = 0;\n      for (const [taskId, sets] of pending) {\n        const entry = this.findByTask(taskId);\n        if (!entry) {\n          unknown += 1;\n          continue;\n        }\n        for (const set of sets) applyStateUpdateSet(entry, set);\n      }\n      await this._indexDeferred(deferred);\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "apply updates before deferred rows are signed"
+    },
+    {
+      "id": "M11",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "        if \\(!entry\\) \\{\n          unknown \\+= 1;\n          continue;\n        \\}\n",
+      "replace": "        if (!entry) {\n          throw new Error('state_update_unknown');\n        }\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "unknown task_id update throws"
+    },
+    {
+      "id": "M12",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(set\\.refund_status\\ ===\\ 'owed'\\)\\ entry\\.refund_status\\ =\\ 'owed';\\\n\\ \\ //\\ collected:false\\ applies\\ only\\ together\\ with\\ refund_status\\ owed\\.\\\n\\ \\ //\\ collected:true\\ is\\ outside\\ the\\ allowlist\\ and\\ is\\ dropped\\.\\\n\\ \\ if\\ \\(set\\.collected\\ ===\\ false\\ \\&\\&\\ set\\.refund_status\\ ===\\ 'owed'\\)\\ entry\\.collected\\ =\\ false;\\\n\\ \\ if\\ \\(set\\.evidence\\ ===\\ BOOK_EVIDENCE\\.REFUND_OWED\\)\\ \\{\\\n\\ \\ \\ \\ entry\\.evidence\\ =\\ BOOK_EVIDENCE\\.REFUND_OWED;\\\n\\ \\ \\}\\ else\\ if\\ \\(typeof\\ set\\.evidence\\ ===\\ 'string'\\ \\&\\&\\ PHASE2_EVIDENCE\\.has\\(set\\.evidence\\)\\)\\ \\{\\\n\\ \\ \\ \\ const\\ refundOwed\\ =\\ entryIsRefundOwed\\(entry\\);\\\n\\ \\ \\ \\ if\\ \\(!\\(refundOwed\\ \\&\\&\\ set\\.evidence\\ ===\\ BOOK_EVIDENCE\\.COLLECTED\\)\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ if\\ \\(!refundOwed\\)\\ entry\\.evidence\\ =\\ set\\.evidence;\\\n\\ \\ \\ \\ \\}\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.refund_status\\ ===\\ 'owed'\\)\\ \\{\\\n\\ \\ \\ \\ const\\ capped\\ =\\ capRefundDigits\\(entry,\\ set\\.amount\\);\\\n\\ \\ \\ \\ if\\ \\(capped\\ !=\\ null\\)\\ entry\\.amount\\ =\\ capped;\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.refund\\ \\&\\&\\ typeof\\ set\\.refund\\ ===\\ 'object'\\ \\&\\&\\ !Array\\.isArray\\(set\\.refund\\)\\ \\&\\&\\ set\\.refund\\.refund_status\\ ===\\ 'owed'\\)\\ \\{\\\n\\ \\ \\ \\ const\\ refund\\ =\\ \\{\\ refund_status:\\ 'owed',\\ amount:\\ null,\\ payer:\\ null,\\ payment_ref:\\ null\\ \\};\\\n\\ \\ \\ \\ const\\ refundAmount\\ =\\ capRefundDigits\\(entry,\\ set\\.refund\\.amount\\);\\\n\\ \\ \\ \\ if\\ \\(refundAmount\\ !=\\ null\\)\\ refund\\.amount\\ =\\ refundAmount;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.amount\\ ==\\ null\\)\\ refund\\.amount\\ =\\ null;\\\n\\ \\ \\ \\ if\\ \\(stateUpdateText\\(set\\.refund\\.payer\\)\\)\\ refund\\.payer\\ =\\ set\\.refund\\.payer;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.payer\\ ==\\ null\\)\\ refund\\.payer\\ =\\ null;\\\n\\ \\ \\ \\ if\\ \\(stateUpdateText\\(set\\.refund\\.payment_ref\\)\\)\\ refund\\.payment_ref\\ =\\ set\\.refund\\.payment_ref;\\\n\\ \\ \\ \\ else\\ if\\ \\(set\\.refund\\.payment_ref\\ ==\\ null\\)\\ refund\\.payment_ref\\ =\\ null;\\\n\\ \\ \\ \\ entry\\.refund\\ =\\ refund;\\\n\\ \\ \\}\\\n\\ \\ //\\ A\\ later\\ update\\ must\\ not\\ replace\\ the\\ payer\\ already\\ on\\ the\\ row\\.\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.payer\\)\\ \\&\\&\\ !entry\\.payer\\)\\ entry\\.payer\\ =\\ set\\.payer;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.payment_ref\\)\\ \\&\\&\\ !entry\\.payment_ref\\)\\ entry\\.payment_ref\\ =\\ set\\.payment_ref;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.model\\)\\)\\ entry\\.model\\ =\\ set\\.model;\\\n\\ \\ if\\ \\(stateUpdateText\\(set\\.hub\\)\\)\\ entry\\.hub\\ =\\ set\\.hub;\\\n\\ \\ if\\ \\(set\\.fulfillment_closed\\ ===\\ true\\)\\ entry\\.fulfillment_closed\\ =\\ true;\\\n\\ \\ if\\ \\(typeof\\ set\\.arrival_status\\ ===\\ 'string'\\ \\&\\&\\ ARRIVAL_STATUS_VALUES\\.has\\(set\\.arrival_status\\)\\)\\ \\{\\\n\\ \\ \\ \\ entry\\.arrival_status\\ =\\ set\\.arrival_status;\\\n\\ \\ \\}\\\n\\ \\ if\\ \\(set\\.recorded_by\\ ===\\ 'settle'\\)\\ entry\\.recorded_by\\ =\\ 'settle';\\\n\\ \\ const\\ commitment\\ =\\ stateUpdateObject\\(set\\.issuance_commitment\\);\\\n\\ \\ if\\ \\(commitment\\)\\ entry\\.issuance_commitment\\ =\\ commitment;\\\n\\ \\ else\\ if\\ \\(stateUpdateText\\(set\\.issuance_commitment\\)\\)\\ entry\\.issuance_commitment\\ =\\ set\\.issuance_commitment;\\\n\\ \\ const\\ dispute\\ =\\ stateUpdateObject\\(set\\.dispute_window\\);\\\n\\ \\ if\\ \\(dispute\\)\\ entry\\.dispute_window\\ =\\ dispute;\\\n\\ \\ else\\ if\\ \\(stateUpdateText\\(set\\.dispute_window\\)\\)\\ entry\\.dispute_window\\ =\\ set\\.dispute_window;\\\n\\ \\ if\\ \\(set\\.receipt_track\\ ===\\ 'v13'\\)\\ entry\\.receipt_track\\ =\\ 'v13';\\\n",
+      "replace": "  Object.assign(entry, set);\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "apply every key, not the allowlist"
+    },
+    {
+      "id": "M13",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    if \\(!\\(refundOwed && set\\.evidence === BOOK_EVIDENCE\\.COLLECTED\\)\\) \\{\n      if \\(!refundOwed\\) entry\\.evidence = set\\.evidence;\n    \\}\n",
+      "replace": "    entry.evidence = set.evidence;\n    if (set.collected === true) entry.collected = true;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "allow collected evidence over a refund-owed row"
+    },
+    {
+      "id": "M14",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    const line = \\{\n      record_kind: 'state_update',\n      v: 1,\n      task_id,\n",
+      "replace": "    const line = {\n      record_kind: 'state_update',\n      v: 1,\n      task_id,\n      agent_id: 1,\n      seq: 1,\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "update line carries agent_id and seq"
+    },
+    {
+      "id": "M15",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      fs\\.appendFileSync\\(this\\._file\\(\\), `\\$\\{JSON\\.stringify\\(line\\)\\}\\\\n`\\);",
+      "replace": "      fs.writeFileSync(this._file(), `${JSON.stringify(line)}\\n`);",
+      "nth": 1,
+      "suite": "state",
+      "note": "rewrite the file instead of appending the update"
+    },
+    {
+      "id": "M16",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      const text = fs\\.readFileSync\\(this\\._file\\(\\), 'utf8'\\);",
+      "replace": "      const text = fs.readFileSync(this._file(), 'utf8'); fs.appendFileSync(this._file(), '\\n');",
+      "nth": 1,
+      "suite": "state",
+      "note": "load appends during _load"
+    },
+    {
+      "id": "M17",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  persistStateUpdate\\(taskId, set\\) \\{\n    if \\(!this\\.persist\\) return;\n",
+      "replace": "  persistStateUpdate(taskId, set) {\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "persist runs when persist is false"
+    },
+    {
+      "id": "M18",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      fs\\.appendFileSync\\(this\\._file\\(\\), `\\$\\{JSON\\.stringify\\(scrubLedgerRow\\(row, \\{ body_commitment, request_digest \\}\\)\\)\\}\\\\n`\\);",
+      "replace": "      fs.appendFileSync(this._file(), `${JSON.stringify({ ...scrubLedgerRow(row, { body_commitment, request_digest }), state: 1 })}\\n`);",
+      "nth": 1,
+      "suite": "golden",
+      "note": "original row line gains a field"
+    },
+    {
+      "id": "M19",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ let\\ refundSaved\\ =\\ false;\\\n\\ \\ \\ \\ for\\ \\(let\\ attempt\\ =\\ 0;\\ attempt\\ <\\ 2\\ \\&\\&\\ !refundSaved;\\ attempt\\ \\+=\\ 1\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ try\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ markUsageRefundOwed\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ refundSaved\\ =\\ true;\\\n\\ \\ \\ \\ \\ \\ \\}\\ catch\\ \\(err\\)\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ if\\ \\(err\\?\\.code\\ !==\\ 'persist_failed'\\)\\ throw\\ err;\\\n\\ \\ \\ \\ \\ \\ \\ \\ noteRefundPersistFailure\\(\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ if\\ \\(attempt\\ ===\\ 0\\)\\ continue;\\\n\\ \\ \\ \\ \\ \\ \\ \\ //\\ The\\ append\\ did\\ not\\ land\\.\\ Keep\\ the\\ in\\-memory\\ mark\\ so\\ this\\ response\\\n\\ \\ \\ \\ \\ \\ \\ \\ //\\ still\\ carries\\ the\\ failure\\ receipt\\.\\ A\\ restart\\ will\\ not\\ see\\ it\\.\\\n\\ \\ \\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'refund_state_persist_failed'\\ \\},\\ 'book\\ refund\\ state\\ was\\ not\\ durable'\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ applyRefundOwedMemory\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n\\ \\ \\ \\ \\ \\ \\}\\\n\\ \\ \\ \\ \\}\\\n",
+      "replace": "    markUsageRefundOwed(ledger, {\n      taskId,\n      amount: refund.amount,\n      payer: refund.payer,\n      paymentRef: refund.payment_ref,\n    });\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "do not catch a refund persist error"
+    },
+    {
+      "id": "M20",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'refund_state_persist_failed'\\ \\},\\ 'book\\ refund\\ state\\ was\\ not\\ durable'\\);\\\n\\ \\ \\ \\ \\ \\ \\ \\ applyRefundOwedMemory\\(ledger,\\ \\{\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ taskId,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ amount:\\ refund\\.amount,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ payer:\\ refund\\.payer,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ paymentRef:\\ refund\\.payment_ref,\\\n\\ \\ \\ \\ \\ \\ \\ \\ \\}\\);\\\n",
+      "replace": "        logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "persist failure skips the in-memory refund mark"
+    },
+    {
+      "id": "M21",
+      "file": "services/gateway/src/server.js",
+      "find": "  logger\\.error\\(\\{ code: 'refund_state_persist_failed' \\}, 'book refund state was not durable'\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "register persist failure logs nothing"
+    },
+    {
+      "id": "M22",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "          ledger\\.persistStateUpdate\\(existing\\.task_id, set\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "delete the close persist call"
+    },
+    {
+      "id": "M23",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(!refundOwed\\) \\{\n    set\\.arrival_status = ARRIVAL_STATUS\\.CONFIRMED;\n    set\\.evidence = BOOK_EVIDENCE\\.COLLECTED;\n  \\}\n",
+      "replace": "  set.arrival_status = ARRIVAL_STATUS.CONFIRMED;\n  set.evidence = BOOK_EVIDENCE.COLLECTED;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "close writes collected evidence onto a refund-owed row"
+    },
+    {
+      "id": "M24",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "        ledger\\.persistStateUpdate\\(result\\.entry\\.task_id, set\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "delete the settle-marker persist call"
+    },
+    {
+      "id": "X1",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'model_state_persist_failed'\\ \\},\\ 'book\\ model\\ state\\ was\\ not\\ durable'\\);\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure logs nothing"
+    },
+    {
+      "id": "X2",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ \\ \\ \\ \\ if\\ \\(err\\?\\.code\\ !==\\ 'persist_failed'\\)\\ throw\\ err;\\\n\\ \\ \\ \\ \\ \\ logger\\.error\\(\\{\\ code:\\ 'model_state_persist_failed'\\ \\},\\ 'book\\ model\\ state\\ was\\ not\\ durable'\\);\\\n",
+      "replace": "      throw err;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure escapes the paid route"
+    },
+    {
+      "id": "X3",
+      "file": "services/gateway/src/openai-gateway.js",
+      "find": "\\ \\ entry\\.model\\ =\\ served;\\\n\\ \\ if\\ \\(served\\.includes\\('/'\\)\\)\\ entry\\.hub\\ =\\ served\\.split\\('/'\\)\\[0\\]\\ \\|\\|\\ entry\\.hub;\\\n",
+      "replace": "  if (served.includes('/')) entry.hub = served.split('/')[0] || entry.hub;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a model persist failure leaves the booked model in memory"
+    },
+    {
+      "id": "X5",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ for\\ \\(const\\ key\\ of\\ Object\\.keys\\(row\\)\\)\\ \\{\\\n\\ \\ \\ \\ if\\ \\(!STATE_UPDATE_ENVELOPE\\.has\\(key\\)\\)\\ return\\ null;\\\n\\ \\ \\}\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an extra envelope key is accepted"
+    },
+    {
+      "id": "X6",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(row\\.v\\ !==\\ 1\\)\\ return\\ null;\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an unknown update version is accepted"
+    },
+    {
+      "id": "X10",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(stateUpdateText\\(set\\.payer\\)\\ \\&\\&\\ !entry\\.payer\\)\\ entry\\.payer\\ =\\ set\\.payer;\\\n",
+      "replace": "  if (stateUpdateText(set.payer)) entry.payer = set.payer;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "replay overwrites the payer"
+    },
+    {
+      "id": "X11",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "\\ \\ if\\ \\(jsonByteLength\\(value\\)\\ >\\ 4096\\)\\ return\\ null;\\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "an oversized commitment is applied"
+    },
+    {
+      "id": "Y1",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    if \\(lineIsJson\\(buf\\.subarray\\(start\\)\\.toString\\('utf8'\\)\\)\\) \\{\n      fs\\.writeSync\\(fd, Buffer\\.from\\('\\\\n'\\), 0, 1, stat\\.size\\);\n      return;\n    \\}\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "a complete last line missing its newline is dropped"
+    },
+    {
+      "id": "Y2",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    return value !== null && typeof value === 'object' && !Array\\.isArray\\(value\\);\\n",
+      "replace": "    return true;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "any JSON value is treated as a complete object tail"
+    },
+    {
+      "id": "Y3",
+      "file": "services/gateway/src/server.js",
+      "find": "      const rawWallet = \\(req\\.body && \\(req\\.body\\.agentWallet \\|\\| req\\.body\\.agent_wallet\\)\\) \\|\\| null;\\n",
+      "replace": "      const rawWallet = (req.body && req.body.agentWallet) || null;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "the register hold ignores a snake_case wallet"
+    }
+  ]
+}

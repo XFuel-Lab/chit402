@@ -32,7 +32,7 @@ import { serveSolanaHold, stopBaseAwaitingSweep } from './x402-settle.js';
 import { bootChallengeSweeps } from './x402-boot.js';
 import { challengeStorePlan, getActiveChallengeStore, assertReserveTxInstances } from './x402-durable-store.js';
 import { findLatePublicReceipt, listLateIssueOwnerView, startLateIssueResolver } from './late-issue.js';
-import { holdPageForReceiptId, holdPagePayload, terminalStampHold } from './hold-handle.js';
+import { collectedStampHold, holdPageForReceiptId, holdPagePayload, terminalStampHold } from './hold-handle.js';
 import { readHeadBlock, probeConfiguredSettlementRpcs, startSettlementRpcRecheck } from './x402-chain.js';
 import { evmRpcUrlFor } from './arc-rail.js';
 import { buildDidDocument, didHostFromRequest } from './offer-receipt.js';
@@ -123,7 +123,7 @@ function loadChit402IconPng() {
 const CHIT402_ICON_PNG = loadChit402IconPng();
 import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
-import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt } from './usage-settled.js';
+import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, noteRefundPersistFailure } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
 import {
   TRACK_ORPHAN_HTML,
@@ -189,7 +189,7 @@ import { registerBoardRoutes } from './board-routes.js';
 import { registerBoardJobRoutes } from './board-job-routes.js';
 import { ingestForeignX402, getBaseProvider, buildPublicForeignIngestReceipt, resolveForeignIngestVerify } from './foreign-x402-ingest.js';
 import { peekStampWaiver, commitStampWaiver, configureStampWaiverPersistence } from './stamp-waiver.js';
-import { aawpReaders } from './agent-wallet.js';
+import { aawpReaders, bindAgentWallet } from './agent-wallet.js';
 import { computeUsageStats } from './telemetry.js';
 import { bootSaltStore, assertV11IssuanceAllowed, setSaltStore } from './salt-store.js';
 import { openOwnerStore, resolveOwnerStorePath } from './owner-store.js';
@@ -1112,6 +1112,71 @@ export function requestHitsBookPostOnlySubroute(pathname) {
  * Build and return a configured Express app.
  * Called from `startServer()` or directly in tests.
  */
+/**
+ * Register paid a stamp and then failed to persist the refund-owed book row.
+ * Log one bounded code and return the same hold shape as a refused stamp,
+ * so the payer gets a pending id or the non-402 fallback instead of a bare 500.
+ * @param {unknown} err
+ * @param {string} baseUrl
+ */
+function registerPersistReason(row, agentWallet) {
+  if (!row) return 'book_persist_failed';
+  const payer = row.payer != null ? String(row.payer) : '';
+  const wallet = agentWallet != null ? String(agentWallet) : '';
+  if (payer && wallet) {
+    try {
+      if (ethers.getAddress(payer) !== ethers.getAddress(wallet)) return 'payer_mismatch';
+    } catch {
+      // An unparseable address is not a payer mismatch.
+    }
+  }
+  let amount = 0n;
+  try { amount = BigInt(String(row.amount ?? '0')); } catch { amount = 0n; }
+  if (amount < BigInt(STAMP_FEE_UNITS)) return 'stamp_underpaid';
+  return 'book_persist_failed';
+}
+
+/**
+ * A row the payer already settled in full, still collected, is not a refund.
+ * The hold must not flip that row to owed.
+ */
+function registerRowStaysCollected(row, agentWallet) {
+  if (!row || row.collected === false) return false;
+  if (row.refund_status === 'owed' || row.evidence === 'refund_owed') return false;
+  return registerPersistReason(row, agentWallet) === 'book_persist_failed';
+}
+
+/**
+ * Tests set this so the register route can be driven past the handshake.
+ * The route consults it only while test switches are on.
+ * @type {null | (() => Promise<object>)}
+ */
+let registerStampForTests = null;
+
+export function setRegisterStampForTests(fn) {
+  registerStampForTests = typeof fn === 'function' ? fn : null;
+}
+
+export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWallet = null } = {}) {
+  if (!err || err.code !== 'persist_failed') return null;
+  noteRefundPersistFailure();
+  logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+  const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
+  const row = paymentRef && ledger && typeof ledger.findByRef === 'function'
+    ? ledger.findByRef(paymentRef)
+    : null;
+  if (row && row.task_id && !registerRowStaysCollected(row, agentWallet)) {
+    applyRefundOwedMemory(ledger, {
+      taskId: row.task_id,
+      amount: row.amount,
+      payer: row.payer,
+      paymentRef: row.payment_ref,
+    });
+  }
+  const code = registerPersistReason(row, agentWallet);
+  return collectedStampHold(code, paymentRef, { publicBaseUrl: baseUrl || '' });
+}
+
 export async function createApp() {
   const saltStore = bootSaltStore(process.env, process.env.ISSUER_PRIVATE_KEY);
   setSaltStore(saltStore);
@@ -4758,7 +4823,6 @@ export async function createApp() {
       const log = getReceiptMerkleTree().bundleStatus();
       const quarantinedCount = Number(log?.quarantined_heads?.count) || 0;
       return res.json(publicHealthBody({
-        degraded: healthIsDegraded(log),
         lastAnchoredRoot: log?.last_anchored_root ?? null,
         lastAnchoredTx: log?.last_anchored_tx ?? null,
         quarantinedHeads: quarantinedCount > 0 ? log.quarantined_heads : null,
@@ -4769,6 +4833,9 @@ export async function createApp() {
         anchorStall: anchorStallStatus(),
         legacyUnreleased: legacyUnreleasedEpochs(),
         v13Anchor: v13AnchorHealth(),
+        degraded: healthIsDegraded(log) || bookLoadStatus() === 'degraded',
+        bookLoad: bookLoadStatus(),
+        refundPersistFailures: refundPersistFailureCount(),
       }));
     } catch (err) {
       logger.error({ err }, 'GET /health error');
@@ -4974,10 +5041,14 @@ export async function createApp() {
   }
 
   app.post('/v1/agents/register', async (req, res) => {
+    let baseUrl = '';
     try {
-      const baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
+      baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
       const resource = `${String(baseUrl || '').replace(/\/$/, '')}/v1/agents/register`;
       const ensureRegisterStamp = async () => {
+        if (testSwitchesOn() && typeof registerStampForTests === 'function') {
+          return registerStampForTests();
+        }
         if (!config.x402?.enabled) {
           return {
             ok: false,
@@ -5092,6 +5163,28 @@ export async function createApp() {
       }
       return res.status(result.status).json(result.body);
     } catch (err) {
+      const rawWallet = (req.body && (req.body.agentWallet || req.body.agent_wallet)) || null;
+      let agentWallet = rawWallet;
+      if (rawWallet) {
+        try {
+          const bound = await bindAgentWallet(rawWallet, {
+            apiKey: req.headers['x-api-key'] || null,
+            provider: aawp.provider,
+            identity: aawp.identity,
+          });
+          if (bound && bound.ok && bound.address) agentWallet = bound.address;
+        } catch { /* the body wallet still classifies the hold */ }
+      }
+      const held = registerRefundPersistHold(err, baseUrl, {
+        ledger: usageSettled,
+        agentWallet,
+      });
+      if (held) {
+        setHoldRetryAfter(res, held.retryAfter);
+        const body = stampFailureBody(held);
+        if (held.code && body.code == null) body.code = held.code;
+        return res.status(held.status).json(body);
+      }
       return sendPublicInternal(res, err, 'POST /v1/agents/register error', 'agent_register_failed', req);
     }
   });

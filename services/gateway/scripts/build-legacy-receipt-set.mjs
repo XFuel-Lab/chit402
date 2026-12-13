@@ -45,14 +45,16 @@ function arg(argv, name) {
   return value;
 }
 
-function readRows(ledgerPath) {
+export function readRows(ledgerPath) {
   const stat = fs.statSync(ledgerPath);
   const file = stat.isDirectory() ? path.join(ledgerPath, 'usage-settled.jsonl') : ledgerPath;
   const text = fs.readFileSync(file, 'utf8');
   const rows = [];
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    rows.push(JSON.parse(line));
+    const row = JSON.parse(line);
+    if (row && row.record_kind) continue;
+    rows.push(row);
   }
   return rows;
 }

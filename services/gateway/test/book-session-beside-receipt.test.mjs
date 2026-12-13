@@ -353,7 +353,44 @@ function diffBaseRef() {
   return 'HEAD';
 }
 
+function sliceBetween(src, start, end) {
+  const from = src.indexOf(start);
+  const to = src.indexOf(end, from + start.length);
+  assert.ok(from >= 0, start);
+  assert.ok(to > from, end);
+  return src.slice(from, to);
+}
+
 test('A-T10 v13 issuance files are unchanged', () => {
+  const settled = readFileSync(join(REPO, 'services/gateway/src/usage-settled.js'), 'utf8');
+  const slices = {
+    prepare: [
+      sliceBetween(settled, '_prepareSeq(row) {', '_noteFork(agentId, info) {'),
+      '7a86826d17b099353132b910dcc5e132ea10c525a45aea7567fa8f98861800f2',
+    ],
+    remember: [
+      sliceBetween(settled, '_rememberLoaded(row) {', '_forget(row) {'),
+      'd75fad5933fa65ebc109d7920828bf7e7f414d956cdd9131b46efe1d46439f70',
+    ],
+    append: [
+      sliceBetween(settled, 'async append(receipt, {', '_applyArrival(entry, ingressReceipt) {'),
+      'e14749a1fdd3127b4cdeca9787b76574fda598a06986267a355febe8790ff0b7',
+    ],
+  };
+  for (const [name, [text, pin]] of Object.entries(slices)) {
+    const digest = crypto.createHash('sha256').update(text).digest('hex');
+    assert.equal(digest, pin, name);
+  }
+  const persistStart = settled.indexOf('_persistRow(row) {');
+  const persistTail = "persistFailed(err, 'usage-settled: append failed');\n    }\n  }";
+  const persistEnd = settled.indexOf(persistTail, persistStart);
+  assert.ok(persistStart >= 0);
+  assert.ok(persistEnd > persistStart);
+  const persist = settled.slice(persistStart, persistEnd + persistTail.length);
+  assert.equal(
+    crypto.createHash('sha256').update(persist).digest('hex'),
+    '9c640101408ced5ed48daa0e9a2f3905343a7a9be934c6f4ccb77cbe24ce5169',
+  );
   const base = diffBaseRef();
   let names = [];
   try {
@@ -374,7 +411,6 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // while their bytes equal the pin. A later edit, delete, or rename fails.
   // The served record updates the line, the rebook, and the signed output claim.
   // These pins are the file bytes. Flag-off response bytes stay on the main golden.
-  // usage-settled.js stays fenced.
   const V13_CONTENT_PIN = {
     'services/gateway/src/v13-issue.js': '3d510f33a834327b471144e53d07d02e2fffb5615260ca6cf4afdc5f9af885ba',
     'services/gateway/src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
@@ -395,7 +431,6 @@ test('A-T10 v13 issuance files are unchanged', () => {
     if (pinned.has(path)) continue;
     assert.equal(names.includes(path), false, path);
   }
-  assert.equal(names.includes('services/gateway/src/usage-settled.js'), false);
 });
 
 test('JSON.stringify drops the book-session stash symbol', () => {

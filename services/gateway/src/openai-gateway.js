@@ -73,7 +73,7 @@ import { measureCogs, rateForModel } from './provider-rates.js';
 import { publishedPrice, DEFAULT_FLOOR_UNITS } from './pricing.js';
 import { getFloatManager } from './provider-float.js';
 import { freeTierBucket, checkFreeAllowance, recordFreeSpend, usd as cogsUsd } from './free-tier.js';
-import { recordCollectedSpend, recordSettleBookRow, markRefundOwed as markUsageRefundOwed } from './usage-settled.js';
+import { recordCollectedSpend, recordSettleBookRow, markRefundOwed as markUsageRefundOwed, applyRefundOwedMemory, alignRowModel, bookStateTextOk, noteRefundPersistFailure } from './usage-settled.js';
 import { receiptLaneForEntry } from './receipt-lane.js';
 import { getReceiptMerkleTree } from './receipt-merkle.js';
 import {
@@ -2751,10 +2751,22 @@ function stampServedRoute(task, { requested, served, provider }) {
  * retry the receipt names the model that served (or last failed). Point the
  * row at that same id so GET book and the receipt agree.
  */
-function alignBookedModel(settleRecord, servedModel) {
+function alignBookedModel(settleRecord, servedModel, ledger) {
   const entry = settleRecord?.entry;
   const served = servedModel != null ? String(servedModel) : '';
   if (!entry || !served) return;
+  // A model replay would drop stays on the booked id in this process too.
+  if (!bookStateTextOk(served)) return;
+  const taskId = entry.task_id;
+  if (ledger && taskId) {
+    try {
+      const aligned = alignRowModel(ledger, taskId, served);
+      if (aligned) return;
+    } catch (err) {
+      if (err?.code !== 'persist_failed') throw err;
+      logger.error({ code: 'model_state_persist_failed' }, 'book model state was not durable');
+    }
+  }
   entry.model = served;
   if (served.includes('/')) entry.hub = served.split('/')[0] || entry.hub;
 }
@@ -2768,7 +2780,7 @@ async function respondPaidV1Failure(res, {
   settleRecord = null,
 }) {
   stampPaidFailureModel(res, requestedModel, resolvedModel);
-  alignBookedModel(settleRecord, resolvedModel);
+  alignBookedModel(settleRecord, resolvedModel, ledger);
   if (task) {
     task.status = 'failed';
     task.updatedAt = Date.now();
@@ -2805,12 +2817,31 @@ async function respondPaidV1Failure(res, {
       const prev = task.meta?.refund && typeof task.meta.refund === 'object' ? task.meta.refund : {};
       task.meta = { ...(task.meta || {}), refund: { ...prev, ...refund } };
     }
-    markUsageRefundOwed(ledger, {
-      taskId,
-      amount: refund.amount,
-      payer: refund.payer,
-      paymentRef: refund.payment_ref,
-    });
+    let refundSaved = false;
+    for (let attempt = 0; attempt < 2 && !refundSaved; attempt += 1) {
+      try {
+        markUsageRefundOwed(ledger, {
+          taskId,
+          amount: refund.amount,
+          payer: refund.payer,
+          paymentRef: refund.payment_ref,
+        });
+        refundSaved = true;
+      } catch (err) {
+        if (err?.code !== 'persist_failed') throw err;
+        noteRefundPersistFailure();
+        if (attempt === 0) continue;
+        // The append did not land. Keep the in-memory mark so this response
+        // still carries the failure receipt. A restart will not see it.
+        logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+        applyRefundOwedMemory(ledger, {
+          taskId,
+          amount: refund.amount,
+          payer: refund.payer,
+          paymentRef: refund.payment_ref,
+        });
+      }
+    }
   }
   const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
   const reuseId = resolvePaidClaimAgent({
@@ -3765,7 +3796,7 @@ export function registerOpenAIRoutes(app, {
       await startTaskProof(task, proveAllowed);
     }
 
-    alignBookedModel(settleRecord, echoModel);
+    alignBookedModel(settleRecord, echoModel, ledger);
     const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
     const receipt = await paidReceipt(req, res, metering, settleRecord, task, async () => await buildReceipt({
       task, taskId, provider, mock, proverConfigured, proveAllowed,
@@ -4302,7 +4333,7 @@ export function registerOpenAIRoutes(app, {
     });
     await startTaskProof(task, proveAllowed);
 
-    alignBookedModel(settleRecord, echoModel);
+    alignBookedModel(settleRecord, echoModel, ledger);
     const reqHost = typeof req?.get === 'function' ? req.get('host') : null;
     const receipt = await paidReceipt(req, res, metering, settleRecord, task, async () => await buildReceipt({
       task, taskId, provider, mock, proverConfigured, proveAllowed,
