@@ -1,0 +1,453 @@
+[
+  {
+    "id": "dup-top",
+    "description": "Same member name twice at the top level. RFC 7493 forbids duplicate names, so the RFC 8785 / I-JSON result is a refusal.",
+    "input_text": "{\"a\":1,\"a\":2}",
+    "expect": {
+      "kind": "refuse"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"a\":2}",
+      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c",
+      "matches_rfc8785": false
+    }
+  },
+  {
+    "id": "dup-nested",
+    "description": "Same member name twice inside a nested object. Names are compared after parsing, at every object, not only at the top level.",
+    "input_text": "{\"outer\":{\"k\":1,\"k\":2}}",
+    "expect": {
+      "kind": "refuse"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"outer\":{\"k\":2}}",
+      "sha256": "4819c89ebe961511df2f606fce868db5ef5f4ec96871afd47051523e87308763",
+      "matches_rfc8785": false
+    }
+  },
+  {
+    "id": "dup-escape-u0061",
+    "description": "Two spellings of one name: the character a and the escape \\u0061. RFC 7493 compares names after unescaping, so these are duplicates.",
+    "input_text": "{\"\\u0061\":1,\"a\":2}",
+    "expect": {
+      "kind": "refuse"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"a\":2}",
+      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c",
+      "matches_rfc8785": false
+    }
+  },
+  {
+    "id": "num-neg-zero",
+    "description": "Minus zero. ECMA-262 Number::toString, which RFC 8785 section 3.2.2, item 3 requires, writes 0.",
+    "input_text": "-0",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-neg-zero-fraction",
+    "description": "Minus zero written with a fraction. Same value as -0, same canonical token 0.",
+    "input_text": "-0.0",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1e21",
+    "description": "1e21 is the first positive power of ten that ECMA-262 writes in scientific notation (exponent 21).",
+    "input_text": "1e21",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1e20",
+    "description": "1e20 is the last positive power of ten that ECMA-262 writes as plain decimal digits (exponent 20).",
+    "input_text": "1e20",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "100000000000000000000",
+      "sha256": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "100000000000000000000",
+      "sha256": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-5e-7",
+    "description": "5e-7 sits on the small-magnitude switch: an exponent of -7 is written in scientific notation.",
+    "input_text": "5e-7",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "5e-7",
+      "sha256": "1dbb0eeaf281e991374e0969e04ccffc84d2c820f69c056f105256cf4cc2bba0"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "5e-7",
+      "sha256": "1dbb0eeaf281e991374e0969e04ccffc84d2c820f69c056f105256cf4cc2bba0",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1e-6",
+    "description": "1e-6 is the smallest positive power of ten that ECMA-262 still writes as a plain fraction (exponent -6).",
+    "input_text": "1e-6",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "0.000001",
+      "sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "0.000001",
+      "sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1E2",
+    "description": "Exponent marker in uppercase, with no sign. The canonical token is the plain decimal value.",
+    "input_text": "1E2",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "100",
+      "sha256": "ad57366865126e55649ecb23ae1d48887544976efea46a48eb5d85a6eeb4d306"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "100",
+      "sha256": "ad57366865126e55649ecb23ae1d48887544976efea46a48eb5d85a6eeb4d306",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1E+21",
+    "description": "Uppercase exponent and an explicit plus, at the scientific-notation switch. The canonical form uses a lowercase e and a plus sign.",
+    "input_text": "1E+21",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-1E-7",
+    "description": "Uppercase exponent at the small-magnitude switch. The canonical form uses a lowercase e and does not pad the exponent with a leading zero.",
+    "input_text": "1E-7",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "1e-7",
+      "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "1e-7",
+      "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-tenth",
+    "description": "0.1 is not a finite binary fraction. The shortest round-trip decimal is still 0.1.",
+    "input_text": "0.1",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "0.1",
+      "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "0.1",
+      "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-past-2pow53",
+    "description": "9007199254740993 is 2^53+1. It is not an exact binary64 integer. Parsing rounds it to 9007199254740992, and that double is what is serialized. RFC 8785 section 3.1 recommends wrapping integers past the safe range in strings when the original digits matter; the serializer does not refuse this input.",
+    "input_text": "9007199254740993",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "9007199254740992",
+      "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "9007199254740992",
+      "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-one-plus-2e-16",
+    "description": "1.0000000000000002 is exactly representable as a binary64. It is the next double above 1. The canonical decimal keeps those digits.",
+    "input_text": "1.0000000000000002",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "1.0000000000000002",
+      "sha256": "19119a03721db7fc2a2f06afad179bdd384cc44b54e1d4f4f57e374c5b44fbd0"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "1.0000000000000002",
+      "sha256": "19119a03721db7fc2a2f06afad179bdd384cc44b54e1d4f4f57e374c5b44fbd0",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-one-plus-1e-16",
+    "description": "1.0000000000000001 is not a distinct binary64. Parsing rounds it to 1, and the canonical token is 1.",
+    "input_text": "1.0000000000000001",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-2pow68",
+    "description": "295147905179352825856 is 2^68, the magnitude named in RFC 8785 Appendix B note (2). The value is an exact binary64, and the shortest round-trip decimal is not the digits that were written.",
+    "input_text": "295147905179352825856",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "295147905179352830000",
+      "sha256": "7933ef1b34c194c7a327ef424e54282dd2872bc7bda27812f9edf7882ca340c0"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "295147905179352830000",
+      "sha256": "7933ef1b34c194c7a327ef424e54282dd2872bc7bda27812f9edf7882ca340c0",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "num-overflow-1e999",
+    "description": "1e999 is valid JSON number syntax and parses to Infinity. RFC 8785 section 3.2.2, item 3 requires a compliant serializer to stop. The canonical result is not the literal null.",
+    "input_text": "1e999",
+    "expect": {
+      "kind": "refuse"
+    },
+    "chit402_jcs_v1": {
+      "kind": "refuse",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "order-nonbmp-vs-pua",
+    "description": "Three names: U+1F600 (UTF-16 code units D83D DE00), U+E000, and U+FFFF. Ordering is by UTF-16 code unit, so the supplementary-plane name comes first even though its scalar value is greater than U+E000. The input lists them in the opposite order.",
+    "input_text": "{\"\\uE000\":1,\"\\uD83D\\uDE00\":2,\"\\uFFFF\":3}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"\ud83d\ude00\":2,\"\ue000\":1,\"\uffff\":3}",
+      "sha256": "1cf1c8f021e4ccccc325a0aa494b173f2f6969479d81255c8ac25ef068bee632"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"\ud83d\ude00\":2,\"\ue000\":1,\"\uffff\":3}",
+      "sha256": "1cf1c8f021e4ccccc325a0aa494b173f2f6969479d81255c8ac25ef068bee632",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "order-9-vs-10",
+    "description": "String names \"9\" and \"10\". UTF-16 order is \"10\" then \"9\", because the code unit U+0031 is less than U+0039. A serializer that emits canonical numeric indexes first, as JSON.stringify enumerates array indexes, writes \"9\" first.",
+    "input_text": "{\"9\":1,\"10\":2}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"10\":2,\"9\":1}",
+      "sha256": "499a3e7ac37522b91d7d9adcc10a5bc6effe239d9f25c5a54f2f882598d3d93d"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"10\":2,\"9\":1}",
+      "sha256": "499a3e7ac37522b91d7d9adcc10a5bc6effe239d9f25c5a54f2f882598d3d93d",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-controls-short",
+    "description": "The five C0 controls that RFC 8785 writes with short escapes: U+0008, U+0009, U+000A, U+000C, and U+000D as \\b, \\t, \\n, \\f, and \\r.",
+    "input_text": "{\"s\":\"\\b\\t\\n\\f\\r\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\\b\\t\\n\\f\\r\"}",
+      "sha256": "b087fcbc53f88174f9c3ccf7d6cb1c3906ab32d0198eb62c3e541c4aebdcdad0"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\\u0008\\u0009\\u000a\\u000c\\u000d\"}",
+      "sha256": "d30a49c301403c60c1fe4c3b3ee1413ff6984603d5756d40c465f28718a13069",
+      "matches_rfc8785": false
+    }
+  },
+  {
+    "id": "str-controls-other",
+    "description": "C0 controls outside that set (U+0000, U+0001, U+001F). The input hex for U+001F is uppercase. The canonical escape is lowercase \\u00xx.",
+    "input_text": "{\"s\":\"\\u0000\\u0001\\u001F\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\\u0000\\u0001\\u001f\"}",
+      "sha256": "3c7d87189d5a604ed61a69a4d9596d6b19faf6a347bd719d02e8948b1cadf24b"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\\u0000\\u0001\\u001f\"}",
+      "sha256": "3c7d87189d5a604ed61a69a4d9596d6b19faf6a347bd719d02e8948b1cadf24b",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-u2028",
+    "description": "U+2028 LINE SEPARATOR. RFC 8785 section 3.2.2, item 2 writes the character itself, not the escape \\u2028.",
+    "input_text": "{\"s\":\"\\u2028\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\u2028\"}",
+      "sha256": "d2dcdddd0f4b645daac78de5e4c6e8eb33b01c4aab0266e49f8c8ccc7f945d99"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\u2028\"}",
+      "sha256": "d2dcdddd0f4b645daac78de5e4c6e8eb33b01c4aab0266e49f8c8ccc7f945d99",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-u2029",
+    "description": "U+2029 PARAGRAPH SEPARATOR. Same rule as U+2028: the character itself, not a hex escape.",
+    "input_text": "{\"s\":\"\\u2029\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\u2029\"}",
+      "sha256": "2682e063829f3b5c727751e81384399c9378d70f39093b62387d0985ba394e1c"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"\u2029\"}",
+      "sha256": "2682e063829f3b5c727751e81384399c9378d70f39093b62387d0985ba394e1c",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-solidus",
+    "description": "A solidus written with the optional JSON escape \\/. The canonical form leaves the solidus unescaped.",
+    "input_text": "{\"s\":\"a\\/b\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"a/b\"}",
+      "sha256": "9c264114e98db725a30993f561fc16c317f85758d9919128ca9102281570bd83"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"a/b\"}",
+      "sha256": "9c264114e98db725a30993f561fc16c317f85758d9919128ca9102281570bd83",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-non-ascii",
+    "description": "U+00E9 and U+1F600, both supplied as escapes (the hex for U+00E9 is uppercase). The canonical form leaves them as literal characters, not as \\u escapes.",
+    "input_text": "{\"s\":\"caf\\u00E9\\uD83D\\uDE00\"}",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"caf\u00e9\ud83d\ude00\"}",
+      "sha256": "db4170eadc2557efcc0819b23806d1952edb608ca2c59d3e679e5108b540632f"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "{\"s\":\"caf\u00e9\ud83d\ude00\"}",
+      "sha256": "db4170eadc2557efcc0819b23806d1952edb608ca2c59d3e679e5108b540632f",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-quote-backslash",
+    "description": "Quotation mark and reverse solidus. Both schemes escape them as \\\" and \\\\.",
+    "input_text": "\"a\\\"b\\\\c\"",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "\"a\\\"b\\\\c\"",
+      "sha256": "29e409e74462be098277d1428e52e22cd782e73a9f50b4f4f26e6527ab583eca"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "\"a\\\"b\\\\c\"",
+      "sha256": "29e409e74462be098277d1428e52e22cd782e73a9f50b4f4f26e6527ab583eca",
+      "matches_rfc8785": true
+    }
+  },
+  {
+    "id": "str-lone-surrogate",
+    "description": "A JSON string whose only character is the unpaired surrogate U+DEAD. RFC 8785 section 3.2.2, item 2 says a compliant implementation must terminate. The \\uDEAD escape is legal JSON syntax; the string it produces is not a sequence of Unicode scalar values.",
+    "input_text": "\"\\uDEAD\"",
+    "expect": {
+      "kind": "refuse"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "\"\udead\"",
+      "matches_rfc8785": false
+    }
+  },
+  {
+    "id": "str-rfc8785-3-2-2",
+    "description": "The string from the worked example in RFC 8785 section 3.2.2, taken on its own rather than as one member of that section's object. It contains a euro sign, U+000F, a newline, a quotation mark, two reverse solidi, and a solidus.",
+    "input_text": "\"\\u20ac$\\u000F\\u000aA'\\u0042\\u0022\\u005c\\\\\\\"\\/\"",
+    "expect": {
+      "kind": "canonical",
+      "canonical_text": "\"\u20ac$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"",
+      "sha256": "48caa679d7f31885aac4a400aa52732f9b304c1a417dfa6e75631e81ca2f785c"
+    },
+    "chit402_jcs_v1": {
+      "kind": "canonical",
+      "canonical_text": "\"\u20ac$\\u000f\\u000aA'B\\\"\\\\\\\\\\\"/\"",
+      "sha256": "ce5de4292188312687e9eba687de4cc7fb76821b282dfd5b1ab66d7827e1a65f",
+      "matches_rfc8785": false
+    }
+  }
+]
