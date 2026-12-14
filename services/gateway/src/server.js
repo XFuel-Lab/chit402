@@ -123,7 +123,7 @@ function loadChit402IconPng() {
 const CHIT402_ICON_PNG = loadChit402IconPng();
 import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
-import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, noteRefundPersistFailure } from './usage-settled.js';
+import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, refundAmountCappedCount, noteRefundPersistFailure } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
 import {
   TRACK_ORPHAN_HTML,
@@ -1162,7 +1162,12 @@ export function setRegisterStampForTests(fn) {
 export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWallet = null } = {}) {
   if (!err || err.code !== 'persist_failed') return null;
   noteRefundPersistFailure();
-  logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+  const paymentRefForLog = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
+  const logFields = { code: 'refund_state_persist_failed' };
+  if (paymentRefForLog) {
+    logFields.payment_ref_hash = crypto.createHash('sha256').update(paymentRefForLog).digest('hex');
+  }
+  logger.error(logFields, 'book refund state was not durable');
   const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
   const row = paymentRef && ledger && typeof ledger.findByRef === 'function'
     ? ledger.findByRef(paymentRef)
@@ -1176,7 +1181,12 @@ export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWa
     });
   }
   const code = registerPersistReason(row, agentWallet);
-  return collectedStampHold(code, paymentRef, { publicBaseUrl: baseUrl || '' });
+  const held = collectedStampHold(code, paymentRef, { publicBaseUrl: baseUrl || '' });
+  if (code === 'book_persist_failed') {
+    held.retryAfter = 5;
+    held.message = 'Do not pay again. Retry the same request without paying again.';
+  }
+  return held;
 }
 
 export async function createApp() {
@@ -4838,6 +4848,7 @@ export async function createApp() {
         degraded: healthIsDegraded(log) || bookLoadStatus() === 'degraded',
         bookLoad: bookLoadStatus(),
         refundPersistFailures: refundPersistFailureCount(),
+        refundAmountCapped: refundAmountCappedCount(),
       }));
     } catch (err) {
       logger.error({ err }, 'GET /health error');
@@ -5166,9 +5177,10 @@ export async function createApp() {
       return res.status(result.status).json(result.body);
     } catch (err) {
       const rawWallet = (req.body && (req.body.agentWallet || req.body.agent_wallet)) || null;
+      const agentWallet = typeof rawWallet === 'string' ? rawWallet.trim() : rawWallet;
       const held = registerRefundPersistHold(err, baseUrl, {
         ledger: usageSettled,
-        agentWallet: rawWallet,
+        agentWallet,
       });
       if (held) {
         setHoldRetryAfter(res, held.retryAfter);

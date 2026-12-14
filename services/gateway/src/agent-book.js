@@ -116,6 +116,9 @@ async function rowOf(entry) {
       ref: entry.payment_ref ?? null,
       rail: entry.rail ?? null,
       amount: hideAmount ? null : (entry.amount ?? null),
+      ...(entry.settled_amount != null && entry.settled_amount !== ''
+        ? { settled_amount: String(entry.settled_amount) }
+        : {}),
       ...(entry.chain ? { chain: entry.chain } : {}),
       ...(entry.amount_xno ? { amount_xno: entry.amount_xno } : {}),
       ...(entry.amount_raw ? { amount_raw: entry.amount_raw } : {}),
@@ -218,6 +221,10 @@ async function rowOf(entry) {
     row.source = 'openrouter_broadcast';
   } else {
     row.collected = true;
+  }
+  if (row.collected === true && entry.refund?.reason === 'overpaid' && entry.refund.refund_status === 'owed') {
+    row.refund = entry.refund;
+    row.refund_status = 'owed';
   }
   row.receipt_lane = await receiptLaneForEntry(entry, { tree: getReceiptMerkleTree() });
   return row;

@@ -46,7 +46,7 @@
     {
       "id": "M01",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef \\}\\)\\);\n",
+      "find": "      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef, reason \\}\\)\\);\n",
       "replace": "",
       "nth": 1,
       "suite": "state",
@@ -55,8 +55,8 @@
     {
       "id": "M02",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "  try \\{\n    // The persist flag is checked inside persistStateUpdate\\. Calling it here\n    // means a ledger that is not persisting still returns before any write\\.\n    if \\(typeof ledger\\.persistStateUpdate === 'function'\\) \\{\n      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef \\}\\)\\);\n    \\}\n  \\} catch \\(err\\) \\{\n    const wrapped = err\\?\\.code === 'persist_failed' \\? err : persistFailed\\(err, 'usage-settled: state update append failed'\\);\n    if \\(entry\\.payment_ref && wrapped\\.payment_ref == null\\) wrapped\\.payment_ref = String\\(entry\\.payment_ref\\);\n    throw wrapped;\n  \\}\n  return applyRefundOwedMemory\\(ledger, \\{ taskId, amount, payer, paymentRef \\}\\);\n",
-      "replace": "  const marked = applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef });\n  try {\n    if (typeof ledger.persistStateUpdate === 'function') {\n      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef }));\n    }\n  } catch {\n    return marked;\n  }\n  return marked;\n",
+      "find": "  try \\{\n    // The persist flag is checked inside persistStateUpdate\\. Calling it here\n    // means a ledger that is not persisting still returns before any write\\.\n    if \\(typeof ledger\\.persistStateUpdate === 'function'\\) \\{\n      ledger\\.persistStateUpdate\\(entry\\.task_id, refundUpdateSet\\(entry, \\{ amount, payer, paymentRef, reason \\}\\)\\);\n    \\}\n  \\} catch \\(err\\) \\{\n    const wrapped = err\\?\\.code === 'persist_failed' \\? err : persistFailed\\(err, 'usage-settled: state update append failed'\\);\n    if \\(entry\\.payment_ref && wrapped\\.payment_ref == null\\) wrapped\\.payment_ref = String\\(entry\\.payment_ref\\);\n    throw wrapped;\n  \\}\n  return applyRefundOwedMemory\\(ledger, \\{ taskId, amount, payer, paymentRef, reason \\}\\);\n",
+      "replace": "  const marked = applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef, reason });\n  try {\n    if (typeof ledger.persistStateUpdate === 'function') {\n      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef, reason }));\n    }\n  } catch {\n    return marked;\n  }\n  return marked;\n",
       "nth": 1,
       "suite": "state",
       "note": "mutate memory first and swallow the append error"

@@ -16,7 +16,7 @@ import { persistFailed } from './persist-error.js';
 import { unlinkStaleAtomicTemps, writeAtomicJsonFile } from './atomic-json-file.js';
 import { bindAgentWallet } from './agent-wallet.js';
 import { readAndVerifyReceipt } from './receipt-oracle.js';
-import { receiptQualifiesForLedger, noteIdempotentReplay, markRefundOwed, SETTLEMENT_STATUS } from './usage-settled.js';
+import { receiptQualifiesForLedger, noteIdempotentReplay, markRefundOwed, markOverpayOwed, SETTLEMENT_STATUS } from './usage-settled.js';
 import { buildValidationRecord } from './erc8004.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { collectedStampHold, presentedStampHold } from './hold-handle.js';
@@ -749,8 +749,8 @@ async function registerPaidStamp(body, deps) {
     });
     return collectedStampHold('payer_mismatch', paymentRef, stampCfg);
   }
-  let paid = 0n;
-  try { paid = BigInt(String(stamp.settlement.amount)); } catch { paid = 0n; }
+  const rawPaid = stamp.settlement?.amount != null ? String(stamp.settlement.amount) : '';
+  const paid = /^\d+$/.test(rawPaid) ? BigInt(rawPaid) : 0n;
   if (paid < BigInt(STAMP_FEE_UNITS)) {
     await recordRegisterRefundOwed(ledger, registry, {
       paymentRef,
@@ -811,6 +811,7 @@ async function registerPaidStamp(body, deps) {
     identity = boundId.identity;
     creditedEntry = existing;
     replay = true;
+    recordStampOverpay(ledger, creditedEntry, { paid, payer: paidPayer, paymentRef });
   } else {
     const upserted = registry.upsert({
       agentWallet: bound.address,
@@ -825,6 +826,7 @@ async function registerPaidStamp(body, deps) {
       return collectedStampHold(credited.code || 'append_failed', paymentRef, stampCfg);
     }
     creditedEntry = credited.entry;
+    recordStampOverpay(ledger, creditedEntry, { paid, payer: paidPayer, paymentRef });
   }
 
   await storePaidRegisterTask(paidRegisterTask({
@@ -843,6 +845,20 @@ async function registerPaidStamp(body, deps) {
     releaseSession: true,
     postA2A,
     requestHash: body.request_hash || body.requestHash,
+  });
+}
+
+/** Fee stays collected. One state line records the chain amount and the owed excess. */
+function recordStampOverpay(ledger, entry, { paid, payer, paymentRef }) {
+  if (!entry || paid <= BigInt(STAMP_FEE_UNITS)) return;
+  const settled = paid.toString();
+  const excess = (paid - BigInt(STAMP_FEE_UNITS)).toString();
+  markOverpayOwed(ledger, {
+    taskId: entry.task_id,
+    settled,
+    excess,
+    payer,
+    paymentRef,
   });
 }
 
