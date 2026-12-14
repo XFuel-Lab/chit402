@@ -189,7 +189,7 @@ import { registerBoardRoutes } from './board-routes.js';
 import { registerBoardJobRoutes } from './board-job-routes.js';
 import { ingestForeignX402, getBaseProvider, buildPublicForeignIngestReceipt, resolveForeignIngestVerify } from './foreign-x402-ingest.js';
 import { peekStampWaiver, commitStampWaiver, configureStampWaiverPersistence } from './stamp-waiver.js';
-import { aawpReaders, bindAgentWallet } from './agent-wallet.js';
+import { aawpReaders } from './agent-wallet.js';
 import { computeUsageStats } from './telemetry.js';
 import { bootSaltStore, assertV11IssuanceAllowed, setSaltStore } from './salt-store.js';
 import { openOwnerStore, resolveOwnerStorePath } from './owner-store.js';
@@ -1148,7 +1148,9 @@ function registerRowStaysCollected(row, agentWallet) {
 
 /**
  * Tests set this so the register route can be driven past the handshake.
- * The route consults it only while test switches are on.
+ * The route consults it only while test switches are on. A test can return
+ * a supplied settlement. That path cannot occur on the live route: a live
+ * register settles only through the x402 handshake.
  * @type {null | (() => Promise<object>)}
  */
 let registerStampForTests = null;
@@ -5164,20 +5166,9 @@ export async function createApp() {
       return res.status(result.status).json(result.body);
     } catch (err) {
       const rawWallet = (req.body && (req.body.agentWallet || req.body.agent_wallet)) || null;
-      let agentWallet = rawWallet;
-      if (rawWallet) {
-        try {
-          const bound = await bindAgentWallet(rawWallet, {
-            apiKey: req.headers['x-api-key'] || null,
-            provider: aawp.provider,
-            identity: aawp.identity,
-          });
-          if (bound && bound.ok && bound.address) agentWallet = bound.address;
-        } catch { /* the body wallet still classifies the hold */ }
-      }
       const held = registerRefundPersistHold(err, baseUrl, {
         ledger: usageSettled,
-        agentWallet,
+        agentWallet: rawWallet,
       });
       if (held) {
         setHoldRetryAfter(res, held.retryAfter);

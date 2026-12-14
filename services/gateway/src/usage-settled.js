@@ -579,10 +579,40 @@ function closeUpdateSet(entry) {
 }
 
 /**
+ * Index a payment ref that was not on the row when it was first remembered.
+ * Same keys as the load-time index: normalized key, then the raw string.
+ * A ref already pointing at another row is left on that row.
+ * @param {{ byRef?: Map<string, object>, _indexingLoad?: boolean, refCollisionCount?: number, _noteFork?: Function }} ledger
+ * @param {object} row
+ */
+function indexRowPaymentRef(ledger, row) {
+  if (!ledger?.byRef || !row?.payment_ref) return;
+  const raw = String(row.payment_ref);
+  const norm = paymentRefIndexKey(raw);
+  const key = norm || raw;
+  const prior = ledger.byRef.get(key);
+  if (prior && prior !== row) {
+    if (ledger._indexingLoad) ledger.refCollisionCount = (ledger.refCollisionCount || 0) + 1;
+    if (typeof ledger._noteFork === 'function') {
+      ledger._noteFork(row.agent_id, {
+        kind: 'duplicate_payment_ref',
+        payment_ref: key,
+        task_id: row.task_id || null,
+      });
+    }
+  } else if (!prior) {
+    ledger.byRef.set(key, row);
+  }
+  if (raw !== key && !ledger.byRef.has(raw)) ledger.byRef.set(raw, row);
+}
+
+/**
  * In-memory refund mark. No disk write.
  * Callers use this only after markRefundOwed throws persist_failed, so this
  * process can still return the failure receipt. A restart will not see the
  * mark, because the append did not land.
+ * The amount is capped the same way as the line markRefundOwed appends, so
+ * this process and a reload of that line show the same owed amount.
  */
 export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = null, paymentRef = null } = {}) {
   if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
@@ -590,15 +620,19 @@ export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = n
   }
   const entry = ledger.findByTask(String(taskId));
   if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
+  const hadRef = !!entry.payment_ref;
   entry.refund_status = 'owed';
   entry.collected = false;
   entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
-  if (amount != null && String(amount) !== '') entry.amount = String(amount);
+  const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
+  const cappedAmount = capRefundDigits(entry, nextAmount);
+  if (cappedAmount != null) entry.amount = cappedAmount;
   if (payer && !entry.payer) entry.payer = payer;
   if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
+  if (!hadRef && entry.payment_ref) indexRowPaymentRef(ledger, entry);
   entry.refund = {
     refund_status: 'owed',
-    amount: entry.amount ?? (amount != null ? String(amount) : null),
+    amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
     payer: payer || entry.payer || null,
     payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
   };
@@ -645,14 +679,32 @@ function noteCorruptBookLine() {
   );
 }
 
-/** True when the text is one complete JSON object. An array, number, string, null, or fragment returns false. */
+/**
+ * A book row the loader indexes when task_id is absent.
+ * payment_ref, book_chain, or an agent id with a seq.
+ * @param {object} value
+ */
+function knownBookTailShape(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (typeof value.payment_ref === 'string' && value.payment_ref.length > 0) return true;
+  if (value.book_chain && typeof value.book_chain === 'object' && !Array.isArray(value.book_chain)) return true;
+  const id = Number(value.agent_id);
+  if (Number.isInteger(id) && id >= 1 && value.seq != null && value.seq !== '') return true;
+  return false;
+}
+
+/**
+ * True when the text is one complete JSON object the loader will keep.
+ * An array, number, string, null, fragment, or empty object returns false.
+ * A string task_id or a known row shape is required, matching what load indexes.
+ */
 function lineIsJson(text) {
   if (typeof text !== 'string') return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
   try {
     const value = JSON.parse(trimmed);
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
+    return value !== null && typeof value === 'object' && !Array.isArray(value) && (typeof value.task_id === 'string' || knownBookTailShape(value));
   } catch {
     return false;
   }
@@ -750,8 +802,9 @@ export class UsageSettledLedger {
       let malformed = 0;
       let unknownKind = 0;
       const text = buf.text == null ? '' : buf.text;
-      // A trailing line with no newline is kept when it is a JSON object.
-      // A fragment, or JSON that is not an object, is skipped so it cannot abort replay.
+      // A trailing line with no newline is kept when it is a JSON object
+      // with a string task_id or a known row shape.
+      // A fragment, an empty object, or JSON that is not an object, is skipped.
       const torn = text.length > 0 && !text.endsWith('\n');
       const lines = text.split('\n');
       if (torn) {
@@ -806,6 +859,7 @@ export class UsageSettledLedger {
         } catch {
           // A later line must not drop updates already read.
           malformed += 1;
+          noteCorruptBookLine();
         }
       }
       await this._indexDeferred(deferred);
@@ -816,7 +870,9 @@ export class UsageSettledLedger {
           unknown += 1;
           continue;
         }
+        const paymentRefBefore = entry.payment_ref ? String(entry.payment_ref) : '';
         for (const set of sets) applyStateUpdateSet(entry, set);
+        if (!paymentRefBefore && entry.payment_ref) indexRowPaymentRef(this, entry);
       }
       if (unknown > 0 || malformed > 0 || unknownKind > 0) {
         logger.warn(
@@ -2135,15 +2191,16 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
   if (hasArrivalEvidence(entry)) {
     return { ok: false, reason: 'arrival already confirmed', code: 'already_confirmed' };
   }
-  const set = {
-    arrival_status: ARRIVAL_STATUS.UNVERIFIED,
-    evidence: BOOK_EVIDENCE.ARRIVAL_UNVERIFIED,
-  };
+  const refundOwed = entryIsRefundOwed(entry);
+  const set = { arrival_status: ARRIVAL_STATUS.UNVERIFIED };
+  // Replay does not apply this evidence over a refund-owed row.
+  // Leave refund_status, refund, collected, and refund_owed evidence as they are.
+  if (!refundOwed) set.evidence = BOOK_EVIDENCE.ARRIVAL_UNVERIFIED;
   if (typeof ledger.persistStateUpdate === 'function') {
     ledger.persistStateUpdate(entry.task_id, set);
   }
   entry.arrival_status = set.arrival_status;
-  entry.evidence = set.evidence;
+  if (!refundOwed) entry.evidence = set.evidence;
   return { ok: true, entry };
 }
 

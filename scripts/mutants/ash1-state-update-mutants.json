@@ -127,8 +127,8 @@
     {
       "id": "M10",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "      await this\\._indexDeferred\\(deferred\\);\n      let unknown = 0;\n      for \\(const \\[taskId, sets\\] of pending\\) \\{\n        const entry = this\\.findByTask\\(taskId\\);\n        if \\(!entry\\) \\{\n          unknown \\+= 1;\n          continue;\n        \\}\n        for \\(const set of sets\\) applyStateUpdateSet\\(entry, set\\);\n      \\}\n",
-      "replace": "      let unknown = 0;\n      for (const [taskId, sets] of pending) {\n        const entry = this.findByTask(taskId);\n        if (!entry) {\n          unknown += 1;\n          continue;\n        }\n        for (const set of sets) applyStateUpdateSet(entry, set);\n      }\n      await this._indexDeferred(deferred);\n",
+      "find": "      await this\\._indexDeferred\\(deferred\\);\n      let unknown = 0;\n      for \\(const \\[taskId, sets\\] of pending\\) \\{\n        const entry = this\\.findByTask\\(taskId\\);\n        if \\(!entry\\) \\{\n          unknown \\+= 1;\n          continue;\n        \\}\n        const paymentRefBefore = entry\\.payment_ref \\? String\\(entry\\.payment_ref\\) : '';\n        for \\(const set of sets\\) applyStateUpdateSet\\(entry, set\\);\n        if \\(!paymentRefBefore && entry\\.payment_ref\\) indexRowPaymentRef\\(this, entry\\);\n      \\}\n",
+      "replace": "      let unknown = 0;\n      for (const [taskId, sets] of pending) {\n        const entry = this.findByTask(taskId);\n        if (!entry) {\n          unknown += 1;\n          continue;\n        }\n        const paymentRefBefore = entry.payment_ref ? String(entry.payment_ref) : '';\n        for (const set of sets) applyStateUpdateSet(entry, set);\n        if (!paymentRefBefore && entry.payment_ref) indexRowPaymentRef(this, entry);\n      }\n      await this._indexDeferred(deferred);\n",
       "nth": 1,
       "suite": "state",
       "note": "apply updates before deferred rows are signed"
@@ -334,7 +334,7 @@
     {
       "id": "Y2",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "    return value !== null && typeof value === 'object' && !Array\\.isArray\\(value\\);\\n",
+      "find": "    return value !== null && typeof value === 'object' && !Array\\.isArray\\(value\\) && \\(typeof value\\.task_id === 'string' \\|\\| knownBookTailShape\\(value\\)\\);\\n",
       "replace": "    return true;\n",
       "nth": 1,
       "suite": "state",
@@ -348,6 +348,105 @@
       "nth": 1,
       "suite": "state",
       "note": "the register hold ignores a snake_case wallet"
+    },
+    {
+      "id": "Z1",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  const hadRef = !!entry\\.payment_ref;\n  entry\\.refund_status = 'owed';\n  entry\\.collected = false;\n  entry\\.evidence = BOOK_EVIDENCE\\.REFUND_OWED;\n  const nextAmount = amount != null && String\\(amount\\) !== '' \\? String\\(amount\\) : null;\n  const cappedAmount = capRefundDigits\\(entry, nextAmount\\);\n",
+      "replace": "  const hadRef = !!entry.payment_ref;\n  entry.refund_status = 'owed';\n  entry.collected = false;\n  entry.evidence = BOOK_EVIDENCE.REFUND_OWED;\n  const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;\n  const cappedAmount = nextAmount;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "in-memory refund keeps the caller amount"
+    },
+    {
+      "id": "Z1b",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(cappedAmount != null\\) entry\\.amount = cappedAmount;\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "in-memory refund does not write the capped amount"
+    },
+    {
+      "id": "Z1c",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  entry\\.refund = \\{\n    refund_status: 'owed',\n    amount: cappedAmount != null \\? cappedAmount : \\(entry\\.amount \\?\\? null\\),\n",
+      "replace": "  entry.refund = {\n    refund_status: 'owed',\n    amount: nextAmount != null ? nextAmount : (entry.amount ?? null),\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "refund object keeps the caller amount"
+    },
+    {
+      "id": "Z2",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "        if \\(!paymentRefBefore && entry\\.payment_ref\\) indexRowPaymentRef\\(this, entry\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "replay does not index a new payment ref"
+    },
+    {
+      "id": "Z3",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "          // A later line must not drop updates already read\\.\n          malformed \\+= 1;\n          noteCorruptBookLine\\(\\);\n",
+      "replace": "          // A later line must not drop updates already read.\n          malformed += 1;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "an index throw does not mark the book load degraded"
+    },
+    {
+      "id": "Z4",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(!refundOwed\\) entry\\.evidence = set\\.evidence;\n",
+      "replace": "  entry.evidence = BOOK_EVIDENCE.ARRIVAL_UNVERIFIED;\n",
+      "nth": 2,
+      "suite": "state",
+      "note": "arrival unverified overwrites refund evidence"
+    },
+    {
+      "id": "Z5",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "function knownBookTailShape\\(value\\) \\{\n  if \\(!value \\|\\| typeof value !== 'object' \\|\\| Array\\.isArray\\(value\\)\\) return false;\n  if \\(typeof value\\.payment_ref === 'string' && value\\.payment_ref\\.length > 0\\) return true;\n  if \\(value\\.book_chain && typeof value\\.book_chain === 'object' && !Array\\.isArray\\(value\\.book_chain\\)\\) return true;\n  const id = Number\\(value\\.agent_id\\);\n  if \\(Number\\.isInteger\\(id\\) && id >= 1 && value\\.seq != null && value\\.seq !== ''\\) return true;\n  return false;\n\\}\n",
+      "replace": "function knownBookTailShape(value) {\n  return true;\n}\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "every object is a known row tail"
+    },
+    {
+      "id": "Z6",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "function knownBookTailShape\\(value\\) \\{\n  if \\(!value \\|\\| typeof value !== 'object' \\|\\| Array\\.isArray\\(value\\)\\) return false;\n  if \\(typeof value\\.payment_ref === 'string' && value\\.payment_ref\\.length > 0\\) return true;\n  if \\(value\\.book_chain && typeof value\\.book_chain === 'object' && !Array\\.isArray\\(value\\.book_chain\\)\\) return true;\n  const id = Number\\(value\\.agent_id\\);\n  if \\(Number\\.isInteger\\(id\\) && id >= 1 && value\\.seq != null && value\\.seq !== ''\\) return true;\n  return false;\n\\}\n",
+      "replace": "function knownBookTailShape(value) {\n  return false;\n}\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a known row shape is not kept as a tail"
+    },
+    {
+      "id": "Z7",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(!hadRef && entry\\.payment_ref\\) indexRowPaymentRef\\(ledger, entry\\);\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "in-memory refund does not index a new payment ref"
+    },
+    {
+      "id": "Z8",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    return value !== null && typeof value === 'object' && !Array\\.isArray\\(value\\) && \\(typeof value\\.task_id === 'string' \\|\\| knownBookTailShape\\(value\\)\\);\\n",
+      "replace": "    return value !== null && typeof value === 'object' && !Array.isArray(value) && knownBookTailShape(value);\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "a tail without a known row shape is dropped even with a task id"
+    },
+    {
+      "id": "Z9",
+      "file": "services/gateway/src/server.js",
+      "find": "      const rawWallet = \\(req\\.body && \\(req\\.body\\.agentWallet \\|\\| req\\.body\\.agent_wallet\\)\\) \\|\\| null;\\n",
+      "replace": "      const rawWallet = (req.body && (req.body.agent_wallet || req.body.agentWallet)) || null;\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "the register hold prefers agent_wallet"
     }
   ]
 }
