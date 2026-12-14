@@ -1162,7 +1162,12 @@ export function setRegisterStampForTests(fn) {
 export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWallet = null } = {}) {
   if (!err || err.code !== 'persist_failed') return null;
   noteRefundPersistFailure();
-  logger.error({ code: 'refund_state_persist_failed' }, 'book refund state was not durable');
+  const paymentRefForLog = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
+  const logFields = { code: 'refund_state_persist_failed' };
+  if (paymentRefForLog) {
+    logFields.payment_ref_hash = crypto.createHash('sha256').update(paymentRefForLog).digest('hex');
+  }
+  logger.error(logFields, 'book refund state was not durable');
   const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
   const row = paymentRef && ledger && typeof ledger.findByRef === 'function'
     ? ledger.findByRef(paymentRef)
@@ -1176,7 +1181,12 @@ export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWa
     });
   }
   const code = registerPersistReason(row, agentWallet);
-  return collectedStampHold(code, paymentRef, { publicBaseUrl: baseUrl || '' });
+  const held = collectedStampHold(code, paymentRef, { publicBaseUrl: baseUrl || '' });
+  if (code === 'book_persist_failed') {
+    held.retryAfter = 5;
+    held.message = 'Do not pay again. Retry the same request without paying again.';
+  }
+  return held;
 }
 
 export async function createApp() {

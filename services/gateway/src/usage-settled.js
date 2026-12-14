@@ -2276,7 +2276,7 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
 /**
  * An overpaid register stamp. The signed fee stays the row amount and the row
  * stays collected. One state line records what was paid and the owed excess.
- * A repeat with the same figures writes nothing.
+ * A repeat writes nothing once settled_amount is set, the row is not collected, or a refund already names another reason.
  * @param {UsageSettledLedger} ledger
  * @param {{ taskId: string, settled: string, excess: string, payer?: string|null, paymentRef?: string|null }} row
  */
@@ -2289,6 +2289,17 @@ export function markOverpayOwed(ledger, { taskId, settled, excess, payer = null,
   if (!stateUpdateDigit(settled) || !stateUpdateDigit(excess)) {
     return { ok: false, reason: 'overpay amounts', code: 'invalid_refund' };
   }
+  // A later refund, or a row that already recorded what was paid, is left as it is.
+  // Rewriting it to the overpay excess would understate the owed amount.
+  if (entry.settled_amount != null && String(entry.settled_amount) !== '') {
+    return { ok: true, entry, replay: true };
+  }
+  if (entry.collected !== true) {
+    return { ok: true, entry, replay: true };
+  }
+  if (entry.refund && entry.refund.reason !== 'overpaid') {
+    return { ok: true, entry, replay: true };
+  }
   const refund = {
     refund_status: 'owed',
     amount: excess,
@@ -2296,16 +2307,6 @@ export function markOverpayOwed(ledger, { taskId, settled, excess, payer = null,
     payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
     reason: 'overpaid',
   };
-  if (
-    entry.collected === true
-    && entry.settled_amount === settled
-    && entry.refund
-    && entry.refund.refund_status === 'owed'
-    && entry.refund.amount === excess
-    && entry.refund.reason === 'overpaid'
-  ) {
-    return { ok: true, entry, replay: true };
-  }
   try {
     if (typeof ledger.persistStateUpdate === 'function') {
       ledger.persistStateUpdate(entry.task_id, { settled_amount: settled, refund });

@@ -1068,6 +1068,7 @@ test('arrival unverified keeps refund owed evidence', async () => {
   assert.equal(live.evidence, 'refund_owed');
   assert.equal(live.refund_status, 'owed');
   assert.equal(live.collected, false);
+  assert.ok(live.refund);
   assert.equal(live.refund.amount, refundCopy.amount);
   assert.equal(live.refund.payer, refundCopy.payer);
   assert.equal(live.refund.payment_ref, refundCopy.payment_ref);
@@ -1086,6 +1087,7 @@ test('arrival unverified keeps refund owed evidence', async () => {
   assert.equal(loaded.refund_status, live.refund_status);
   assert.equal(loaded.collected, live.collected);
   assert.equal(loaded.arrival_status, 'unverified');
+  assert.ok(loaded.refund);
   assert.equal(loaded.refund.amount, live.refund.amount);
   assert.equal(loaded.refund.payer, live.refund.payer);
   assert.equal(loaded.refund.payment_ref, live.refund.payment_ref);
@@ -1893,6 +1895,7 @@ test('an overpaid register stamp keeps the fee collected and owes the excess', a
     assert.equal(live.evidence, 'collected');
     assert.notEqual(live.refund_status, 'owed');
     assert.equal(live.settled_amount, settled);
+    assert.ok(live.refund);
     assert.equal(live.refund.amount, excess);
     assert.equal(live.refund.reason, 'overpaid');
     assert.equal(live.refund.refund_status, 'owed');
@@ -1929,6 +1932,7 @@ test('an overpaid register stamp keeps the fee collected and owes the excess', a
     assert.equal(loaded.collected, true);
     assert.equal(loaded.evidence, 'collected');
     assert.equal(loaded.settled_amount, settled);
+    assert.ok(loaded.refund);
     assert.equal(loaded.refund.amount, excess);
     assert.equal(loaded.refund.reason, 'overpaid');
     assert.equal(loaded.row_hash, live.row_hash);
@@ -2025,6 +2029,7 @@ test('a refund above the cap records capped_excess_amount and bumps the counter'
     });
     const live = ledger.findByTask(row.taskId);
     assert.equal(live.amount, '5000');
+    assert.ok(live.refund);
     assert.equal(live.refund.amount, '5000');
     assert.equal(live.refund.capped_excess_amount, '4000');
     assert.equal(live.refund.excess_amount, undefined);
@@ -2048,6 +2053,7 @@ test('a refund above the cap records capped_excess_amount and bumps the counter'
     const loaded = again.findByTask(row.taskId);
     assert.equal(loaded.settled_amount, '5000');
     assert.equal(loaded.amount, live.amount);
+    assert.ok(loaded.refund);
     assert.equal(loaded.refund.amount, live.refund.amount);
     assert.equal(loaded.refund.capped_excess_amount, live.refund.capped_excess_amount);
     assert.equal(loaded.refund.excess_amount, undefined);
@@ -2110,6 +2116,7 @@ test('a failed overpay state line is repaired once on retry', async () => {
     assert.equal(live.amount, fee);
     assert.equal(live.collected, true);
     assert.equal(live.settled_amount, settled);
+    assert.ok(live.refund);
     assert.equal(live.refund.amount, excess);
     assert.equal(live.refund.reason, 'overpaid');
     assert.equal(stateAppends, 3);
@@ -2123,11 +2130,232 @@ test('a failed overpay state line is repaired once on retry', async () => {
     assert.equal(loaded.amount, fee);
     assert.equal(loaded.collected, true);
     assert.equal(loaded.settled_amount, settled);
+    assert.ok(loaded.refund);
     assert.equal(loaded.refund.amount, excess);
     assert.equal(totalsOf([loaded]).usdc_sum, fee);
   } finally {
     fs.appendFileSync.mock.restore();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a same-ref retry after a full refund leaves the owed amount', async () => {
+  const wallet = Wallet.createRandom();
+  const ref = paymentRef('overpay-then-refund');
+  const settled = String(BigInt(STAMP_FEE_UNITS) + 3000n);
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const reg = new AgentRegistry();
+  async function once(amount, paymentRefValue = ref) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const wallet_signature = await wallet.signMessage(canonicalRegisterPayMessage(wallet.address, timestamp));
+    return registerAgent({
+      agentWallet: wallet.address,
+      wallet_signature,
+      signature_timestamp: timestamp,
+    }, {
+      registry: reg,
+      ledger,
+      ensureRegisterStamp: async () => ({
+        ok: true,
+        waived: false,
+        settlement: { paymentRef: paymentRefValue, amount: String(amount), payerWallet: wallet.address },
+      }),
+    });
+  }
+  const first = await once(settled);
+  assert.equal(first.ok, true, first.message);
+  const live = ledger.findByRef(ref);
+  assert.ok(live.refund);
+  assert.equal(live.refund.amount, '3000');
+  markRefundOwed(ledger, {
+    taskId: live.task_id,
+    amount: settled,
+    payer: wallet.address,
+    paymentRef: ref,
+    reason: 'served_nothing',
+  });
+  const owed = ledger.findByRef(ref);
+  assert.ok(owed.refund);
+  assert.equal(owed.refund.amount, settled);
+  assert.equal(owed.refund.reason, 'served_nothing');
+  assert.equal(owed.collected, false);
+  const owedAmount = owed.refund.amount;
+  const owedReason = owed.refund.reason;
+  const rowAmount = owed.amount;
+  const linesBefore = readLines(dir).filter((line) => line.record_kind === 'state_update').length;
+  const again = await once(settled);
+  assert.equal(again.ok, true, again.message);
+  const after = ledger.findByRef(ref);
+  assert.ok(after.refund);
+  assert.equal(after.refund.amount, owedAmount);
+  assert.equal(after.refund.reason, owedReason);
+  assert.equal(after.amount, rowAmount);
+  assert.equal(after.collected, false);
+  assert.equal(readLines(dir).filter((line) => line.record_kind === 'state_update').length, linesBefore);
+  const loaded = (await reload(dir)).findByRef(ref);
+  assert.ok(loaded.refund);
+  assert.equal(loaded.refund.amount, owedAmount);
+  assert.equal(loaded.refund.reason, owedReason);
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  const kept = Wallet.createRandom();
+  const keptRef = paymentRef('overpay-settled-kept');
+  const keptDir = privateDir();
+  const keptLedger = new UsageSettledLedger({ dir: keptDir, persist: true });
+  await keptLedger.ready;
+  const keptReg = new AgentRegistry();
+  async function stamp(registry, book, payment, amount) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const wallet_signature = await kept.signMessage(canonicalRegisterPayMessage(kept.address, timestamp));
+    return registerAgent({
+      agentWallet: kept.address,
+      wallet_signature,
+      signature_timestamp: timestamp,
+    }, {
+      registry,
+      ledger: book,
+      ensureRegisterStamp: async () => ({
+        ok: true,
+        waived: false,
+        settlement: { paymentRef: payment, amount: String(amount), payerWallet: kept.address },
+      }),
+    });
+  }
+  assert.equal((await stamp(keptReg, keptLedger, keptRef, settled)).ok, true);
+  const keptRow = keptLedger.findByRef(keptRef);
+  keptRow.refund.amount = '1';
+  const keptRetry = await stamp(keptReg, keptLedger, keptRef, settled);
+  assert.equal(keptRetry.ok, true);
+  assert.ok(keptLedger.findByRef(keptRef).refund);
+  assert.equal(keptLedger.findByRef(keptRef).refund.amount, '1');
+  fs.rmSync(keptDir, { recursive: true, force: true });
+
+  const idle = Wallet.createRandom();
+  const idleRef = paymentRef('overpay-uncollected');
+  const idleDir = privateDir();
+  const idleLedger = new UsageSettledLedger({ dir: idleDir, persist: true });
+  await idleLedger.ready;
+  const idleReg = new AgentRegistry();
+  const fee = String(STAMP_FEE_UNITS);
+  async function idleStamp(amount, payment) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const wallet_signature = await idle.signMessage(canonicalRegisterPayMessage(idle.address, timestamp));
+    return registerAgent({
+      agentWallet: idle.address,
+      wallet_signature,
+      signature_timestamp: timestamp,
+    }, {
+      registry: idleReg,
+      ledger: idleLedger,
+      ensureRegisterStamp: async () => ({
+        ok: true,
+        waived: false,
+        settlement: { paymentRef: payment, amount: String(amount), payerWallet: idle.address },
+      }),
+    });
+  }
+  assert.equal((await idleStamp(fee, idleRef)).ok, true);
+  const idleRow = idleLedger.findByRef(idleRef);
+  idleRow.collected = false;
+  delete idleRow.refund;
+  assert.equal((await idleStamp(settled, idleRef)).ok, true);
+  assert.equal(idleLedger.findByRef(idleRef).settled_amount, undefined);
+  assert.equal(idleLedger.findByRef(idleRef).refund, undefined);
+  fs.rmSync(idleDir, { recursive: true, force: true });
+
+  const other = Wallet.createRandom();
+  const otherRef = paymentRef('overpay-other-reason');
+  const otherDir = privateDir();
+  const otherLedger = new UsageSettledLedger({ dir: otherDir, persist: true });
+  await otherLedger.ready;
+  const otherReg = new AgentRegistry();
+  async function otherStamp(amount) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const wallet_signature = await other.signMessage(canonicalRegisterPayMessage(other.address, timestamp));
+    return registerAgent({
+      agentWallet: other.address,
+      wallet_signature,
+      signature_timestamp: timestamp,
+    }, {
+      registry: otherReg,
+      ledger: otherLedger,
+      ensureRegisterStamp: async () => ({
+        ok: true,
+        waived: false,
+        settlement: { paymentRef: otherRef, amount: String(amount), payerWallet: other.address },
+      }),
+    });
+  }
+  assert.equal((await otherStamp(fee)).ok, true);
+  const otherRow = otherLedger.findByRef(otherRef);
+  otherRow.refund = { refund_status: 'owed', amount: fee, reason: 'served_nothing', payment_ref: otherRef };
+  assert.equal((await otherStamp(settled)).ok, true);
+  assert.ok(otherLedger.findByRef(otherRef).refund);
+  assert.equal(otherLedger.findByRef(otherRef).refund.reason, 'served_nothing');
+  assert.equal(otherLedger.findByRef(otherRef).refund.amount, fee);
+  assert.equal(otherLedger.findByRef(otherRef).settled_amount, undefined);
+  fs.rmSync(otherDir, { recursive: true, force: true });
+});
+
+test('a failed overpay save tells the client to retry the same request', async () => {
+  const ledger = app.locals.__test.usageSettled;
+  const wallet = Wallet.createRandom();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const wallet_signature = await wallet.signMessage(canonicalRegisterPayMessage(wallet.address, timestamp));
+  const body = { agentWallet: wallet.address, wallet_signature, signature_timestamp: timestamp };
+  const ref = paymentRef('overpay-save-fail');
+  const settled = String(BigInt(STAMP_FEE_UNITS) + 3000n);
+  setRegisterStampForTests(async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: ref, amount: settled, payerWallet: wallet.address },
+  }));
+  const owedLogs = [];
+  const originalError = logger.error;
+  mock.method(logger, 'error', (obj, msg) => {
+    owedLogs.push({ obj, msg });
+    return originalError.call(logger, obj, msg);
+  });
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  try {
+    const paid = await fetch(`${base}/v1/agents/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const paidBody = await paid.json();
+    assert.equal(paid.status, 409, JSON.stringify(paidBody));
+    assert.equal(paidBody.code, 'book_persist_failed');
+    assert.match(paidBody.message, /Do not pay again/);
+    assert.match(paidBody.message, /Retry the same request without paying again/);
+    assert.equal(paid.headers.get('retry-after'), '5');
+    const logged = owedLogs.filter((line) => line.obj && line.obj.code === 'refund_state_persist_failed');
+    assert.equal(logged.length >= 1, true);
+    const hash = crypto.createHash('sha256').update(ref).digest('hex');
+    assert.equal(logged[0].obj.payment_ref_hash, hash);
+    const dumped = JSON.stringify(logged[0].obj);
+    assert.equal(dumped.includes(ref), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(logged[0].obj, 'payment_ref'), false);
+    assert.equal(/x-payment/i.test(dumped), false);
+    const row = ledger.findByRef(ref);
+    assert.ok(row);
+    assert.equal(row.collected, true);
+    assert.equal(row.settled_amount, undefined);
+  } finally {
+    fs.appendFileSync.mock.restore();
+    logger.error.mock.restore();
+    setRegisterStampForTests(null);
+    resetUsageSettledHealthForTest();
   }
 });
 
@@ -2145,6 +2373,35 @@ test('a paid amount that is not decimal digits is not an overpay', async () => {
     }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a 40-digit paid amount is owed and a 41-digit amount is not stored', async () => {
+  const forty = '9'.repeat(40);
+  const fortyOne = '9'.repeat(41);
+  assert.equal(/^\d+$/.test(forty), true);
+  assert.equal(/^\d+$/.test(fortyOne), true);
+  const wallet = Wallet.createRandom();
+  const ref = paymentRef('paid-40');
+  const paid = await registerStamp(forty, wallet, ref);
+  assert.equal(paid.result.ok, true, paid.result.message);
+  const live = paid.ledger.findByRef(ref);
+  assert.equal(live.amount, String(STAMP_FEE_UNITS));
+  assert.equal(live.collected, true);
+  assert.equal(live.settled_amount, forty);
+  assert.ok(live.refund);
+  assert.equal(live.refund.amount, (BigInt(forty) - BigInt(STAMP_FEE_UNITS)).toString());
+  fs.rmSync(paid.dir, { recursive: true, force: true });
+
+  const wide = Wallet.createRandom();
+  const wideRef = paymentRef('paid-41');
+  const over = await registerStamp(fortyOne, wide, wideRef);
+  assert.equal(over.result.ok, true, over.result.message);
+  const row = over.ledger.findByRef(wideRef);
+  assert.equal(row.amount, String(STAMP_FEE_UNITS));
+  assert.equal(row.collected, true);
+  assert.equal(row.settled_amount, undefined);
+  assert.equal(row.refund, undefined);
+  fs.rmSync(over.dir, { recursive: true, force: true });
 });
 
 test('a refund equal to the cap stays at the cap without a refused amount', async () => {
@@ -2165,11 +2422,13 @@ test('a refund equal to the cap stays at the cap without a refused amount', asyn
   });
   const live = ledger.findByTask(row.taskId);
   assert.equal(live.amount, '5000');
+  assert.ok(live.refund);
   assert.equal(live.refund.amount, '5000');
   assert.equal(live.refund.capped_excess_amount, undefined);
   assert.equal(refundAmountCappedCount() - before, 0);
   const loaded = (await reload(dir)).findByTask(row.taskId);
   assert.equal(loaded.amount, '5000');
+  assert.ok(loaded.refund);
   assert.equal(loaded.refund.amount, '5000');
   assert.equal(loaded.refund.capped_excess_amount, undefined);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -2225,6 +2484,30 @@ test('a non-digit refused amount is ignored and a legacy excess_amount still loa
   assert.equal(legacy.refund.amount, '2000');
   assert.equal(legacy.refund.capped_excess_amount, '4000');
   assert.equal(legacy.refund.excess_amount, undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('both capped_excess_amount and legacy excess_amount keep the capped value', async () => {
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'both-excess', '2000');
+  writeUpdate(dir, row.taskId, {
+    settled_amount: '9000',
+    refund: {
+      refund_status: 'owed',
+      amount: '5000',
+      payer: PAYER,
+      payment_ref: row.ref,
+      capped_excess_amount: '4000',
+      excess_amount: '1111',
+    },
+  });
+  const loaded = (await reload(dir)).findByTask(row.taskId);
+  assert.ok(loaded.refund);
+  assert.equal(loaded.refund.amount, '5000');
+  assert.equal(loaded.refund.capped_excess_amount, '4000');
+  assert.equal(loaded.refund.excess_amount, undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -1818,7 +1818,7 @@ export async function settleBoundPayment({
   const verified = await verifyPayment(paymentHeader, gwOpts);
   if (!verified.valid) {
     release();
-    return refused(req, clientPaymentCode(verified.reason || 'verify_failed'), { network: net, sub: 'facilitator_invalid', phase: 'pre_settle' });
+    return refused(req, clientPaymentCode(verified.reason || 'verify_failed'), { network: net, sub: 'facilitator_invalid', phase: 'pre_settle', preSettle: true });
   }
   if (typeof active.noteVerifiedPayment === 'function') {
     try { active.noteVerifiedPayment(nonce, headerDigest(paymentHeader)); } catch { /* store */ }

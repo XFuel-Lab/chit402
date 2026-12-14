@@ -59,6 +59,7 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
       phase,
       count: 1,
     }], name);
+    if (phase === 'pre_settle') assert.equal(decision.preSettle, true, name);
   });
 }
 

@@ -16,6 +16,22 @@
         "ISSUER_TEST_KEY": "1",
         "HUB_CATALOG_OFFLINE": "true"
       }
+    },
+    "refusal": {
+      "cwd": "services/gateway",
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "test/refusal-logging.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "HUB_CATALOG_OFFLINE": "true"
+      }
     }
   },
   "mutants": [
@@ -72,6 +88,78 @@
       "nth": 1,
       "suite": "state",
       "note": "collision replaces row"
+    },
+    {
+      "id": "skip-settled-removed",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(entry\\.settled_amount != null && String\\(entry\\.settled_amount\\) !== ''\\) \\{\\n    return \\{ ok: true, entry, replay: true \\};\\n  \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "overpay rewrite when settled_amount is already set"
+    },
+    {
+      "id": "skip-uncollected-removed",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(entry\\.collected !== true\\) \\{\\n    return \\{ ok: true, entry, replay: true \\};\\n  \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "overpay rewrite when the row is not collected"
+    },
+    {
+      "id": "skip-other-reason-removed",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(entry\\.refund && entry\\.refund\\.reason !== 'overpaid'\\) \\{\\n    return \\{ ok: true, entry, replay: true \\};\\n  \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "overpay rewrite over another refund reason"
+    },
+    {
+      "id": "retry-after-dropped",
+      "file": "services/gateway/src/server.js",
+      "find": "    held\\.retryAfter = 5;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "failed save omits Retry-After"
+    },
+    {
+      "id": "retry-line-dropped",
+      "file": "services/gateway/src/server.js",
+      "find": "    held\\.message = 'Do not pay again\\. Retry the same request without paying again\\.';\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "failed save omits the retry line"
+    },
+    {
+      "id": "hash-not-logged",
+      "file": "services/gateway/src/server.js",
+      "find": "    logFields\\.payment_ref_hash = crypto\\.createHash\\('sha256'\\)\\.update\\(paymentRefForLog\\)\\.digest\\('hex'\\);\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "failed save log omits payment_ref_hash"
+    },
+    {
+      "id": "legacy-excess-wins",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    const cappedExcess = stateUpdateDigit\\(set\\.refund\\.capped_excess_amount\\)\\n      \\|\\| stateUpdateDigit\\(set\\.refund\\.excess_amount\\);\\n",
+      "replace": "    const cappedExcess = stateUpdateDigit(set.refund.excess_amount)\n      || stateUpdateDigit(set.refund.capped_excess_amount);\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "legacy excess_amount wins when both names are present"
+    },
+    {
+      "id": "facilitator-presettle-missing",
+      "file": "services/gateway/src/x402-settle.js",
+      "find": "phase: 'pre_settle', preSettle: true",
+      "replace": "phase: 'pre_settle'",
+      "nth": 1,
+      "suite": "refusal",
+      "note": "facilitator_invalid refusal lacks preSettle"
     }
   ]
 }
