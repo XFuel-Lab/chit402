@@ -32,6 +32,7 @@ import { ANCHOR_TICK_MS, runAnchorTick, startV13AnchorScheduler, stopV13AnchorSc
 process.env.NODE_ENV = 'test';
 process.env.ISSUER_TEST_KEY = '1';
 process.env.ISSUER_HISTORY_TEST_ROTATION = 'true';
+process.env.HUB_CATALOG_OFFLINE = 'true';
 setChatInferenceForTests(() => ({
   content: 'ok',
   provider: 'theta-edgecloud',

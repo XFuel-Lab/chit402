@@ -75,6 +75,7 @@ export function publicHealthBody({
   v13Anchor = null,
   bookLoad = null,
   refundPersistFailures = 0,
+  refundAmountCapped = 0,
 } = {}) {
   const body = {
     status: degraded ? 'degraded' : 'ok',
@@ -120,6 +121,9 @@ export function publicHealthBody({
   if (bookLoad === 'degraded') body.book_load = 'degraded';
   if (Number.isSafeInteger(refundPersistFailures) && refundPersistFailures > 0) {
     body.refund_persist_failures = refundPersistFailures;
+  }
+  if (Number.isSafeInteger(refundAmountCapped) && refundAmountCapped > 0) {
+    body.refund_amount_capped = refundAmountCapped;
   }
   return body;
 }

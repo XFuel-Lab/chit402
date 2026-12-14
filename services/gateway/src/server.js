@@ -123,7 +123,7 @@ function loadChit402IconPng() {
 const CHIT402_ICON_PNG = loadChit402IconPng();
 import { buildAgentCard } from './agent-card.js';
 import { AgentRegistry, registerAgent } from './agent-registry.js';
-import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, noteRefundPersistFailure } from './usage-settled.js';
+import { UsageSettledLedger, setBookRowWrittenHook, setReceiptBoundHook, setLateIssueLedger, recordLateIssueReceipt, applyRefundOwedMemory, bookLoadStatus, refundPersistFailureCount, refundAmountCappedCount, noteRefundPersistFailure } from './usage-settled.js';
 import { peekRefusalAnchor } from './refusal-anchor.js';
 import {
   TRACK_ORPHAN_HTML,
@@ -4838,6 +4838,7 @@ export async function createApp() {
         degraded: healthIsDegraded(log) || bookLoadStatus() === 'degraded',
         bookLoad: bookLoadStatus(),
         refundPersistFailures: refundPersistFailureCount(),
+        refundAmountCapped: refundAmountCappedCount(),
       }));
     } catch (err) {
       logger.error({ err }, 'GET /health error');
@@ -5166,9 +5167,10 @@ export async function createApp() {
       return res.status(result.status).json(result.body);
     } catch (err) {
       const rawWallet = (req.body && (req.body.agentWallet || req.body.agent_wallet)) || null;
+      const agentWallet = typeof rawWallet === 'string' ? rawWallet.trim() : rawWallet;
       const held = registerRefundPersistHold(err, baseUrl, {
         ledger: usageSettled,
-        agentWallet: rawWallet,
+        agentWallet,
       });
       if (held) {
         setHoldRetryAfter(res, held.retryAfter);

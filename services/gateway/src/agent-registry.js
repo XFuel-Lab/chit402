@@ -825,6 +825,21 @@ async function registerPaidStamp(body, deps) {
       return collectedStampHold(credited.code || 'append_failed', paymentRef, stampCfg);
     }
     creditedEntry = credited.entry;
+    if (paid > BigInt(STAMP_FEE_UNITS)) {
+      const settled = paid.toString();
+      const excess = (paid - BigInt(STAMP_FEE_UNITS)).toString();
+      if (typeof ledger.persistStateUpdate === 'function') {
+        ledger.persistStateUpdate(creditedEntry.task_id, { settled_amount: settled });
+      }
+      creditedEntry.settled_amount = settled;
+      markRefundOwed(ledger, {
+        taskId: creditedEntry.task_id,
+        amount: excess,
+        payer: paidPayer,
+        paymentRef,
+        reason: 'overpaid',
+      });
+    }
   }
 
   await storePaidRegisterTask(paidRegisterTask({

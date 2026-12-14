@@ -1,0 +1,77 @@
+{
+  "killOn": "ERR_ASSERTION",
+  "suites": {
+    "state": {
+      "cwd": "services/gateway",
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "test/usage-settled-state-update.test.mjs"
+      ],
+      "env": {
+        "NODE_ENV": "test",
+        "ISSUER_HISTORY_TEST_ROTATION": "true",
+        "ISSUER_TEST_KEY": "1",
+        "HUB_CATALOG_OFFLINE": "true"
+      }
+    }
+  },
+  "mutants": [
+    {
+      "id": "excess-off-by-one",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "excess: \\(BigInt\\(amount\\) - BigInt\\(bound\\)\\)\\.toString\\(\\),",
+      "replace": "excess: (BigInt(amount) - BigInt(bound) - 1n).toString(),",
+      "nth": 1,
+      "suite": "state",
+      "note": "excess off by one"
+    },
+    {
+      "id": "cap-bound-gross",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  if \\(STATE_UPDATE_DIGIT\\.test\\(settled\\)\\) return settled;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "cap bound reverted to gross"
+    },
+    {
+      "id": "excess-not-allowlisted",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "    if \\(typeof set\\.refund\\.excess_amount === 'string' && STATE_UPDATE_DIGIT\\.test\\(set\\.refund\\.excess_amount\\)\\) \\{\\n      refund\\.excess_amount = set\\.refund\\.excess_amount;\\n    \\}\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "excess_amount missing from the replay allowlist"
+    },
+    {
+      "id": "counter-not-bumped",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  refundAmountCapped \\+= 1;\\n",
+      "replace": "",
+      "nth": 1,
+      "suite": "state",
+      "note": "counter not bumped"
+    },
+    {
+      "id": "trim-removed",
+      "file": "services/gateway/src/server.js",
+      "find": "rawWallet\\.trim\\(\\)",
+      "replace": "rawWallet",
+      "nth": 1,
+      "suite": "state",
+      "note": "trim removed"
+    },
+    {
+      "id": "collision-replaces-row",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "  \\} else if \\(!prior\\) \\{\\n    ledger\\.byRef\\.set\\(key, row\\);\\n  \\}\\n",
+      "replace": "  }\n  ledger.byRef.set(key, row);\n",
+      "nth": 1,
+      "suite": "state",
+      "note": "collision replaces row"
+    }
+  ]
+}

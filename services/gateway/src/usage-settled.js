@@ -452,20 +452,45 @@ function stateUpdateObject(value) {
 }
 
 /**
- * A refund amount is a digit string no larger than the row amount.
- * Anything else is dropped. A missing row amount keeps a valid digit string.
+ * Cap bound for a refund amount. A row that carries settled_amount uses that
+ * digit string. Otherwise the bound is the row amount. A missing bound keeps
+ * a valid digit string.
  */
-function capRefundDigits(entry, amount) {
+function refundCapBound(entry) {
+  const settled = entry && entry.settled_amount != null ? String(entry.settled_amount) : '';
+  if (STATE_UPDATE_DIGIT.test(settled)) return settled;
+  const current = entry && entry.amount != null ? String(entry.amount) : '';
+  if (STATE_UPDATE_DIGIT.test(current)) return current;
+  return null;
+}
+
+/**
+ * A refund amount is a digit string no larger than the cap bound.
+ * Anything else is dropped. When the amount is cut, excess is the digit-string
+ * difference. A missing bound keeps a valid digit string.
+ * @returns {{ amount: string, excess: string|null }|null}
+ */
+function measureRefundCap(entry, amount) {
   if (typeof amount !== 'string' || !STATE_UPDATE_DIGIT.test(amount)) return null;
-  const current = entry && entry.amount != null ? String(entry.amount) : null;
-  if (current != null && STATE_UPDATE_DIGIT.test(current)) {
+  const bound = refundCapBound(entry);
+  if (bound != null) {
     try {
-      if (BigInt(amount) > BigInt(current)) return current;
+      if (BigInt(amount) > BigInt(bound)) {
+        return {
+          amount: bound,
+          excess: (BigInt(amount) - BigInt(bound)).toString(),
+        };
+      }
     } catch {
       return null;
     }
   }
-  return amount;
+  return { amount, excess: null };
+}
+
+function capRefundDigits(entry, amount) {
+  const measured = measureRefundCap(entry, amount);
+  return measured ? measured.amount : null;
 }
 
 /**
@@ -477,6 +502,9 @@ function capRefundDigits(entry, amount) {
  */
 export function applyStateUpdateSet(entry, set) {
   if (!entry || typeof entry !== 'object' || !set || typeof set !== 'object' || Array.isArray(set)) return;
+  if (typeof set.settled_amount === 'string' && STATE_UPDATE_DIGIT.test(set.settled_amount)) {
+    entry.settled_amount = set.settled_amount;
+  }
   if (set.refund_status === 'owed') entry.refund_status = 'owed';
   // collected:false applies only together with refund_status owed.
   // collected:true is outside the allowlist and is dropped.
@@ -502,6 +530,10 @@ export function applyStateUpdateSet(entry, set) {
     else if (set.refund.payer == null) refund.payer = null;
     if (stateUpdateText(set.refund.payment_ref)) refund.payment_ref = set.refund.payment_ref;
     else if (set.refund.payment_ref == null) refund.payment_ref = null;
+    if (typeof set.refund.excess_amount === 'string' && STATE_UPDATE_DIGIT.test(set.refund.excess_amount)) {
+      refund.excess_amount = set.refund.excess_amount;
+    }
+    if (stateUpdateText(set.refund.reason)) refund.reason = set.refund.reason;
     entry.refund = refund;
   }
   // A later update must not replace the payer already on the row.
@@ -536,19 +568,23 @@ function readStateUpdate(row) {
   return { taskId: row.task_id, set: row.set };
 }
 
-function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null } = {}) {
+function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null, reason = null } = {}) {
   const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
-  const cappedAmount = capRefundDigits(entry, nextAmount);
+  const measured = measureRefundCap(entry, nextAmount);
+  const cappedAmount = measured ? measured.amount : null;
+  const refund = {
+    refund_status: 'owed',
+    amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
+    payer: payer || entry.payer || null,
+    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+  };
+  if (measured && measured.excess) refund.excess_amount = measured.excess;
+  if (stateUpdateText(reason)) refund.reason = reason;
   const set = {
     refund_status: 'owed',
     collected: false,
     evidence: BOOK_EVIDENCE.REFUND_OWED,
-    refund: {
-      refund_status: 'owed',
-      amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
-      payer: payer || entry.payer || null,
-      payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
-    },
+    refund,
   };
   if (cappedAmount != null) set.amount = cappedAmount;
   if (payer && !entry.payer) set.payer = String(payer);
@@ -614,7 +650,7 @@ function indexRowPaymentRef(ledger, row) {
  * The amount is capped the same way as the line markRefundOwed appends, so
  * this process and a reload of that line show the same owed amount.
  */
-export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = null, paymentRef = null } = {}) {
+export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = null, paymentRef = null, reason = null } = {}) {
   if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
     return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };
   }
@@ -625,22 +661,30 @@ export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = n
   entry.collected = false;
   entry.evidence = BOOK_EVIDENCE.REFUND_OWED;
   const nextAmount = amount != null && String(amount) !== '' ? String(amount) : null;
-  const cappedAmount = capRefundDigits(entry, nextAmount);
+  const measured = measureRefundCap(entry, nextAmount);
+  const cappedAmount = measured ? measured.amount : null;
   if (cappedAmount != null) entry.amount = cappedAmount;
   if (payer && !entry.payer) entry.payer = payer;
   if (paymentRef && !entry.payment_ref) entry.payment_ref = String(paymentRef);
   if (!hadRef && entry.payment_ref) indexRowPaymentRef(ledger, entry);
-  entry.refund = {
+  const refund = {
     refund_status: 'owed',
     amount: cappedAmount != null ? cappedAmount : (entry.amount ?? null),
     payer: payer || entry.payer || null,
     payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
   };
+  if (measured && measured.excess) {
+    refund.excess_amount = measured.excess;
+    noteRefundAmountCapped(entry.payment_ref || (paymentRef != null ? String(paymentRef) : ''));
+  }
+  if (stateUpdateText(reason)) refund.reason = reason;
+  entry.refund = refund;
   return { ok: true, entry };
 }
 
 let bookLoadDegraded = false;
 let refundPersistFailures = 0;
+let refundAmountCapped = 0;
 
 /** `ok` or `degraded`. A failed book load must not look like a clean boot. */
 export function bookLoadStatus() {
@@ -656,10 +700,25 @@ export function noteRefundPersistFailure() {
   refundPersistFailures += 1;
 }
 
+/** Count of refund amounts cut down to the cap bound. */
+export function refundAmountCappedCount() {
+  return refundAmountCapped;
+}
+
+function noteRefundAmountCapped(paymentRef) {
+  refundAmountCapped += 1;
+  const fields = {};
+  if (paymentRef != null && String(paymentRef) !== '') {
+    fields.payment_ref_hash = crypto.createHash('sha256').update(String(paymentRef)).digest('hex');
+  }
+  logger.warn(fields, 'refund_amount_capped');
+}
+
 /** Test seam. Production boot does not call this. */
 export function resetUsageSettledHealthForTest() {
   bookLoadDegraded = false;
   refundPersistFailures = 0;
+  refundAmountCapped = 0;
 }
 
 function noteBookLoadFailed(err) {
@@ -2210,7 +2269,7 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
  * @param {UsageSettledLedger} ledger
  * @param {{ taskId: string, amount?: string|null, payer?: string|null, paymentRef?: string|null }} row
  */
-export function markRefundOwed(ledger, { taskId, amount = null, payer = null, paymentRef = null } = {}) {
+export function markRefundOwed(ledger, { taskId, amount = null, payer = null, paymentRef = null, reason = null } = {}) {
   if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
     return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };
   }
@@ -2220,14 +2279,14 @@ export function markRefundOwed(ledger, { taskId, amount = null, payer = null, pa
     // The persist flag is checked inside persistStateUpdate. Calling it here
     // means a ledger that is not persisting still returns before any write.
     if (typeof ledger.persistStateUpdate === 'function') {
-      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef }));
+      ledger.persistStateUpdate(entry.task_id, refundUpdateSet(entry, { amount, payer, paymentRef, reason }));
     }
   } catch (err) {
     const wrapped = err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
     if (entry.payment_ref && wrapped.payment_ref == null) wrapped.payment_ref = String(entry.payment_ref);
     throw wrapped;
   }
-  return applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef });
+  return applyRefundOwedMemory(ledger, { taskId, amount, payer, paymentRef, reason });
 }
 
 /**
