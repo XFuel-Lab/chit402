@@ -222,6 +222,10 @@ async function rowOf(entry) {
   } else {
     row.collected = true;
   }
+  if (row.collected === true && entry.refund?.reason === 'overpaid' && entry.refund.refund_status === 'owed') {
+    row.refund = entry.refund;
+    row.refund_status = 'owed';
+  }
   row.receipt_lane = await receiptLaneForEntry(entry, { tree: getReceiptMerkleTree() });
   return row;
 }

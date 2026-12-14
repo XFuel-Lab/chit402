@@ -431,6 +431,10 @@ function stateUpdateText(value) {
   return typeof value === 'string' && STATE_UPDATE_TEXT.test(value);
 }
 
+function stateUpdateDigit(value) {
+  return typeof value === 'string' && STATE_UPDATE_DIGIT.test(value) ? value : null;
+}
+
 /** True when a model or hub string is one replay will keep. */
 export function bookStateTextOk(value) {
   return stateUpdateText(value);
@@ -530,9 +534,9 @@ export function applyStateUpdateSet(entry, set) {
     else if (set.refund.payer == null) refund.payer = null;
     if (stateUpdateText(set.refund.payment_ref)) refund.payment_ref = set.refund.payment_ref;
     else if (set.refund.payment_ref == null) refund.payment_ref = null;
-    if (typeof set.refund.excess_amount === 'string' && STATE_UPDATE_DIGIT.test(set.refund.excess_amount)) {
-      refund.excess_amount = set.refund.excess_amount;
-    }
+    const cappedExcess = stateUpdateDigit(set.refund.capped_excess_amount)
+      || stateUpdateDigit(set.refund.excess_amount);
+    if (cappedExcess) refund.capped_excess_amount = cappedExcess;
     if (stateUpdateText(set.refund.reason)) refund.reason = set.refund.reason;
     entry.refund = refund;
   }
@@ -578,7 +582,7 @@ function refundUpdateSet(entry, { amount = null, payer = null, paymentRef = null
     payer: payer || entry.payer || null,
     payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
   };
-  if (measured && measured.excess) refund.excess_amount = measured.excess;
+  if (measured && measured.excess) refund.capped_excess_amount = measured.excess;
   if (stateUpdateText(reason)) refund.reason = reason;
   const set = {
     refund_status: 'owed',
@@ -674,7 +678,7 @@ export function applyRefundOwedMemory(ledger, { taskId, amount = null, payer = n
     payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
   };
   if (measured && measured.excess) {
-    refund.excess_amount = measured.excess;
+    refund.capped_excess_amount = measured.excess;
     noteRefundAmountCapped(entry.payment_ref || (paymentRef != null ? String(paymentRef) : ''));
   }
   if (stateUpdateText(reason)) refund.reason = reason;
@@ -2269,6 +2273,53 @@ export function markArrivalUnverified(ledger, taskId, agentId) {
  * @param {UsageSettledLedger} ledger
  * @param {{ taskId: string, amount?: string|null, payer?: string|null, paymentRef?: string|null }} row
  */
+/**
+ * An overpaid register stamp. The signed fee stays the row amount and the row
+ * stays collected. One state line records what was paid and the owed excess.
+ * A repeat with the same figures writes nothing.
+ * @param {UsageSettledLedger} ledger
+ * @param {{ taskId: string, settled: string, excess: string, payer?: string|null, paymentRef?: string|null }} row
+ */
+export function markOverpayOwed(ledger, { taskId, settled, excess, payer = null, paymentRef = null } = {}) {
+  if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
+    return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };
+  }
+  const entry = ledger.findByTask(String(taskId));
+  if (!entry) return { ok: false, reason: 'row not found', code: 'not_found' };
+  if (!stateUpdateDigit(settled) || !stateUpdateDigit(excess)) {
+    return { ok: false, reason: 'overpay amounts', code: 'invalid_refund' };
+  }
+  const refund = {
+    refund_status: 'owed',
+    amount: excess,
+    payer: payer || entry.payer || null,
+    payment_ref: entry.payment_ref || (paymentRef != null ? String(paymentRef) : null),
+    reason: 'overpaid',
+  };
+  if (
+    entry.collected === true
+    && entry.settled_amount === settled
+    && entry.refund
+    && entry.refund.refund_status === 'owed'
+    && entry.refund.amount === excess
+    && entry.refund.reason === 'overpaid'
+  ) {
+    return { ok: true, entry, replay: true };
+  }
+  try {
+    if (typeof ledger.persistStateUpdate === 'function') {
+      ledger.persistStateUpdate(entry.task_id, { settled_amount: settled, refund });
+    }
+  } catch (err) {
+    const wrapped = err?.code === 'persist_failed' ? err : persistFailed(err, 'usage-settled: state update append failed');
+    if (entry.payment_ref && wrapped.payment_ref == null) wrapped.payment_ref = String(entry.payment_ref);
+    throw wrapped;
+  }
+  entry.settled_amount = settled;
+  entry.refund = refund;
+  return { ok: true, entry };
+}
+
 export function markRefundOwed(ledger, { taskId, amount = null, payer = null, paymentRef = null, reason = null } = {}) {
   if (!ledger || typeof ledger.findByTask !== 'function' || !taskId) {
     return { ok: false, reason: 'ledger and taskId required', code: 'invalid_refund' };

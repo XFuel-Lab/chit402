@@ -40,7 +40,7 @@
     {
       "id": "excess-not-allowlisted",
       "file": "services/gateway/src/usage-settled.js",
-      "find": "    if \\(typeof set\\.refund\\.excess_amount === 'string' && STATE_UPDATE_DIGIT\\.test\\(set\\.refund\\.excess_amount\\)\\) \\{\\n      refund\\.excess_amount = set\\.refund\\.excess_amount;\\n    \\}\\n",
+      "find": "    const cappedExcess = stateUpdateDigit\\(set\\.refund\\.capped_excess_amount\\)\\n      \\|\\| stateUpdateDigit\\(set\\.refund\\.excess_amount\\);\\n    if \\(cappedExcess\\) refund\\.capped_excess_amount = cappedExcess;\\n",
       "replace": "",
       "nth": 1,
       "suite": "state",
