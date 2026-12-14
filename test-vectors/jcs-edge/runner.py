@@ -7,16 +7,16 @@ chit402-jcs-v1 implements RFC 8785. It re-derives `expect` from `input_text`.
 Rules applied, each from the cited text:
 - Duplicate object names, compared after JSON unescaping, are a refusal
   (RFC 7493; RFC 8785 section 3.1).
-- A lone UTF-16 surrogate is a refusal (RFC 8785 section 3.2.2.2).
-- A non-finite number is a refusal (RFC 8785 section 3.2.2.3). JSON text
+- A lone UTF-16 surrogate is a refusal (RFC 8785 section 3.2.2, item 2).
+- A non-finite number is a refusal (RFC 8785 section 3.2.2, item 3). JSON text
   such as 1e999 parses to Infinity.
 - Every JSON number is an IEEE 754 binary64, the way JSON.parse behaves,
-  then ECMA-262 Number::toString notation (RFC 8785 section 3.2.2.3):
+  then ECMA-262 Number::toString notation (RFC 8785 section 3.2.2, item 3):
   -0 is 0; exponent -6..20 is plain decimal; otherwise scientific.
 - Strings use \\b \\t \\n \\f \\r for U+0008, U+0009, U+000A, U+000C, U+000D
   and lowercase \\u00xx for the other C0 controls. U+0022 and U+005C are
   escaped. Every other code point, including U+2028, U+2029, and solidus,
-  is written as itself (RFC 8785 section 3.2.2.2).
+  is written as itself (RFC 8785 section 3.2.2, item 2).
 - Object names sort by UTF-16 code unit, on the unescaped name
   (RFC 8785 section 3.2.3). No whitespace is emitted.
 """

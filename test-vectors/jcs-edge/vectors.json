@@ -43,7 +43,7 @@
   },
   {
     "id": "num-neg-zero",
-    "description": "Minus zero. ECMA-262 Number::toString, which RFC 8785 section 3.2.2.3 requires, writes 0.",
+    "description": "Minus zero. ECMA-262 Number::toString, which RFC 8785 section 3.2.2, item 3 requires, writes 0.",
     "input_text": "-0",
     "expect": {
       "kind": "canonical",
@@ -267,7 +267,7 @@
   },
   {
     "id": "num-overflow-1e999",
-    "description": "1e999 is valid JSON number syntax and parses to Infinity. RFC 8785 section 3.2.2.3 requires a compliant serializer to stop. The canonical result is not the literal null.",
+    "description": "1e999 is valid JSON number syntax and parses to Infinity. RFC 8785 section 3.2.2, item 3 requires a compliant serializer to stop. The canonical result is not the literal null.",
     "input_text": "1e999",
     "expect": {
       "kind": "refuse"
@@ -295,7 +295,7 @@
   },
   {
     "id": "order-9-vs-10",
-    "description": "String names \"9\" and \"10\". UTF-16 order is \"10\" then \"9\", because the code unit U+0031 is less than U+0039. A serializer that emits canonical numeric indexes first, as JSON.stringify enumerates array indexes, writes \"9\" first. zambodotdev raised this case on 9 December 2026.",
+    "description": "String names \"9\" and \"10\". UTF-16 order is \"10\" then \"9\", because the code unit U+0031 is less than U+0039. A serializer that emits canonical numeric indexes first, as JSON.stringify enumerates array indexes, writes \"9\" first.",
     "input_text": "{\"9\":1,\"10\":2}",
     "expect": {
       "kind": "canonical",
@@ -343,7 +343,7 @@
   },
   {
     "id": "str-u2028",
-    "description": "U+2028 LINE SEPARATOR. RFC 8785 section 3.2.2.2 writes the character itself, not the escape \\u2028.",
+    "description": "U+2028 LINE SEPARATOR. RFC 8785 section 3.2.2, item 2 writes the character itself, not the escape \\u2028.",
     "input_text": "{\"s\":\"\\u2028\"}",
     "expect": {
       "kind": "canonical",
@@ -423,7 +423,7 @@
   },
   {
     "id": "str-lone-surrogate",
-    "description": "A JSON string whose only character is the unpaired surrogate U+DEAD. RFC 8785 section 3.2.2.2 says a compliant implementation must terminate. The \\uDEAD escape is legal JSON syntax; the string it produces is not a sequence of Unicode scalar values.",
+    "description": "A JSON string whose only character is the unpaired surrogate U+DEAD. RFC 8785 section 3.2.2, item 2 says a compliant implementation must terminate. The \\uDEAD escape is legal JSON syntax; the string it produces is not a sequence of Unicode scalar values.",
     "input_text": "\"\\uDEAD\"",
     "expect": {
       "kind": "refuse"
