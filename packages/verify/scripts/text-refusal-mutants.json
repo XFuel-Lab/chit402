@@ -1,0 +1,100 @@
+[
+  {
+    "name": "M1",
+    "file": "src/v13/json-keys.ts",
+    "find": "        if (hasLoneSurrogate(value)) found.loneSurrogate = true;\n        return value;",
+    "replace": "        if (hasLoneSurrogate(value)) found.loneSurrogate = true;\n        return text.slice(start, i);",
+    "tests": ["test/jcs-edge-vectors.test.mjs"]
+  },
+  {
+    "name": "M2",
+    "file": "src/v13/json-keys.ts",
+    "find": "    if (c === '{') return parseObject();",
+    "replace": "    if (c === '{') return depth === 0 ? parseObject() : (i += 1, true);",
+    "tests": ["test/jcs-edge-vectors.test.mjs", "test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M3",
+    "file": "src/v13/json-keys.ts",
+    "find": "        if (hasLoneSurrogate(value)) found.loneSurrogate = true;\n",
+    "replace": "",
+    "tests": ["test/jcs-edge-vectors.test.mjs"]
+  },
+  {
+    "name": "M4",
+    "file": "src/check-input.ts",
+    "find": "    if (kind === 'l1') {\n      if (input.payloadScan?.loneSurrogate) labelSurrogate = true;\n      if (input.payloadUtf8) labelUtf8 = true;\n    } else if (kind === 'v11') force = 1;",
+    "replace": "    if (kind === 'l1') {\n      force = 1;\n    } else if (kind === 'v11') force = 1;",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M5",
+    "file": "src/check-input.ts",
+    "find": "    } else if (kind === 'v11') force = 1;",
+    "replace": "    } else if (kind === 'v11') {\n      if (input.payloadScan?.loneSurrogate) labelSurrogate = true;\n      if (input.payloadUtf8) labelUtf8 = true;\n    }",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M6",
+    "file": "src/v13/json-keys.ts",
+    "find": "  if (scan.unscannable) return 'unscannable';",
+    "replace": "  if (scan.unscannable) return 'ok';",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M7",
+    "file": "src/check-input.ts",
+    "find": "  const version = payload.payload_version;",
+    "replace": "  const version = unsignedTag;",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M8",
+    "file": "src/check-input.ts",
+    "find": "  const servedScan = servedText != null ? scanJson(servedText) : null;\n  // A body that is not JSON stays with the served-form check. Only a\n  // duplicate or a lone surrogate, or invalid UTF-8 bytes, skips that check.\n  const servedDefect = options.servedResponseDefect === true\n    || (servedScan != null && (servedScan.duplicate || servedScan.loneSurrogate));",
+    "replace": "  const servedDefect = options.servedResponseDefect === true;",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M9",
+    "file": "src/check-input.ts",
+    "find": "  const text = stripOneLeadingBom(decoded);",
+    "replace": "  const text = decoded;",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M10",
+    "file": "src/pending-statement.ts",
+    "find": "const OVERDUE_EXIT: 0 | 1 | 2 = 2;",
+    "replace": "const OVERDUE_EXIT: 0 | 1 | 2 = 0;",
+    "tests": ["test/pending-statement.test.mjs"]
+  },
+  {
+    "name": "M11",
+    "file": "src/v13/json-keys.ts",
+    "find": "  return sourceByteLength !== Buffer.byteLength(decoded, 'utf8');",
+    "replace": "  return false;",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M12",
+    "file": "src/check-input.ts",
+    "find": "  const scan = scanJson(text); // file-path scan",
+    "replace": "  const scan = CLEAN_SCAN; // file-path scan",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M13",
+    "file": "src/check-input.ts",
+    "find": "  if (typeof options.issuerHistoryBytes === 'string' && suppliedJsonRejected(options.issuerHistoryBytes)) {",
+    "replace": "  if (false && typeof options.issuerHistoryBytes === 'string' && suppliedJsonRejected(options.issuerHistoryBytes)) {",
+    "tests": ["test/text-refusal.test.mjs"]
+  },
+  {
+    "name": "M14",
+    "file": "src/check-input.ts",
+    "find": "      return linesOutcome(noteServed(textVerdict(2, 'could_not_check', 'The receipt could not be scanned.')));",
+    "replace": "      return linesOutcome(noteServed(textVerdict(1, 'could_not_check', 'The receipt could not be scanned.')));",
+    "tests": ["test/text-refusal.test.mjs"]
+  }
+]
