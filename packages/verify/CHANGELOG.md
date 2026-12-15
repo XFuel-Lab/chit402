@@ -5,23 +5,30 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 
 ## Unreleased
 
+### Newly refused inputs
+- A duplicate member name at any depth is exit 1 on every path that still has the raw text, including a legacy receipt. Names are compared after unescaping, so an escape and the character it names are the same member.
+- A lone surrogate is exit 1, except two cases that keep their exit and print `lone_surrogate_present`: a signature-verified legacy payload whose `payload_version` is a JSON integer from 1 to 10, and unsigned fields of the legacy outer JSON. A missing, non-integer, or unknown signed version with a surrogate is exit 2.
+- A receipt file that is not valid UTF-8 follows that same split. The two cases above print `utf8_replacement_present`. Every other path is exit 1. `--served-response` stays `served: not_checked`.
+- A supplied issuer-history file with a duplicate name or a lone surrogate is an invalid history file. It is not replaced by the bundled snapshot.
+- Version is `0.5.1-pre.0`. Not published.
+
 ### Added: served record
 - A pending statement may carry an optional trailing `served` record and an optional `supersedes` hex. A statement without them is unchanged. Any other extra key is still a schema violation.
 - `--served-response` is the saved response JSON and `--served-salt` is 64 hex characters. When both are supplied and the record is present, the verifier rebuilds the commitment. A match prints `served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)`. A mismatch prints `served: does not match what you supplied` and keeps the receipt's own exit. A missing record, salt, or response prints `served: not_checked` and does not change the exit. `received: not_signed` is reserved and is not a co-signature.
 - When a statement and a released line are both supplied, `served.digest` must equal the line content digest. A superseding chain must share the binding id, the served digest, and the served time, and each `supersedes` value must be the sha256 of the previous statement. The binding id is the decimal chain id, a colon, and the tx hash as 64 lowercase hex with no `0x` prefix. A chain id is a non-negative safe integer, a bigint in that range, or a string of digits. The tx hash may carry a `0x` prefix or a colon-separated prefix, and mixed case is lowercased. The digest domain is `chit402-served/v1`. The log index is not part of the id. The copied fields are `schema`, `state`, `pending_id`, and the payment chain, tx hash, amount, and pay-to. A rebook may change the log index, the leaf hash, the hour, the deadline, and finality. Existing cases are byte-identical; new cases appended.
-- Unsigned copies also drop bidi overrides and isolates, and U+200B through U+200F, U+061C, and U+FEFF. A salt that is not 64 hex, or a response that is not a known form, is exit 2. A statement array holds at most 32 statements. A bare `[{"schema":"chit402.cs2.pending.v1"}]` now exits 1 where it used to exit 2. A superseding statement without its predecessor keeps that statement's own exit. Without a salt and a response it prints one `served:` line, `salt_and_response_not_supplied`. A chain or tx hash that differs prints `The superseding statements do not name the same payment transaction (chain and tx hash).` When both are supplied, matched is printed only if the rebuilt digest equals the record. Publish chit402-verify 0.5.0 before either served flag is enabled on a gateway. Version stays `0.5.0-pre.0`. Not published.
+- Unsigned copies also drop bidi overrides and isolates, and U+200B through U+200F, U+061C, and U+FEFF. A salt that is not 64 hex, or a response that is not a known form, is exit 2. A statement array holds at most 32 statements. A bare `[{"schema":"chit402.cs2.pending.v1"}]` now exits 1 where it used to exit 2. A superseding statement without its predecessor keeps that statement's own exit. Without a salt and a response it prints one `served:` line, `salt_and_response_not_supplied`. A chain or tx hash that differs prints `The superseding statements do not name the same payment transaction (chain and tx hash).` When both are supplied, matched is printed only if the rebuilt digest equals the record. Publish chit402-verify 0.5.0 before either served flag is enabled on a gateway. Version is `0.5.1-pre.0`. Not published.
 
 ### Added: pending statement
 - A document with schema `chit402.cs2.pending.v1`, or a body carrying `chit402_pending` with that schema, is read as a signed promise. It is not a receipt. The statement alone is exit 2 (`pending_anchor`, or `anchor_overdue` after the signed deadline). Exit 0 is the released v13 receipt passed with `--released`, when that receipt verifies on its own and the statement leaf matches. A late anchor stays exit 0 and adds `anchored_late`.
 - The statement signature is required and the only accepted algorithm is ES256. A stripped signature is exit 1. Any other algorithm is exit 2. The kid is resolved through the same issuer history and key window as a receipt, at the statement's signed `iat`.
-- `verify_url` is shown as an unsigned copy and is not fetched. C0 and C1 controls, newlines, and Unicode line separators are stripped from unsigned copies, and each copy is capped at 200 characters. A statement alone does not search for an anchor. Version stays `0.5.0-pre.0`. Not published. Publishable only after the issuer-history ceremony.
+- `verify_url` is shown as an unsigned copy and is not fetched. C0 and C1 controls, newlines, and Unicode line separators are stripped from unsigned copies, and each copy is capped at 200 characters. A statement alone does not search for an anchor. Version is `0.5.1-pre.0`. Not published. Publishable only after the issuer-history ceremony.
 - A missing or unreadable `--released` file is exit 2. In pair mode, a payment that every RPC reports as null is exit 1 `tx_not_found`. `reorged` stays the reason when a seen transaction was then lost or moved. The statement's signed chain, tx hash, local log index, amount, and payTo must match the released line. A line that is not 2,048 lowercase hex characters is `bad_receipt`. `hour_start` must not be later than `iat`, and the signed deadline must be at least 7200 seconds after `hour_start`. Outer holder-body keys are labeled not checked. A v13 receipt that also carries `chit402_pending` keeps its own exit and labels that key `not checked`.
 
 ### Fixed: already-served outer possession `session`
 - A top-level outer `session` that is 64 lowercase hex, while the signed `session` claim is JSON `null`, is reported as `not_covered_by_signature` instead of `claim_mismatch`. The exit code is whatever the other checks give. The label does not turn a 1 or a 2 into 0. Nothing else is tolerated.
 - Human output adds `session: not covered by signature (unsigned possession field; ignored for this verdict)` after the verdict line. The session value is not printed.
 - A duplicate `session` key, or a duplicate of any compared key, at the top level of the outer JSON or inside the signed payload fails closed (exit 1) and is not labeled.
-- `unsigned_fields` is unchanged. Version stays `0.5.0-pre.0`. Not published.
+- `unsigned_fields` is unchanged. Version is `0.5.1-pre.0`. Not published.
 - The label is applied only when `rawText` is passed. A library object without it stays `claim_mismatch`. One leading U+FEFF on that text is stripped before the scan and before the CLI parses the file. A scan that cannot finish withholds the label and does not add a mismatch.
 - Mismatch display for a leaf named `session` in any ASCII case (`Session`, `SESSION`) shows a kind, not the value. The allowlist stays an exact match.
 
@@ -32,7 +39,7 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 - A duplicate-key scan that nests deeper than 64, or that throws, is `bad_receipt`. The verdict is JSON and the process does not print a stack trace.
 - An epoch proof longer than the character cap is not structurally valid.
 
-No version bump. The package stays `0.5.0-pre.0`.
+Version is `0.5.1-pre.0`. Not published.
 
 ## 0.5.0-pre.0: Version validity windows (pre-release)
 
