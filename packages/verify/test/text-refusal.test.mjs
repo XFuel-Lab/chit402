@@ -1,0 +1,386 @@
+/**
+ * Duplicate names and lone surrogates on the real check path.
+ * Throwaway keys. No network. One defect per path.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { syntheticIssuerKey } from './fixtures/slot-typing/synthetic-key.mjs';
+import { tempDir } from './tmp-dirs.mjs';
+
+const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const { checkReceiptInput } = await import('../dist/check-input.js');
+const { jwkThumbprint } = await import('../dist/jws.js');
+const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
+const { TEST_SNAPSHOT } = await import('../dist/internal/test-seam.js');
+
+const key = syntheticIssuerKey();
+const receipt = JSON.parse(readFileSync(new URL('./fixtures/slot-typing/v10-synthetic.json', import.meta.url), 'utf8'));
+const dir = tempDir('text-refusal-');
+const opts = {
+  jwks: { keys: [key.publicJwk] },
+  trustedKids: [key.kid],
+  checkPayer: false,
+  fetchImpl: async () => {
+    throw new Error('network disabled');
+  },
+};
+
+function write(name, text) {
+  const path = join(dir, name);
+  writeFileSync(path, text);
+  return path;
+}
+
+function localText(doc = receipt) {
+  const next = structuredClone(doc);
+  delete next.verify_url;
+  if (next.verification) delete next.verification.jwks_uri;
+  return JSON.stringify(next).replaceAll('https://api.chit402.com', 'http://127.0.0.1:9');
+}
+
+function claimsOf(doc) {
+  const part = doc.issuer_signature.jws.split('.')[1];
+  return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+}
+
+function signPayload(payloadText, headerText) {
+  const header = Buffer.from(headerText).toString('base64url');
+  const body = Buffer.from(payloadText).toString('base64url');
+  const input = `${header}.${body}`;
+  const sig = sign('sha256', Buffer.from(input), { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
+  return `${input}.${sig.toString('base64url')}`;
+}
+
+function withClaims(doc, mutate, headerText) {
+  const claims = claimsOf(doc);
+  mutate(claims);
+  const next = structuredClone(doc);
+  const header = headerText || JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid });
+  next.issuer_signature = {
+    ...next.issuer_signature,
+    jws: signPayload(JSON.stringify(claims), header),
+    kid: key.kid,
+  };
+  return next;
+}
+
+function nest(depth) {
+  let text = '0';
+  for (let i = 0; i < depth; i += 1) text = `{"a":${text}}`;
+  return text;
+}
+
+const basePath = write('base.json', localText());
+
+test('legacy file: nested duplicate is exit 1 and a clean file is not', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  assert.notEqual(clean.verdict.exit_code, 1);
+  const dup = localText().replace('"status":"completed"', '"status":"completed","extra":{"k":1,"k":2}');
+  const out = await checkReceiptInput(write('nested-dup.json', dup), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /duplicate member name/);
+});
+
+test('legacy JWS header duplicate is exit 1', async () => {
+  const doc = JSON.parse(localText());
+  const header = `{"alg":"ES256","alg":"ES256","typ":"chit402-receipt+jwt","kid":"${key.kid}"}`;
+  const signed = withClaims(doc, () => {}, header);
+  const out = await checkReceiptInput(write('header-dup.json', JSON.stringify(signed)), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /duplicate member name/);
+});
+
+test('supplied issuer-history duplicate is exit 1 and is not a bundled fallback', async () => {
+  const raw = readFileSync(new URL('../issuer-history.snapshot.json', import.meta.url), 'utf8');
+  const dup = raw.replace('{', '{"zz":1,"zz":2,');
+  const out = await checkReceiptInput(basePath, { ...opts, issuerHistoryBytes: dup });
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'issuer_history_invalid');
+  assert.equal(out.verdict.history.source, null);
+});
+
+test('legacy depth 65 is exit 2 and depth 64 is not that refusal', async () => {
+  const deep = await checkReceiptInput(write('depth64.json', nest(64)), opts);
+  assert.notEqual(deep.verdict.exit_code, 1);
+  assert.doesNotMatch(deep.verdict.message, /could not be scanned/);
+  const stopped = await checkReceiptInput(write('depth65.json', nest(65)), opts);
+  assert.equal(stopped.verdict.exit_code, 2);
+  assert.match(stopped.verdict.message, /could not be scanned/);
+});
+
+test('BOM plus a duplicate is exit 1 and BOM plus a clean receipt is unchanged', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const bomClean = await checkReceiptInput(write('bom-clean.json', `\uFEFF${localText()}`), opts);
+  assert.equal(bomClean.verdict.exit_code, clean.verdict.exit_code);
+  assert.equal(bomClean.verdict.reason, clean.verdict.reason);
+  const bomDup = await checkReceiptInput(write('bom-dup.json', '\uFEFF{"a":1,"a":2}'), opts);
+  assert.equal(bomDup.verdict.exit_code, 1);
+});
+
+test('v10 outer requested_model surrogate keeps the exit and prints the label', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const doc = JSON.parse(localText());
+  doc.route_meta.requested_model = 'xfuel/auto\uD800';
+  const out = await checkReceiptInput(write('outer-surrogate.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, clean.verdict.exit_code);
+  assert.equal(out.verdict.reason, clean.verdict.reason);
+  assert.ok(out.verdict.prints.includes('lone_surrogate_present'));
+  assert.ok(out.lines.includes('lone_surrogate_present'));
+});
+
+test('signed v10 payload surrogate keeps the exit and prints the label', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const doc = withClaims(JSON.parse(localText()), (claims) => {
+    claims.route.model = 'test-hub/test-model\uD800';
+  });
+  doc.route.model = 'test-hub/test-model\uD800';
+  const out = await checkReceiptInput(write('payload-surrogate.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, clean.verdict.exit_code);
+  assert.equal(out.verdict.reason, clean.verdict.reason);
+  assert.ok(out.lines.includes('lone_surrogate_present'));
+});
+
+test('signed payload_version 11 with an unsigned tag of 10 and a surrogate is exit 1', async () => {
+  const doc = withClaims(JSON.parse(localText()), (claims) => {
+    claims.payload_version = 11;
+    claims.route.model = 'test-hub/test-model\uD800';
+  });
+  doc.issuer_signature.payload_version = 10;
+  const out = await checkReceiptInput(write('v11-tag.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.message, 'The receipt text is not accepted.');
+});
+
+test('missing or non-integer signed version with a surrogate is exit 2', async () => {
+  for (const mutate of [
+    (claims) => { delete claims.payload_version; },
+    (claims) => { claims.payload_version = '10'; },
+  ]) {
+    const doc = withClaims(JSON.parse(localText()), (claims) => {
+      mutate(claims);
+      claims.route.model = 'test-hub/test-model\uD800';
+    });
+    doc.issuer_signature.payload_version = 10;
+    const out = await checkReceiptInput(write(`unknown-${Math.random().toString(16).slice(2)}.json`, JSON.stringify(doc)), opts);
+    assert.equal(out.verdict.exit_code, 2);
+    assert.notEqual(out.verdict.exit_code, 0);
+    assert.equal(out.verdict.message, 'The signed receipt version is an unknown form.');
+  }
+});
+
+test('served response duplicate leaves the receipt exit and prints served: not_checked', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const out = await checkReceiptInput(basePath, { ...opts, servedResponseText: '{"a":1,"a":2}' });
+  assert.equal(out.verdict.exit_code, clean.verdict.exit_code);
+  assert.equal(out.verdict.reason, clean.verdict.reason);
+  assert.ok(out.lines.some((line) => line === 'served: not_checked'));
+  assert.equal(out.lines.some((line) => line.includes('old_receipt')), false);
+});
+
+test('v13 duplicate or surrogate is exit 1', async () => {
+  const dup = await checkReceiptInput(write('v13-dup.json', '{"v":13,"schema":"chit402.cs2.receipt.v1","v":13}'), opts);
+  assert.equal(dup.verdict.exit_code, 1);
+  const surrogate = await checkReceiptInput(
+    write('v13-surrogate.json', '{"v":13,"schema":"chit402.cs2.receipt.v1","note":"\\uD800"}'),
+    opts,
+  );
+  assert.equal(surrogate.verdict.exit_code, 1);
+});
+
+function b64(value) {
+  const raw = typeof value === 'string' ? value : JSON.stringify(value);
+  return Buffer.from(raw).toString('base64url');
+}
+
+function pendingKey() {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const exported = publicKey.export({ format: 'jwk' });
+  const jwk = { kty: 'EC', crv: 'P-256', x: exported.x, y: exported.y, alg: 'ES256', use: 'sig' };
+  jwk.kid = jwkThumbprint(jwk);
+  return { privateKey, publicJwk: jwk, kid: jwk.kid };
+}
+
+test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1', async () => {
+  const signer = pendingKey();
+  const body = {
+    kid: signer.kid,
+    jwk: signer.publicJwk,
+    alg: 'ES256',
+    not_before: '2020-01-01T00:00:00.000Z',
+    not_after: null,
+    status: 'active',
+    revoked_at: null,
+    reason: null,
+    custody: 'test custody',
+    prev_hash: null,
+  };
+  const entry = { ...body, entry_hash: issuerHistoryEntryHash(body) };
+  const claims = {
+    schema: 'chit402.issuer_history.v1',
+    payload_version: 1,
+    entry_count: 1,
+    head_hash: entry.entry_hash,
+    version: 1,
+    seq: 1,
+    narrowing: [],
+  };
+  const input = `${b64({ alg: 'ES256', typ: 'chit402-issuer-history+jwt', kid: signer.kid })}.${b64(claims)}`;
+  const historySig = sign('sha256', Buffer.from(input), { key: signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  const history = {
+    schema: 'chit402.issuer_history.v1',
+    payload_version: 1,
+    version: 1,
+    seq: 1,
+    narrowing: [],
+    entries: [entry],
+    head_hash: entry.entry_hash,
+    issuer_signature: {
+      alg: 'ES256',
+      typ: 'chit402-issuer-history+jwt',
+      payload_version: 1,
+      jws: `${input}.${historySig.toString('base64url')}`,
+      kid: signer.kid,
+      issuer_jwk: signer.publicJwk,
+    },
+  };
+  const payload = {
+    schema: 'chit402.cs2.pending.v1',
+    state: 'pending_anchor',
+    pending_id: 'ab'.repeat(16),
+    payment: {
+      chain_id: 84532,
+      tx_hash: `0x${'cd'.repeat(32)}`,
+      local_log_index: 1,
+      amount: '1000000',
+      pay_to: `0x${'11'.repeat(20)}`,
+    },
+    finality: 'pending',
+    cs2_leaf_hash: 'ee'.repeat(32),
+    hour_start: 1699999200,
+    anchor_deadline: 1699999200 + 10800,
+    iat: 1699999260,
+  };
+  const statement = `${b64({ alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: signer.kid })}.${b64(payload)}`;
+  const statementSig = sign('sha256', Buffer.from(statement), { key: signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  const envelope = {
+    schema: payload.schema,
+    pending_id: payload.pending_id,
+    state: payload.state,
+    anchor_deadline: payload.anchor_deadline,
+    verify_url: 'https://example.test/receipt/pending',
+    jws: `${statement}.${statementSig.toString('base64url')}`,
+  };
+  const pendingOpts = {
+    publicInput: true,
+    trustedKids: [signer.kid],
+    now: payload.iat,
+    fetchImpl: opts.fetchImpl,
+    [TEST_SNAPSHOT]: { issuerHistory: { document: history, bytes: JSON.stringify(history) } },
+  };
+  const alone = await checkReceiptInput(JSON.stringify(envelope), pendingOpts);
+  assert.equal(alone.verdict.exit_code, 2);
+  assert.equal(alone.verdict.reason, 'pending_anchor');
+  const dupText = JSON.stringify(envelope).replace(
+    '"state":"pending_anchor"',
+    '"state":"pending_anchor","zz":1,"zz":2',
+  );
+  const dup = await checkReceiptInput(dupText, pendingOpts);
+  assert.equal(dup.verdict.exit_code, 1);
+  const marked = { ...envelope, verify_url: 'https://example.test/\uD800' };
+  const surrogate = await checkReceiptInput(JSON.stringify(marked), pendingOpts);
+  assert.equal(surrogate.verdict.exit_code, 1);
+});
+
+test('invalid bytes: exit 1 outside the legacy label, label on the legacy splits, served file stays not_checked', async () => {
+  const v13 = Buffer.from('{"v":13,"schema":"chit402.cs2.receipt.v1","note":"x"}');
+  v13[v13.length - 3] = 0xff;
+  const outside = await checkReceiptInput(write('v13-bytes.json', v13), opts);
+  assert.equal(outside.verdict.exit_code, 1);
+
+  const clean = await checkReceiptInput(basePath, opts);
+  const outer = Buffer.from(localText());
+  const at = outer.indexOf('xfuel/auto');
+  assert.ok(at > 0);
+  outer[at] = 0xff;
+  const labeled = await checkReceiptInput(write('outer-bytes.json', outer), opts);
+  assert.equal(labeled.verdict.exit_code, clean.verdict.exit_code);
+  assert.ok(labeled.lines.includes('utf8_replacement_present'));
+
+  const doc = JSON.parse(localText());
+  const claims = claimsOf(doc);
+  const payload = Buffer.from(JSON.stringify(claims));
+  const modelAt = payload.indexOf('test-hub/test-model');
+  assert.ok(modelAt > 0);
+  payload[modelAt] = 0xff;
+  const header = JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid });
+  doc.issuer_signature.jws = signPayload(payload, header);
+  doc.route.model = JSON.parse(payload.toString('utf8')).route.model;
+  const inner = await checkReceiptInput(write('payload-bytes.json', JSON.stringify(doc)), opts);
+  assert.equal(inner.verdict.exit_code, clean.verdict.exit_code);
+  assert.ok(inner.lines.includes('utf8_replacement_present'));
+
+  const served = write('served-bytes.json', Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0xff, 0x7d]));
+  const cliOpts = {
+    cwd: dir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      CHIT402_HERMETIC: '1',
+      BASE_RPC_URL: 'http://127.0.0.1:9,http://127.0.0.1:9',
+    },
+  };
+  const plain = spawnSync(process.execPath, [cli, basePath, '--json'], cliOpts);
+  const ran = spawnSync(process.execPath, [cli, basePath, '--served-response', served, '--json'], cliOpts);
+  assert.equal(ran.status, plain.status);
+  const printed = JSON.parse(ran.stdout);
+  assert.ok(printed.prints.includes('served: not_checked'));
+  assert.equal(JSON.stringify(printed).includes('old_receipt'), false);
+});
+
+test('package version is 0.5.1-pre.0', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.version, '0.5.1-pre.0');
+});
+
+test('receiptFacts is empty when the verdict refused a duplicate', async () => {
+  const loader = write('facts-loader.mjs', `
+    import { register } from 'node:module';
+    register(new URL('./facts-hook.mjs', import.meta.url).href);
+    const { receiptFacts } = await import(${JSON.stringify(fileURLToPath(new URL('../../../services/gateway/src/receipt-check.js', import.meta.url)))});
+    const facts = receiptFacts('{"a":1,"a":2,"issuer_signature":{"kid":"not-a-secret"}}', 'json', {
+      exit_code: 1,
+      receipt_id: 'r',
+      payload_version: 10,
+    });
+    process.stdout.write(JSON.stringify(facts));
+  `);
+  write('facts-hook.mjs', `
+    const stubs = {
+      pino: 'data:text/javascript,' + encodeURIComponent('function pino(){const l={info(){},warn(){},error(){},child(){return l;}};return l;} pino.stdTimeFunctions={isoTime(){return "";}}; export default pino;'),
+      dotenv: 'data:text/javascript,' + encodeURIComponent('export function configDotenv(){return {};} export default { configDotenv };'),
+      'better-sqlite3': 'data:text/javascript,' + encodeURIComponent('export default function Database(){return {prepare(){return {get(){return null;},all(){return [];},run(){}};},exec(){},pragma(){}}; }'),
+    };
+    export async function resolve(specifier, context, next) {
+      if (Object.prototype.hasOwnProperty.call(stubs, specifier)) {
+        return { url: stubs[specifier], shortCircuit: true };
+      }
+      return next(specifier, context);
+    }
+  `);
+  const ran = spawnSync(process.execPath, [loader], {
+    cwd: tempDir('facts-cwd-'),
+    encoding: 'utf8',
+  });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout), {
+    receipt_id: null,
+    receipt_version: null,
+    issuer: null,
+    chain: null,
+  });
+});

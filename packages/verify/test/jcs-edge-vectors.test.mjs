@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const { jcsCanonicalize } = await import('../dist/jcs.js');
+const { scanJson, jsonHasDuplicateKeys } = await import('../dist/v13/json-keys.js');
 
 const vectors = JSON.parse(readFileSync(
   fileURLToPath(new URL('../../../test-vectors/jcs-edge/vectors.json', import.meta.url)),
@@ -65,4 +66,47 @@ test('chit402-jcs-v1 matches the recorded column of test-vectors/jcs-edge', () =
       && (vector.expect.kind === 'refuse' || vector.expect.canonical_text === recorded.canonical_text);
     assert.equal(recorded.matches_rfc8785, same, vector.id);
   }
+});
+
+const DUP_IDS = new Set(['dup-top', 'dup-nested', 'dup-escape-u0061']);
+
+test('vector file: duplicate rows are refused and other rows are not flagged', () => {
+  assert.equal(vectors.length, 29);
+  for (const vector of vectors) {
+    const scan = scanJson(vector.input_text);
+    if (DUP_IDS.has(vector.id)) {
+      assert.equal(scan.duplicate, true, vector.id);
+      assert.equal(jsonHasDuplicateKeys(vector.input_text), true, vector.id);
+    } else if (vector.id === 'str-lone-surrogate') {
+      assert.equal(scan.loneSurrogate, true, vector.id);
+      assert.equal(scan.duplicate, false, vector.id);
+      assert.equal(jsonHasDuplicateKeys(vector.input_text), false, vector.id);
+    } else {
+      assert.equal(scan.duplicate, false, vector.id);
+      assert.equal(scan.loneSurrogate, false, vector.id);
+    }
+  }
+});
+
+function nest(depth) {
+  let text = '0';
+  for (let i = 0; i < depth; i += 1) text = `{"a":${text}}`;
+  return text;
+}
+
+test('scanner edges: surrogates, escaped names, depth, trailing garbage', () => {
+  assert.equal(scanJson('{"a":"\\uDC00"}').loneSurrogate, true);
+  assert.equal(scanJson('{"a":"\\uD800x"}').loneSurrogate, true);
+  assert.equal(scanJson('{"a":"\\uD800\\u0061"}').loneSurrogate, true);
+  assert.equal(scanJson('{"\\uD83D\\uDE00":1,"\uD83D\uDE00":2}').duplicate, true);
+  assert.equal(scanJson('{"\\ud83d\\ude00":1,"\\uD83D\\uDE00":2}').duplicate, true);
+  assert.equal(scanJson('{"__proto__":1,"__proto__":2}').duplicate, true);
+  assert.equal(scanJson('{"__proto__":1}').duplicate, false);
+  const deep = scanJson(nest(64));
+  assert.equal(deep.unscannable, false);
+  assert.equal(deep.duplicate, false);
+  assert.equal(scanJson(nest(65)).unscannable, true);
+  const trash = scanJson('{"a":1} true');
+  assert.equal(trash.unscannable, true);
+  assert.equal(trash.duplicate, false);
 });
