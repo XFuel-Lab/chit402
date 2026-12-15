@@ -1171,6 +1171,25 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
   };
 }
 
+/**
+ * by-tx may name a pending id only when that intake row is released.
+ * An unreadable intake is not released.
+ */
+export function v13ByTxRedirectAllowed(pendingId) {
+  try {
+    const dir = houseIntakeDir();
+    if (!dir) return false;
+    const loaded = readIntakeLeaves(dir);
+    if (!loaded || loaded.ok !== true || !Array.isArray(loaded.leaves)) return false;
+    const row = findLeafByPendingId(dir, pendingId);
+    if (!row || houseRowRetired(row)) return false;
+    const runtime = readV13Runtime();
+    return releasedReceipt(runtime && runtime.store, row) != null;
+  } catch {
+    return false;
+  }
+}
+
 export function pendingOpen(id) {
   const row = pendings.get(id);
   return !!(row && row.open === true);

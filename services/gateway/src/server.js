@@ -27,7 +27,7 @@ import { isBindingRefusal, paymentFailureBody, paymentFailureStatus, setHoldRetr
 import { assertV13Boot } from './v13-flags.js';
 import { wireV13Runtime } from './v13-boot.js';
 import { anchorStallStatus, legacyUnreleasedEpochs, stopV13AnchorScheduler, v13AnchorHealth } from './v13-anchor-scheduler.js';
-import { renderPublicAnchorPage, serveHousePending } from './v13-issue.js';
+import { renderPublicAnchorPage, serveHousePending, v13ByTxRedirectAllowed } from './v13-issue.js';
 import { serveSolanaHold, stopBaseAwaitingSweep } from './x402-settle.js';
 import { bootChallengeSweeps } from './x402-boot.js';
 import { challengeStorePlan, getActiveChallengeStore, assertReserveTxInstances } from './x402-durable-store.js';
@@ -3476,6 +3476,8 @@ export async function createApp() {
       const canonicalUrl = byTxLocation(task, ledgerRow, baseUrl, fmt);
       if (task && task.meta && task.meta.receiptTrack === 'v13') {
         if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);
+        const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1);
+        if (!v13ByTxRedirectAllowed(pendingId)) return sendPublicMissing(res, wantsJson);
         return res.redirect(302, receiptLocation(req, canonicalUrl));
       }
       return res.redirect(302, canonicalUrl);

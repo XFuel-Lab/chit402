@@ -396,6 +396,54 @@ function plantTask(taskId, tx, meta) {
   });
 }
 
+test('G8 by-tx redirects a released v13 payment and misses every other v13 payment', async () => {
+  const box = world();
+  const txPending = 'a1'.repeat(32);
+  const txReleased = 'a2'.repeat(32);
+  const txLegacy = 'a3'.repeat(32);
+  const txUnknown = 'a4'.repeat(32);
+  const pendingId = '91'.repeat(16);
+  const releasedId = '92'.repeat(16);
+  try {
+    const releasedRow = row({ pendingId: releasedId, receiptId: 'f2'.repeat(16), epoch: 1 });
+    writeRows(box.dir, [
+      row({ pendingId, state: 'refund_owed' }),
+      releasedRow,
+    ]);
+    box.store.epochs.set('1', {
+      epoch: 1, released: true, hourStart: 0, size: 1,
+      root: 'ab'.repeat(32), stateRoot: 'cd'.repeat(32),
+    });
+    box.store.receipts.set(releasedRow.receiptId, {
+      id: releasedRow.receiptId, bookId: BOOK.id, epoch: 1, index: 0, line: releasedRow.line,
+      proof: [], epochProof: '00'.repeat(32), paymentProof: '00'.repeat(32),
+      saltedBook: '11'.repeat(32), slotKey: '22'.repeat(32), slotValue: '33'.repeat(32),
+      slotProof: '44'.repeat(32),
+    });
+    use(box);
+    plantTask('task-pending', txPending, { receiptTrack: 'v13', pendingId });
+    plantTask('task-released', txReleased, { receiptTrack: 'v13', pendingId: releasedId });
+    plantTask('task-legacy', txLegacy, {});
+    for (const accept of ['application/json', 'text/html']) {
+      const unknown = await hit(`/receipt/by-tx?tx=0x${txUnknown}`, { accept }, { redirect: 'manual' });
+      const hidden = await hit(`/receipt/by-tx?tx=0x${txPending}`, { accept }, { redirect: 'manual' });
+      assert.equal(hidden.status, 404);
+      assert.deepEqual(shape(hidden), shape(unknown));
+      assert.equal(hidden.headers.get('location'), null);
+    }
+    const released = await hit(`/receipt/by-tx?tx=0x${txReleased}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(released.status, 302);
+    assert.match(released.headers.get('location') || '', new RegExp(`/receipt/${releasedId}$`));
+    const legacy = await hit(`/receipt/by-tx?tx=0x${txLegacy}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(legacy.status, 302);
+    assert.match(legacy.headers.get('location') || '', /\/receipt\/task-legacy$/);
+  } finally {
+    for (const id of ['task-pending', 'task-released', 'task-legacy']) getAIListener().activeTasks.delete(id);
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test('G9 the page names the server claim and does not refresh or promise a refund', async () => {
   const box = world();
   try {
@@ -437,6 +485,7 @@ test('G9 the page names the server claim and does not refresh or promise a refun
 
 test('G11 an unreadable intake is the same miss as an unknown id', async () => {
   const box = world();
+  const tx = 'b5'.repeat(32);
   const pendingId = '95'.repeat(16);
   try {
     writeRows(box.dir, [row({ pendingId, state: 'refund_owed', receiptId: 'f4'.repeat(16), epoch: 1 })]);
@@ -448,11 +497,20 @@ test('G11 an unreadable intake is the same miss as an unknown id', async () => {
     assert.equal(broken.text, unknown.text);
     assert.equal(broken.text.includes('refund_owed'), false);
     assert.equal(broken.text.includes('pending_anchor'), false);
+    plantTask('task-broken', tx, { receiptTrack: 'v13', pendingId });
+    const unknownTx = await hit(`/receipt/by-tx?tx=0x${'c6'.repeat(32)}`, jsonHeaders(), { redirect: 'manual' });
+    const hidden = await hit(`/receipt/by-tx?tx=0x${tx}`, jsonHeaders(), { redirect: 'manual' });
+    assert.deepEqual(shape(hidden), shape(unknownTx));
+    assert.equal(hidden.status, 404);
     writeFileSync(join(box.dir, 'pending-intake.json'), '{');
     const garbled = await hit(`/receipt/${pendingId}`, jsonHeaders());
     assert.equal(garbled.status, 404);
     assert.equal(garbled.text, unknown.text);
+    const garbledTx = await hit(`/receipt/by-tx?tx=0x${tx}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(garbledTx.status, 404);
+    assert.equal(garbledTx.headers.get('location'), null);
   } finally {
+    getAIListener().activeTasks.delete('task-broken');
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
   }

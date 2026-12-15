@@ -1250,23 +1250,20 @@ test('H2-1 v13 task resolves in at most one redirect from /receipt/<taskId>', as
   }
 });
 
-test('H2-2 v13 task resolves in at most one redirect from by-tx', async () => {
+test('H2-2 a non-released v13 payment is not named by by-tx', async () => {
   const httpd = await httpApp();
   const box = world([PAYER]);
   try {
-    const root = httpd.base;
-    const task = await parkV13(box, 'task-h2-2', root);
+    const task = await parkV13(box, 'task-h2-2', httpd.base);
     httpd.listener.activeTasks.set(task.taskId, task);
     const mixed = `0x${'AB'.repeat(32)}`;
     const bare = 'ab'.repeat(32).toUpperCase();
     for (const tx of [mixed, bare]) {
       const hops = await hopsOf(`${httpd.base}/receipt/by-tx?tx=${tx}&format=json`);
-      assert.equal(hops.length, 2, tx);
-      assert.equal(hops[0].status, 302);
-      assert.equal(hops[0].location, `${root}/receipt/${task.meta.pendingId}`);
-      assert.equal(hops[0].location.includes('/receipt/by-tx'), false);
-      assert.equal(new URL(hops[0].location).pathname === `/receipt/${task.taskId}`, false);
-      assert.equal(hops[1].location, null);
+      assert.equal(hops.length, 1, tx);
+      assert.equal(hops[0].status, 404);
+      assert.equal(hops[0].location, null);
+      assert.equal((await hops[0].res.text()).includes(task.meta.pendingId), false);
     }
   } finally {
     await httpd.close();
