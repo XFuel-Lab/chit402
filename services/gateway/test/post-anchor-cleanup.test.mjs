@@ -1775,7 +1775,7 @@ test('D-3 JSON bodies and headers are unchanged', async () => {
   }
 });
 
-test('D-4 the v13 pending page keeps its refresh', async () => {
+test('D-4 the v13 pending page is the public anchor claim', async () => {
   const httpd = await httpApp();
   const box = world([PAYER]);
   try {
@@ -1785,8 +1785,10 @@ test('D-4 the v13 pending page keeps its refresh', async () => {
     });
     assert.equal(res.status, 202);
     const page = await res.text();
-    assert.equal(page.includes(HOLD_REFRESH), true);
-    assert.equal(page.includes('state pending_anchor'), true);
+    assert.equal(page.includes(HOLD_REFRESH), false);
+    assert.equal(page.includes('Chit402 reports'), true);
+    assert.equal(page.includes('Reload this page'), true);
+    assert.equal(page.includes('state pending_anchor'), false);
   } finally {
     await httpd.close();
     rmSync(box.root, { recursive: true, force: true });

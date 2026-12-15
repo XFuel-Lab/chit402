@@ -678,7 +678,7 @@ test('SW-7 reorged settle block: promoted row becomes reorged, GET says reorged'
     const page = serveHousePending({ receiptId: parked.body.pending_id });
     assert.equal(page.status, 202);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
-      state: 'reorged',
+      state: 'pending_anchor',
       finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
@@ -1199,7 +1199,7 @@ test('ST-5 threshold env parse is closed (bad, negative, above cap fall back to 
   }
 });
 
-test('GT-1 GET parked row: 202, state pending_anchor, stage awaiting_block, Retry-After 30', async () => {
+test('GT-1 GET parked row: 202, state pending_anchor, Retry-After 30', async () => {
   resetHouseState();
   const box = world();
   try {
@@ -1210,12 +1210,11 @@ test('GT-1 GET parked row: 202, state pending_anchor, stage awaiting_block, Retr
     assert.equal(page.status, 202);
     assert.equal(page.retryAfter, 30);
     assert.equal(page.body.state, 'pending_anchor');
-    assert.equal(page.body.stage, 'awaiting_block');
+    assert.equal(page.body.stage, undefined);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
       state: 'pending_anchor',
       finality: 'pending',
       pending_id: parked.body.pending_id,
-      stage: 'awaiting_block',
     }));
   } finally {
     finish();
@@ -1223,7 +1222,7 @@ test('GT-1 GET parked row: 202, state pending_anchor, stage awaiting_block, Retr
   }
 });
 
-test('GT-2 GET promoted unsealed row: stage awaiting_finality', async () => {
+test('GT-2 GET promoted unsealed row: public pending_anchor', async () => {
   resetHouseState();
   const box = world();
   try {
@@ -1251,7 +1250,7 @@ test('GT-2 GET promoted unsealed row: stage awaiting_finality', async () => {
     const page = serveHousePending({ receiptId: booked.body.pending_id });
     assert.equal(page.status, 202);
     assert.equal(page.body.state, 'pending_anchor');
-    assert.equal(page.body.stage, 'awaiting_finality');
+    assert.equal(page.body.stage, undefined);
     assert.equal(page.retryAfter, 30);
   } finally {
     finish();
@@ -1259,7 +1258,7 @@ test('GT-2 GET promoted unsealed row: stage awaiting_finality', async () => {
   }
 });
 
-test('GT-3 GET refund_owed: 409 body byte-identical to today', async () => {
+test('GT-3 GET refund_owed: public pending_anchor', async () => {
   resetHouseState();
   const box = world();
   try {
@@ -1268,10 +1267,10 @@ test('GT-3 GET refund_owed: 409 body byte-identical to today', async () => {
     updateLeaf(box.store.dir, leafOf(box)[0].paymentRef, (target) => { target.state = 'refund_owed'; });
     runtime(box);
     const page = serveHousePending({ receiptId: parked.body.pending_id });
-    assert.equal(page.status, 409);
-    assert.equal(page.retryAfter, null);
+    assert.equal(page.status, 202);
+    assert.equal(page.retryAfter, 30);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
-      state: 'refund_owed',
+      state: 'pending_anchor',
       finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
@@ -1281,7 +1280,7 @@ test('GT-3 GET refund_owed: 409 body byte-identical to today', async () => {
   }
 });
 
-test('GT-4 GET reorged: body byte-identical to today', async () => {
+test('GT-4 GET reorged: public pending_anchor', async () => {
   resetHouseState();
   const box = world();
   try {
@@ -1293,7 +1292,7 @@ test('GT-4 GET reorged: body byte-identical to today', async () => {
     assert.equal(page.status, 202);
     assert.equal(page.retryAfter, 30);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
-      state: 'reorged',
+      state: 'pending_anchor',
       finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
@@ -1313,13 +1312,11 @@ test('GT-5 GET not_settled and released: byte-identical', async () => {
     updateLeaf(box.store.dir, leafOf(box)[0].paymentRef, (target) => { target.state = 'not_settled'; });
     runtime(box);
     const unsettled = serveHousePending({ receiptId: pendingId });
-    assert.equal(unsettled.status, 409);
+    assert.equal(unsettled.status, 202);
     assert.equal(JSON.stringify(unsettled.body), JSON.stringify({
-      code: 'not_settled',
-      state: 'not_settled',
-      retryable: false,
-      pending_id: pendingId,
+      state: 'pending_anchor',
       finality: 'pending',
+      pending_id: pendingId,
     }));
     const receiptId = 'ee'.repeat(16);
     updateLeaf(box.store.dir, leafOf(box)[0].paymentRef, (target) => {
@@ -1407,8 +1404,8 @@ test('GT-6 stage leaks nothing: seeded dummy secrets, tx hash, block number and 
     assert.equal(blob.includes(txHash), false);
     assert.equal(blob.includes(String(blockNumber)), false);
     assert.equal(blob.includes(String(age)), false);
-    assert.equal(bodies[0].body.stage, 'awaiting_block');
-    assert.equal(bodies[1].body.stage, 'awaiting_finality');
+    assert.equal(bodies[0].body.stage, undefined);
+    assert.equal(bodies[1].body.stage, undefined);
   } finally {
     for (const level of levels) logger[level] = saved[level];
     finish();

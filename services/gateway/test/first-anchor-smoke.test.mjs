@@ -437,12 +437,12 @@ test('F-4 unsealed rows stay pending', async () => {
     const open = await getJson(receiptUrl(openId));
     assert.equal(parked.status, 202);
     assert.equal(parked.body.finality, 'pending');
-    assert.equal(parked.body.stage, 'awaiting_block');
-    assert.deepEqual(Object.keys(parked.body), ['state', 'finality', 'pending_id', 'stage']);
+    assert.equal(parked.body.stage, undefined);
+    assert.deepEqual(Object.keys(parked.body), ['state', 'finality', 'pending_id']);
     assert.equal(open.status, 202);
     assert.equal(open.body.finality, 'pending');
-    assert.equal(open.body.stage, 'awaiting_finality');
-    assert.deepEqual(Object.keys(open.body), ['state', 'finality', 'pending_id', 'stage']);
+    assert.equal(open.body.stage, undefined);
+    assert.deepEqual(Object.keys(open.body), ['state', 'finality', 'pending_id']);
   } finally {
     drop(world);
   }
@@ -495,16 +495,16 @@ test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and 
     const retired = await getJson(receiptUrl(rows[3].pendingId));
     assert.equal(reorged.status, 202);
     assert.equal(reorged.body.finality, 'pending');
-    assert.equal(reorged.body.state, 'reorged');
+    assert.equal(reorged.body.state, 'pending_anchor');
     assert.equal(Object.hasOwn(reorged.body, 'stage'), false);
-    assert.equal(refund.status, 409);
+    assert.equal(refund.status, 202);
     assert.equal(refund.body.finality, 'pending');
-    assert.equal(refund.body.state, 'refund_owed');
+    assert.equal(refund.body.state, 'pending_anchor');
     assert.equal(Object.hasOwn(refund.body, 'stage'), false);
-    assert.equal(unsettled.status, 409);
+    assert.equal(unsettled.status, 202);
     assert.equal(unsettled.body.finality, 'pending');
-    assert.equal(unsettled.body.state, 'not_settled');
-    assert.deepEqual(Object.keys(unsettled.body), ['code', 'state', 'retryable', 'pending_id', 'finality']);
+    assert.equal(unsettled.body.state, 'pending_anchor');
+    assert.deepEqual(Object.keys(unsettled.body), ['state', 'finality', 'pending_id']);
     assert.equal(retired.status, 410);
     assert.deepEqual(retired.body, {
       state: 'retired',

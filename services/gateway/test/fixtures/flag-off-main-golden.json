@@ -775,8 +775,7 @@
       "body": {
         "state": "pending_anchor",
         "finality": "pending",
-        "pending_id": "<hex32>",
-        "stage": "awaiting_finality"
+        "pending_id": "<hex32>"
       }
     },
     "public_get_other": {
@@ -788,8 +787,7 @@
       "body": {
         "state": "pending_anchor",
         "finality": "pending",
-        "pending_id": "<hex32>",
-        "stage": "awaiting_finality"
+        "pending_id": "<hex32>"
       }
     },
     "holder_get": {

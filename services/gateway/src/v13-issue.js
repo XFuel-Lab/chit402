@@ -1052,19 +1052,91 @@ function headerDigest(header) {
   return createHash('sha256').update(header, 'utf8').digest('hex');
 }
 
+const PUBLIC_PENDING_ID = /^[0-9a-f]{32}$/;
+
+function paymentHolder(row, paymentHeader) {
+  try {
+    const digest = headerDigest(paymentHeader);
+    return typeof row.paymentHash === 'string' && typeof digest === 'string'
+      && row.paymentHash.length === digest.length
+      && timingSafeEqual(Buffer.from(row.paymentHash), Buffer.from(digest));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Public anchor claim for one intake row. Anchored, or not anchored yet.
+ * A non-holder JSON body and the HTML page both use this object.
+ */
+export function publicAnchorClaim(row, released) {
+  if (!row || typeof row.pendingId !== 'string' || !PUBLIC_PENDING_ID.test(row.pendingId)) return null;
+  if (houseRowRetired(row)) {
+    const answer = retiredAnswer(row);
+    return { kind: 'retired', status: answer.status, retryAfter: null, body: answer.body };
+  }
+  const finality = publicFinality(row);
+  if (released) {
+    return {
+      kind: 'anchored',
+      status: 200,
+      retryAfter: null,
+      body: attachStage({ state: 'released', finality, pending_id: row.pendingId }, row),
+    };
+  }
+  return {
+    kind: 'pending',
+    status: 202,
+    retryAfter: 30,
+    body: { state: 'pending_anchor', finality, pending_id: row.pendingId },
+  };
+}
+
+/** Fixed sentences. The pending id is checked and is not written into the page. */
+export function renderPublicAnchorPage(claim) {
+  if (!claim || (claim.kind !== 'anchored' && claim.kind !== 'pending')) return null;
+  const id = claim.body && claim.body.pending_id;
+  if (typeof id !== 'string' || !PUBLIC_PENDING_ID.test(id)) return null;
+  const sentence = claim.kind === 'anchored'
+    ? 'Anchor: anchored. Chit402 reports this receipt is anchored on Base. Check it yourself: npx chit402-verify <receipt-file>.'
+    : 'Anchor: not anchored yet. Chit402 reports this payment has no anchored receipt yet. Reload this page.';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;
+}
+
+function loadHouseRow(receiptId) {
+  const dir = houseIntakeDir();
+  if (!dir) return null;
+  const loaded = readIntakeLeaves(dir);
+  if (!loaded || loaded.ok !== true || !Array.isArray(loaded.leaves)) return null;
+  return findLeafByPendingId(dir, receiptId);
+}
+
 /**
  * GET /receipt/:id for a v13 pending id. Unknown ids return null so the
  * public receipt route keeps today's 404. The receipt body is only for the
- * payment-header holder.
+ * payment-header holder. The public claim is the same for the page and for
+ * a caller without that header.
  */
 export function serveHousePending({ receiptId, paymentHeader } = {}) {
-  const dir = houseIntakeDir();
-  if (!dir) return null;
-  const row = findLeafByPendingId(dir, receiptId);
+  let row = null;
+  try {
+    row = loadHouseRow(receiptId);
+  } catch {
+    return null;
+  }
   if (!row) return null;
-  if (houseRowRetired(row)) return retiredAnswer(row);
+  const holder = paymentHolder(row, paymentHeader);
+  if (houseRowRetired(row)) {
+    const answer = retiredAnswer(row);
+    answer.publicClaim = publicAnchorClaim(row, false);
+    return answer;
+  }
   const finality = publicFinality(row);
   if (row.state === 'not_settled') {
+    if (!holder) {
+      const claim = publicAnchorClaim(row, false);
+      return { status: claim.status, retryAfter: claim.retryAfter, body: claim.body, publicClaim: claim };
+    }
     return {
       status: 409,
       body: attachStage({
@@ -1074,31 +1146,28 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
         pending_id: row.pendingId,
         finality,
       }, row),
+      publicClaim: publicAnchorClaim(row, false),
     };
   }
-  const store = readV13Runtime() && readV13Runtime().store;
-  const released = releasedReceipt(store, row);
-  const digest = headerDigest(paymentHeader);
-  const holder = typeof row.paymentHash === 'string' && typeof digest === 'string'
-    && row.paymentHash.length === digest.length
-    && timingSafeEqual(Buffer.from(row.paymentHash), Buffer.from(digest));
-  if (released && holder) return { status: 200, body: attachStage(released, row) };
-  if (released) {
-    return {
-      status: 200,
-      body: attachStage({ state: 'released', finality, pending_id: row.pendingId }, row),
-    };
+  let released = null;
+  try {
+    const runtime = readV13Runtime();
+    released = releasedReceipt(runtime && runtime.store, row);
+  } catch {
+    return null;
   }
+  const claim = publicAnchorClaim(row, !!released);
+  if (released && holder) return { status: 200, body: attachStage(released, row), publicClaim: claim };
+  if (!holder) return { status: claim.status, retryAfter: claim.retryAfter, body: claim.body, publicClaim: claim };
   const state = row.state === 'reorged' ? 'reorged' : (row.state === 'refund_owed' ? 'refund_owed' : 'pending_anchor');
   const body = attachStage({ state, finality, pending_id: row.pendingId }, row);
-  if (holder) {
-    const envelope = storedPendingEnvelope(row);
-    if (envelope) body.chit402_pending = envelope;
-  }
+  const envelope = storedPendingEnvelope(row);
+  if (envelope) body.chit402_pending = envelope;
   return {
     status: state === 'refund_owed' ? 409 : 202,
     retryAfter: state === 'refund_owed' ? null : 30,
     body,
+    publicClaim: claim,
   };
 }
 

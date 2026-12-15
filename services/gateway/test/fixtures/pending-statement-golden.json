@@ -55,14 +55,12 @@
     "keys": [
       "finality",
       "pending_id",
-      "stage",
       "state"
     ],
     "body": {
       "state": "pending_anchor",
       "finality": "pending",
-      "pending_id": "<id>",
-      "stage": "awaiting_finality"
+      "pending_id": "<id>"
     }
   },
   "outsider": {

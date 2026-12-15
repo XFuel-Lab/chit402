@@ -709,7 +709,7 @@ test('T12 no-header GET keeps the four public keys', async () => {
     assert.equal(pub.status, 202);
     assert.deepEqual(Object.keys(body).sort(), golden.no_header_get.keys);
     assert.equal(body.state, 'pending_anchor');
-    assert.equal(body.stage, 'awaiting_finality');
+    assert.equal(body.stage, undefined);
     assert.equal(JSON.stringify(body).includes(DUMMY_SECRET), false);
     assert.equal(JSON.stringify(body).includes('chit402_pending'), false);
     const holder = await fetch(`${gate.base}/receipt/${id}`, {
