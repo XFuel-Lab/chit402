@@ -13,6 +13,7 @@
 
 import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, packageVersion } from './check-input.js';
+import { prepareExternalText } from './v13/json-keys.js';
 import { buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
 
@@ -259,7 +260,10 @@ export async function runCli(): Promise<number> {
   let issuerHistoryBytes: string | null = null;
   if (args.issuerHistoryFile) {
     try {
-      issuerHistoryBytes = readFileSync(args.issuerHistoryFile, 'utf8');
+      const prepared = prepareExternalText(readFileSync(args.issuerHistoryFile));
+      // A string cannot carry the byte-length flag. A leading lone surrogate
+      // makes the history scan refuse, with the same invalid-file result.
+      issuerHistoryBytes = prepared.utf8Replaced ? `\uD800${prepared.text}` : prepared.text;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return lockedError(args.json, 1, `Error reading issuer history: ${message}`, 'unreadable');
@@ -267,9 +271,12 @@ export async function runCli(): Promise<number> {
   }
 
   let servedResponseText: string | null = null;
+  let servedResponseDefect = false;
   if (args.servedResponseFile) {
     try {
-      servedResponseText = readFileSync(args.servedResponseFile, 'utf8');
+      const prepared = prepareExternalText(readFileSync(args.servedResponseFile));
+      servedResponseText = prepared.text;
+      servedResponseDefect = prepared.utf8Replaced;
     } catch {
       return lockedError(args.json, 2, 'The served response file could not be read.', 'could_not_check');
     }
@@ -283,6 +290,7 @@ export async function runCli(): Promise<number> {
     issuerHistoryBytes,
     releasedPath: args.releasedFile,
     servedResponseText,
+    servedResponseDefect,
     servedSalt: args.servedSalt,
     rpcUrls: loopback ?? undefined,
     env,

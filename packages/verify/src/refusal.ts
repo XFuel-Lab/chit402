@@ -16,6 +16,7 @@ import {
 } from './jws.js';
 import { verifyRequestDigest, type RequestBindingStatus } from './request-binding.js';
 import { refusalPayloadVersion } from './receipt-version.js';
+import { scanJson, strictTextRefuse } from './v13/json-keys.js';
 
 export const REFUSAL_SCHEMA = 'chit402.refusal.v1';
 export const REFUSAL_SCHEMA_V2 = 'chit402.refusal.v2';
@@ -118,7 +119,9 @@ export function jwsPayloadSchema(doc: unknown): string | null {
   const payloadB64 = jws.split('.')[1];
   if (!payloadB64) return null;
   try {
-    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { schema?: unknown };
+    const text = Buffer.from(payloadB64, 'base64url').toString('utf8');
+    if (strictTextRefuse(scanJson(text))) return null;
+    const payload = JSON.parse(text) as { schema?: unknown };
     return typeof payload.schema === 'string' ? payload.schema : null;
   } catch {
     return null;
@@ -197,6 +200,15 @@ export function verifyRefusal(
   }
   const jws = doc.issuer_signature?.jws;
   if (!jws) return failed('no_signature', { checked: false });
+  const payloadPart = jws.split('.')[1];
+  if (payloadPart) {
+    try {
+      const text = Buffer.from(payloadPart, 'base64url').toString('utf8');
+      if (strictTextRefuse(scanJson(text))) return failed('signature_invalid', { kid: doc.issuer_signature?.kid || null });
+    } catch {
+      return failed('signature_invalid', { kid: doc.issuer_signature?.kid || null });
+    }
+  }
 
   const trustedKids = options.trustedKids ?? DEFAULT_TRUSTED_ISSUER_KIDS;
   const header = readJwsHeader(jws);

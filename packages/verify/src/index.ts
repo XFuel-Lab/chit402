@@ -12,6 +12,7 @@
  */
 
 import { jcsCanonicalize } from './jcs.js';
+import { scanJson, suppliedJsonRejected } from './v13/json-keys.js';
 import { JsonRpcProvider, Contract, keccak256, toUtf8Bytes } from 'ethers';
 import { leafHash, verifyMerkleInclusion, type InclusionStep } from './anchor-witness.js';
 import { boundRowHash } from './row-hash.js';
@@ -864,13 +865,19 @@ export function pinnedLegacyHistory(options: {
     }
   }
   let supplied = options.issuerHistory ?? null;
+  let suppliedRejected = false;
   if (!supplied && typeof options.issuerHistoryBytes === 'string') {
-    try {
-      supplied = JSON.parse(options.issuerHistoryBytes) as IssuerHistoryDocument;
-    } catch {
-      supplied = null;
+    if (suppliedJsonRejected(options.issuerHistoryBytes)) {
+      suppliedRejected = true;
+    } else {
+      try {
+        supplied = JSON.parse(options.issuerHistoryBytes) as IssuerHistoryDocument;
+      } catch {
+        supplied = null;
+      }
     }
   }
+  if (suppliedRejected) return null;
   if (
     supplied
     && bundled
@@ -3057,7 +3064,10 @@ export function legacyReceiptFingerprint(receipt: XFuelReceipt): LegacyFingerpri
   if (typeof sig.jws !== 'string') return null;
   let claims: Record<string, unknown>;
   try {
-    claims = JSON.parse(Buffer.from(sig.jws.split('.')[1] ?? '', 'base64url').toString('utf8'));
+    const text = Buffer.from(sig.jws.split('.')[1] ?? '', 'base64url').toString('utf8');
+    const scan = scanJson(text);
+    if (scan.duplicate || scan.unscannable) return null;
+    claims = JSON.parse(text);
   } catch {
     return null;
   }

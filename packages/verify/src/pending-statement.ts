@@ -22,7 +22,7 @@ import { DEFAULT_TRUSTED_ISSUER_KIDS, isEs256PublicJwk, type Es256Jwk } from './
 import { jsonRpc } from './rpc-deadline.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
 import type { VerifyVerdict } from './verdict.js';
-import { jsonHasDuplicateKeys } from './v13/json-keys.js';
+import { scanJson, strictTextRefuse, utf8WasReplaced } from './v13/json-keys.js';
 import { V13_RPC_DEFAULTS } from './v13/rpc-defaults.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 
@@ -124,6 +124,8 @@ export interface PendingReadOptions {
   servedResponseText?: string | null;
   /** 64 lowercase hex. Absent means the served digest is not checked. */
   servedSalt?: string | null;
+  /** The statement file bytes were not valid UTF-8. */
+  utf8Replaced?: boolean;
   /** A chain member skips its own link check. The parent checks the whole chain. */
   chainCheck?: boolean;
 }
@@ -612,16 +614,22 @@ function nowSeconds(options: PendingReadOptions): number | null {
   return options.now;
 }
 
-function readReleased(options: PendingReadOptions): { text: string } | { error: true } {
+function readReleased(options: PendingReadOptions): { text: string; utf8Replaced?: boolean } | { error: true } {
   if (typeof options.releasedText === 'string') return { text: options.releasedText };
   if (typeof options.releasedPath === 'string' && options.releasedPath !== '') {
     try {
-      return { text: readFileSync(options.releasedPath, 'utf8') };
+      const bytes = readFileSync(options.releasedPath);
+      const text = bytes.toString('utf8');
+      return { text, utf8Replaced: utf8WasReplaced(bytes.length, text) };
     } catch {
       return { error: true };
     }
   }
   return { text: '' };
+}
+
+function textRefused(text: string, utf8Replaced = false): boolean {
+  return strictTextRefuse(scanJson(text), utf8Replaced);
 }
 
 function wellFormed(str: string): boolean {
@@ -1097,7 +1105,7 @@ async function readPendingDocument(
     });
   }
   const prints = await unsignedPrints(envelope, value);
-  if (typeof rawText === 'string' && jsonHasDuplicateKeys(rawText)) {
+  if ((typeof rawText === 'string' && textRefused(rawText)) || options.utf8Replaced === true) {
     return statementVerdict({
       version,
       result: 'invalid',
@@ -1160,7 +1168,7 @@ async function readPendingDocument(
       check: { shape: 'fail' },
     });
   }
-  if (jsonHasDuplicateKeys(headerText)) {
+  if (textRefused(headerText)) {
     return statementVerdict({
       version,
       result: 'invalid',
@@ -1326,7 +1334,7 @@ async function readPendingDocument(
       check: { signature: 'pass', shape: 'fail' },
     });
   }
-  if (jsonHasDuplicateKeys(payloadText)) {
+  if (textRefused(payloadText)) {
     return statementVerdict({
       version,
       result: 'invalid',
@@ -1472,7 +1480,7 @@ async function readPendingDocument(
       check: { signature: 'pass', key_window: 'pass', shape: 'fail' },
     });
   }
-  if (jsonHasDuplicateKeys(released.text)) {
+  if (textRefused(released.text, released.utf8Replaced === true)) {
     return statementVerdict({
       version,
       result: 'invalid',
