@@ -3,7 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -478,6 +478,56 @@ test('G9 the page names the server claim and does not refresh or promise a refun
     assert.match(released.text, /Anchor: anchored/);
     assert.equal(released.text.includes('Reload this page'), false);
   } finally {
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('G12 a legacy id does not read the intake and a v13 id reads it once', async () => {
+  const box = world();
+  const pendingId = '96'.repeat(16);
+  const orig = {
+    existsSync: fs.existsSync,
+    openSync: fs.openSync,
+    readFileSync: fs.readFileSync,
+  };
+  let touches = 0;
+  let opens = 0;
+  const note = (target, kind) => {
+    if (typeof target === 'string' && target.endsWith('pending-intake.json')) {
+      touches += 1;
+      if (kind === 'open') opens += 1;
+    }
+  };
+  fs.existsSync = (target, ...args) => {
+    note(target, 'exists');
+    return orig.existsSync.call(fs, target, ...args);
+  };
+  fs.openSync = (target, ...args) => {
+    note(target, 'open');
+    return orig.openSync.call(fs, target, ...args);
+  };
+  fs.readFileSync = (target, ...args) => {
+    note(target, 'read');
+    return orig.readFileSync.call(fs, target, ...args);
+  };
+  try {
+    writeRows(box.dir, [row({ pendingId })]);
+    use(box);
+    touches = 0;
+    opens = 0;
+    const legacy = await hit('/receipt/not-a-v13-id', jsonHeaders());
+    assert.equal(legacy.status, 404);
+    assert.equal(touches, 0);
+    touches = 0;
+    opens = 0;
+    const live = await hit(`/receipt/${pendingId}`, jsonHeaders());
+    assert.equal(live.status, 202);
+    assert.equal(opens, 1);
+  } finally {
+    fs.existsSync = orig.existsSync;
+    fs.openSync = orig.openSync;
+    fs.readFileSync = orig.readFileSync;
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
   }

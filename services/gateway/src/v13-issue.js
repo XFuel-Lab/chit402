@@ -24,7 +24,6 @@ import {
   bookHeldBatch,
   bookLeaf,
   findByPaymentRef,
-  findLeafByPendingId,
   houseIntakeDir,
   intakeWriteIsPermanent,
   openIntake,
@@ -1103,12 +1102,25 @@ export function renderPublicAnchorPage(claim) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;
 }
 
+function gatePendingId(pendingId) {
+  return typeof pendingId === 'string' && PUBLIC_PENDING_ID.test(pendingId);
+}
+
+function leafOnLeaves(leaves, pendingId) {
+  let found = null;
+  for (const row of leaves) {
+    if (row && row.pendingId === pendingId) found = row;
+  }
+  return found;
+}
+
 function loadHouseRow(receiptId) {
+  if (!gatePendingId(receiptId)) return null;
   const dir = houseIntakeDir();
   if (!dir) return null;
   const loaded = readIntakeLeaves(dir);
   if (!loaded || loaded.ok !== true || !Array.isArray(loaded.leaves)) return null;
-  return findLeafByPendingId(dir, receiptId);
+  return leafOnLeaves(loaded.leaves, receiptId);
 }
 
 /**
@@ -1177,11 +1189,12 @@ export function serveHousePending({ receiptId, paymentHeader } = {}) {
  */
 export function v13ByTxRedirectAllowed(pendingId) {
   try {
+    if (!gatePendingId(pendingId)) return false;
     const dir = houseIntakeDir();
     if (!dir) return false;
     const loaded = readIntakeLeaves(dir);
     if (!loaded || loaded.ok !== true || !Array.isArray(loaded.leaves)) return false;
-    const row = findLeafByPendingId(dir, pendingId);
+    const row = leafOnLeaves(loaded.leaves, pendingId);
     if (!row || houseRowRetired(row)) return false;
     const runtime = readV13Runtime();
     return releasedReceipt(runtime && runtime.store, row) != null;
