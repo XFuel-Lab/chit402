@@ -20,6 +20,7 @@ import { STAMP_FEE_UNITS } from './pricing.js';
 import { atomicUnits, canonicalPaidRoute, chainCoversPrice, sameQuotedPrice } from './paid-route.js';
 import { findLink, findSecret } from './board-posts.js';
 import { collectedStampHold, presentedStampHold, terminalHold, terminalStampHold } from './hold-handle.js';
+import { recordBoardStampOverpay } from './stamp-overpay.js';
 import { buildReceipt, buildVerifyUrl } from './receipt.js';
 import { jobSpecPreimage, buildPublicPreimages } from './receipt-preimage.js';
 import { buildFulfillmentEnvelope, outputCommitmentOf } from './fulfillment-receipt.js';
@@ -422,7 +423,7 @@ export async function createBoardJob(body = {}, deps = {}) {
     a2a_job_id: null,
   };
   jobs.insert(job);
-  await writeBoard(ledger, {
+  const jobStamp = await writeBoard(ledger, {
     agentId: actor.agent_id,
     kind: 'board_stamp',
     taskId,
@@ -431,6 +432,14 @@ export async function createBoardJob(body = {}, deps = {}) {
     collected: !stamp.waived && !!ref,
     rail: stamp.waived ? null : 'usdc',
     board: { job_id: id, purpose: 'job_post', waived: stamp.waived === true, fee_units: String(STAMP_FEE_UNITS) },
+  });
+  recordBoardStampOverpay(ledger, {
+    written: jobStamp,
+    waived: stamp.waived === true,
+    paidAmount: stamp.settlement?.amount,
+    payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
+    paymentRef: ref,
+    taskId,
   });
   await writeBoard(ledger, {
     agentId: actor.agent_id,
@@ -531,7 +540,7 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
   const ref = stampRef(stamp, taskId);
   bid.stamp_refs.push(ref);
   jobs.update(job);
-  await writeBoard(ledger, {
+  const bidStamp = await writeBoard(ledger, {
     agentId: actor.agent_id,
     kind: 'board_stamp',
     taskId,
@@ -540,6 +549,14 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     collected: !stamp.waived && !!ref,
     rail: stamp.waived ? null : 'usdc',
     board: { job_id: job.id, bid_id: bid.id, purpose: bid.revision ? 'bid_revise' : 'bid', waived: stamp.waived === true },
+  });
+  recordBoardStampOverpay(ledger, {
+    written: bidStamp,
+    waived: stamp.waived === true,
+    paidAmount: stamp.settlement?.amount,
+    payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
+    paymentRef: ref,
+    taskId,
   });
   await writeBoard(ledger, {
     agentId: actor.agent_id,

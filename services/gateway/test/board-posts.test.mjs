@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 import { AgentRegistry } from '../src/agent-registry.js';
-import { UsageSettledLedger, entryQualifiesForCap, BOOK_EVIDENCE, recordSettleBookRow, recordCollectedSpend, deriveEvidence } from '../src/usage-settled.js';
-import { bindBookVerifier, bookHmacPayload } from '../src/agent-book.js';
+import { UsageSettledLedger, entryQualifiesForCap, BOOK_EVIDENCE, recordSettleBookRow, recordCollectedSpend, deriveEvidence, markRefundOwed, refundPersistFailureCount, resetUsageSettledHealthForTest } from '../src/usage-settled.js';
+import { bindBookVerifier, bookHmacPayload, readAgentBook, totalsOf } from '../src/agent-book.js';
+import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.js';
+import logger from '../src/logger.js';
+import { STAMP_FEE_UNITS } from '../src/pricing.js';
 import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, planHouseSeed, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
 import { registerBoardRoutes } from '../src/board-routes.js';
 import config from '../src/config.js';
@@ -1339,4 +1342,807 @@ test('the author cannot confirm their own report, nor the same payer', async () 
   assert.equal(related.status, 409);
   assert.equal(related.error, 'related_confirm');
   assert.equal(ctx.posts.get(post.body.post.id).confirms.length, 0);
+});
+
+const STAMP_PAYER = `0x${'ef'.repeat(20)}`;
+const FEE_TEXT = String(STAMP_FEE_UNITS);
+const ABOVE_FEE = String(BigInt(STAMP_FEE_UNITS) + 3000n);
+const FEE_PLUS_ONE = String(BigInt(STAMP_FEE_UNITS) + 1n);
+
+function paidStamp(amount, payer = STAMP_PAYER) {
+  const ref = `base:stamp-${crypto.randomBytes(6).toString('hex')}`;
+  const settlement = { paymentRef: ref, payer };
+  if (amount !== undefined) settlement.amount = amount;
+  return {
+    ref,
+    async ensure() {
+      return { ok: true, waived: false, settlement };
+    },
+  };
+}
+
+async function persistedBoard() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-stamp-'));
+  fs.chmodSync(dir, 0o700);
+  const ctx = world();
+  ctx.dir = dir;
+  ctx.ledger = new UsageSettledLedger({ dir, persist: true });
+  await ctx.ledger.ready;
+  return ctx;
+}
+
+function stateLines(dir) {
+  const file = path.join(dir, 'usage-settled.jsonl');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line))
+    .filter((row) => row.record_kind === 'state_update');
+}
+
+function assertOwed(row, { settled, excess, payer }) {
+  assert.ok(row);
+  assert.equal(row.amount, FEE_TEXT);
+  assert.equal(row.collected, true);
+  assert.equal(row.event, 'board_stamp');
+  assert.equal(row.settled_amount, settled);
+  assert.equal(row.refund.refund_status, 'owed');
+  assert.equal(row.refund.amount, excess);
+  assert.equal(row.refund.reason, 'overpaid');
+  assert.equal(row.refund.payer, payer);
+}
+
+function stampPostBody() {
+  return { endpoint: 'https://shop.example/v1/chat', outcome: 'success', text: 'paid stamp' };
+}
+
+async function assertStampLineBytes(dir, paymentRef, recordArgs) {
+  const file = path.join(dir, 'usage-settled.jsonl');
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.length > 0);
+  const index = lines.findIndex((line) => {
+    const row = JSON.parse(line);
+    return row.payment_ref === paymentRef && row.event === 'board_stamp';
+  });
+  assert.ok(index >= 0, paymentRef);
+  const stampLine = lines[index];
+  assert.equal(stampLine.includes('"settled_amount"'), false);
+  assert.equal(stampLine.includes('"refund"'), false);
+  const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-stamp-ref-'));
+  fs.chmodSync(refDir, 0o700);
+  const prior = lines.slice(0, index);
+  if (prior.length) fs.writeFileSync(path.join(refDir, 'usage-settled.jsonl'), `${prior.join('\n')}\n`);
+  const refLedger = new UsageSettledLedger({ dir: refDir, persist: true });
+  await refLedger.ready;
+  const written = await refLedger.recordBoardEvent(recordArgs);
+  assert.equal(written.ok, true, written.reason);
+  const refLines = fs.readFileSync(path.join(refDir, 'usage-settled.jsonl'), 'utf8').split('\n').filter((line) => line.length > 0);
+  const refStamp = refLines.find((line) => {
+    const row = JSON.parse(line);
+    return row.payment_ref === paymentRef && row.event === 'board_stamp';
+  });
+  assert.equal(refStamp, stampLine);
+  fs.rmSync(refDir, { recursive: true, force: true });
+}
+
+async function withFixedClock(fn) {
+  const real = await initIssuerSigner();
+  _setIssuerSignerForTest({
+    kind: real.kind,
+    kid: real.kid,
+    publicJwk: real.publicJwk,
+    async sign(input) {
+      const message = Buffer.isBuffer(input) ? input : Buffer.from(input);
+      const h1 = crypto.createHash('sha256').update('board-stamp-v1').update(message).digest();
+      const h2 = crypto.createHash('sha256').update('board-stamp-v2').update(message).digest();
+      return Buffer.concat([h1, h2]);
+    },
+  });
+  const fixed = new Date('2026-06-15T12:00:00.000Z');
+  const RealDate = Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fixed.getTime());
+      else super(...args);
+    }
+    static now() { return fixed.getTime(); }
+  };
+  try {
+    await fn();
+  } finally {
+    globalThis.Date = RealDate;
+    _setIssuerSignerForTest(real);
+  }
+}
+
+function listen(app) {
+  return new Promise((resolve) => {
+    const server = app.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+async function withBoardServer(ctx, handshake, fn) {
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const app = express();
+  app.use(express.json());
+  registerBoardRoutes(app, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: handshake,
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listen(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await fn(base);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    config.x402.payTo = prev;
+  }
+}
+
+function settledHandshake({ paymentRef, settledAmount, payTo, payerWallet = STAMP_PAYER }) {
+  return async () => ({
+    kind: 'settled',
+    confirmed: true,
+    paymentRef,
+    settledAmount,
+    payerWallet,
+    payTo,
+  });
+}
+
+test('board post stamp settled at the fee plus one records the one-unit difference', async () => {
+  const ctx = world();
+  const stamp = paidStamp(FEE_PLUS_ONE);
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure });
+  assert.equal(created.status, 201, created.message);
+  assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: FEE_PLUS_ONE, excess: '1', payer: STAMP_PAYER });
+  assert.equal(JSON.stringify(created.body).includes('settled_amount'), false);
+  assert.equal(JSON.stringify(created.body).includes('refund'), false);
+});
+
+test('board post comment and flag stamps paid above the fee record the difference and survive reload', async () => {
+  const ctx = await persistedBoard();
+  try {
+    const postStamp = paidStamp(ABOVE_FEE);
+    const created = await postReport(ctx, stampPostBody(), { ensureStamp: postStamp.ensure });
+    assert.equal(created.status, 201, created.message);
+    assertOwed(ctx.ledger.findByRef(postStamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+
+    const commentStamp = paidStamp(ABOVE_FEE);
+    const comment = await createBoardComment(created.body.post.id, { text: 'noted' }, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: commentStamp.ensure,
+    });
+    assert.equal(comment.status, 201, comment.message);
+    const commentRow = ctx.ledger.findByRef(commentStamp.ref);
+    assertOwed(commentRow, { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(commentRow.board.purpose, 'comment');
+
+    const flagStamp = paidStamp(ABOVE_FEE);
+    const flag = await flagBoardPost(created.body.post.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: flagStamp.ensure,
+    });
+    assert.equal(flag.status, 201, flag.message);
+    assertOwed(ctx.ledger.findByRef(flagStamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+
+    const commentFlagStamp = paidStamp(ABOVE_FEE);
+    const commentFlag = await flagBoardComment(comment.body.comment.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.agent,
+      ensureStamp: commentFlagStamp.ensure,
+    });
+    assert.equal(commentFlag.status, 201, commentFlag.message);
+    assertOwed(ctx.ledger.findByRef(commentFlagStamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+
+    const again = new UsageSettledLedger({ dir: ctx.dir, persist: true });
+    await again.ready;
+    for (const ref of [postStamp.ref, commentStamp.ref, flagStamp.ref, commentFlagStamp.ref]) {
+      assertOwed(again.findByRef(ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    }
+    assert.equal(stateLines(ctx.dir).length, 4);
+  } finally {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a raced post comment and flag stamp paid above the fee records the difference', async () => {
+  const ctx = world();
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id, { taskId: 'chit-task-1', ref: 'base:cited-race' });
+  const postStamp = paidStamp(ABOVE_FEE);
+  const racedPost = await postReport(ctx, {
+    receipt_ref: 'chit-task-1',
+    endpoint: 'https://api.chit402.com/v1',
+    outcome: 'success',
+    text: 'race',
+  }, {
+    ensureStamp: async () => {
+      ctx.posts.claimBacking('base:cited-race', { kind: 'post', id: 'other-post' });
+      return postStamp.ensure();
+    },
+  });
+  assert.equal(racedPost.status, 409);
+  assert.equal(racedPost.error, 'duplicate_receipt');
+  const racedRow = ctx.ledger.findByRef(postStamp.ref);
+  assertOwed(racedRow, { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+  assert.equal(racedRow.board.purpose, 'post');
+  assert.equal(racedRow.board.post_id, null);
+
+  const live = await postReport(ctx, stampPostBody());
+  assert.equal(live.status, 201, live.message);
+  const commentStamp = paidStamp(ABOVE_FEE);
+  const racedComment = await createBoardComment(live.body.post.id, { text: 'later' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: async () => {
+      ctx.posts.get(live.body.post.id).status = 'hidden';
+      return commentStamp.ensure();
+    },
+  });
+  assert.equal(racedComment.status, 404);
+  assertOwed(ctx.ledger.findByRef(commentStamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+
+  ctx.posts.get(live.body.post.id).status = 'live';
+  const flagStamp = paidStamp(ABOVE_FEE);
+  const racedFlag = await flagBoardPost(live.body.post.id, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: async () => {
+      ctx.posts.get(live.body.post.id).flags = [{ agent_id: ctx.other.agent_id, at: new Date().toISOString() }];
+      return flagStamp.ensure();
+    },
+  });
+  assert.equal(racedFlag.status, 409);
+  assert.equal(racedFlag.error, 'duplicate_flag');
+  assertOwed(ctx.ledger.findByRef(flagStamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+});
+
+test('an exact board stamp row matches a direct stamp write and records no difference', async () => {
+  await withFixedClock(async () => {
+    const ctx = await persistedBoard();
+    try {
+      const postStamp = paidStamp(FEE_TEXT);
+      const created = await postReport(ctx, stampPostBody(), { ensureStamp: postStamp.ensure });
+      assert.equal(created.status, 201, created.message);
+      const row = ctx.ledger.findByRef(postStamp.ref);
+      assert.equal(row.amount, FEE_TEXT);
+      assert.equal(row.settled_amount, undefined);
+      assert.equal(row.refund, undefined);
+      assert.equal(stateLines(ctx.dir).length, 0);
+      await assertStampLineBytes(ctx.dir, postStamp.ref, {
+        agentId: ctx.agent.agent_id,
+        kind: 'board_stamp',
+        taskId: created.body.book.stamp_task_id,
+        paymentRef: postStamp.ref,
+        amount: FEE_TEXT,
+        collected: true,
+        rail: 'usdc',
+        parentRef: ctx.posts.get(created.body.post.id).receipt_key,
+        board: {
+          post_id: created.body.post.id,
+          purpose: 'post',
+          waived: false,
+          waived_reason: null,
+          fee_units: FEE_TEXT,
+        },
+      });
+
+      const commentStamp = paidStamp(FEE_TEXT);
+      const comment = await createBoardComment(created.body.post.id, { text: 'exact' }, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.other,
+        ensureStamp: commentStamp.ensure,
+      });
+      assert.equal(comment.status, 201, comment.message);
+      assert.equal(ctx.ledger.findByRef(commentStamp.ref).settled_amount, undefined);
+      await assertStampLineBytes(ctx.dir, commentStamp.ref, {
+        agentId: ctx.other.agent_id,
+        kind: 'board_stamp',
+        taskId: comment.body.book.stamp_task_id,
+        paymentRef: commentStamp.ref,
+        amount: FEE_TEXT,
+        collected: true,
+        rail: 'usdc',
+        parentRef: ctx.posts.get(created.body.post.id).receipt_key,
+        board: {
+          post_id: created.body.post.id,
+          purpose: 'comment',
+          waived: false,
+          waived_reason: null,
+          fee_units: FEE_TEXT,
+        },
+      });
+
+      const flagStamp = paidStamp(FEE_TEXT);
+      const flag = await flagBoardPost(created.body.post.id, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.agent,
+        ensureStamp: flagStamp.ensure,
+      });
+      assert.equal(flag.status, 201, flag.message);
+      assert.equal(ctx.ledger.findByRef(flagStamp.ref).refund, undefined);
+      await assertStampLineBytes(ctx.dir, flagStamp.ref, {
+        agentId: ctx.agent.agent_id,
+        kind: 'board_stamp',
+        taskId: flag.body.book.stamp_task_id,
+        paymentRef: flagStamp.ref,
+        amount: FEE_TEXT,
+        collected: true,
+        rail: 'usdc',
+        parentRef: ctx.posts.get(created.body.post.id).receipt_key,
+        board: {
+          post_id: created.body.post.id,
+          purpose: 'flag',
+          waived: false,
+          waived_reason: null,
+          fee_units: FEE_TEXT,
+        },
+      });
+    } finally {
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('a waived board stamp and a non-digit settled amount record nothing', async () => {
+  const ctx = world();
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id);
+  const waived = await postReport(ctx, {
+    receipt_ref: 'chit-task-1',
+    endpoint: 'https://api.chit402.com/v1',
+    outcome: 'success',
+    text: 'waived',
+  }, {
+    ensureStamp: async () => ({ ok: true, waived: true, waiverKey: true }),
+  });
+  assert.equal(waived.status, 201, waived.message);
+  const waivedRow = ctx.ledger.entries.find((entry) => entry.event === 'board_stamp' && entry.board?.waived === true);
+  assert.ok(waivedRow);
+  assert.equal(waivedRow.collected, false);
+  assert.equal(waivedRow.settled_amount, undefined);
+  assert.equal(waivedRow.refund, undefined);
+
+  for (const amount of ['12ab', ' 2001', '2001 ', '2001n', null]) {
+    const ref = `base:shape-${crypto.randomBytes(4).toString('hex')}`;
+    const settlement = { paymentRef: ref, payer: STAMP_PAYER };
+    if (amount !== undefined) settlement.amount = amount;
+    const created = await postReport(ctx, {
+      endpoint: 'https://shop.example/paid',
+      outcome: 'success',
+      text: 'shape',
+    }, {
+      ensureStamp: async () => ({ ok: true, waived: false, settlement }),
+    });
+    assert.equal(created.status, 201, `${amount} ${created.message}`);
+    const row = ctx.ledger.findByRef(ref);
+    assert.equal(row.amount, FEE_TEXT);
+    assert.equal(row.settled_amount, undefined);
+    assert.equal(row.refund, undefined);
+  }
+
+  const missingRef = `base:missing-${crypto.randomBytes(4).toString('hex')}`;
+  const missing = await postReport(ctx, stampPostBody(), {
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: missingRef, payer: STAMP_PAYER },
+    }),
+  });
+  assert.equal(missing.status, 201, missing.message);
+  assert.equal(ctx.ledger.findByRef(missingRef).settled_amount, undefined);
+  assert.equal(ctx.ledger.findByRef(missingRef).refund, undefined);
+});
+
+test('a same-ref board retry leaves the owed difference and a later refund', async () => {
+  const ctx = await persistedBoard();
+  try {
+    const stamp = paidStamp(ABOVE_FEE);
+    const created = await postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure });
+    assert.equal(created.status, 201, created.message);
+    const before = stateLines(ctx.dir).length;
+    const again = await postReport(ctx, {
+      endpoint: 'https://shop.example/other',
+      outcome: 'success',
+      text: 'again',
+    }, { ensureStamp: stamp.ensure });
+    assert.equal(again.status, 409);
+    assert.equal(again.error, 'duplicate_stamp');
+    assert.equal(stateLines(ctx.dir).length, before);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+
+    const row = ctx.ledger.findByRef(stamp.ref);
+    markRefundOwed(ctx.ledger, {
+      taskId: row.task_id,
+      amount: ABOVE_FEE,
+      payer: STAMP_PAYER,
+      paymentRef: stamp.ref,
+      reason: 'served_nothing',
+    });
+    const owedLines = stateLines(ctx.dir).length;
+    const third = await postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure });
+    assert.equal(third.status, 409);
+    const after = ctx.ledger.findByRef(stamp.ref);
+    assert.equal(after.refund.reason, 'served_nothing');
+    assert.equal(after.refund.amount, ABOVE_FEE);
+    assert.equal(stateLines(ctx.dir).length, owedLines);
+
+    const flagged = await postReport(ctx, {
+      endpoint: 'https://shop.example/flag-host',
+      outcome: 'success',
+      text: 'flag host',
+    });
+    const flagStamp = paidStamp(ABOVE_FEE);
+    const flag = await flagBoardPost(flagged.body.post.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: flagStamp.ensure,
+    });
+    assert.equal(flag.status, 201, flag.message);
+    const flagRow = ctx.ledger.findByRef(flagStamp.ref);
+    markRefundOwed(ctx.ledger, {
+      taskId: flagRow.task_id,
+      amount: ABOVE_FEE,
+      payer: STAMP_PAYER,
+      paymentRef: flagStamp.ref,
+      reason: 'served_nothing',
+    });
+    ctx.posts.get(flagged.body.post.id).flags = [];
+    const flagRetry = await flagBoardPost(flagged.body.post.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: flagStamp.ensure,
+    });
+    assert.notEqual(flagRetry.status, 500);
+    const kept = ctx.ledger.findByRef(flagStamp.ref);
+    assert.equal(kept.refund.reason, 'served_nothing');
+    assert.equal(kept.refund.amount, ABOVE_FEE);
+  } finally {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a duplicate stamp task does not record a different payment on that row', async () => {
+  const ctx = world();
+  const created = await postReport(ctx, stampPostBody());
+  assert.equal(created.status, 201, created.message);
+  const taskId = `board-stamp-flag-${created.body.post.id}-${ctx.other.agent_id}`;
+  await ctx.ledger.recordBoardEvent({
+    agentId: ctx.other.agent_id,
+    kind: 'board_stamp',
+    taskId,
+    paymentRef: 'base:old-flag-stamp',
+    amount: FEE_TEXT,
+    collected: true,
+    rail: 'usdc',
+    board: { post_id: created.body.post.id, purpose: 'flag', waived: false, fee_units: FEE_TEXT },
+  });
+  const flag = await flagBoardPost(created.body.post.id, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: paidStamp(ABOVE_FEE).ensure,
+  });
+  assert.notEqual(flag.status, 500);
+  const old = ctx.ledger.findByRef('base:old-flag-stamp');
+  assert.equal(old.settled_amount, undefined);
+  assert.equal(old.refund, undefined);
+  assert.equal(old.amount, FEE_TEXT);
+});
+
+test('a stamp payment ref already on a spend row does not record a difference there', async () => {
+  const ctx = world();
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id, { taskId: 'spend-1', ref: 'base:spend-row', amount: '9000' });
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id, { taskId: 'chit-task-1', ref: 'base:cited-row' });
+  const created = await postReport(ctx, {
+    receipt_ref: 'chit-task-1',
+    endpoint: 'https://api.chit402.com/v1',
+    outcome: 'success',
+    text: 'cite',
+  }, {
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: 'base:spend-row', amount: ABOVE_FEE, payer: STAMP_PAYER },
+    }),
+  });
+  assert.equal(created.status, 409);
+  const spend = ctx.ledger.findByRef('base:spend-row');
+  assert.equal(spend.settled_amount, undefined);
+  assert.notEqual(spend.refund?.reason, 'overpaid');
+});
+
+test('the book shows the paid amount and the owed difference for a board stamp', async () => {
+  const exactCtx = world();
+  const exactStamp = paidStamp(FEE_TEXT);
+  const exact = await postReport(exactCtx, stampPostBody(), { ensureStamp: exactStamp.ensure });
+  assert.equal(exact.status, 201, exact.message);
+  const overCtx = world();
+  const overStamp = paidStamp(ABOVE_FEE);
+  const over = await postReport(overCtx, stampPostBody(), { ensureStamp: overStamp.ensure });
+  assert.equal(over.status, 201, over.message);
+  const book = await readAgentBook(overCtx.agent.agent_id, { session: overCtx.agent.session }, {
+    ledger: overCtx.ledger,
+    registry: overCtx.registry,
+    verify: () => ({ checked: true, valid: true }),
+  });
+  assert.equal(book.status, 200);
+  const shown = book.body.entries.find((entry) => entry.payment?.ref === overStamp.ref);
+  assert.equal(shown.collected, true);
+  assert.equal(shown.payment.amount, FEE_TEXT);
+  assert.equal(shown.payment.settled_amount, ABOVE_FEE);
+  assert.equal(shown.refund.amount, '3000');
+  assert.equal(shown.refund.reason, 'overpaid');
+  assert.equal(shown.refund.payer, STAMP_PAYER);
+  const exactBook = await readAgentBook(exactCtx.agent.agent_id, { session: exactCtx.agent.session }, {
+    ledger: exactCtx.ledger,
+    registry: exactCtx.registry,
+    verify: () => ({ checked: true, valid: true }),
+  });
+  assert.equal(exactBook.status, 200);
+  assert.deepEqual(book.body.totals, exactBook.body.totals);
+  assert.equal(book.body.totals.usdc_sum, '0');
+  assert.deepEqual(totalsOf(overCtx.ledger.entries), totalsOf(exactCtx.ledger.entries));
+  assert.deepEqual(Object.keys(over.body).sort(), Object.keys(exact.body).sort());
+  assert.equal(JSON.stringify(over.body).includes('settled_amount'), false);
+  assert.equal(JSON.stringify(over.body).includes('"refund"'), false);
+});
+
+test('board routes keep the underpaid and wrong-payee hold', async () => {
+  const ctx = world();
+  const house = `0x${'11'.repeat(20)}`;
+  const cases = [
+    { settledAmount: '1999', payTo: house },
+    { settledAmount: ABOVE_FEE, payTo: `0x${'99'.repeat(20)}` },
+  ];
+  for (const item of cases) {
+    const ref = `base:hold-${crypto.randomBytes(4).toString('hex')}`;
+    await withBoardServer(ctx, settledHandshake({ ...item, paymentRef: ref }), async (base) => {
+      const res = await fetch(`${base}/v1/board/posts`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-xfuel-session': ctx.agent.session,
+          'x-payment': 'dummy',
+        },
+        body: JSON.stringify(stampPostBody()),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 409, JSON.stringify(body));
+      assert.equal(body.code || body.error, 'stamp_underpaid');
+      assert.equal(body.status, 'refund_owed');
+      assert.match(body.pending_id, /^[0-9a-f]{32}$/);
+      assert.equal(res.headers.get('retry-after'), null);
+      assert.equal(ctx.ledger.findByRef(ref), null);
+    });
+  }
+});
+
+test('a failed board stamp state line tells the payer to retry without paying again', async () => {
+  const ctx = await persistedBoard();
+  const ref = `base:persist-${crypto.randomBytes(4).toString('hex')}`;
+  let failState = true;
+  const original = fs.appendFileSync;
+  const logs = [];
+  const originalError = logger.error;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (failState && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  mock.method(logger, 'error', (obj, msg) => {
+    logs.push({ obj, msg });
+    return originalError.call(logger, obj, msg);
+  });
+  resetUsageSettledHealthForTest();
+  try {
+    await withBoardServer(ctx, settledHandshake({
+      paymentRef: ref,
+      settledAmount: ABOVE_FEE,
+      payTo: `0x${'11'.repeat(20)}`,
+    }), async (base) => {
+      const headers = {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.agent.session,
+        'x-payment': 'dummy',
+      };
+      const first = await fetch(`${base}/v1/board/posts`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(stampPostBody()),
+      });
+      const firstBody = await first.json();
+      assert.equal(first.status, 409, JSON.stringify(firstBody));
+      assert.notEqual(first.status, 500);
+      assert.equal(firstBody.code, 'book_persist_failed');
+      assert.equal(firstBody.message, 'Do not pay again. Retry the same request without paying again.');
+      assert.equal(first.headers.get('retry-after'), '5');
+      assert.equal(refundPersistFailureCount(), 1);
+      assert.match(firstBody.verify_url, /^https:\/\/api\.chit402\.com\/receipt\/late-/);
+      const logged = logs.filter((line) => line.obj && line.obj.code === 'refund_state_persist_failed');
+      assert.equal(logged.length, 1);
+      const hash = crypto.createHash('sha256').update(ref).digest('hex');
+      assert.equal(logged[0].obj.payment_ref_hash, hash);
+      assert.equal(JSON.stringify(logged[0].obj).includes(ref), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(logged[0].obj, 'payment_ref'), false);
+      const pending = ctx.ledger.findByRef(ref);
+      assert.ok(pending);
+      assert.equal(pending.collected, true);
+      assert.equal(pending.settled_amount, undefined);
+      failState = false;
+      const second = await fetch(`${base}/v1/board/posts`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ endpoint: 'https://shop.example/retry', outcome: 'success', text: 'retry' }),
+      });
+      const secondBody = await second.json();
+      assert.notEqual(second.status, 500, JSON.stringify(secondBody));
+      assertOwed(ctx.ledger.findByRef(ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+      assert.equal(stateLines(ctx.dir).length, 1);
+      const third = await fetch(`${base}/v1/board/posts`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ endpoint: 'https://shop.example/third', outcome: 'success', text: 'third' }),
+      });
+      assert.notEqual(third.status, 500);
+      assert.equal(stateLines(ctx.dir).length, 1);
+      assertOwed(ctx.ledger.findByRef(ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    });
+  } finally {
+    fs.appendFileSync.mock.restore();
+    logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed comment flag and comment-flag state line tells the payer to retry without paying again', async () => {
+  const ctx = await persistedBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const postId = created.body.post.id;
+  let failState = false;
+  let currentRef = 'base:unset';
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (failState && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  resetUsageSettledHealthForTest();
+  try {
+    await withBoardServer(ctx, async () => ({
+      kind: 'settled',
+      confirmed: true,
+      paymentRef: currentRef,
+      settledAmount: ABOVE_FEE,
+      payerWallet: STAMP_PAYER,
+      payTo: `0x${'11'.repeat(20)}`,
+    }), async (base) => {
+      const paths = [
+        { session: ctx.other.session, path: `/v1/board/posts/${postId}/comments`, body: { text: 'hold' } },
+        { session: ctx.other.session, path: `/v1/board/posts/${postId}/reply`, body: { text: 'reply hold' } },
+        { session: ctx.other.session, path: `/v1/board/posts/${postId}/flag`, body: {} },
+      ];
+      const exactComment = await createBoardComment(postId, { text: 'live' }, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.other,
+        ensureStamp: paidStamp(FEE_TEXT).ensure,
+      });
+      assert.equal(exactComment.status, 201, exactComment.message);
+      paths.push({
+        session: ctx.agent.session,
+        path: `/v1/board/posts/${postId}/comments/${exactComment.body.comment.id}/flag`,
+        body: {},
+      });
+      for (const item of paths) {
+        currentRef = `base:hold-${crypto.randomBytes(4).toString('hex')}`;
+        failState = true;
+        const headers = {
+          'content-type': 'application/json',
+          'x-xfuel-session': item.session,
+          'x-payment': 'dummy',
+        };
+        const first = await fetch(`${base}${item.path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(item.body),
+        });
+        const firstBody = await first.json();
+        assert.equal(first.status, 409, `${item.path} ${JSON.stringify(firstBody)}`);
+        assert.equal(firstBody.code, 'book_persist_failed');
+        assert.equal(firstBody.message, 'Do not pay again. Retry the same request without paying again.');
+        assert.equal(first.headers.get('retry-after'), '5');
+        assert.equal(ctx.ledger.findByRef(currentRef).settled_amount, undefined);
+        const before = stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length;
+        failState = false;
+        const second = await fetch(`${base}${item.path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(item.body),
+        });
+        const secondBody = await second.json();
+        assert.notEqual(second.status, 500, `${item.path} ${JSON.stringify(secondBody)}`);
+        assertOwed(ctx.ledger.findByRef(currentRef), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+        const after = stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length;
+        assert.equal(after, before + 1);
+      }
+    });
+  } finally {
+    fs.appendFileSync.mock.restore();
+    resetUsageSettledHealthForTest();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a duplicate task that is not a stamp row does not record the difference there', async () => {
+  const ctx = world();
+  const created = await postReport(ctx, stampPostBody());
+  assert.equal(created.status, 201, created.message);
+  const taskId = `board-stamp-flag-${created.body.post.id}-${ctx.other.agent_id}`;
+  const stamp = paidStamp(ABOVE_FEE);
+  await addChitReceipt(ctx.ledger, ctx.other.agent_id, { taskId, ref: stamp.ref, amount: '2000' });
+  const flag = await flagBoardPost(created.body.post.id, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: stamp.ensure,
+  });
+  assert.notEqual(flag.status, 500);
+  const spend = ctx.ledger.findByRef(stamp.ref);
+  assert.equal(spend.settled_amount, undefined);
+  assert.notEqual(spend.refund?.reason, 'overpaid');
+});
+
+test('a board post error that is not a state-line failure stays a 500', async () => {
+  const ctx = world();
+  ctx.ledger.recordBoardEvent = async () => {
+    throw new Error('boom');
+  };
+  await withBoardServer(ctx, settledHandshake({
+    paymentRef: 'base:plain-error',
+    settledAmount: ABOVE_FEE,
+    payTo: `0x${'11'.repeat(20)}`,
+  }), async (base) => {
+    const res = await fetch(`${base}/v1/board/posts`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.agent.session,
+        'x-payment': 'dummy',
+      },
+      body: JSON.stringify(stampPostBody()),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 500, JSON.stringify(body));
+    assert.equal(body.message, 'Board post failed');
+    assert.equal(body.code, undefined);
+  });
 });

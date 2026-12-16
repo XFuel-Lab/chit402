@@ -8,6 +8,7 @@ import { STAMP_FEE_UNITS } from './pricing.js';
 import config from './config.js';
 import { isBindingRefusal, paymentFailureStatus, decisionHoldResult, bindingEnforced, samePayee, setHoldRetryAfter } from './x402-flags.js';
 import { terminalStampHold } from './hold-handle.js';
+import { stampOverpayPersistHold } from './stamp-overpay.js';
 import { withStampAttempt } from './x402-server.js';
 import { testSwitchesOn } from './test-switch.js';
 import { claimFromRequest } from './agent-book.js';
@@ -173,8 +174,19 @@ export function registerBoardRoutes(app, deps) {
     return {
       ok: true,
       waived: false,
-      settlement: { paymentRef: decision.paymentRef, amount: String(decision.settledAmount) },
+      settlement: {
+        paymentRef: decision.paymentRef,
+        amount: String(decision.settledAmount),
+        payer: decision.payerWallet || null,
+      },
     };
+  }
+
+  function holdPersistFailure(res, err, req) {
+    const held = stampOverpayPersistHold(err, baseUrlFor(req));
+    if (!held) return false;
+    sendResult(res, held);
+    return true;
   }
 
   app.post('/v1/board/posts', async (req, res) => {
@@ -198,6 +210,7 @@ export function registerBoardRoutes(app, deps) {
       });
       return sendResult(res, result);
     } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board post failed' });
     }
   });
@@ -251,7 +264,8 @@ export function registerBoardRoutes(app, deps) {
           : null,
       });
       return sendResult(res, result);
-    } catch {
+    } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board flag failed' });
     }
   });
@@ -286,7 +300,8 @@ export function registerBoardRoutes(app, deps) {
   app.post('/v1/board/posts/:id/comments', async (req, res) => {
     try {
       return await postComment(req, res);
-    } catch {
+    } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board comment failed' });
     }
   });
@@ -294,7 +309,8 @@ export function registerBoardRoutes(app, deps) {
   app.post('/v1/board/posts/:id/reply', async (req, res) => {
     try {
       return await postComment(req, res);
-    } catch {
+    } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board comment failed' });
     }
   });
@@ -376,7 +392,8 @@ export function registerBoardRoutes(app, deps) {
           : null,
       });
       return sendResult(res, result);
-    } catch {
+    } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board comment flag failed' });
     }
   });

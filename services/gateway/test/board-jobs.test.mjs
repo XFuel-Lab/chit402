@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,7 +7,10 @@ import path from 'node:path';
 import express from 'express';
 
 import { AgentRegistry } from '../src/agent-registry.js';
-import { UsageSettledLedger, entryQualifiesForCap, BOOK_EVIDENCE, deriveEvidence } from '../src/usage-settled.js';
+import { UsageSettledLedger, entryQualifiesForCap, BOOK_EVIDENCE, deriveEvidence, markRefundOwed, resetUsageSettledHealthForTest } from '../src/usage-settled.js';
+import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.js';
+import logger from '../src/logger.js';
+import { STAMP_FEE_UNITS } from '../src/pricing.js';
 import { bindBookVerifier } from '../src/agent-book.js';
 import { BoardJobStore, JOB_BUDGET_MAX, authorizeInbound, awardBoardBid, buildJobPayoutReceipt, challengeBoardJob, createBoardJob, deliverBoardJob, feeLegAmount, getAgentRecord, getBoardJob, ingestExternalCompletion, payBoardJob, placeBoardBid, revealBoardJob, sha256Prefixed } from '../src/board-jobs.js';
 import { registerBoardJobRoutes } from '../src/board-job-routes.js';
@@ -429,4 +432,457 @@ test('job store reloads from disk', async () => {
   const reloaded = new BoardJobStore({ dir, persist: true });
   assert.equal(reloaded.get(id).untrusted_text, 'Summarize the receipt and stop.');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const STAMP_PAYER = `0x${'ef'.repeat(20)}`;
+const FEE_TEXT = String(STAMP_FEE_UNITS);
+const ABOVE_FEE = String(BigInt(STAMP_FEE_UNITS) + 3000n);
+
+function paidJobStamp(amount, payer = STAMP_PAYER) {
+  const ref = `base:jobstamp-${crypto.randomBytes(6).toString('hex')}`;
+  return {
+    ref,
+    async ensure() {
+      return { ok: true, waived: false, settlement: { paymentRef: ref, amount: String(amount), payer } };
+    },
+  };
+}
+
+async function persistedJobs() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-job-stamp-'));
+  fs.chmodSync(dir, 0o700);
+  const ctx = world();
+  ctx.dir = dir;
+  ctx.ledger = new UsageSettledLedger({ dir, persist: true });
+  await ctx.ledger.ready;
+  return ctx;
+}
+
+function jobStateLines(dir) {
+  const file = path.join(dir, 'usage-settled.jsonl');
+  return fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line))
+    .filter((row) => row.record_kind === 'state_update');
+}
+
+function assertJobOwed(row, payer = STAMP_PAYER) {
+  assert.ok(row);
+  assert.equal(row.amount, FEE_TEXT);
+  assert.equal(row.collected, true);
+  assert.equal(row.event, 'board_stamp');
+  assert.equal(row.settled_amount, ABOVE_FEE);
+  assert.equal(row.refund.amount, '3000');
+  assert.equal(row.refund.reason, 'overpaid');
+  assert.equal(row.refund.refund_status, 'owed');
+  assert.equal(row.refund.payer, payer);
+}
+
+function jobBody() {
+  return {
+    text: 'Summarize the receipt and stop.',
+    budget: '5000000',
+    deadline: futureDeadline(),
+    acceptance_test: 'Names the amount.',
+  };
+}
+
+async function assertJobStampBytes(dir, paymentRef, recordArgs) {
+  const lines = fs.readFileSync(path.join(dir, 'usage-settled.jsonl'), 'utf8').split('\n').filter((line) => line.length > 0);
+  const index = lines.findIndex((line) => {
+    const row = JSON.parse(line);
+    return row.payment_ref === paymentRef && row.event === 'board_stamp';
+  });
+  assert.ok(index >= 0);
+  const stampLine = lines[index];
+  assert.equal(stampLine.includes('"settled_amount"'), false);
+  const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-stamp-ref-'));
+  fs.chmodSync(refDir, 0o700);
+  const prior = lines.slice(0, index);
+  if (prior.length) fs.writeFileSync(path.join(refDir, 'usage-settled.jsonl'), `${prior.join('\n')}\n`);
+  const refLedger = new UsageSettledLedger({ dir: refDir, persist: true });
+  await refLedger.ready;
+  const written = await refLedger.recordBoardEvent(recordArgs);
+  assert.equal(written.ok, true, written.reason);
+  const refLines = fs.readFileSync(path.join(refDir, 'usage-settled.jsonl'), 'utf8').split('\n').filter((line) => line.length > 0);
+  const refStamp = refLines.find((line) => JSON.parse(line).payment_ref === paymentRef && JSON.parse(line).event === 'board_stamp');
+  assert.equal(refStamp, stampLine);
+  fs.rmSync(refDir, { recursive: true, force: true });
+}
+
+async function withFixedJobClock(fn) {
+  const real = await initIssuerSigner();
+  _setIssuerSignerForTest({
+    kind: real.kind,
+    kid: real.kid,
+    publicJwk: real.publicJwk,
+    async sign(input) {
+      const message = Buffer.isBuffer(input) ? input : Buffer.from(input);
+      const h1 = crypto.createHash('sha256').update('job-stamp-v1').update(message).digest();
+      const h2 = crypto.createHash('sha256').update('job-stamp-v2').update(message).digest();
+      return Buffer.concat([h1, h2]);
+    },
+  });
+  const fixed = new Date('2026-06-15T12:00:00.000Z');
+  const RealDate = Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fixed.getTime());
+      else super(...args);
+    }
+    static now() { return fixed.getTime(); }
+  };
+  try {
+    await fn();
+  } finally {
+    globalThis.Date = RealDate;
+    _setIssuerSignerForTest(real);
+  }
+}
+
+function listenJobs(app) {
+  return new Promise((resolve) => {
+    const server = app.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+test('board job and bid stamps paid above the fee record the difference and survive reload', async () => {
+  const ctx = await persistedJobs();
+  try {
+    const jobStamp = paidJobStamp(ABOVE_FEE);
+    const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: jobStamp.ensure }));
+    assert.equal(created.status, 201, created.message);
+    assert.equal(JSON.stringify(created.body).includes('settled_amount'), false);
+    assert.equal(JSON.stringify(created.body).includes('"refund"'), false);
+    assertJobOwed(ctx.ledger.findByRef(jobStamp.ref));
+    const bidStamp = paidJobStamp(ABOVE_FEE);
+    const bid = await placeBoardBid(created.body.job.id, { price: '1000000', pitch: 'ready' }, deps(ctx, ctx.bidder, { ensureStamp: bidStamp.ensure }));
+    assert.equal(bid.status, 201, bid.message);
+    assertJobOwed(ctx.ledger.findByRef(bidStamp.ref));
+    const reviseStamp = paidJobStamp(ABOVE_FEE);
+    const revise = await placeBoardBid(created.body.job.id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: reviseStamp.ensure }));
+    assert.equal(revise.status, 200, revise.message);
+    assertJobOwed(ctx.ledger.findByRef(reviseStamp.ref));
+    const again = new UsageSettledLedger({ dir: ctx.dir, persist: true });
+    await again.ready;
+    for (const ref of [jobStamp.ref, bidStamp.ref, reviseStamp.ref]) {
+      assertJobOwed(again.findByRef(ref));
+    }
+  } finally {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('an exact job and bid stamp row matches a direct stamp write', async () => {
+  await withFixedJobClock(async () => {
+    const ctx = await persistedJobs();
+    try {
+      const jobStamp = paidJobStamp(FEE_TEXT);
+      const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: jobStamp.ensure }));
+      assert.equal(created.status, 201, created.message);
+      const jobId = created.body.job.id;
+      assert.equal(ctx.ledger.findByRef(jobStamp.ref).settled_amount, undefined);
+      assert.equal(ctx.ledger.findByRef(jobStamp.ref).refund, undefined);
+      await assertJobStampBytes(ctx.dir, jobStamp.ref, {
+        agentId: ctx.poster.agent_id,
+        kind: 'board_stamp',
+        taskId: `board-job-stamp-${jobId}`,
+        paymentRef: jobStamp.ref,
+        amount: FEE_TEXT,
+        collected: true,
+        rail: 'usdc',
+        board: { job_id: jobId, purpose: 'job_post', waived: false, fee_units: FEE_TEXT },
+      });
+      const bidStamp = paidJobStamp(FEE_TEXT);
+      const bid = await placeBoardBid(jobId, { price: '1000000', pitch: 'exact' }, deps(ctx, ctx.bidder, { ensureStamp: bidStamp.ensure }));
+      assert.equal(bid.status, 201, bid.message);
+      assert.equal(ctx.ledger.findByRef(bidStamp.ref).refund, undefined);
+      await assertJobStampBytes(ctx.dir, bidStamp.ref, {
+        agentId: ctx.bidder.agent_id,
+        kind: 'board_stamp',
+        taskId: `board-bid-stamp-${bid.body.bid_id}-0`,
+        paymentRef: bidStamp.ref,
+        amount: FEE_TEXT,
+        collected: true,
+        rail: 'usdc',
+        board: { job_id: jobId, bid_id: bid.body.bid_id, purpose: 'bid', waived: false },
+      });
+      assert.equal(jobStateLines(ctx.dir).length, 0);
+      const exactKeys = Object.keys(created.body).sort();
+      const overCtx = world();
+      const overStamp = paidJobStamp(ABOVE_FEE);
+      const over = await createBoardJob(jobBody(), deps(overCtx, overCtx.poster, { ensureStamp: overStamp.ensure }));
+      assert.deepEqual(Object.keys(over.body).sort(), exactKeys);
+    } finally {
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('a waived job stamp and a non-digit job amount record nothing', async () => {
+  const ctx = world();
+  const waived = await createBoardJob(jobBody(), deps(ctx, ctx.poster, {
+    ensureStamp: async () => ({ ok: true, waived: true }),
+  }));
+  assert.equal(waived.status, 201, waived.message);
+  const waivedRow = ctx.ledger.entries.find((entry) => entry.event === 'board_stamp');
+  assert.equal(waivedRow.collected, false);
+  assert.equal(waivedRow.settled_amount, undefined);
+  assert.equal(waivedRow.refund, undefined);
+  const odd = paidJobStamp('12ab');
+  const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: odd.ensure }));
+  assert.equal(created.status, 201, created.message);
+  assert.equal(ctx.ledger.findByRef(odd.ref).amount, FEE_TEXT);
+  assert.equal(ctx.ledger.findByRef(odd.ref).settled_amount, undefined);
+  const bid = await placeBoardBid(created.body.job.id, { price: '1000000' }, deps(ctx, ctx.bidder, {
+    ensureStamp: async () => ({ ok: true, waived: true }),
+  }));
+  assert.equal(bid.status, 201, bid.message);
+  const bidRow = ctx.ledger.entries.find((entry) => entry.board?.purpose === 'bid');
+  assert.equal(bidRow.collected, false);
+  assert.equal(bidRow.settled_amount, undefined);
+});
+
+test('a same-ref job retry leaves the owed difference and a later refund', async () => {
+  const ctx = await persistedJobs();
+  try {
+    const jobStamp = paidJobStamp(ABOVE_FEE);
+    const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: jobStamp.ensure }));
+    assert.equal(created.status, 201, created.message);
+    const before = jobStateLines(ctx.dir).length;
+    const again = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: jobStamp.ensure }));
+    assert.equal(again.status, 201, again.message);
+    assert.equal(jobStateLines(ctx.dir).length, before);
+    const row = ctx.ledger.findByRef(jobStamp.ref);
+    markRefundOwed(ctx.ledger, {
+      taskId: row.task_id,
+      amount: ABOVE_FEE,
+      payer: STAMP_PAYER,
+      paymentRef: jobStamp.ref,
+      reason: 'served_nothing',
+    });
+    const lines = jobStateLines(ctx.dir).length;
+    await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: jobStamp.ensure }));
+    const after = ctx.ledger.findByRef(jobStamp.ref);
+    assert.equal(after.refund.reason, 'served_nothing');
+    assert.equal(after.refund.amount, ABOVE_FEE);
+    assert.equal(jobStateLines(ctx.dir).length, lines);
+  } finally {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('job routes keep the underpaid and wrong-payee hold', async () => {
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const ctx = world();
+  const app = express();
+  app.use(express.json());
+  let mode = 'under';
+  registerBoardJobRoutes(app, {
+    jobs: ctx.jobs,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: async () => ({
+      kind: 'settled',
+      confirmed: true,
+      paymentRef: `base:job-hold-${mode}`,
+      settledAmount: mode === 'under' ? '1999' : ABOVE_FEE,
+      payerWallet: STAMP_PAYER,
+      payTo: mode === 'payee' ? `0x${'99'.repeat(20)}` : config.x402.payTo,
+    }),
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listenJobs(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const next of ['under', 'payee']) {
+      mode = next;
+      const res = await fetch(`${base}/v1/board/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-xfuel-session': ctx.poster.session,
+          'x-payment': 'dummy',
+        },
+        body: JSON.stringify(jobBody()),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 409, JSON.stringify(body));
+      assert.equal(body.code || body.error, 'stamp_underpaid');
+      assert.equal(body.status, 'refund_owed');
+      assert.equal(res.headers.get('retry-after'), null);
+      assert.equal(ctx.ledger.entries.some((entry) => entry.event === 'board_stamp'), false);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    config.x402.payTo = prev;
+  }
+});
+
+test('a failed job stamp state line tells the payer to retry without paying again', async () => {
+  const ctx = await persistedJobs();
+  const ref = `base:job-persist-${crypto.randomBytes(4).toString('hex')}`;
+  let failState = true;
+  const original = fs.appendFileSync;
+  const logs = [];
+  const originalError = logger.error;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (failState && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  mock.method(logger, 'error', (obj, msg) => {
+    logs.push({ obj, msg });
+    return originalError.call(logger, obj, msg);
+  });
+  resetUsageSettledHealthForTest();
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const app = express();
+  app.use(express.json());
+  registerBoardJobRoutes(app, {
+    jobs: ctx.jobs,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: async () => ({
+      kind: 'settled',
+      confirmed: true,
+      paymentRef: ref,
+      settledAmount: ABOVE_FEE,
+      payerWallet: STAMP_PAYER,
+      payTo: config.x402.payTo,
+    }),
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listenJobs(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const headers = {
+      'content-type': 'application/json',
+      'x-xfuel-session': ctx.poster.session,
+      'x-payment': 'dummy',
+    };
+    const first = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(jobBody()),
+    });
+    const firstBody = await first.json();
+    assert.equal(first.status, 409, JSON.stringify(firstBody));
+    assert.equal(firstBody.code, 'book_persist_failed');
+    assert.equal(firstBody.message, 'Do not pay again. Retry the same request without paying again.');
+    assert.equal(first.headers.get('retry-after'), '5');
+    const logged = logs.filter((line) => line.obj && line.obj.code === 'refund_state_persist_failed');
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0].obj.payment_ref_hash, crypto.createHash('sha256').update(ref).digest('hex'));
+    assert.equal(JSON.stringify(logged[0]).includes(ref), false);
+    assert.equal(ctx.ledger.findByRef(ref).settled_amount, undefined);
+    failState = false;
+    const second = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(jobBody()),
+    });
+    assert.notEqual(second.status, 500);
+    assertJobOwed(ctx.ledger.findByRef(ref));
+    assert.equal(jobStateLines(ctx.dir).length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.appendFileSync.mock.restore();
+    logger.error.mock.restore();
+    resetUsageSettledHealthForTest();
+    config.x402.payTo = prev;
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed bid stamp state line tells the payer to retry without paying again', async () => {
+  const ctx = await persistedJobs();
+  const opened = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const ref = `base:bid-persist-${crypto.randomBytes(4).toString('hex')}`;
+  let failState = true;
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (failState && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  resetUsageSettledHealthForTest();
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const app = express();
+  app.use(express.json());
+  registerBoardJobRoutes(app, {
+    jobs: ctx.jobs,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: async () => ({
+      kind: 'settled',
+      confirmed: true,
+      paymentRef: ref,
+      settledAmount: ABOVE_FEE,
+      payerWallet: STAMP_PAYER,
+      payTo: config.x402.payTo,
+    }),
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listenJobs(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const headers = {
+      'content-type': 'application/json',
+      'x-xfuel-session': ctx.bidder.session,
+      'x-payment': 'dummy',
+    };
+    const first = await fetch(`${base}/v1/board/jobs/${opened.id}/bid`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ price: '1000000', pitch: 'hold' }),
+    });
+    const firstBody = await first.json();
+    assert.equal(first.status, 409, JSON.stringify(firstBody));
+    assert.equal(firstBody.code, 'book_persist_failed');
+    assert.equal(firstBody.message, 'Do not pay again. Retry the same request without paying again.');
+    assert.equal(first.headers.get('retry-after'), '5');
+    assert.equal(ctx.ledger.findByRef(ref).settled_amount, undefined);
+    failState = false;
+    const second = await fetch(`${base}/v1/board/jobs/${opened.id}/bid`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ price: '900000', pitch: 'retry' }),
+    });
+    const secondBody = await second.json();
+    assert.notEqual(second.status, 500, JSON.stringify(secondBody));
+    assertJobOwed(ctx.ledger.findByRef(ref));
+    assert.equal(jobStateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.appendFileSync.mock.restore();
+    resetUsageSettledHealthForTest();
+    config.x402.payTo = prev;
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
 });

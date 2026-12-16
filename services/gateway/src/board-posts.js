@@ -18,6 +18,7 @@ import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { collectedStampHold, presentedStampHold } from './hold-handle.js';
+import { recordBoardStampOverpay } from './stamp-overpay.js';
 import { deriveEvidence, BOOK_EVIDENCE } from './usage-settled.js';
 
 export const BOARD_TYPE_ENDPOINT_REPORT = 'endpoint_report';
@@ -840,7 +841,7 @@ async function writeStampRow(ledger, { agentId, taskId, stamp, parentRef, purpos
   const paymentRef = waived
     ? `waiver:board:${taskId}`
     : (stamp.settlement?.paymentRef || null);
-  return await ledger.recordBoardEvent({
+  const written = await ledger.recordBoardEvent({
     agentId,
     kind: 'board_stamp',
     taskId,
@@ -857,6 +858,15 @@ async function writeStampRow(ledger, { agentId, taskId, stamp, parentRef, purpos
       fee_units: String(STAMP_FEE_UNITS),
     },
   });
+  recordBoardStampOverpay(ledger, {
+    written,
+    waived,
+    paidAmount: stamp?.settlement?.amount,
+    payer: stamp?.settlement?.payer || stamp?.settlement?.payerWallet || null,
+    paymentRef,
+    taskId,
+  });
+  return written;
 }
 
 async function writePostRow(ledger, { agentId, post, phase }) {
@@ -1076,6 +1086,13 @@ export async function createEndpointReport(body = {}, deps = {}) {
   if (!freeRepost) {
     const ledgerHit = typeof ledger?.findByRef === 'function' && ledger.findByRef(stampRef);
     if (posts.isStampUsed(stampRef) || ledgerHit) {
+      recordBoardStampOverpay(ledger, {
+        written: { ok: false, code: 'duplicate_ref' },
+        waived: stamp.waived === true,
+        paidAmount: stamp.settlement?.amount,
+        payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
+        paymentRef: stampRef,
+      });
       return fail(409, 'duplicate_stamp', 'This stamp already backs a post');
     }
     if (backing === BACKING_STAMP) receiptKey = stampRef;
