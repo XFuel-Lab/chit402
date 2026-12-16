@@ -39,8 +39,15 @@ function restoreOnce() {
   restore();
 }
 
-process.on('SIGINT', () => { restoreOnce(); process.exit(130); });
-process.on('SIGTERM', () => { restoreOnce(); process.exit(143); });
+let activePid = 0;
+function killGroup(pid) {
+  if (!pid) return;
+  try { process.kill(-pid, 'SIGKILL'); } catch { /* already gone */ }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+}
+
+process.on('SIGINT', () => { killGroup(activePid); restoreOnce(); process.exit(130); });
+process.on('SIGTERM', () => { killGroup(activePid); restoreOnce(); process.exit(143); });
 process.on('exit', () => { restoreOnce(); });
 
 function textOf(file) {
@@ -77,8 +84,10 @@ function runTests() {
         ISSUER_TEST_KEY: '1',
         ISSUER_HISTORY_TEST_ROTATION: 'true',
       },
+      detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    activePid = child.pid;
     let out = '';
     const take = (buf) => {
       out += buf.toString();
@@ -91,11 +100,12 @@ function runTests() {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (activePid === child.pid) activePid = 0;
       const match = out.match(/^not ok \d+ - (.+)$/m);
       resolve({ ...result, killing: match ? match[1].trim() : null });
     };
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
+      killGroup(child.pid);
       finish({ code: 124, timedOut: true, killing: 'timeout' });
     }, TIMEOUT_MS);
     child.on('exit', (code) => finish({ code: code ?? 1, timedOut: false }));
@@ -103,55 +113,33 @@ function runTests() {
   });
 }
 
-const POST_CALL = `  recordBoardStampOverpay(ledger, {
-    written,
-    waived,
-    paidAmount: stamp?.settlement?.amount,
-    payer: stamp?.settlement?.payer || stamp?.settlement?.payerWallet || null,
-    paymentRef,
-    taskId,
-  });`;
+const POST_CALL = `  recordOwed(ledger, stamp, stamped, stampRef);
+  return postedResult(post, stampTaskId, stamp.waived === true);`;
 
-const EARLY_CALL = `      recordBoardStampOverpay(ledger, {
-        written: { ok: false, code: 'duplicate_ref' },
-        waived: stamp.waived === true,
-        paidAmount: stamp.settlement?.amount,
-        payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
-        paymentRef: stampRef,
-      });`;
+const EARLY_CALL = `      recordOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, stampRef);`;
 
-const JOB_CALL = `  recordBoardStampOverpay(ledger, {
-    written: jobStamp,
-    waived: stamp.waived === true,
-    paidAmount: stamp.settlement?.amount,
-    payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
-    paymentRef: ref,
-    taskId,
-  });`;
+const JOB_CALL = `  recordJobOwed(ledger, stamp, jobStamp, ref, taskId);
+  return jobResult(job, baseUrl);`;
 
-const BID_CALL = `  recordBoardStampOverpay(ledger, {
-    written: bidStamp,
-    waived: stamp.waived === true,
-    paidAmount: stamp.settlement?.amount,
-    payer: stamp.settlement?.payer || stamp.settlement?.payerWallet || null,
-    paymentRef: ref,
-    taskId,
-  });`;
+const BID_CALL = `  recordJobOwed(ledger, stamp, bidStamp, ref, taskId);
+  return { ok: true, status: existing ? 200 : 201, body: { job: toPublicJob(job), bid_id: bid.id } };`;
 
-const MARK_CALL = `  return markOverpayOwed(ledger, {
-    taskId: id,
-    settled,
-    excess,
-    payer: knownPayer,
-    paymentRef: paymentRef != null ? String(paymentRef) : null,
-  });`;
+const MARK_CALL = `    const recorded = markOverpayOwed(ledger, {
+      taskId: id,
+      settled,
+      excess,
+      payer: knownPayer,
+      paymentRef: refText,
+    });
+    if (recorded && recorded.ok === true) pendingOwed.delete(id);
+    return recorded;`;
 
 const mutants = [
   {
     name: 'delete the post stamp owed-row call',
     file: 'src/board-posts.js',
     from: POST_CALL,
-    to: '',
+    to: '  return postedResult(post, stampTaskId, stamp.waived === true);',
     required: true,
   },
   {
@@ -165,14 +153,14 @@ const mutants = [
     name: 'delete the job stamp owed-row call',
     file: 'src/board-jobs.js',
     from: JOB_CALL,
-    to: '',
+    to: '  return jobResult(job, baseUrl);',
     required: true,
   },
   {
     name: 'delete the bid stamp owed-row call',
     file: 'src/board-jobs.js',
     from: BID_CALL,
-    to: '',
+    to: '  return { ok: true, status: existing ? 200 : 201, body: { job: toPublicJob(job), bid_id: bid.id } };',
     required: true,
   },
   {
@@ -226,6 +214,27 @@ const mutants = [
     required: true,
   },
   {
+    name: 'treat a different case as the same payment',
+    file: 'src/stamp-overpay.js',
+    from: '  return entry.payment_ref === String(paymentRef);',
+    to: '  return String(entry.payment_ref).toLowerCase() === String(paymentRef).toLowerCase();',
+    required: true,
+  },
+  {
+    name: 'treat a payment prefix as the same payment',
+    file: 'src/stamp-overpay.js',
+    from: '  return entry.payment_ref === String(paymentRef);',
+    to: '  return String(entry.payment_ref).startsWith(String(paymentRef));',
+    required: true,
+  },
+  {
+    name: 'treat a longer payment as the same payment',
+    file: 'src/stamp-overpay.js',
+    from: '  return entry.payment_ref === String(paymentRef);',
+    to: '  return String(paymentRef).startsWith(String(entry.payment_ref || \'\'));',
+    required: true,
+  },
+  {
     name: 'record on a duplicate write for a different payment',
     file: 'src/stamp-overpay.js',
     from: `  if (written.ok === true && written.duplicate === true) {
@@ -254,7 +263,7 @@ ${MARK_CALL}
   {
     name: 'turn a state-line persist failure into a bare 500',
     file: 'src/stamp-overpay.js',
-    from: "  if (!err || err.code !== 'persist_failed') return null;",
+    from: "  if (!err || err.code !== 'persist_failed' || err.owed_line !== true) return null;",
     to: '  return null;',
     required: true,
   },
@@ -341,20 +350,29 @@ stampLines.forEach((line, index) => {
 });
 
 const EQUIVALENT = new Map([
-  ['delete src/stamp-overpay.js:23', 'samePayment is only called with a row, and a missing ref does not equal a stored ref'],
-  ['flip src/stamp-overpay.js:23 || to &&', 'a present row does not take the empty-row return'],
-  ['delete src/stamp-overpay.js:28', 'every board call passes the write result'],
-  ['flip src/stamp-overpay.js:29 && to ||', 'a successful write and a same-payment duplicate both resolve to that row task id'],
-  ['delete src/stamp-overpay.js:33', 'a duplicate write result is also ok, so the next branch returns the same task id'],
-  ['flip src/stamp-overpay.js:36 || to &&', 'the write result task id and the caller task id match on a fresh stamp row'],
-  ['delete src/stamp-overpay.js:39', 'the duplicate-ref branch runs with a ledger and a payment ref'],
-  ['flip src/stamp-overpay.js:39 || to &&', 'the duplicate-ref branch runs with a ledger and a payment ref'],
-  ['delete src/stamp-overpay.js:45', 'a write result that is not ok and not a duplicate ref leaves the task id empty either way'],
-  ['delete src/stamp-overpay.js:70', 'the existing helper writes nothing when the task id is missing'],
-  ['delete src/stamp-overpay.js:71', 'a waived board stamp row is stored uncollected, and the existing helper writes nothing unless the row is collected'],
-  ['flip src/stamp-overpay.js:78 && to ||', 'an empty payer is dropped by the existing helper, which uses the row payer'],
-  ['delete src/stamp-overpay.js:84', 'the stamp row already carries the payment ref, which the existing helper copies onto the state line'],
-  ['flip src/stamp-overpay.js:97 && to ||', 'the state-line error carries a string payment ref on this path'],
+  ['delete src/stamp-overpay.js:31', 'samePayment is only called with a row, and a missing ref does not equal a stored ref'],
+  ['flip src/stamp-overpay.js:31 || to &&', 'a present row does not take the empty-row return'],
+  ['delete src/stamp-overpay.js:57', 'every board call passes the write result'],
+  ['flip src/stamp-overpay.js:58 && to ||', 'a successful write and a same-payment duplicate both resolve to that row task id'],
+  ['delete src/stamp-overpay.js:62', 'a duplicate write result is also ok, so the next branch returns the same task id'],
+  ['flip src/stamp-overpay.js:65 || to &&', 'the write result task id and the caller task id match on a fresh stamp row'],
+  ['delete src/stamp-overpay.js:68', 'the duplicate-ref branch runs with a ledger and a payment ref'],
+  ['flip src/stamp-overpay.js:68 || to &&', 'the duplicate-ref branch runs with a ledger and a payment ref'],
+  ['delete src/stamp-overpay.js:74', 'a write result that is not ok and not a duplicate ref leaves the task id empty either way'],
+  ['delete src/stamp-overpay.js:99', 'the existing helper writes nothing when the task id is missing'],
+  ['delete src/stamp-overpay.js:100', 'a waived board stamp row is stored uncollected, and the existing helper writes nothing unless the row is collected'],
+  ['flip src/stamp-overpay.js:112 && to ||', 'an empty payer is dropped by the existing helper, which uses the row payer'],
+  ['delete src/stamp-overpay.js:121', 'the stamp row already carries the payment ref, which the existing helper copies onto the state line'],
+  ['flip src/stamp-overpay.js:141 && to ||', 'the state-line error carries a string payment ref on this path'],
+  ['delete src/stamp-overpay.js:22', 'callers pass a stamp task id'],
+  ['flip src/stamp-overpay.js:39 && to ||', 'a string payer is unchanged, and an empty payer is dropped again before the state line'],
+  ['delete src/stamp-overpay.js:47', 'a waived stamp has no digit amount, so the next check returns'],
+  ['flip src/stamp-overpay.js:123 && to ||', 'the helper returns an object, so the pending entry is still dropped'],
+  ['delete src/stamp-overpay.js:124', 'callers do not use the return value'],
+  ['flip src/stamp-overpay.js:126 && to ||', 'the hold still requires a state-line persist failure'],
+  ['delete src/stamp-overpay.js:127', 'the only throw after the pending entry is stored is the state-line persist failure, which keeps it'],
+  ['flip src/stamp-overpay.js:139 || to &&', 'a caught error is an object, and the hold still requires the owed-line flag'],
+  ['delete src/stamp-overpay.js:151', 'the hold handle does not throw on this path, so the fallback is not used'],
 ]);
 
 const seen = new Set();
@@ -431,7 +449,7 @@ for (const row of survived) console.log(`  survived: ${row.name} :: ${row.killin
 console.log(`equivalent ${equivalent.length}`);
 for (const row of equivalent) console.log(`  equivalent: ${row.name} :: ${row.reason}`);
 console.log(`new/changed mutation score ${killed.length}/${scored} = ${(score * 100).toFixed(1)}%`);
-console.log('ingest ineligible-row mutant: not run; the ingest path is unchanged');
+console.log('the ingest path is tracked separately');
 if (drifted.length) {
   console.log(`hash mismatch: ${drifted.join(', ')}`);
   process.exit(1);
