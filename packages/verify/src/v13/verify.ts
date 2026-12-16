@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchNoRedirect } from '../fetch-guard.js';
+import { assertOnline, enterOffline } from '../offline.js';
 import {
   extensionNarrowsBundle,
   historyPrefixExtends,
@@ -61,6 +62,8 @@ export interface V13Options {
   issuerHistoryBytes?: string | null;
   trustedKids?: readonly string[];
   fetchImpl?: typeof fetch;
+  /** Do not open a socket. A check that needs the network is not checked. */
+  offline?: boolean;
   rpcUrl?: string | null;
   rpcUrls?: readonly string[] | null;
   env?: NodeJS.ProcessEnv;
@@ -643,6 +646,7 @@ async function fetchLive(
 ): Promise<{ doc: IssuerHistoryDocument | null; refused: string | null }> {
   if (hermetic() && !fetchImpl) return { doc: null, refused: null };
   try {
+    assertOnline('fetchLive');
     const res = await fetchNoRedirect(LIVE_HISTORY_URL, { signal: AbortSignal.timeout(800) }, fetchImpl);
     if (!res.ok) return { doc: null, refused: null };
     const text = await res.text();
@@ -857,6 +861,16 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
 }
 
 export async function verifyV13Document(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
+  if (options.offline !== true) return verifyV13DocumentNow(receipt, options);
+  const leave = enterOffline();
+  try {
+    return await verifyV13DocumentNow(receipt, options);
+  } finally {
+    leave();
+  }
+}
+
+async function verifyV13DocumentNow(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
   const version = packageVersion();
   const publish = (result: V13Result): VerifyVerdict => {
     if (options.anchorBlockOut) options.anchorBlockOut.block = result.anchorBlock;

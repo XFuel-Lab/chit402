@@ -1,0 +1,17 @@
+[
+  {"id": "fetchNoRedirect", "file": "src/fetch-guard.ts", "find": "assertOnline('fetchNoRedirect');"},
+  {"id": "jsonRpc", "file": "src/rpc-deadline.ts", "find": "assertOnline('jsonRpc');"},
+  {"id": "base-payer", "file": "src/base-payer.ts", "find": "assertOnline('base-payer');"},
+  {"id": "solana-payer", "file": "src/solana-payer.ts", "find": "assertOnline('solana-payer');"},
+  {"id": "anchor-rpc", "file": "src/anchor-witness.ts", "find": "assertOnline('anchor-rpc');"},
+  {"id": "jwks", "file": "src/index.ts", "find": "assertOnline('jwks');"},
+  {"id": "issuer-history", "file": "src/issuer-history.ts", "find": "assertOnline('issuer-history');"},
+  {"id": "issuer-history-live", "file": "src/issuer-history.ts", "find": "assertOnline('issuer-history-live');"},
+  {"id": "fetchLive", "file": "src/v13/verify.ts", "find": "assertOnline('fetchLive');"},
+  {"id": "log-proof", "file": "src/check-input.ts", "find": "assertOnline('log-proof');"},
+  {"id": "log-shell", "file": "src/check-input.ts", "find": "assertOnline('log-shell');"},
+  {"id": "receipt-fetch", "file": "src/check-input.ts", "find": "assertOnline('receipt-fetch');"},
+  {"id": "preimage", "file": "src/preimage.ts", "find": "assertOnline('preimage');"},
+  {"id": "public-payment", "file": "src/public-payment.ts", "find": "assertOnline('public-payment');"},
+  {"id": "nullifier", "file": "src/index.ts", "find": "assertOnline('nullifier');"}
+]

@@ -7,6 +7,7 @@
  */
 
 import { getAddress, type TransactionReceipt } from 'ethers';
+import { assertOnline } from './offline.js';
 import { jsonRpc, rpcFailureReason } from './rpc-deadline.js';
 
 /** ERC-20 Transfer(address,address,uint256) topic. */
@@ -144,6 +145,7 @@ export async function fetchBaseTransactionReceipt(
   txHash: string,
   rpcUrl?: string,
 ): Promise<TransactionReceipt | null> {
+  assertOnline('base-payer');
   const raw = await jsonRpc(resolveRpcUrl(rpcUrl), 'eth_getTransactionReceipt', [txHash]);
   if (raw == null) return null;
   if (typeof raw !== 'object') throw new Error('rpc_error: receipt was not an object');

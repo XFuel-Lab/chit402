@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { jcsCanonicalize } from './jcs.js';
 import { prepareExternalText, strictTextRefuse } from './v13/json-keys.js';
 import { fetchNoRedirect } from './fetch-guard.js';
+import { assertOnline } from './offline.js';
 import {
   verifyIssuerJws,
   ISSUER_JWS_TYP,
@@ -507,6 +508,7 @@ async function loadIssuerHistoryBody({
     };
   }
   try {
+    assertOnline('issuer-history');
     const res = await fetchNoRedirect(url, { signal: AbortSignal.timeout(4000) }, fetchImpl);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     raw = await res.text();
@@ -1175,6 +1177,7 @@ export async function resolveIssuerHistory({
     }
     if (hostOk) {
       try {
+        assertOnline('issuer-history-live');
         const res = await fetchNoRedirect(liveUrl, { signal: AbortSignal.timeout(timeoutMs) }, fetchImpl);
         if (res.ok) {
           const bytes = await res.text();

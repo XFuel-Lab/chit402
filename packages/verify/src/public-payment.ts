@@ -13,6 +13,7 @@
  * An RPC that does not answer, errors, or returns null is could_not_check.
  */
 
+import { assertOnline } from './offline.js';
 import { jsonRpc } from './rpc-deadline.js';
 import { BASE_RPC_URL, ERC20_TRANSFER_TOPIC } from './base-payer.js';
 import { BASE_ANCHOR_MIN_CONFIRMATIONS } from './anchor-witness.js';
@@ -62,6 +63,7 @@ export async function verifyPublicBasePayment(input: PublicPaymentInput): Promis
   let chainId: unknown;
   let tip: unknown;
   try {
+    assertOnline('public-payment');
     receipt = await jsonRpc(url, 'eth_getTransactionReceipt', [txHash]) as RpcReceipt | null;
     chainId = await jsonRpc(url, 'eth_chainId', []);
     tip = await jsonRpc(url, 'eth_blockNumber', []);

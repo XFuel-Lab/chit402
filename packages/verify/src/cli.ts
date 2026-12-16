@@ -3,7 +3,7 @@
  * chit402-verify — receipt verdict.
  *
  * Usage:
- *   chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--served-response <file>] [--served-salt <hex>] [--json]
+ *   chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--served-response <file>] [--served-salt <hex>] [--json] [--offline]
  *
  * Exit codes:
  *   0 = VERIFIED (every check passed, including the on-chain payer check)
@@ -12,7 +12,8 @@
  */
 
 import { readFileSync, realpathSync } from 'node:fs';
-import { checkReceiptInput, packageVersion } from './check-input.js';
+import { checkReceiptInput, classifyReceiptInput, packageVersion } from './check-input.js';
+import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
 import { buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
@@ -25,6 +26,7 @@ Usage:
   chit402-verify - < receipt.json
   chit402-verify <receipt.json> --issuer-history <history.json>
   chit402-verify <receipt.json> --json
+  chit402-verify <receipt.json> --offline
 
 The on-chain payer check runs by default. Exit 0 is VERIFIED only when that
 check ran and passed, with the signature, the key window, the log, and the
@@ -45,6 +47,7 @@ Flags:
   --served-response <file>  Saved response JSON for a served record
   --served-salt <hex>       64 hex characters from the served salt header
   --json                    Print the verdict JSON
+  --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2
   -h, --help
   -V, --version
 
@@ -94,7 +97,7 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
-    if (arg === '--json' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
+    if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
   }
@@ -105,6 +108,7 @@ function parseLocked(argv: string[]): {
   json: boolean;
   help: boolean;
   version: boolean;
+  offline: boolean;
   issuerHistoryFile: string | null;
   releasedFile: string | null;
   servedResponseFile: string | null;
@@ -115,6 +119,7 @@ function parseLocked(argv: string[]): {
     json: false,
     help: false,
     version: false,
+    offline: false,
     issuerHistoryFile: null as string | null,
     releasedFile: null as string | null,
     servedResponseFile: null as string | null,
@@ -135,6 +140,8 @@ function parseLocked(argv: string[]): {
       parsed.servedResponseFile = argv[++i];
     } else if (arg === '--served-salt' && argv[i + 1]) {
       parsed.servedSalt = argv[++i];
+    } else if (arg === '--offline') {
+      parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
       parsed.positionals.push(arg);
     }
@@ -240,6 +247,7 @@ export async function runCli(): Promise<number> {
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
 
   const args = parseLocked(argv);
+  if (args.offline) setOffline(true);
   if (args.version) {
     console.log(`chit402-verify ${packageVersion()}`);
     console.log(formatSupportedReceiptVersions());
@@ -255,6 +263,9 @@ export async function runCli(): Promise<number> {
   }
   if (args.positionals.length !== 1) {
     return lockedError(args.json, 1, 'removed in 0.4: pass one receipt id, url, or file', 'removed_flag');
+  }
+  if (args.offline && classifyReceiptInput(args.positionals[0]) === 'url') {
+    return lockedError(args.json, 2, 'An http or https URL is not read in offline mode.', 'offline_url_input');
   }
 
   let issuerHistoryBytes: string | null = null;
