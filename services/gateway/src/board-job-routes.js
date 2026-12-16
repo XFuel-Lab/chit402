@@ -7,6 +7,7 @@ import { chainCoversPrice, sameQuotedPrice } from './paid-route.js';
 import config from './config.js';
 import { isBindingRefusal, paymentFailureStatus, decisionHoldResult, bindingEnforced, samePayee, setHoldRetryAfter } from './x402-flags.js';
 import { terminalHold, terminalStampHold } from './hold-handle.js';
+import { stampOverpayPersistHold } from './stamp-overpay.js';
 import { withStampAttempt } from './x402-server.js';
 import { testSwitchesOn } from './test-switch.js';
 import { claimFromRequest } from './agent-book.js';
@@ -152,6 +153,13 @@ export function registerBoardJobRoutes(app, deps) {
     return { ok: true, waived: false, settlement: { paymentRef: decision.paymentRef, amount: String(decision.settledAmount), payer: decision.payerWallet || null } };
   }
 
+  function holdPersistFailure(res, err, req) {
+    const held = stampOverpayPersistHold(err, baseUrlFor(req));
+    if (!held) return false;
+    sendResult(res, held);
+    return true;
+  }
+
   function jobDeps(req, actor, extra = {}) {
     return {
       jobs,
@@ -286,6 +294,7 @@ app.post('/v1/board/jobs', async (req, res) => {
       }
       return sendResult(res, result);
     } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board job post failed' });
     }
   });
@@ -318,7 +327,8 @@ app.post('/v1/board/jobs', async (req, res) => {
         ensureStamp: withStampAttempt(async () => await ensureStamp(req, res, apiKey, 'bid'), req, baseUrlFor(req)),
       }));
       return sendResult(res, result);
-    } catch {
+    } catch (err) {
+      if (holdPersistFailure(res, err, req)) return;
       return res.status(500).json({ error: 'internal', message: 'Board bid failed' });
     }
   });

@@ -2404,6 +2404,48 @@ test('a 40-digit paid amount is owed and a 41-digit amount is not stored', async
   fs.rmSync(over.dir, { recursive: true, force: true });
 });
 
+test('register stamp settled at 2001 keeps the fee and records the one-unit difference', async () => {
+  const wallet = Wallet.createRandom();
+  const ref = paymentRef('stamp-2001');
+  const settled = String(BigInt(STAMP_FEE_UNITS) + 1n);
+  const { dir, ledger, result } = await registerStamp(settled, wallet, ref);
+  assert.equal(result.ok, true, result.message);
+  const live = ledger.findByRef(ref);
+  assert.equal(live.amount, String(STAMP_FEE_UNITS));
+  assert.equal(live.collected, true);
+  assert.equal(live.settled_amount, settled);
+  assert.equal(live.refund.refund_status, 'owed');
+  assert.equal(live.refund.amount, '1');
+  assert.equal(live.refund.reason, 'overpaid');
+  assert.equal(live.refund.payer, wallet.address);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a refund one unit above a settled amount of 5000 records the one-unit refused amount', async () => {
+  resetUsageSettledHealthForTest();
+  const dir = privateDir();
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const row = await appendRow(ledger, 'cap-5001', '2000');
+  const entry = ledger.findByTask(row.taskId);
+  ledger.persistStateUpdate(row.taskId, { settled_amount: '5000' });
+  entry.settled_amount = '5000';
+  const before = refundAmountCappedCount();
+  markRefundOwed(ledger, {
+    taskId: row.taskId,
+    amount: '5001',
+    payer: PAYER,
+    paymentRef: row.ref,
+  });
+  const live = ledger.findByTask(row.taskId);
+  assert.equal(live.amount, '5000');
+  assert.equal(live.refund.amount, '5000');
+  assert.equal(live.refund.capped_excess_amount, '1');
+  assert.equal(refundAmountCappedCount() - before, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+  resetUsageSettledHealthForTest();
+});
+
 test('a refund equal to the cap stays at the cap without a refused amount', async () => {
   resetUsageSettledHealthForTest();
   const dir = privateDir();

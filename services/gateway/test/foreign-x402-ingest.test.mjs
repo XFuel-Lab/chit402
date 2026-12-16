@@ -1847,3 +1847,118 @@ test('nano ledger failures after a collected stamp return the same handle', asyn
   assert.match(failed.pending_id, /^[0-9a-f]{32}$/);
   assert.equal(failed.code || failed.error, 'append_failed');
 });
+
+function ingestStampBody(session, txName) {
+  return {
+    payment_required: {
+      resource: 'https://api.grokbot.app/v1/chat/completions',
+      amount: '10000',
+      payTo: '0xGrokBotTreasury',
+    },
+    payment_response: {
+      tx: evmTx(txName),
+      payer: WALLET_A,
+      network: 'base',
+    },
+    session,
+  };
+}
+
+test('an ingest stamp paid above the fee stores the settled amount and does not add an owed refund', async () => {
+  const { registry, ledger, identity } = setupDeps();
+  const exact = await ingestForeignX402(ingestStampBody(identity.session, 'ingest-exact'), {
+    ledger,
+    registry,
+    agentId: identity.agent_id,
+    session: identity.session,
+    verify: verifyOk,
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: 'base:0xingestexact', amount: '2000', payer: WALLET_A },
+    }),
+  });
+  assert.equal(exact.ok, true, exact.message);
+  const exactStamp = ledger.findByRef('base:0xingestexact');
+  assert.equal(exactStamp.event, 'ingest_stamp');
+  assert.equal(exactStamp.amount, '2000');
+  assert.equal(exactStamp.collected, false);
+  assert.equal(exactStamp.settled_amount, undefined);
+  assert.equal(exactStamp.refund, undefined);
+  const exactKeys = Object.keys(exact.body).sort();
+
+  const { registry: registry2, ledger: ledger2, identity: identity2 } = setupDeps();
+  const over = await ingestForeignX402(ingestStampBody(identity2.session, 'ingest-over'), {
+    ledger: ledger2,
+    registry: registry2,
+    agentId: identity2.agent_id,
+    session: identity2.session,
+    verify: verifyOk,
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: 'base:0xingestover', amount: '5000', payer: WALLET_A },
+    }),
+  });
+  assert.equal(over.ok, true, over.message);
+  assert.equal(over.body.stamp_fee, '2000');
+  assert.equal(JSON.stringify(over.body).includes('settled_amount'), false);
+  assert.equal(JSON.stringify(over.body).includes('"refund"'), false);
+  assert.deepEqual(Object.keys(over.body).sort(), exactKeys);
+  const stamp = ledger2.findByRef('base:0xingestover');
+  assert.equal(stamp.event, 'ingest_stamp');
+  assert.equal(stamp.amount, '5000');
+  assert.equal(stamp.collected, false);
+  assert.equal(stamp.settled_amount, undefined);
+  assert.equal(stamp.refund, undefined);
+  assert.equal(ledger2.sumCollectedByAgent(identity2.agent_id), 10000n);
+
+  const waived = await ingestForeignX402(ingestStampBody(identity2.session, 'ingest-waived'), {
+    ledger: ledger2,
+    registry: registry2,
+    agentId: identity2.agent_id,
+    session: identity2.session,
+    verify: verifyOk,
+    ensureStamp: async () => ({ ok: true, waived: true }),
+  });
+  assert.equal(waived.ok, true, waived.message);
+  assert.equal(ledger2.entries.some((entry) => entry.event === 'ingest_stamp' && entry.parent_ref && String(entry.task_id).includes('ingest-waived')), false);
+
+  const odd = await ingestForeignX402(ingestStampBody(identity2.session, 'ingest-odd'), {
+    ledger: ledger2,
+    registry: registry2,
+    agentId: identity2.agent_id,
+    session: identity2.session,
+    verify: verifyOk,
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: 'base:0xingestodd', amount: '12ab', payer: WALLET_A },
+    }),
+  });
+  assert.equal(odd.ok, true, odd.message);
+  const oddRow = ledger2.findByRef('base:0xingestodd');
+  assert.equal(oddRow.amount, '12ab');
+  assert.equal(oddRow.collected, false);
+  assert.equal(oddRow.settled_amount, undefined);
+  assert.equal(oddRow.refund, undefined);
+
+  const missing = await ingestForeignX402(ingestStampBody(identity2.session, 'ingest-missing'), {
+    ledger: ledger2,
+    registry: registry2,
+    agentId: identity2.agent_id,
+    session: identity2.session,
+    verify: verifyOk,
+    ensureStamp: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: 'base:0xingestmissing', payer: WALLET_A },
+    }),
+  });
+  assert.equal(missing.ok, true, missing.message);
+  const missingRow = ledger2.findByRef('base:0xingestmissing');
+  assert.equal(missingRow.amount, '2000');
+  assert.equal(missingRow.collected, false);
+  assert.equal(missingRow.settled_amount, undefined);
+  assert.equal(missingRow.refund, undefined);
+});

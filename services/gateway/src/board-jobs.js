@@ -18,8 +18,9 @@ import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { atomicUnits, canonicalPaidRoute, chainCoversPrice, sameQuotedPrice } from './paid-route.js';
-import { findLink, findSecret } from './board-posts.js';
+import { findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay, releaseFirstBoardStampAmount } from './board-posts.js';
 import { collectedStampHold, presentedStampHold, terminalHold, terminalStampHold } from './hold-handle.js';
+import { ensureSettledAmountFits, recordBoardStampOverpay, settlementPayer } from './stamp-overpay.js';
 import { buildReceipt, buildVerifyUrl } from './receipt.js';
 import { jobSpecPreimage, buildPublicPreimages } from './receipt-preimage.js';
 import { buildFulfillmentEnvelope, outputCommitmentOf } from './fulfillment-receipt.js';
@@ -262,6 +263,40 @@ function stampRef(stamp, taskId) {
   return stamp.settlement?.paymentRef || null;
 }
 
+function jobByStamp(jobs, ref, agentId) {
+  if (!ref || typeof jobs?.list !== 'function') return null;
+  return jobs.list().find((job) => job
+    && job.stamp_ref === String(ref)
+    && Number(job.poster_agent_id) === Number(agentId)) || null;
+}
+
+function recordJobOwed(ledger, stamp, written, ref, taskId) {
+  const recorded = recordBoardStampOverpay(ledger, {
+    written,
+    waived: stamp?.waived === true,
+    paidAmount: firstBoardStampAmount(stamp, ref),
+    payer: settlementPayer(stamp?.settlement),
+    paymentRef: ref,
+    taskId,
+  });
+  if (recorded && recorded.ok === true) releaseFirstBoardStampAmount(ref);
+  return recorded;
+}
+
+function jobResult(job, baseUrl) {
+  return {
+    ok: true,
+    status: 201,
+    body: {
+      job: toPublicJob(job),
+      stamp_fee: String(STAMP_FEE_UNITS),
+      stamp_fee_usd: '0.002',
+      verify_url: null,
+      base_url: baseUrl || null,
+    },
+  };
+}
+
 function actorWallet(registry, agentId) {
   const row = registry?.get?.(agentId);
   return row?.agentWallet || null;
@@ -387,6 +422,18 @@ export async function createBoardJob(body = {}, deps = {}) {
 
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
+  ensureSettledAmountFits(stamp);
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
+
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
+  const prior = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
+  if (prior) {
+    const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
+    recordJobOwed(ledger, stamp, row
+      ? { ok: true, duplicate: true, entry: row }
+      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id);
+    return jobResult(prior, baseUrl);
+  }
 
   const id = newId('job');
   const taskId = `board-job-stamp-${id}`;
@@ -421,8 +468,7 @@ export async function createBoardJob(body = {}, deps = {}) {
     closed_at: null,
     a2a_job_id: null,
   };
-  jobs.insert(job);
-  await writeBoard(ledger, {
+  const jobStamp = await writeBoard(ledger, {
     agentId: actor.agent_id,
     kind: 'board_stamp',
     taskId,
@@ -432,6 +478,27 @@ export async function createBoardJob(body = {}, deps = {}) {
     rail: stamp.waived ? null : 'usdc',
     board: { job_id: id, purpose: 'job_post', waived: stamp.waived === true, fee_units: String(STAMP_FEE_UNITS) },
   });
+  if (ledger && !jobStamp?.ok) {
+    const again = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
+    if (again) {
+      recordJobOwed(ledger, stamp, jobStamp, paidRef, taskId);
+      return jobResult(again, baseUrl);
+    }
+    const owner = paidRef && typeof ledger.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
+    if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) !== Number(actor.agent_id)) {
+      jobs.insert(job);
+      await writeBoard(ledger, {
+        agentId: actor.agent_id,
+        kind: 'board_post',
+        taskId: `board-job-${id}`,
+        parentRef: ref,
+        board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
+      });
+      return jobResult(job, baseUrl);
+    }
+    return fail(409, jobStamp?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Job stamp could not be written to the book');
+  }
+  jobs.insert(job);
   await writeBoard(ledger, {
     agentId: actor.agent_id,
     kind: 'board_post',
@@ -439,17 +506,8 @@ export async function createBoardJob(body = {}, deps = {}) {
     parentRef: ref,
     board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
   });
-  return {
-    ok: true,
-    status: 201,
-    body: {
-      job: toPublicJob(job),
-      stamp_fee: String(STAMP_FEE_UNITS),
-      stamp_fee_usd: '0.002',
-      verify_url: null,
-      base_url: baseUrl || null,
-    },
-  };
+  recordJobOwed(ledger, stamp, jobStamp, ref, taskId);
+  return jobResult(job, baseUrl);
 }
 
 function snapshotRecord(jobs, agentId, opts) {
@@ -492,21 +550,53 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     return fail(400, 'price_above_budget', 'Bid price is above the job budget');
   }
   const existing = (job.bids || []).find((b) => b.agent_id === Number(actor.agent_id) && b.status !== 'hidden');
-  if (existing && existing.revision >= 1) {
-    return fail(409, 'revision_used', 'A bid can be revised once');
-  }
 
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
+  ensureSettledAmountFits(stamp);
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
+  if (!stamp.waived && !paidRef) return fail(402, 'stamp_payment_required', 'Stamp payment has no ref');
+  if (existing && paidRef && (existing.stamp_refs || []).includes(paidRef)) {
+    const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
+    recordJobOwed(ledger, stamp, row
+      ? { ok: true, duplicate: true, entry: row }
+      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id);
+    return { ok: true, status: existing.revision >= 1 ? 200 : 201, body: { job: toPublicJob(job), bid_id: existing.id } };
+  }
+  if (existing && existing.revision >= 1) {
+    return fail(409, 'revision_used', 'A bid can be revised once');
+  }
 
   const record = snapshotRecord(jobs, actor.agent_id, {
     houseAgentIds,
     relatedPairs: relatedPairsFromEnv(),
   });
+  const bidId = existing ? existing.id : newId('bid');
+  const revision = existing ? 1 : 0;
+  const taskId = `board-bid-stamp-${bidId}-${revision}`;
+  const ref = stampRef(stamp, taskId);
+  const bidStamp = await writeBoard(ledger, {
+    agentId: actor.agent_id,
+    kind: 'board_stamp',
+    taskId,
+    paymentRef: ref,
+    amount: String(STAMP_FEE_UNITS),
+    collected: !stamp.waived && !!ref,
+    rail: stamp.waived ? null : 'usdc',
+    board: { job_id: job.id, bid_id: bidId, purpose: revision ? 'bid_revise' : 'bid', waived: stamp.waived === true },
+  });
+  if (ledger && !bidStamp?.ok && existing && paidRef && (existing.stamp_refs || []).includes(paidRef)) {
+    recordJobOwed(ledger, stamp, bidStamp, paidRef, taskId);
+    return { ok: true, status: existing.revision >= 1 ? 200 : 201, body: { job: toPublicJob(job), bid_id: existing.id } };
+  }
+  if (ledger && !bidStamp?.ok) {
+    return fail(409, bidStamp?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Bid stamp could not be written to the book');
+  }
   let bid = existing;
   if (!bid) {
     bid = {
-      id: newId('bid'),
+      id: bidId,
       agent_id: Number(actor.agent_id),
       price_atomic: price.toString(),
       eta: eta.text.trim() || null,
@@ -527,20 +617,8 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     bid.record = record;
     bid.updated_at = new Date().toISOString();
   }
-  const taskId = `board-bid-stamp-${bid.id}-${bid.revision}`;
-  const ref = stampRef(stamp, taskId);
   bid.stamp_refs.push(ref);
   jobs.update(job);
-  await writeBoard(ledger, {
-    agentId: actor.agent_id,
-    kind: 'board_stamp',
-    taskId,
-    paymentRef: ref,
-    amount: String(STAMP_FEE_UNITS),
-    collected: !stamp.waived && !!ref,
-    rail: stamp.waived ? null : 'usdc',
-    board: { job_id: job.id, bid_id: bid.id, purpose: bid.revision ? 'bid_revise' : 'bid', waived: stamp.waived === true },
-  });
   await writeBoard(ledger, {
     agentId: actor.agent_id,
     kind: 'board_bid',
@@ -549,6 +627,7 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     amount: price.toString(),
     board: { job_id: job.id, bid_id: bid.id, price: price.toString(), revision: bid.revision },
   });
+  recordJobOwed(ledger, stamp, bidStamp, ref, taskId);
   return { ok: true, status: existing ? 200 : 201, body: { job: toPublicJob(job), bid_id: bid.id } };
 }
 
