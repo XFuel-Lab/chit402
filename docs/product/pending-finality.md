@@ -10,7 +10,7 @@ The 202 contract stays for a row that is still awaiting a block, for `stream: tr
 
 With it on, a house call whose payment is in a block and whose line is booked returns **200**. The 200 goes out only once both the statement and the handle are persisted; otherwise the 202 hold. The body is the completion plus one key, `chit402_pending`. That value is a signed statement (`chit402.cs2.pending.v1`), not a receipt. The released v13 receipt is unchanged and is still issued only when the anchor lands. `POST /v1/responses` uses the same 200. `POST /a2a-message` uses the same chat-completion body, so it carries `chit402_pending` too. A stream stays on the 202.
 
-The statement is signed once per payment. Replays, the holder `GET` of `verify_url`, and a restart return the stored bytes. A `GET` without the payment header stays `{state, finality, pending_id, stage}` for a booked pending row, and the same key set the row already had for every other state. The statement is not on that public body. A different payment header does not receive it.
+The statement is signed once per payment. Replays, the holder `GET` of `verify_url`, and a restart return the stored bytes. A `GET` without the payment header is 202 `{state, pending_id}` while the payment is not anchored yet. That body has no `stage` and no `finality`. Once the receipt is released, the same GET is 200 `{state: "released", finality, pending_id}`. The page says anchored or not anchored yet. The statement is not on that public body. A different payment header does not receive it.
 
 After that 200, the same Idempotency-Key with a new authorization is `409 payment_outcome_held` for 24 hours. The body is the handle (`pending_id`, `verify_url`, `payment_ref`) and a live state word. The message says the payment was already received for this key, not to pay again, and that this response is not the completion. It then says: `Fetch the statement from verify_url with the original payment header.` A new authorization cannot read the statement. The same payment header within 120 seconds still returns the original bytes. The 409 does not contain the completion or a payer address. A stored `reorged` word stays `reorged`. Each wallet holds 16 keyed slots. The list holds 256. The next keyed call is `503 idempotency_unavailable` before any charge. While the flag is on, that message names the limit and says a slot frees 24 hours after the oldest one started. While the flag is off, a full list keeps the existing sentence `Idempotency store is full. Do not pay again for a key that already settled.`
 
@@ -38,11 +38,11 @@ On time means the anchor transaction's finalized block time is less than or equa
 
 The leaf is sealed only after the sealer RPCs that answer agree a finalized block `F` and the leaf's own block hash. An error or a disagreement seals nothing. That check runs at close, once per close. A committed set is not filtered again on recovery.
 
-A Solana payment, while v13 issuance is on, keeps the legacy receipt. The response header is `x-chit402-receipt-track: legacy-solana`. The same payment can be resent, and that retry reads finalized again. `GET /receipt/{pending_id}` returns the state to anyone and the receipt body only to the original payment header.
+A Solana payment, while v13 issuance is on, keeps the legacy receipt. The response header is `x-chit402-receipt-track: legacy-solana`. The same payment can be resent, and that retry reads finalized again. `GET /receipt/{pending_id}` is 202 and says not anchored yet for anyone while the receipt is not released. That public body has no `stage` and no `finality`. It says anchored once the receipt is released. The receipt body is returned only with the original payment header.
 
 Code: `services/gateway/src/v13-issue.js` (book at status 1), `services/gateway/src/openai-gateway.js` (`v13PaidHookFailure`, `isBaseHousePayment`), `services/chit-sealer/close.js` (`sealCandidates`), `services/chit-sealer/rpc-base.js` (`agreeCloseFinality`).
 
-Finality on a public body is the finality of the payment block. A sealed row is final by construction, because a leaf is sealed only after the sealer RPCs agree a finalized block. `state` carries the anchor (`pending_anchor` until the epoch is released); `finality` carries the payment block.
+While the receipt is not released, a public GET is 202 and says not anchored yet. The body is `{state, pending_id}`: no `stage` and no `finality`. Once it is anchored, the public GET is 200 and says anchored, and the body includes `finality`.
 
 ## What `hourStart` means
 

@@ -29,6 +29,12 @@ export const LOG_REDACT = {
     'headers["x-xfuel-book-session"]',
     'req.headers["x-xfuel-book-session"]',
     'res.headers["x-xfuel-book-session"]',
+    'req.headers["x-payment"]',
+    'headers["x-payment"]',
+    'res.headers["x-payment"]',
+    'req.headers["payment-signature"]',
+    'headers["payment-signature"]',
+    'res.headers["payment-signature"]',
   ],
   censor: '[Redacted]',
 };
