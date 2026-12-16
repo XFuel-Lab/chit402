@@ -133,7 +133,7 @@ test('the shipped snapshot is signed and chain-checked', () => {
   const onDisk = JSON.parse(readFileSync(snapshotPath, 'utf8'));
   assert.equal(loaded.document.head_hash, onDisk.head_hash);
   assert.equal(BUNDLED_HISTORY_AS_OF, '2026-10-14');
-  assert.equal(loaded.document.version, 2);
+  assert.equal(loaded.document.version, 3);
   assert.equal(loaded.document.head_hash, '349d7bb495bad55aaa25d05ee91134575e6e7d300795b37b41f4bcf29af80f0e');
   const signed = verifyIssuerHistoryDocument(loaded.document, { trustedKids: [PRODUCTION_KID] });
   assert.equal(signed.valid, true, signed.reason);
@@ -160,8 +160,10 @@ test('a live body must prefix-extend the bundled snapshot', async () => {
     },
   });
   assert.equal(calls, 1);
-  assert.equal(live.source, 'live');
-  assert.equal(live.asOf, null);
+  // The production document carries contracts. A live copy of those bytes is
+  // extension_adds_contract, so the bundled document stands.
+  assert.equal(live.source, 'bundled');
+  assert.equal(live.asOf, '2026-10-14');
   assert.equal(live.headHash, bundled.document.head_hash);
 
   const moved = structuredClone(bundled.document);

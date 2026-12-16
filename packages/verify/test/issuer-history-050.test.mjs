@@ -46,7 +46,8 @@ const TYP = 'chit402-issuer-history+jwt';
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const bundledBytes = readFileSync(snapshotPath, 'utf8');
 const bundled = JSON.parse(bundledBytes);
-const V2_PIN = Object.freeze({ hash: sha256(bundledBytes), version: 2, seq: 2 });
+const v2FileBytes = readFileSync(join(pkgDir, 'issuer-history.v2.snapshot.json'), 'utf8');
+const V2_PIN = Object.freeze({ hash: sha256(v2FileBytes), version: 2, seq: 2 });
 
 function jcs(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -236,8 +237,8 @@ test('assemble plus a test-key signature verifies and contracts round-trip', () 
 
 test('check exits 1 for each publish refusal', () => {
   const bundledRun = spawnSync(process.execPath, [helper, 'check'], { encoding: 'utf8' });
-  assert.equal(bundledRun.status, 1);
-  assert.match(bundledRun.stderr, /contracts\[\] is missing/);
+  assert.equal(bundledRun.status, 0, bundledRun.stderr);
+  assert.match(bundledRun.stdout, /issuer-history ok/);
 
   const basePayload = {
     schema: bundled.schema,
@@ -300,7 +301,7 @@ test('check exits 1 for each publish refusal', () => {
 
   const unset = runCheck(withPayload(ready, basePayload, PROD), []);
   assert.equal(unset.status, 1);
-  assert.match(unset.stderr, /genesisHourStart is not set/);
+  assert.match(unset.stderr, /does not match the expected hour/);
 
   const blankGenesis = runCheck(withPayload(ready, basePayload, PROD), ['--expect-genesis', '']);
   assert.equal(blankGenesis.status, 1);
@@ -396,7 +397,8 @@ test('prepublishOnly runs issuer-history check and the helper usage is unchanged
 test('a v1 pin and a v2 pin still resolve, and a later body stands in for v2', async () => {
   assert.equal(V2_PIN.hash, 'b5ecff74a0c5a493268c100ab164b641a5cb2bed8792d0526a997d9d5aa7b07d');
   const loaded = loadBundledIssuerHistory();
-  assert.equal(sha256(loaded.bytes), V2_PIN.hash);
+  assert.equal(sha256(loaded.bytes), 'b3e3466d593d6d307641201ce1b25e83b01f97d94bbee1bee60afb35a7ec6096');
+  assert.equal(loaded.document.version, 3);
   const receiptRef = { verify_url: 'https://example.test/receipt/pin' };
   const issuedAt = '2026-10-08T05:32:21Z';
   const v2 = await checkReceiptIssuerHistory(receiptRef, {
@@ -408,7 +410,7 @@ test('a v1 pin and a v2 pin still resolve, and a later body stands in for v2', a
     requirePin: true,
   });
   assert.equal(v2.ok, true, v2.reason);
-  assert.equal(v2.document.version, 2);
+  assert.equal(v2.document.version, 3);
 
   const v1Bytes = readFileSync(join(pkgDir, 'issuer-history.v1.snapshot.json'), 'utf8');
   const v1Pin = { hash: sha256(v1Bytes), version: 1, seq: 1 };

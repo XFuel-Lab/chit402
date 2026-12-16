@@ -851,6 +851,27 @@
    },
    "pr": "#629 verify/widen-gate-paths",
    "spec": "record the pinned cause in the baseline row (declarations.frozen.json); outcome unchanged"
+  },
+  {
+   "case": "version-v10-claims-signed-as-v6-after-window",
+   "path": "library",
+   "kind": "tighten",
+   "to": {
+    "exit": 1,
+    "result": "invalid",
+    "reason": "version_window_closed",
+    "checks": {
+     "signature": "pass",
+     "key_window": "fail",
+     "payment_binding": "could_not_check",
+     "log_inclusion": "could_not_check",
+     "anchor": "could_not_check",
+     "shape": "pass"
+    },
+    "overall": "failed"
+   },
+   "pr": "#768",
+   "spec": "production-signed version windows refuse a v6 iat after the v6 window (exit 2 log_unreachable to exit 1). This case was not verified."
   }
  ]
 }

@@ -73,26 +73,18 @@ const bundledBody = () => {
 
 // ---------- the bundled document ----------
 
-test('the bundled windows document is the pinned, test-signed one', () => {
+test('the bundled windows document is the pinned production-signed one', () => {
   const bytes = readFileSync(windowsPath, 'utf8').replace(/\r\n/g, '\n');
   assert.equal(createHash('sha256').update(bytes).digest('hex'), VERSION_WINDOWS_SHA256);
   const w = loadBundledVersionWindows();
   assert.equal(w.ok, true, w.reason);
-  // PR builds carry a test signature; the signing ceremony replaces it and
-  // the publish check refuses anything else.
-  assert.equal(w.signature, 'not_production');
-  assert.match(w.signed_kid, /^test-version-windows-/);
-  assert.notEqual(w.signed_kid, VERSION_WINDOWS_PRODUCTION_KID);
+  assert.equal(w.signature, 'production');
+  assert.equal(w.signed_kid, VERSION_WINDOWS_PRODUCTION_KID);
 });
 
-test('the publish check refuses the test-signed document', () => {
-  let failed = null;
-  try {
-    execFileSync(process.execPath, [helper, 'check'], { stdio: 'pipe' });
-  } catch (err) {
-    failed = String(err.stderr);
-  }
-  assert.match(failed ?? '', /not signed by the production issuer key/);
+test('the publish check accepts the production-signed document', () => {
+  const out = execFileSync(process.execPath, [helper, 'check'], { encoding: 'utf8' });
+  assert.match(out, /version-windows\.json ok: production-signed/);
 });
 
 test('every registry version outside the L1 list has exactly one window', () => {
@@ -208,15 +200,17 @@ const trust = { jwks: { keys: [kp.jwk] }, trustedKids: [kp.kid] };
 // not enforced. These cases pass windows through the library-only test seam.
 const seamOpts = (windows) => ({ ...trust, [TEST_SNAPSHOT]: { versionWindows: windows } });
 
-test('outside tests a test-signed bundled document is not enforced: no new refusal', async () => {
-  assert.equal(loadBundledVersionWindows().signature, 'not_production');
-  assert.equal(activeVersionWindows(), null);
+test('the production-signed bundled document is enforced: a closed window is refused', async () => {
+  assert.equal(loadBundledVersionWindows().signature, 'production');
+  assert.equal(activeVersionWindows()?.signature, 'production');
   const late = signedReceipt({ task_id: 'xfuel-00000000-0000-4000-8000-0000000000c4', payload_version: 7, iat: Date.parse('2026-10-20T00:00:00Z') / 1000, payment });
   const res = await verifyReceipt(late, trust);
   assert.equal(res.issuer_signature.valid, true);
-  assert.equal(res.errors.some((e) => /version_window|issued_at_missing/.test(e)), false, res.errors.join('; '));
+  assert.equal(res.issuer_history.reason, 'version_window_closed');
+  assert.equal(res.verdict.exit_code, 1);
   const noIat = await verifyReceipt(signedReceipt({ task_id: 'xfuel-00000000-0000-4000-8000-0000000000c5', payload_version: 9, payment }), trust);
-  assert.equal(noIat.errors.some((e) => /version_window|issued_at_missing/.test(e)), false);
+  assert.equal(noIat.issuer_history.reason, 'issued_at_missing');
+  assert.equal(noIat.verdict.exit_code, 1);
 });
 
 test('enforcement: production-signed is enforced, test-signed only through the test option, a failed parse never', () => {

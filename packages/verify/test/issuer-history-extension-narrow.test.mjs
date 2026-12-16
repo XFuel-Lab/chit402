@@ -32,7 +32,7 @@ const { jwkThumbprint } = await import('../dist/jws.js');
 const Eip = await import('../dist/eip712.js');
 
 const PRODUCTION_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
-const SNAPSHOT_SHA256 = 'b5ecff74a0c5a493268c100ab164b641a5cb2bed8792d0526a997d9d5aa7b07d';
+const SNAPSHOT_SHA256 = 'b3e3466d593d6d307641201ce1b25e83b01f97d94bbee1bee60afb35a7ec6096';
 const V1_SNAPSHOT_SHA256 = 'e20d606904df1fe71ab96d8f71100d50ce1a3686fa099b3af3d92b8d8b79f1e8';
 const LEGACY_ALLOWLIST_SHA256 = 'ee1498f90cc098b62fdd54dc4378b63d8951366dd9810295f9db8f964d10f3e9';
 const HONEST_JSON = `{
@@ -882,7 +882,7 @@ test('CLI: --issuer-history with an add-key extension exits with main\'s invalid
     published_at: '2026-10-01T00:00:00.000Z',
     anchors: {
       base: { status: 'anchored', tx: anchorTx, calldata: `0x${root}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
-      solana: { status: 'pending' },
+      solana: { status: 'pending', signature: 'narrow-log-time' },
     },
   };
   const head = sealHead(headBody, k1);
@@ -906,7 +906,20 @@ test('CLI: --issuer-history with an add-key extension exits with main\'s invalid
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const hash = msg.params?.[0];
         let result = null;
-        if (msg.method === 'eth_chainId') result = '0x2105';
+        if (msg.method === 'getTransaction' && hash === 'narrow-log-time') {
+          result = {
+            blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000),
+            meta: { err: null },
+            transaction: {
+              message: {
+                instructions: [{
+                  program: 'spl-memo',
+                  parsed: `chit402:root:v1:test:2026-10-01:${root}:${'00'.repeat(32)}`,
+                }],
+              },
+            },
+          };
+        } else if (msg.method === 'eth_chainId') result = '0x2105';
         else if (msg.method === 'eth_blockNumber') result = '0x80';
         else if (msg.method === 'eth_getTransactionByHash' && hash === anchorTx) {
           result = { hash: anchorTx, input: `0x${root}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };

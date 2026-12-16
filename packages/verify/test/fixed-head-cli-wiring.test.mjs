@@ -123,7 +123,7 @@ const headClaims = {
   published_at: PUBLISHED_AT,
   anchors: {
     base: { status: 'anchored', tx: ANCHOR_TX, calldata: `0x${root}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
-    solana: { status: 'pending' },
+    solana: { status: 'pending', signature: 'fixed-head-log-time' },
   },
 };
 const headSig = { alg: 'ES256', typ: 'chit402-tree-head+jwt', kid: key.kid };
@@ -179,7 +179,20 @@ before(async () => {
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const hash = msg.params?.[0];
         let result = null;
-        if (msg.method === 'eth_chainId') result = '0x2105';
+        if (msg.method === 'getTransaction' && hash === 'fixed-head-log-time') {
+          result = {
+            blockTime: Math.floor(Date.parse('2026-09-10T12:00:00Z') / 1000),
+            meta: { err: null },
+            transaction: {
+              message: {
+                instructions: [{
+                  program: 'spl-memo',
+                  parsed: `chit402:root:v1:test:2026-09-10:${root}:${'00'.repeat(32)}`,
+                }],
+              },
+            },
+          };
+        } else if (msg.method === 'eth_chainId') result = '0x2105';
         else if (msg.method === 'eth_blockNumber') result = '0x80';
         else if (msg.method === 'eth_getTransactionByHash' && hash === ANCHOR_TX) {
           result = { hash: ANCHOR_TX, input: `0x${root}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };
@@ -217,7 +230,7 @@ function holderReceipt(task = HOLDER_TASK) {
   const claims = {
     task_id: task,
     payload_version: 6,
-    iat: '2026-10-17T18:29:00.000Z',
+    iat: '2026-09-10T12:00:00.000Z',
     payment: {
       rail: 'usdc', ref: `base:${PAY_TX}`, asset: USDC, payee: PAYEE,
       gross_amount: '2000', settled_amount: '2000',

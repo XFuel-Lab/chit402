@@ -78,7 +78,7 @@ const {
 } = await import(new URL('../vendor/cs2-core/smt/tree.mjs', import.meta.url));
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 
-const HOUR = 1_699_999_200;
+const HOUR = 1_796_302_800;
 const CONTRACT = `0x${'11'.repeat(20)}`;
 const CHECKPOINT = `0x${'22'.repeat(20)}`;
 const OTHER = `0x${'33'.repeat(20)}`;
@@ -1485,7 +1485,7 @@ test('exit 2 is could_not_check and the library overall is partial', async () =>
   }
 });
 
-test('pv13 floor is the anchored hour and is off until windows are enforceable', async () => {
+test('pv13 floor accepts an anchored hour inside the production window', async () => {
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);

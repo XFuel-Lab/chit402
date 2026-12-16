@@ -25,7 +25,8 @@ const { verifyReceipt } = await import('../dist/index.js');
 const PRODUCTION_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
 const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 const v1Bytes = read('./fixtures/issuer-history-v1-bundle.json');
-const v2Bytes = read('../issuer-history.snapshot.json');
+const v2Bytes = read('../issuer-history.v2.snapshot.json');
+const currentBytes = read('../issuer-history.snapshot.json');
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const V1_PIN = Object.freeze({ hash: sha256(v1Bytes), version: 1, seq: 1 });
 const receiptRef = { verify_url: 'https://api.chit402.com/receipt/example' };
@@ -33,8 +34,8 @@ const ISSUED = '2026-10-08T05:32:21Z';
 
 function check(opts) {
   return checkReceiptIssuerHistory(receiptRef, {
-    document: JSON.parse(v2Bytes),
-    documentBytes: v2Bytes,
+    document: JSON.parse(currentBytes),
+    documentBytes: currentBytes,
     kid: PRODUCTION_KID,
     issuedAt: ISSUED,
     pin: V1_PIN,
@@ -48,12 +49,12 @@ test('the shipped v1 snapshot is byte-identical to the v1 fixture', () => {
   assert.equal(V1_PIN.hash, 'e20d606904df1fe71ab96d8f71100d50ce1a3686fa099b3af3d92b8d8b79f1e8');
 });
 
-test('a v1 pin checks against the current v2 body', async () => {
+test('a v1 pin checks against the current v3 body', async () => {
   const got = await check({});
   assert.equal(got.ok, true, got.reason);
   assert.equal(got.checked, true);
-  assert.equal(got.document?.version, 2);
-  assert.ok(sealedSnapshotForPin(V1_PIN, JSON.parse(v2Bytes)));
+  assert.equal(got.document?.version, 3);
+  assert.ok(sealedSnapshotForPin(V1_PIN, JSON.parse(currentBytes)));
 });
 
 test('the exact v1 body still checks as before', async () => {
@@ -181,12 +182,13 @@ function trustWith(key) {
 // The history signer must be the genesis key, which a test does not hold,
 // so the full path cannot take a synthetic v3. The continuation rule is
 // tested directly, and the signed path is tested for the refusals.
-test('a v3 that appends one entry to v2 continues the v1 snapshot', () => {
+test('a later body that appends one entry to v2 continues the v1 snapshot', () => {
   const key = testKey();
   const v1 = JSON.parse(v1Bytes);
-  const { doc } = successor(v2Bytes, key, 3, 3);
+  const { doc } = successor(v2Bytes, key, 4, 4);
   assert.equal(sealedSuccessorExtends(v1, doc), true);
-  assert.equal(sealedSuccessorExtends(v1, JSON.parse(v2Bytes)), true);
+  assert.equal(sealedSuccessorExtends(v1, JSON.parse(currentBytes)), true);
+  assert.equal(sealedSuccessorExtends(v1, JSON.parse(v2Bytes)), false);
   // Before this rule, the plain prefix check refused it.
   assert.equal(historyPrefixExtends(v1, doc), false);
 });
@@ -254,7 +256,7 @@ test('a history with the bundled v2 label and an extra entry is refused', () => 
   assert.equal(laterThanBundled(v2, successor(v2Bytes, key, 2, 3).doc), false);
   // The exact bundled document and a real v3 are fine.
   assert.equal(laterThanBundled(v2, v2), true);
-  assert.equal(sealedSuccessorExtends(v1, successor(v2Bytes, key, 3, 3).doc), true);
+  assert.equal(sealedSuccessorExtends(v1, successor(v2Bytes, key, 4, 4).doc), true);
 });
 
 test('the bundled entries under a lower label are refused', () => {

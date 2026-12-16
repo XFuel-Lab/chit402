@@ -984,7 +984,7 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
     published_at: '2026-10-01T00:00:00.000Z',
     anchors: {
       base: { status: 'anchored', tx: anchorTx, calldata: `0x${leaf}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
-      solana: { status: 'pending' },
+      solana: { status: 'pending', signature: 'served-log-time' },
     },
   }, facts.signer);
   const server = http.createServer((req, res) => {
@@ -999,7 +999,20 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const hash = msg.params?.[0];
         let result = null;
-        if (msg.method === 'eth_chainId') result = '0x2105';
+        if (msg.method === 'getTransaction' && hash === 'served-log-time') {
+          result = {
+            blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000),
+            meta: { err: null },
+            transaction: {
+              message: {
+                instructions: [{
+                  program: 'spl-memo',
+                  parsed: `chit402:root:v1:test:2026-10-01:${leaf}:${'00'.repeat(32)}`,
+                }],
+              },
+            },
+          };
+        } else if (msg.method === 'eth_chainId') result = '0x2105';
         else if (msg.method === 'eth_blockNumber') result = '0x80';
         else if (msg.method === 'eth_getTransactionByHash' && hash === anchorTx) {
           result = { hash: anchorTx, input: `0x${leaf}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };

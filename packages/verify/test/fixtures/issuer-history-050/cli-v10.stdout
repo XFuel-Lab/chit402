@@ -9,7 +9,7 @@
   "payload_version": 10,
   "checks": {
     "signature": "fail",
-    "key_window": "could_not_check",
+    "key_window": "fail",
     "payment_binding": "could_not_check",
     "log_inclusion": "could_not_check",
     "anchor": "could_not_check",
