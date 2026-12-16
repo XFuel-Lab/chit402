@@ -13,9 +13,9 @@ import { bindBookVerifier, bookHmacPayload, readAgentBook, totalsOf } from '../s
 import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.js';
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
-import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, planHouseSeed, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
+import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, planHouseSeed, resetBoardStampAmountMemoryForTests, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
 import { registerBoardRoutes } from '../src/board-routes.js';
-import { recordBoardStampOverpay } from '../src/stamp-overpay.js';
+import { boardStampOverpayPending, recordBoardStampOverpay, resetBoardStampOverpayMemoryForTests } from '../src/stamp-overpay.js';
 import config from '../src/config.js';
 
 const WALLET = `0x${'ab'.repeat(20)}`;
@@ -368,7 +368,8 @@ test('takedown is the poster only and becomes a tombstone; flag costs one stamp'
     suspendedAgentIds: [],
   });
   assert.equal(again.status, 409);
-  assert.equal(stamp.calls(), 1);
+  assert.equal(again.error, 'duplicate_flag');
+  assert.equal(stamp.calls(), 2);
   assert.equal(ctx2.ledger.entries.filter((e) => e.event === 'board_stamp' && e.board?.purpose === 'flag').length, 1);
   const publicPost = getBoardPost(live.body.post.id, { posts: ctx2.posts }).body.post;
   assert.equal(JSON.stringify(publicPost).includes('flag'), false);
@@ -974,7 +975,8 @@ test('comments reject secrets and links, cost a stamp, and follow flag hide take
     ensureStamp: stamp.ensure,
   });
   assert.equal(flaggedAgain.status, 409);
-  assert.equal(stamp.calls(), 2);
+  assert.equal(flaggedAgain.error, 'duplicate_flag');
+  assert.equal(stamp.calls(), 3);
 
   const prev = process.env.BOARD_OPS_TOKEN;
   process.env.BOARD_OPS_TOKEN = 'comment-ops';
@@ -2280,6 +2282,7 @@ test('a second flag after a recorded difference does not ask for the stamp again
   assert.equal(again.status, 409);
   assert.equal(again.error, 'duplicate_flag');
   assert.equal(calls, 1);
+  assert.equal(boardStampOverpayPending(`board-stamp-flag-${created.body.post.id}-${ctx.other.agent_id}`), null);
   assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
 });
 
@@ -2380,4 +2383,338 @@ test('a different case or prefix of a payment ref does not record on that row', 
     assert.equal(row.settled_amount, undefined);
     assert.notEqual(row.refund?.reason, 'overpaid');
   }
+});
+
+function armStateFailure() {
+  let armed = true;
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (armed && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  return {
+    disarm() { armed = false; },
+    restore() { fs.appendFileSync.mock.restore(); },
+  };
+}
+
+function owedHold(err) {
+  return !!(err && err.code === 'persist_failed' && err.owed_line === true);
+}
+
+async function diskBoard() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-restart-'));
+  fs.chmodSync(dir, 0o700);
+  const ctx = world();
+  ctx.dir = dir;
+  ctx.posts = new BoardPostStore({ dir, persist: true });
+  ctx.ledger = new UsageSettledLedger({ dir, persist: true });
+  await ctx.ledger.ready;
+  return ctx;
+}
+
+async function restartBoard(ctx) {
+  resetBoardStampOverpayMemoryForTests();
+  resetBoardStampAmountMemoryForTests();
+  ctx.posts = new BoardPostStore({ dir: ctx.dir, persist: true });
+  ctx.ledger = new UsageSettledLedger({ dir: ctx.dir, persist: true });
+  await ctx.ledger.ready;
+}
+
+test('a restart writes the open post owed line and delivers the post', async () => {
+  const ctx = await diskBoard();
+  const stamp = paidStamp(ABOVE_FEE);
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(
+      () => postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure }),
+      owedHold,
+    );
+    const row = ctx.ledger.findByRef(stamp.ref);
+    assert.equal(row.settled_amount, undefined);
+    assert.ok(boardStampOverpayPending(row.task_id));
+    assert.equal(ctx.posts.list().length, 1);
+    const postId = ctx.posts.list()[0].id;
+    fail.disarm();
+    await restartBoard(ctx);
+    assert.equal(boardStampOverpayPending(row.task_id), null);
+    const again = await postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.post.id, postId);
+    assert.equal(ctx.posts.list().length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).length, 1);
+    const third = await postReport(ctx, {
+      endpoint: 'https://shop.example/third',
+      outcome: 'success',
+      text: 'third',
+    }, { ensureStamp: stamp.ensure });
+    assert.equal(third.status, 409);
+    assert.equal(ctx.posts.list().length, 1);
+    assert.equal(stateLines(ctx.dir).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a restart writes the open comment owed line and delivers the comment', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const stamp = paidStamp(ABOVE_FEE);
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(
+      () => createBoardComment(created.body.post.id, { text: 'hold' }, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.other,
+        ensureStamp: stamp.ensure,
+      }),
+      owedHold,
+    );
+    const held = [...ctx.posts.comments.values()];
+    assert.equal(held.length, 1);
+    fail.disarm();
+    await restartBoard(ctx);
+    const again = await createBoardComment(created.body.post.id, { text: 'retry' }, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.comment.id, held[0].id);
+    assert.equal([...ctx.posts.comments.values()].length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a restart writes the open reply owed line and delivers the reply', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const stamp = paidStamp(ABOVE_FEE);
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(
+      () => createBoardComment(created.body.post.id, { text: 'reply hold' }, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.other,
+        ensureStamp: stamp.ensure,
+      }),
+      owedHold,
+    );
+    const held = [...ctx.posts.comments.values()];
+    assert.equal(held.length, 1);
+    fail.disarm();
+    await restartBoard(ctx);
+    const again = await createBoardComment(created.body.post.id, { text: 'reply retry' }, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.comment.id, held[0].id);
+    assert.equal([...ctx.posts.comments.values()].length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a restart writes the open flag owed line and delivers the flag', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const postId = created.body.post.id;
+  const stamp = paidStamp(ABOVE_FEE);
+  const taskId = `board-stamp-flag-${postId}-${ctx.other.agent_id}`;
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(
+      () => flagBoardPost(postId, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.other,
+        ensureStamp: stamp.ensure,
+      }),
+      owedHold,
+    );
+    assert.equal(ctx.posts.get(postId).flags.length, 1);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    assert.ok(boardStampOverpayPending(taskId));
+    fail.disarm();
+    await restartBoard(ctx);
+    assert.equal(boardStampOverpayPending(taskId), null);
+    const again = await flagBoardPost(postId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.flagged, true);
+    assert.equal(ctx.posts.get(postId).flags.length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+    const third = await flagBoardPost(postId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(third.status, 409);
+    assert.equal(third.error, 'duplicate_flag');
+    assert.equal(ctx.posts.get(postId).flags.length, 1);
+    assert.equal(stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a restart writes the open comment-flag owed line and delivers the flag', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const comment = await createBoardComment(created.body.post.id, { text: 'live' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: paidStamp(FEE_TEXT).ensure,
+  });
+  assert.equal(comment.status, 201, comment.message);
+  const commentId = comment.body.comment.id;
+  const stamp = paidStamp(ABOVE_FEE);
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(
+      () => flagBoardComment(commentId, {
+        posts: ctx.posts,
+        ledger: ctx.ledger,
+        actor: ctx.agent,
+        ensureStamp: stamp.ensure,
+      }),
+      owedHold,
+    );
+    assert.equal(ctx.posts.getComment(commentId).flags.length, 1);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    fail.disarm();
+    await restartBoard(ctx);
+    const again = await flagBoardComment(commentId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.agent,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.flagged, true);
+    assert.equal(ctx.posts.getComment(commentId).flags.length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a flag that loses the race and cannot write the owed line asks for a retry', async () => {
+  const ctx = await persistedBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const id = created.body.post.id;
+  const stamp = paidStamp(ABOVE_FEE);
+  const fail = armStateFailure();
+  try {
+    const held = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: async () => {
+        const post = ctx.posts.get(id);
+        post.flags = [{ agent_id: ctx.other.agent_id, at: new Date().toISOString() }];
+        return stamp.ensure();
+      },
+    });
+    assert.equal(held.status, 409);
+    assert.equal(held.code, 'book_persist_failed');
+    assert.equal(held.error, 'book_persist_failed');
+    assert.equal(held.message, 'Do not pay again. Retry the same request without paying again.');
+    assert.equal(held.retryAfter, 5);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    assert.equal(ctx.posts.get(id).flags.length, 1);
+    fail.disarm();
+    const again = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.flagged, true);
+    assert.equal(ctx.posts.get(id).flags.length, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    assert.equal(stateLines(ctx.dir).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('the first concurrent comment amount stays the recorded amount', async () => {
+  const ctx = world();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  assert.equal(created.status, 201, created.message);
+  const ref = `base:cmt-first-${crypto.randomBytes(4).toString('hex')}`;
+  let release;
+  let paused = false;
+  const original = ctx.ledger.recordBoardEvent.bind(ctx.ledger);
+  ctx.ledger.recordBoardEvent = async (spec) => {
+    if (spec.kind === 'board_comment') {
+      paused = true;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return original(spec);
+  };
+  const stampOf = (amount) => async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: ref, amount, payer: STAMP_PAYER },
+  });
+  const first = createBoardComment(created.body.post.id, { text: 'first' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: stampOf('5000'),
+  });
+  for (let i = 0; i < 50 && !paused; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(paused, true);
+  const second = await createBoardComment(created.body.post.id, { text: 'second' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.agent,
+    ensureStamp: stampOf('14000'),
+  });
+  release();
+  const done = await first;
+  assert.equal(done.status, 201, done.message);
+  assert.notEqual(second.status, 500);
+  const row = ctx.ledger.findByRef(ref);
+  assert.equal(row.settled_amount, '5000');
+  assert.equal(row.refund.amount, '3000');
+  assert.equal(row.refund.reason, 'overpaid');
 });

@@ -154,3 +154,8 @@ export function stampOverpayPersistHold(err, baseUrl = '') {
   held.message = 'Do not pay again. Retry the same request without paying again.';
   return held;
 }
+
+/** A restarted process does not keep the in-memory owed map. */
+export function resetBoardStampOverpayMemoryForTests() {
+  pendingOwed.clear();
+}

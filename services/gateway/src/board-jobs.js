@@ -18,7 +18,7 @@ import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { atomicUnits, canonicalPaidRoute, chainCoversPrice, sameQuotedPrice } from './paid-route.js';
-import { findLink, findSecret } from './board-posts.js';
+import { findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay } from './board-posts.js';
 import { collectedStampHold, presentedStampHold, terminalHold, terminalStampHold } from './hold-handle.js';
 import { ensureSettledAmountFits, recordBoardStampOverpay, settlementPayer } from './stamp-overpay.js';
 import { buildReceipt, buildVerifyUrl } from './receipt.js';
@@ -272,7 +272,7 @@ function recordJobOwed(ledger, stamp, written, ref, taskId) {
   return recordBoardStampOverpay(ledger, {
     written,
     waived: stamp?.waived === true,
-    paidAmount: stamp?.settlement?.amount ?? null,
+    paidAmount: firstBoardStampAmount(stamp, ref),
     payer: settlementPayer(stamp?.settlement),
     paymentRef: ref,
     taskId,
@@ -419,6 +419,7 @@ export async function createBoardJob(body = {}, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
 
   const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
   const prior = paidRef ? jobByStamp(jobs, paidRef) : null;
@@ -537,6 +538,7 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
   const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
   if (!stamp.waived && !paidRef) return fail(402, 'stamp_payment_required', 'Stamp payment has no ref');
   if (existing && paidRef && (existing.stamp_refs || []).includes(paidRef)) {

@@ -12,7 +12,9 @@ import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
 import { bindBookVerifier } from '../src/agent-book.js';
+import { resetBoardStampAmountMemoryForTests } from '../src/board-posts.js';
 import { BoardJobStore, JOB_BUDGET_MAX, authorizeInbound, awardBoardBid, buildJobPayoutReceipt, challengeBoardJob, createBoardJob, deliverBoardJob, feeLegAmount, getAgentRecord, getBoardJob, ingestExternalCompletion, payBoardJob, placeBoardBid, revealBoardJob, sha256Prefixed } from '../src/board-jobs.js';
+import { resetBoardStampOverpayMemoryForTests } from '../src/stamp-overpay.js';
 import { registerBoardJobRoutes } from '../src/board-job-routes.js';
 import config from '../src/config.js';
 import { decodeReceiptClaims } from '../src/receipt.js';
@@ -909,4 +911,147 @@ test('a failed bid stamp state line tells the payer to retry without paying agai
     config.x402.payTo = prev;
     fs.rmSync(ctx.dir, { recursive: true, force: true });
   }
+});
+
+function armJobStateFailure() {
+  let armed = true;
+  const original = fs.appendFileSync;
+  mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (armed && String(data).includes('"record_kind":"state_update"')) {
+      const err = new Error('disk');
+      err.code = 'EIO';
+      throw err;
+    }
+    return original.call(fs, file, data, ...rest);
+  });
+  return {
+    disarm() { armed = false; },
+    restore() { fs.appendFileSync.mock.restore(); },
+  };
+}
+
+function jobOwedHold(err) {
+  return !!(err && err.code === 'persist_failed' && err.owed_line === true);
+}
+
+async function diskJobs() {
+  const ctx = await persistedJobs();
+  ctx.jobs = new BoardJobStore({ dir: ctx.dir, persist: true });
+  return ctx;
+}
+
+async function restartJobs(ctx) {
+  resetBoardStampOverpayMemoryForTests();
+  resetBoardStampAmountMemoryForTests();
+  ctx.jobs = new BoardJobStore({ dir: ctx.dir, persist: true });
+  ctx.ledger = new UsageSettledLedger({ dir: ctx.dir, persist: true });
+  await ctx.ledger.ready;
+}
+
+test('a restart writes the open job owed line and delivers the job', async () => {
+  const ctx = await diskJobs();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const fail = armJobStateFailure();
+  try {
+    await assert.rejects(
+      () => createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure })),
+      jobOwedHold,
+    );
+    assert.equal(ctx.jobs.list().length, 1);
+    const id = ctx.jobs.list()[0].id;
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    fail.disarm();
+    await restartJobs(ctx);
+    const again = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.job.id, id);
+    assert.equal(ctx.jobs.list().length, 1);
+    assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+    assert.equal(jobStateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a restart writes the open bid owed line and delivers the bid', async () => {
+  const ctx = await diskJobs();
+  const opened = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const fail = armJobStateFailure();
+  try {
+    await assert.rejects(
+      () => placeBoardBid(opened.id, { price: '1000000', pitch: 'restart' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure })),
+      jobOwedHold,
+    );
+    assert.equal(ctx.jobs.get(opened.id).bids.length, 1);
+    assert.equal(ctx.jobs.get(opened.id).bids[0].revision, 0);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    fail.disarm();
+    await restartJobs(ctx);
+    const again = await placeBoardBid(opened.id, { price: '1000000', pitch: 'restart' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+    assert.equal(again.status, 201, again.message);
+    const bids = ctx.jobs.get(opened.id).bids;
+    assert.equal(bids.length, 1);
+    assert.equal(bids[0].revision, 0);
+    assert.equal(again.body.bid_id, bids[0].id);
+    assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+    assert.equal(jobStateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('the first concurrent job amount stays the recorded amount', async () => {
+  const ctx = world();
+  const ref = `base:job-first-${crypto.randomBytes(4).toString('hex')}`;
+  let release;
+  let paused = false;
+  const original = ctx.ledger.recordBoardEvent.bind(ctx.ledger);
+  ctx.ledger.recordBoardEvent = async (spec) => {
+    if (spec.kind === 'board_post' && String(spec.taskId || '').startsWith('board-job-')) {
+      paused = true;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return original(spec);
+  };
+  const stampOf = (amount) => async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: ref, amount, payer: STAMP_PAYER },
+  });
+  const first = createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stampOf('5000') }));
+  for (let i = 0; i < 50 && !paused; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(paused, true);
+  const second = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stampOf('14000') }));
+  release();
+  const done = await first;
+  assert.equal(second.status, 201, second.message);
+  assert.equal(done.status, 201, done.message);
+  assert.equal(ctx.jobs.list().length, 1);
+  assert.equal(second.body.job.id, done.body.job.id);
+  const row = ctx.ledger.findByRef(ref);
+  assert.equal(row.settled_amount, '5000');
+  assert.equal(row.refund.amount, '3000');
+  assert.equal(row.refund.reason, 'overpaid');
+});
+
+test('a settled amount longer than the state line does not write the job', async () => {
+  const ctx = world();
+  const ref = `base:job-wide-${crypto.randomBytes(4).toString('hex')}`;
+  const wide = '9'.repeat(41);
+  await assert.rejects(
+    () => createBoardJob(jobBody(), deps(ctx, ctx.poster, {
+      ensureStamp: async () => ({
+        ok: true,
+        waived: false,
+        settlement: { paymentRef: ref, amount: wide, payer: STAMP_PAYER },
+      }),
+    })),
+    (err) => err && err.code === 'overpay_amount',
+  );
+  assert.equal(ctx.ledger.findByRef(ref), null);
+  assert.equal(ctx.jobs.list().length, 0);
+  assert.equal(ctx.ledger.entries.some((entry) => entry.event === 'board_stamp'), false);
 });
