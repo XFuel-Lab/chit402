@@ -416,8 +416,9 @@ test('A-T10 v13 issuance files are unchanged', () => {
     'services/gateway/test/v13-rebook-resign.test.mjs': '862e80af0d9ca2429414748b144698bc8f9a8c14f6467c92adbd582dc274d506',
     'services/gateway/test/v13-public-anchor.test.mjs': '718774a24a23ab268bd2728cbb26bd0116f2ee77927b85ab30ad6c62a531957d',
     'services/gateway/src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
+    'services/gateway/test/v13-anchor-scheduler.test.mjs': '7f4ef85ef32832b6795c8e34520ededfc40e0a330bf8e11e61f6170f45488429',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
-    'services/gateway/test/v13-wiring.test.mjs': '3f0bfee5e173b6397c5a9c6ec89358257b2f5c9be2658d81e477a3c6badace5a',
+    'services/gateway/test/v13-wiring.test.mjs': '6befe7a4d6d48adb448fb1f50661b67995571b0b4fafcfee8ad6fbdb7d05da72',
     'services/gateway/src/receipt.js': 'd243a6a3ae86bfb0e4d3f088bcf83b4acdade7f68ce808cd143b826f4816f65a',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));
@@ -637,7 +638,7 @@ test('A-T paid doors keep the possession session beside the receipt', async () =
 
   const localVerify = await loadVerifier(join(REPO, 'packages/verify/dist/index.js'));
   const localMiss = await sessionMismatches(localVerify, success.first.body.xfuel);
-  assert.deepEqual(localMiss, [], 'A-T8 local 0.5.0-pre.0');
+  assert.deepEqual(localMiss, [], 'A-T8 local 0.5.0');
 
   const oldDist = ensureVerify0411();
   if (oldDist) {

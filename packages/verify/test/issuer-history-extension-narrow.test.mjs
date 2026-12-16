@@ -32,7 +32,7 @@ const { jwkThumbprint } = await import('../dist/jws.js');
 const Eip = await import('../dist/eip712.js');
 
 const PRODUCTION_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
-const SNAPSHOT_SHA256 = 'b5ecff74a0c5a493268c100ab164b641a5cb2bed8792d0526a997d9d5aa7b07d';
+const SNAPSHOT_SHA256 = 'b3e3466d593d6d307641201ce1b25e83b01f97d94bbee1bee60afb35a7ec6096';
 const V1_SNAPSHOT_SHA256 = 'e20d606904df1fe71ab96d8f71100d50ce1a3686fa099b3af3d92b8d8b79f1e8';
 const LEGACY_ALLOWLIST_SHA256 = 'ee1498f90cc098b62fdd54dc4378b63d8951366dd9810295f9db8f964d10f3e9';
 const HONEST_JSON = `{
@@ -61,7 +61,7 @@ const HONEST_JSON = `{
   "log": null,
   "verifier": {
     "name": "chit402-verify",
-    "version": "0.5.1-pre.0"
+    "version": "0.5.0"
   }
 }
 `;
@@ -882,7 +882,7 @@ test('CLI: --issuer-history with an add-key extension exits with main\'s invalid
     published_at: '2026-10-01T00:00:00.000Z',
     anchors: {
       base: { status: 'anchored', tx: anchorTx, calldata: `0x${root}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
-      solana: { status: 'pending' },
+      solana: { status: 'pending', signature: 'narrow-log-time' },
     },
   };
   const head = sealHead(headBody, k1);
@@ -906,7 +906,20 @@ test('CLI: --issuer-history with an add-key extension exits with main\'s invalid
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const hash = msg.params?.[0];
         let result = null;
-        if (msg.method === 'eth_chainId') result = '0x2105';
+        if (msg.method === 'getTransaction' && hash === 'narrow-log-time') {
+          result = {
+            blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000),
+            meta: { err: null },
+            transaction: {
+              message: {
+                instructions: [{
+                  program: 'spl-memo',
+                  parsed: `chit402:root:v1:test:2026-10-01:${root}:${'00'.repeat(32)}`,
+                }],
+              },
+            },
+          };
+        } else if (msg.method === 'eth_chainId') result = '0x2105';
         else if (msg.method === 'eth_blockNumber') result = '0x80';
         else if (msg.method === 'eth_getTransactionByHash' && hash === anchorTx) {
           result = { hash: anchorTx, input: `0x${root}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };
@@ -974,18 +987,19 @@ test('honest receipt --json output with no --issuer-history is byte-identical to
   assert.equal(run.stdout, HONEST_JSON);
 });
 
-test('source scan: CLI accepts only --issuer-history, --released, --served-response, --served-salt, --json and the existing help/version flags', () => {
+test('source scan: CLI accepts only --issuer-history, --released, --served-response, --served-salt, --json, --offline and the existing help/version flags', () => {
   const src = readFileSync(fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(/--issuer-history <file>/.test(src), 'help names --issuer-history');
   assert.ok(/--released <file>/.test(src), 'help names --released');
   assert.ok(/--served-response <file>/.test(src), 'help names --served-response');
   assert.ok(/--served-salt <hex>/.test(src), 'help names --served-salt');
   assert.ok(/--json/.test(src), 'help names --json');
+  assert.ok(/--offline/.test(src), 'help names --offline');
   assert.ok(/-h, --help/.test(src), 'help names help');
   assert.ok(/-V, --version/.test(src), 'help names version');
   assert.ok(/'--no-issuer-history': 'removed in 0\.4: the history check is always on'/.test(src), 'history check stays on');
-  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--released' && argv\[i \+ 1\]\) \{\n\s+parsed\.releasedFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-response' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedResponseFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-salt' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedSalt = argv\[\+\+i\];\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes the served flags with the existing file flags');
-  assert.ok(/if \(arg === '--json' \|\| arg === '--help' \|\| arg === '-h' \|\| arg === '--version' \|\| arg === '-V'\) continue;/.test(src), 'removed-flag scan allows only json, help and version');
+  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--released' && argv\[i \+ 1\]\) \{\n\s+parsed\.releasedFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-response' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedResponseFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-salt' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedSalt = argv\[\+\+i\];\n\s+\} else if \(arg === '--offline'\) \{\n\s+parsed\.offline = true;\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes the served flags with the existing file flags');
+  assert.ok(/if \(arg === '--json' \|\| arg === '--offline' \|\| arg === '--help' \|\| arg === '-h' \|\| arg === '--version' \|\| arg === '-V'\) continue;/.test(src), 'removed-flag scan allows only json, offline, help and version');
 });
 
 test('a non-loopback host is refused before any request', () => {

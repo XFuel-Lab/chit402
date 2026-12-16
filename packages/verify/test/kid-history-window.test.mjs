@@ -31,7 +31,7 @@ const {
 const { verifyPublicShell } = await import('../dist/check-input.js');
 
 const PRODUCTION_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
-const BUNDLED_SHA = 'b5ecff74a0c5a493268c100ab164b641a5cb2bed8792d0526a997d9d5aa7b07d';
+const BUNDLED_SHA = 'b3e3466d593d6d307641201ce1b25e83b01f97d94bbee1bee60afb35a7ec6096';
 const V1_SHA = 'e20d606904df1fe71ab96d8f71100d50ce1a3686fa099b3af3d92b8d8b79f1e8';
 const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const payer = `0x${'11'.repeat(20)}`;

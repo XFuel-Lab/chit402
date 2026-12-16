@@ -851,6 +851,27 @@
    },
    "pr": "#629 verify/widen-gate-paths",
    "spec": "record the pinned cause in the baseline row (declarations.frozen.json); outcome unchanged"
+  },
+  {
+   "case": "version-v10-claims-signed-as-v6-after-window",
+   "path": "library",
+   "kind": "tighten",
+   "to": {
+    "exit": 1,
+    "result": "invalid",
+    "reason": "version_window_closed",
+    "checks": {
+     "signature": "pass",
+     "key_window": "fail",
+     "payment_binding": "could_not_check",
+     "log_inclusion": "could_not_check",
+     "anchor": "could_not_check",
+     "shape": "pass"
+    },
+    "overall": "failed"
+   },
+   "pr": "#768",
+   "spec": "The production-signed v6 window is closed. This synthetic receipt is signed as v6 with an iat after that window. It was exit 2 could_not_check log_unreachable because the window was not enforced yet, and it was never a verified receipt. The window check now returns exit 1 invalid version_window_closed before the log is fetched. No other corpus row moves."
   }
  ]
 }

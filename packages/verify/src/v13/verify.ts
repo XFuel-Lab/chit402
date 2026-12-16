@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchNoRedirect } from '../fetch-guard.js';
+import { assertOnline, enterOffline } from '../offline.js';
 import {
   extensionNarrowsBundle,
   historyPrefixExtends,
@@ -61,6 +62,8 @@ export interface V13Options {
   issuerHistoryBytes?: string | null;
   trustedKids?: readonly string[];
   fetchImpl?: typeof fetch;
+  /** Do not open a socket. A check that needs the network is not checked. */
+  offline?: boolean;
   rpcUrl?: string | null;
   rpcUrls?: readonly string[] | null;
   env?: NodeJS.ProcessEnv;
@@ -298,6 +301,28 @@ function rpcError(code: string): Error {
   return Object.assign(new Error(code), { code });
 }
 
+/** Same bytes as JSON.stringify once object keys are sorted at every level. */
+function canonicalRpcJson(value: unknown): string {
+  return JSON.stringify(canonicalRpcValue(value));
+}
+
+function canonicalRpcValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalRpcValue(item)));
+  }
+  if (!value || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  // `__proto__` is not an own enumerable key after JSON.parse, so Object.keys
+  // drops it and two answers that differ only there still match. Any other key does not.
+  for (const key of Object.keys(value as object).sort()) {
+    const child = (value as Record<string, unknown>)[key];
+    if (child !== undefined) out[key] = canonicalRpcValue(child);
+  }
+  return out;
+}
+
 type RpcSlot = { url: string; keyed: boolean };
 
 async function rpc(slots: RpcSlot[], method: string, params: unknown[]): Promise<unknown> {
@@ -315,9 +340,9 @@ async function rpc(slots: RpcSlot[], method: string, params: unknown[]): Promise
   if (answers.length < 2) {
     throw rpcError('rpc_unreachable');
   }
-  const first = JSON.stringify(answers[0]);
+  const first = canonicalRpcJson(answers[0]);
   for (const answer of answers.slice(1)) {
-    if (JSON.stringify(answer) !== first) throw rpcError('rpc_disagreement');
+    if (canonicalRpcJson(answer) !== first) throw rpcError('rpc_disagreement');
   }
   return answers[0];
 }
@@ -643,6 +668,7 @@ async function fetchLive(
 ): Promise<{ doc: IssuerHistoryDocument | null; refused: string | null }> {
   if (hermetic() && !fetchImpl) return { doc: null, refused: null };
   try {
+    assertOnline('fetchLive');
     const res = await fetchNoRedirect(LIVE_HISTORY_URL, { signal: AbortSignal.timeout(800) }, fetchImpl);
     if (!res.ok) return { doc: null, refused: null };
     const text = await res.text();
@@ -857,6 +883,16 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
 }
 
 export async function verifyV13Document(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
+  if (options.offline !== true) return verifyV13DocumentNow(receipt, options);
+  const leave = enterOffline();
+  try {
+    return await verifyV13DocumentNow(receipt, options);
+  } finally {
+    leave();
+  }
+}
+
+async function verifyV13DocumentNow(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
   const version = packageVersion();
   const publish = (result: V13Result): VerifyVerdict => {
     if (options.anchorBlockOut) options.anchorBlockOut.block = result.anchorBlock;

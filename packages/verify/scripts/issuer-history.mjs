@@ -127,7 +127,7 @@ function isJsonInteger(value) {
  * refuses to publish. A value must be a whole UTC hour at or after 19:00Z
  * on 2026-11-23 (1795460400).
  */
-const PINNED_GENESIS = null;
+const PINNED_GENESIS = 1796299200;
 const MIN_GENESIS_HOUR = 1795460400;
 const SEALED_V2_SHA256 = 'b5ecff74a0c5a493268c100ab164b641a5cb2bed8792d0526a997d9d5aa7b07d';
 const MAINNET_CHAIN_ID = 8453;

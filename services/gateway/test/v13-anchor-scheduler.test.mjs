@@ -1716,6 +1716,12 @@ describe('v13 anchor scheduler', { concurrency: false }, () => {
   });
 
   test('the close slot releases after timeout and a late sign is not stored', async () => {
+    // closeHour pads the state tree to 1,024 leaves before Sign. That pad is
+    // synchronous and holds this slot. A slow runner spends about two seconds
+    // there, so a 2s close budget aborts before Sign and this poll never sees
+    // it. The production default is 20s. The poll stays inside the budget:
+    // Sign has to start, the slot has to still be busy, and a late sign is
+    // not stored.
     const world = freshWorld();
     bookPending(world, 1);
     const signer = await injectedSigner(CAP);
@@ -1728,13 +1734,13 @@ describe('v13 anchor scheduler', { concurrency: false }, () => {
     const pair = await rpcPair(state);
     try {
       const handle = await startV13AnchorScheduler({
-        env: schedulerEnv(world.sealerDir, { CHIT_SEALER_CLOSE_TIMEOUT_MS: '2000' }),
+        env: schedulerEnv(world.sealerDir, { CHIT_SEALER_CLOSE_TIMEOUT_MS: '8000' }),
         clock: () => world.clock.now,
         runtime: { store: world.store, client: signer.client },
         deps: { testInjection: true, signer: signer.signer, fetch: pair.fetchImpl, timeoutMs: 1000 },
       });
       const tick = handle.tick();
-      const deadline = Date.now() + 1500;
+      const deadline = Date.now() + 6000;
       while (!releaseSign && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       assert.equal(typeof releaseSign, 'function');
       const busy = await withSealerGuard(async () => ({ ok: true, reason: 'entered' }));

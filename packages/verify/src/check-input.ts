@@ -48,6 +48,7 @@ import { SOLANA_RPC_URL } from './solana-payer.js';
 import { payerCheckOutcome } from './payer.js';
 import { type EpochRecord } from './epoch.js';
 import { fetchNoRedirect } from './fetch-guard.js';
+import { assertOnline, enterOffline } from './offline.js';
 import { jwkThumbprint, verifyIssuerJws, ISSUER_JWS_TYP, type Es256Jwk } from './jws.js';
 import {
   buildVerifyVerdict,
@@ -303,6 +304,7 @@ async function publicShellAbsence(
     const origin = new URL(String(receipt.verify_url)).origin;
     const task = receipt.task_id;
     if (!task) return false;
+    assertOnline('log-shell');
     const res = await fetchNoRedirect(`${origin}/v1/receipts/${encodeURIComponent(String(task))}/inclusion`, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(LOG_FETCH_MS),
@@ -403,6 +405,7 @@ export async function freshPublicLog(
     const origin = new URL(String(receipt.verify_url)).origin;
     const task = receipt.task_id;
     if (!task) return missed;
+    assertOnline('log-proof');
     const res = await fetchNoRedirect(`${origin}/v1/receipts/${encodeURIComponent(String(task))}/inclusion`, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(LOG_FETCH_MS),
@@ -788,7 +791,8 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     }
     let res: Response;
     try {
-      res = await fetch(url, {
+      assertOnline('receipt-fetch');
+      res = await globalThis.fetch(url, {
         headers: { accept: 'application/json' },
         signal: AbortSignal.timeout(LOG_FETCH_MS),
         // A trusted host must not bounce the public box to another host.
@@ -917,6 +921,8 @@ export interface CheckReceiptOptions {
   /** The served-response file bytes were not valid UTF-8. */
   servedResponseDefect?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** Do not open a socket. A check that needs the network is not checked. */
+  offline?: boolean;
 }
 
 export interface CheckReceiptOutcome {
@@ -1005,6 +1011,16 @@ function servedOptions(options: CheckReceiptOptions) {
 }
 
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
+  if (options.offline !== true) return checkReceiptInputNow(raw, options);
+  const leave = enterOffline();
+  try {
+    return await checkReceiptInputNow(raw, options);
+  } finally {
+    leave();
+  }
+}
+
+async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
   const servedText = typeof options.servedResponseText === 'string' ? options.servedResponseText : null;
   const servedScan = servedText != null ? scanJson(servedText) : null;
   // A body that is not JSON stays with the served-form check. Only a

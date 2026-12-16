@@ -41,7 +41,7 @@ const { hashChit } = await import(new URL('../../chit-seller/eip712.mjs', import
 const { createTree, putLeaf, prove, rootBytes, blankHash: smtBlank } = await import(new URL('../vendor/cs2-core/smt/tree.mjs', import.meta.url));
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 
-const HOUR = 1_699_999_200;
+const HOUR = 1_796_302_800;
 const CONTRACT = `0x${'11'.repeat(20)}`;
 const CHECKPOINT = `0x${'22'.repeat(20)}`;
 const OTHER = `0x${'33'.repeat(20)}`;
@@ -170,7 +170,7 @@ function paymentParts(over = {}) {
     chainId: 84532,
     blockHash: 'ab'.repeat(32),
     blockNumber: 100,
-    blockTime: 1_700_000_000,
+    blockTime: 1_796_303_600,
     txIndex: 0,
     localLogIndex: 1,
     txHash: 'cd'.repeat(32),
@@ -308,7 +308,7 @@ function chainHandler(scene) {
     if (method === 'eth_getCode') return CODE;
     if (method === 'eth_call') return { error: 'execution reverted' };
     if (method === 'eth_getBlockByHash' && String(params[0]).toLowerCase() === payHash) {
-      return { number: '0x64', timestamp: '0x6553f100', hash: payHash, transactions: [txHash] };
+      return { number: '0x64', timestamp: '0x6b116af0', hash: payHash, transactions: [txHash] };
     }
     if (method === 'eth_getBlockByNumber' && params[0] === '0x64') {
       return { number: '0x64', hash: payHash };

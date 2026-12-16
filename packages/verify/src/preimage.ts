@@ -9,6 +9,7 @@ import { inclusionRoot } from './anchor-witness.js';
 import { decodeJwsPayload } from './payer.js';
 import { boundRowHash } from './row-hash.js';
 import { fetchNoRedirect, isRedirectRefused } from './fetch-guard.js';
+import { assertOnline } from './offline.js';
 
 export interface PreimageLeaf {
   preimage_utf8?: string;
@@ -350,6 +351,7 @@ async function loadRemote(entry: PreimageEntry, fetchImpl: typeof fetch, hosts: 
   if (url.protocol !== 'https:' || !hosts.some((host) => host.toLowerCase() === url.hostname.toLowerCase())) {
     return null;
   }
+  assertOnline('preimage');
   const res = await fetchNoRedirect(entry.url, {}, fetchImpl);
   if (!res.ok) return null;
   const body = await res.json() as PreimageEntry;

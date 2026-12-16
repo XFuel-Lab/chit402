@@ -517,7 +517,7 @@ test('prior statements are read from the priorStatements option', async () => {
   }));
   const authority = pairAuthority();
   const out = await verifyPendingDocument(second, JSON.stringify(second), {
-    version: '0.5.0-pre.0',
+    version: '0.5.0',
     now: hour + 60,
     ...authority,
     snapshotOptions: authority,
@@ -984,9 +984,10 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
     published_at: '2026-10-01T00:00:00.000Z',
     anchors: {
       base: { status: 'anchored', tx: anchorTx, calldata: `0x${leaf}`, chain_id: 8453, from: PINNED_BASE_ANCHOR_WALLET },
-      solana: { status: 'pending' },
+      solana: { status: 'pending', signature: 'served-log-time' },
     },
   }, facts.signer);
+  let omitSolanaTime = false;
   const server = http.createServer((req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -999,7 +1000,20 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const hash = msg.params?.[0];
         let result = null;
-        if (msg.method === 'eth_chainId') result = '0x2105';
+        if (msg.method === 'getTransaction' && hash === 'served-log-time') {
+          result = {
+            ...(omitSolanaTime ? {} : { blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000) }),
+            meta: { err: null },
+            transaction: {
+              message: {
+                instructions: [{
+                  program: 'spl-memo',
+                  parsed: `chit402:root:v1:test:2026-10-01:${leaf}:${'00'.repeat(32)}`,
+                }],
+              },
+            },
+          };
+        } else if (msg.method === 'eth_chainId') result = '0x2105';
         else if (msg.method === 'eth_blockNumber') result = '0x80';
         else if (msg.method === 'eth_getTransactionByHash' && hash === anchorTx) {
           result = { hash: anchorTx, input: `0x${leaf}`, from: PINNED_BASE_ANCHOR_WALLET.toLowerCase(), blockNumber: '0x64', chainId: '0x2105' };
@@ -1044,7 +1058,34 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
   };
   try {
     const ok = await checkReceiptInput(file, servedArgs);
+    assert.equal(ok.verdict.payload_version, 8);
     assert.equal(ok.verdict.exit_code, 0, ok.verdict.reason);
+    assert.equal(ok.verdict.checks.log_inclusion, 'pass');
+    omitSolanaTime = true;
+    const missing = await checkReceiptInput(file, servedArgs);
+    omitSolanaTime = false;
+    assert.equal(missing.verdict.exit_code, 2, missing.verdict.reason);
+    assert.equal(missing.verdict.reason, 'log_time_unavailable');
+    assert.equal(missing.verdict.checks.log_inclusion, 'pass');
+    const { setOffline } = await import('../dist/offline.js');
+    const offHost = [];
+    const realFetch = globalThis.fetch.bind(globalThis);
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+      const host = new URL(String(url)).hostname;
+      if (host !== '127.0.0.1' && host !== '127.0.0.2') offHost.push(String(url));
+      return realFetch(input, init);
+    };
+    setOffline(true);
+    try {
+      const off = await checkReceiptInput(file, servedArgs);
+      assert.equal(off.verdict.exit_code, 2, off.verdict.reason);
+      assert.equal(off.verdict.reason, 'log_unreachable');
+      assert.equal(offHost.length, 0);
+    } finally {
+      globalThis.fetch = realFetch;
+      setOffline(false);
+    }
     assert.equal(hasLine(ok, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
     assert.equal(hasLine(ok, 'received: not_signed'), true);
     const wrongSalt = await checkReceiptInput(file, { ...servedArgs, servedSalt: OTHER.toString('hex') });

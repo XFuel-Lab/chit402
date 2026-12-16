@@ -24,6 +24,7 @@ import type { IssuerHistoryDocument } from './issuer-history.js';
 import type { Es256Jwk } from './jws.js';
 import { boundRowHash } from './row-hash.js';
 import { SOLANA_RPC_URL } from './solana-payer.js';
+import { assertOnline, isOfflineError } from './offline.js';
 import { jsonRpc, rpcFailureReason } from './rpc-deadline.js';
 
 export const MEMO_PROGRAM_ID = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
@@ -491,6 +492,7 @@ export type AnchorRpcClass = 'rpc_timeout' | 'rpc_transport' | 'rpc_invalid_para
 const TRANSPORT_MESSAGE = /^(rpc_http_\d{3}|rpc_network(:.*)?|HTTP \d{3})$|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|connection reset/i;
 
 export function classifyAnchorRpcError(err: unknown): AnchorRpcClass {
+  if (isOfflineError(err)) return 'rpc_transport';
   const message = err instanceof Error ? err.message : String(err);
   if (message === 'rpc_timeout' || /^(base|solana)_rpc_timeout$/.test(message)) return 'rpc_timeout';
   if (message === 'rpc_transport' || /^(base|solana)_rpc_error$/.test(message)) return 'rpc_transport';
@@ -520,6 +522,7 @@ async function defaultRpc(
   timeoutMs = ANCHOR_RPC_TIMEOUT_MS,
 ): Promise<unknown> {
   try {
+    assertOnline('anchor-rpc');
     return await jsonRpc(url, method, params, undefined, timeoutMs);
   } catch (err) {
     throw anchorRpcError(err);

@@ -3,7 +3,10 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.5.0
+
+### Added: offline mode
+- `--offline` does not open a socket. A check that needs the network keeps its existing not-checked reason. Exit codes stay 0 (`VERIFIED`), 1 (`INVALID`), and 2 (`COULD_NOT_CHECK`). An http or https URL with `--offline` exits 2, reason `offline_url_input`. `checkReceiptInput`, `verifyReceipt`, `verifyV13Document`, `verifyNullifier`, and `loadIssuerJwks` take `offline: true` for the same switch.
 
 ### Newly refused inputs
 - A duplicate member name at any depth is exit 1 on every path that still has the raw text, including a legacy receipt. Names are compared after unescaping, so an escape and the character it names are the same member.
@@ -11,28 +14,26 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 - A receipt file that is not valid UTF-8 follows that same split. The two cases above print `utf8_replacement_present`. Every other path is exit 1. `--served-response` stays `served: not_checked`.
 - A supplied issuer-history file with a duplicate name, a lone surrogate, or bytes that are not UTF-8 is an invalid history file. It is not replaced by the bundled snapshot.
 - A bad signature stays exit 1 when the same receipt also has a lone surrogate. Exit 1 is not lowered to exit 2.
-- These inputs are not scanned, because the raw text is already gone or the read is a live GET: a library call that is given a parsed object, `verifyV13Document` without `rawText`, `services/gateway/scripts/verify-receipt-payer.mjs`, and live GETs for issuer history, JWKS, and log proofs. Bundled snapshots stay sha-pinned and are not scanned.
-- Three duplicate-name rows from the chit402-jcs-v1 edge vectors (#762) move from exit 2 to exit 1: a top-level duplicate, a nested duplicate, and a name written as `\u0061` next to `a`.
-- The gateway loads `packages/verify/dist`. `BUILD_DIGEST.txt` is a digest of `src/*.ts`, not of `dist`. The host must rebuild dist (`cd packages/verify && npm ci --ignore-scripts && npm run build`) before the server-side check refuses these inputs. No page or `llms.txt` should claim that until the rebuild has run.
-- Version is `0.5.1-pre.0`. Not published.
+- These inputs are not scanned when the raw text is already gone or the read is a live GET: a library call that is given a parsed object, `verifyV13Document` without `rawText`, and live GETs for issuer history, JWKS, and log proofs. Bundled snapshots stay sha-pinned and are not scanned.
+- Three duplicate-name rows from the chit402-jcs-v1 edge vectors move from exit 2 to exit 1: a top-level duplicate, a nested duplicate, and a name written as `\u0061` next to `a`.
 
 ### Added: served record
 - A pending statement may carry an optional trailing `served` record and an optional `supersedes` hex. A statement without them is unchanged. Any other extra key is still a schema violation.
 - `--served-response` is the saved response JSON and `--served-salt` is 64 hex characters. When both are supplied and the record is present, the verifier rebuilds the commitment. A match prints `served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)`. A mismatch prints `served: does not match what you supplied` and keeps the receipt's own exit. A missing record, salt, or response prints `served: not_checked` and does not change the exit. `received: not_signed` is reserved and is not a co-signature.
 - When a statement and a released line are both supplied, `served.digest` must equal the line content digest. A superseding chain must share the binding id, the served digest, and the served time, and each `supersedes` value must be the sha256 of the previous statement. The binding id is the decimal chain id, a colon, and the tx hash as 64 lowercase hex with no `0x` prefix. A chain id is a non-negative safe integer, a bigint in that range, or a string of digits. The tx hash may carry a `0x` prefix or a colon-separated prefix, and mixed case is lowercased. The digest domain is `chit402-served/v1`. The log index is not part of the id. The copied fields are `schema`, `state`, `pending_id`, and the payment chain, tx hash, amount, and pay-to. A rebook may change the log index, the leaf hash, the hour, the deadline, and finality. Existing cases are byte-identical; new cases appended.
-- Unsigned copies also drop bidi overrides and isolates, and U+200B through U+200F, U+061C, and U+FEFF. A salt that is not 64 hex, or a response that is not a known form, is exit 2. A statement array holds at most 32 statements. A bare `[{"schema":"chit402.cs2.pending.v1"}]` now exits 1 where it used to exit 2. A superseding statement without its predecessor keeps that statement's own exit. Without a salt and a response it prints one `served:` line, `salt_and_response_not_supplied`. A chain or tx hash that differs prints `The superseding statements do not name the same payment transaction (chain and tx hash).` When both are supplied, matched is printed only if the rebuilt digest equals the record. Publish chit402-verify 0.5.0 before either served flag is enabled on a gateway. Version is `0.5.1-pre.0`. Not published.
+- Unsigned copies also drop bidi overrides and isolates, and U+200B through U+200F, U+061C, and U+FEFF. A salt that is not 64 hex, or a response that is not a known form, is exit 2. A statement array holds at most 32 statements. A bare `[{"schema":"chit402.cs2.pending.v1"}]` now exits 1 where it used to exit 2. A superseding statement without its predecessor keeps that statement's own exit. Without a salt and a response it prints one `served:` line, `salt_and_response_not_supplied`. A chain or tx hash that differs prints `The superseding statements do not name the same payment transaction (chain and tx hash).` When both are supplied, matched is printed only if the rebuilt digest equals the record.
 
 ### Added: pending statement
 - A document with schema `chit402.cs2.pending.v1`, or a body carrying `chit402_pending` with that schema, is read as a signed promise. It is not a receipt. The statement alone is exit 2 (`pending_anchor`, or `anchor_overdue` after the signed deadline). Exit 0 is the released v13 receipt passed with `--released`, when that receipt verifies on its own and the statement leaf matches. A late anchor stays exit 0 and adds `anchored_late`.
 - The statement signature is required and the only accepted algorithm is ES256. A stripped signature is exit 1. Any other algorithm is exit 2. The kid is resolved through the same issuer history and key window as a receipt, at the statement's signed `iat`.
-- `verify_url` is shown as an unsigned copy and is not fetched. C0 and C1 controls, newlines, and Unicode line separators are stripped from unsigned copies, and each copy is capped at 200 characters. A statement alone does not search for an anchor. Version is `0.5.1-pre.0`. Not published. Publishable only after the issuer-history ceremony.
+- `verify_url` is shown as an unsigned copy and is not fetched. C0 and C1 controls, newlines, and Unicode line separators are stripped from unsigned copies, and each copy is capped at 200 characters. A statement alone does not search for an anchor.
 - A missing or unreadable `--released` file is exit 2. In pair mode, a payment that every RPC reports as null is exit 1 `tx_not_found`. `reorged` stays the reason when a seen transaction was then lost or moved. The statement's signed chain, tx hash, local log index, amount, and payTo must match the released line. A line that is not 2,048 lowercase hex characters is `bad_receipt`. `hour_start` must not be later than `iat`, and the signed deadline must be at least 7200 seconds after `hour_start`. Outer holder-body keys are labeled not checked. A v13 receipt that also carries `chit402_pending` keeps its own exit and labels that key `not checked`.
 
 ### Fixed: already-served outer possession `session`
 - A top-level outer `session` that is 64 lowercase hex, while the signed `session` claim is JSON `null`, is reported as `not_covered_by_signature` instead of `claim_mismatch`. The exit code is whatever the other checks give. The label does not turn a 1 or a 2 into 0. Nothing else is tolerated.
 - Human output adds `session: not covered by signature (unsigned possession field; ignored for this verdict)` after the verdict line. The session value is not printed.
 - A duplicate `session` key, or a duplicate of any compared key, at the top level of the outer JSON or inside the signed payload fails closed (exit 1) and is not labeled.
-- `unsigned_fields` is unchanged. Version is `0.5.1-pre.0`. Not published.
+- `unsigned_fields` is unchanged.
 - The label is applied only when `rawText` is passed. A library object without it stays `claim_mismatch`. One leading U+FEFF on that text is stripped before the scan and before the CLI parses the file. A scan that cannot finish withholds the label and does not add a mismatch.
 - Mismatch display for a leaf named `session` in any ASCII case (`Session`, `SESSION`) shows a kind, not the value. The allowlist stays an exact match.
 
@@ -43,67 +44,44 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 - A duplicate-key scan that nests deeper than 64, or that throws, is `bad_receipt`. The verdict is JSON and the process does not print a stack trace.
 - An epoch proof longer than the character cap is not structurally valid.
 
-Version is `0.5.1-pre.0`. Not published.
-
-## 0.5.0-pre.0: Version validity windows (pre-release)
-
-Not published. The bundled `version-windows.json` is test-signed in this build; `prepublishOnly` and `scripts/check-verify-publish.mjs` refuse to publish until the signing ceremony replaces it with the production signature. The version moved off 0.4.11 so no build of this code can be published under that number.
-
-**Issuer-history ceremony (still not published).** `scripts/issuer-history.mjs` builds the signing input and the assembled snapshot. `prepublishOnly` runs `issuer-history.mjs check`, which exits 1 until the bundled snapshot is production-signed, extends the frozen v2 file, and carries the one mainnet anchor pin. The check also requires the frozen v2 file's sha256 and production signature. `genesisHourStart` must be a whole UTC hour at or after 1795460400. `genesisHourStart` is supplied at signing (`--expect-genesis`, or the constant in that script). The frozen v2 bytes live in `issuer-history.v2.snapshot.json`, so a receipt that pins v1 or v2 still resolves after the bundle is replaced. v10–v12 receipts are unchanged. `version-windows.json` stays test-signed and now includes `pv13` (`not_before` 2026-11-23T19:28:25Z, `floor` true, `not_after` null). That row is enforced on the anchored hour only after the windows ceremony signs it. No publish.
-
-**Enforcement follows the signature.** The windows (signed-time check, v11 lower bound, L5 log time) are enforced only when the bundled document carries a valid production-kid signature under the bundled issuer history. With the test-signed document in this build they are not enforced, so no receipt changes outcome because of them. A test-signed document is accepted only through the library-only test option. The L1 legacy list is separate and is enforced in this build.
-
-**Known limit of this pre-release (L5).** The earliest-head probe does not check an inclusion proof for the receipt's leaf at the probed tree_size, and does not require the probed head to be in the same epoch as the verified head. A trusted signed head of an unrelated log that was anchored early can therefore set the log time. Before 0.5.0 final the probe is tied to the leaf: inclusion proof at tree_size=k, same epoch. A test records the current behaviour and is marked to change.
+### Changed: version validity windows
+- Each payload version opens at the GitHub merge time of the PR that shipped it and, once the next version shipped, closes at that version's merge time plus 72 h. A receipt whose signed `iat` is after its version's close is `version_window_closed` (key_window fail, exit 1). A closed version with no signed `iat` is `issued_at_missing`. v10 is open. The lower bound is enforced only for v11 and later (`version_window_not_open`): up to v10 the issuer re-signed a stored receipt on read with its original `iat`. Windows ship in `version-windows.json`, sha-pinned in source, signed by the issuer key. It is a companion document, not an issuer-history entry, so 0.4.x clients are unaffected.
+- For a receipt in the public log whose version has closed, the chain time of the earliest anchored signed head that covers its leaf must be at most 14 days after the close: `log_time_after_window` (exit 1). If that time cannot be read, `log_time_unavailable` (exit 2). Open versions are not probed. Receipts with no log entry get the signed-time check only. The earliest-head probe does not yet check an inclusion proof for the receipt's leaf at the probed tree size, and does not require the probed head to be in the same epoch as the verified head.
+- The windows (signed-time check, v11 lower bound, log time) are enforced only when the bundled document carries a valid production-kid signature under the bundled issuer history. A test-signed document is accepted only through the library-only test option. The legacy list is separate and is enforced.
+- The legacy list is final and empty, and enforced. A JWS receipt whose version is not signed (outer 4/5) or a detached `issuer_signature.value` is admitted only by exact fingerprint on the bundled list. The 2026-10-22 production export found none, so these forms are refused: `legacy_form_not_allowlisted` (shape fail, exit 1). A listed receipt still needs a valid signature. Fingerprints use the low-S form of the signature, and the list allows one entry per (form, task_id, payload).
+- `parseLegacyAllowlist` and `loadBundledLegacyAllowlist` are no longer exported, and `onLegacyAllowlist(fp)` checks the bundled list only. There is no unpinned path in the public API.
+- New verdict reasons: `version_window_closed`, `version_window_not_open`, `version_window_missing`, `log_time_after_window`, `log_time_unavailable`, `legacy_form_not_allowlisted`.
+- `scripts/issuer-history.mjs` builds the signing input and the assembled snapshot. `issuer-history.mjs check` requires the bundled snapshot to be production-signed, to extend the frozen v2 file, and to carry the one mainnet anchor pin. It also requires the frozen v2 file's sha256 and production signature. `genesisHourStart` must be a whole UTC hour at or after 1795460400. The frozen v2 bytes live in `issuer-history.v2.snapshot.json`, so a receipt that pins v1 or v2 still resolves after the bundle is replaced. v10–v12 receipts are unchanged. `version-windows.json` includes `pv13` (`not_before` 2026-11-23T19:28:25Z, `floor` true, `not_after` null). That row is enforced on the anchored hour when the windows document is production-signed.
 
 ### Changed: ChitAnchor freeze and retired-key cutoff
 - An anchor whose epoch is after `frozenEpoch`, while `frozen()` is true, is `anchor_frozen` (exit 1). An anchor that names a checkpoint version retired at an earlier epoch is `key_retired` (exit 1). An anchor at the freeze epoch or at the cutoff epoch still passes.
-- A failed read of `frozen()`, `frozenEpoch()`, or `keyRetired(uint64)` is `anchor_state_unreadable` (exit 2). The code-hash pin is checked first. A revert is "not frozen" only for an allowlisted pre-hardening runtime. A hash that matches the pin but is not on that list fails closed. No snapshot was re-signed.
+- A failed read of `frozen()`, `frozenEpoch()`, or `keyRetired(uint64)` is `anchor_state_unreadable` (exit 2). The code-hash pin is checked first. A revert is "not frozen" only for an allowlisted pre-hardening runtime. A hash that matches the pin but is not on that list fails closed.
 
 ### Fixed: one key window for receipts, tree heads, and epochs
 - A kid's history rows fold into one window on the receipt path, the tree-head path, and the epoch path: latest `not_before`, earliest `not_after`, earliest `revoked_at`, and revocation sticks. A later row cannot widen that window. `not_before` and `not_after` stay inclusive. `revoked_at` stays exclusive.
 - A tree head signed inside that window verifies when the kid has more than one lifecycle row. `kid_ambiguous` means the matched rows do not name one key (two labels, or two keys). On a receipt it is a key-window failure, exit 1. No matching row stays `kid_not_in_history`, exit 2.
 - An epoch record uses that same window. A revoked row, or any `revoked_at` stamp, still refuses every time, including a time before `revoked_at`. A retired row does not refuse a time the window admits on receipts and tree heads. Epoch records and public attestations refuse a retired row with no `not_after`.
-- Docs anchor `kid_ambiguous`. No snapshot bytes, hashes, or signatures changed. Version not bumped. `BUILD_DIGEST.txt` moved because `src/issuer-history.ts`, `src/anchor-trust.ts`, and `src/verdict.ts` changed.
-
-### Changed
-- **Signed validity window per receipt version.** Each payload version opens at the GitHub merge time of the PR that shipped it and, once the next version shipped, closes at that version's merge time plus 72 h. A receipt whose signed `iat` is after its version's close is `version_window_closed` (key_window fail, exit 1). A closed version with no signed `iat` is `issued_at_missing`. v10 is open. The lower bound is enforced only for v11 and later (`version_window_not_open`): up to v10 the issuer re-signed a stored receipt on read with its original `iat`. Windows ship in `version-windows.json`, sha-pinned in source, signed by the issuer key (a companion document, not issuer-history entries, so 0.4.x clients are unaffected).
-- **Log time (L5).** (Pre-release limit above.) For a receipt in the public log whose version has closed, the chain time of the earliest anchored signed head that covers its leaf must be at most 14 days after the close: `log_time_after_window` (exit 1). If that time cannot be read, `log_time_unavailable` (exit 2). Open versions are not probed. Receipts with no log entry get the signed-time check only.
-- **The legacy list is final and empty, and enforced.** A JWS receipt whose version is not signed (outer 4/5) or a detached `issuer_signature.value` is admitted only by exact fingerprint on the bundled list; the 2026-10-22 production export found none, so these forms are refused: `legacy_form_not_allowlisted` (shape fail, exit 1). A listed receipt still needs a valid signature. Fingerprints use the low-S form of the signature, and the list allows one entry per (form, task_id, payload).
-- **Allowlist API narrowed.** `parseLegacyAllowlist` and `loadBundledLegacyAllowlist` are no longer exported, and `onLegacyAllowlist(fp)` checks the bundled list only. There is no unpinned path in the public API.
-- New verdict reasons with docs anchors: `version_window_closed`, `version_window_not_open`, `version_window_missing`, `log_time_after_window`, `log_time_unavailable`, `legacy_form_not_allowlisted`.
 
 ### Added: EIP-712 fixed heads and payer bindings
-- **Fixed heads.** A tree head with `fixed_head` is checked against the signed JWS head under the head's key: schema, type string, domain (`Chit402TreeHead`, version 1, chainId 84532, receipt-log salt), exact message fields, and the P-256 signature over `sha256(0x1901 || domainSeparator || structHash)`. A match adds `log.fixed_head: "verified"`; a mismatch is `fixed_head_invalid` (exit 1). No `fixed_head`: no change.
-- **Payer bindings.** A receipt with `payer_binding` (status `signed`) is checked under the key that verified the receipt: domain (`Chit402ReceiptBinding`, chainId 84532), signature, kid, Base USDC asset id, and the same signed-claim gate as the issuer (string `payment.ref` on `base` or `eip155:8453`, Base USDC, signed gross amount), then the leaf from `row_hash` and the payer commitment opened with `payer_salt`. A mismatch is `payer_binding_invalid` (exit 1). Without `row_hash` or `payer_salt` it is reported as not checked and changes nothing. `verifyReceipt` adds `payer_binding` only when a signed binding is present.
-- New verdict reasons with docs anchors: `fixed_head_invalid`, `payer_binding_invalid`. Exit codes, flags (`--issuer-history`, `--json`) and the `xfuel-verify` bin are unchanged. Version not bumped in this change. `BUILD_DIGEST.txt` moved because `src/eip712.ts` is new and `src/index.ts`, `src/check-input.ts` and `src/verdict.ts` changed.
-- Tests: vectors signed by the issuer code under the synthetic test key, parity with the shared escrow vectors, the flag-off golden (sha256 36cd1a58f1c4b0a12dd080a2b54df1ab25c9feefb0d78e52e12ef7060abae139), and negatives for a forged binding, a wrong network, a wrong chainId and a non-string ref.
-
-### Notes: `trustedKids`
-- **`trustedKids` is a full trust root.** It replaces the production pin for the receipt signature, issuer history, tree heads and fixed heads, the epoch record and the anchor wallets. Unset means the production pin; `[]` trusts nothing. It must never come from the receipt being checked. The CLI never sets it.
-- The absence path (a receipt reported `not_in_tree` against the signed head, or a pre-log shell) now checks that head and its fixed head under the caller's `trustedKids`, as the inclusion path does. Before, it always used the production pin.
+- A tree head with `fixed_head` is checked against the signed JWS head under the head's key: schema, type string, domain (`Chit402TreeHead`, version 1, chainId 84532, receipt-log salt), exact message fields, and the P-256 signature over `sha256(0x1901 || domainSeparator || structHash)`. A match adds `log.fixed_head: "verified"`; a mismatch is `fixed_head_invalid` (exit 1). No `fixed_head`: no change.
+- A receipt with `payer_binding` (status `signed`) is checked under the key that verified the receipt: domain (`Chit402ReceiptBinding`, chainId 84532), signature, kid, Base USDC asset id, and the same signed-claim gate as the issuer (string `payment.ref` on `base` or `eip155:8453`, Base USDC, signed gross amount), then the leaf from `row_hash` and the payer commitment opened with `payer_salt`. A mismatch is `payer_binding_invalid` (exit 1). Without `row_hash` or `payer_salt` it is reported as not checked and changes nothing. `verifyReceipt` adds `payer_binding` only when a signed binding is present.
+- New verdict reasons: `fixed_head_invalid`, `payer_binding_invalid`.
+- `trustedKids` replaces the production pin for the receipt signature, issuer history, tree heads and fixed heads, the epoch record, and the anchor wallets. Unset means the production pin. An empty list trusts nothing. It must never come from the receipt being checked. The CLI never sets it.
+- The absence path (a receipt reported `not_in_tree` against the signed head, or a pre-log shell) checks that head and its fixed head under the caller's `trustedKids`, as the inclusion path does.
 
 ### Fixed: non-receipt signed schemas
-- A signed payload whose schema is `chit402.quarantine_list`, `chit402.tree_head_eip712` or `chit402.receipt_binding_eip712` is refused as a receipt (`signed payload is not a receipt`), as `quarantine_ack` already was. `BUILD_DIGEST.txt` moved again (`src/index.ts`).
-- The schema check is now an allowlist: any signed schema in the `chit402` namespace other than exactly `chit402.foreign_payout.v1` is refused, including case, leading-space and separator variants.
+- A signed payload whose schema is `chit402.quarantine_list`, `chit402.tree_head_eip712` or `chit402.receipt_binding_eip712` is refused as a receipt (`signed payload is not a receipt`), as `quarantine_ack` already was.
+- The schema check is an allowlist: any signed schema in the `chit402` namespace other than exactly `chit402.foreign_payout.v1` is refused, including case, leading-space and separator variants.
 - A signed schema with any character outside printable ASCII (a control or format character such as a zero-width space, or a lookalike such as `chit402` followed by U+0130) is refused as a receipt before the allowlist is checked.
 
-### Fixed: review of the EIP-712 checks
-- **Public-attestation path.** A fixed head that does not match its signed head is now `fixed_head_invalid` (exit 1) there too. Before, it could still give `VERIFIED_PUBLIC`.
-- **Absence path.** A signed head whose fixed head does not match is not used for `NOT_IN_LOG`; the full path reports `fixed_head_invalid`.
-- **Full path pins.** The fetched log head is checked under the same trusted kids as the receipt. The CLI never sets them, so it is the production pin there, as before.
-- **Row hash for the binding.** The binding reads `row_hash` exactly as the log leaf does (`row_hash` and `book_chain.row_hash` must agree). A disagreement is `row_hash_mismatch` (exit 1 `payer_binding_invalid`).
-- **Unknown binding status.** A `payer_binding` whose status is not `signed`, `pending` or `missing` is reported as `not checked (status_unknown)`; the verdict does not change.
-- **JWKS labels.** A binding is checked under the JWKS key that verified the receipt even when the JWKS `kid` label is not the key's thumbprint.
-- Docs: how to check a binding copied from the owner view (`row_hash` sits beside `payer_binding`, not inside it).
-- Tests: the CLI wiring of `fixed_head_invalid` on both paths, against a loopback log and RPC; the pre-log shell test now reads a loopback stub instead of the production host. `BUILD_DIGEST.txt` moved (`src/check-input.ts`, `src/index.ts`).
-
-### Fixed (from #621)
-- **The library verdict names `unsupported_version`.** For a receipt version this verifier does not support, `verifyReceipt(...).verdict.reason` is now `unsupported_version` instead of the generic `invalid`. `overall` stays `failed` and `verdict.exit_code` stays 1, as in 0.4.11.
-
-### Tests
-- Window values against the merge times, the c5a3860d upper-bound sanity check, parser fail-closed cases, signer status, the publish check, the L1 list with an alg:none header and a second key, low-S fingerprints, the L5 earliest-head probe and decision, and the library-only test snapshot seam (not exported, no CLI flag).
-- Enforcement tests: a test-signed bundled document is not enforced outside tests; a production-signed one is.
-- The golden corpus gains a chain tier: a second tape with recorded read-only replies from the public Base and Solana RPCs, where xfuel-3155b7d8 is exit 0 offline (`verified_public`, pinned in data as `result: verified` with `result_detail`). The corpus gate checks it: the chain tape is append-only and the chain baseline is never more permissive than the merge base. The PR3 tightenings are written into both baselines.
+### Fixed: EIP-712 review
+- A fixed head that does not match its signed head is `fixed_head_invalid` (exit 1) on the public-attestation path as well.
+- A signed head whose fixed head does not match is not used for `NOT_IN_LOG`. The full path reports `fixed_head_invalid`.
+- The fetched log head is checked under the same trusted kids as the receipt. The CLI never sets them, so it is the production pin there.
+- The binding reads `row_hash` exactly as the log leaf does (`row_hash` and `book_chain.row_hash` must agree). A disagreement is `row_hash_mismatch` (exit 1 `payer_binding_invalid`).
+- A `payer_binding` whose status is not `signed`, `pending` or `missing` is reported as `not checked (status_unknown)`. The verdict does not change.
+- A binding is checked under the JWKS key that verified the receipt even when the JWKS `kid` label is not the key's thumbprint.
+- For a receipt version this verifier does not support, `verifyReceipt(...).verdict.reason` is `unsupported_version` instead of the generic `invalid`. `overall` stays `failed` and `verdict.exit_code` stays 1, as in 0.4.11.
 
 ## 0.4.11: Library verdict matches the CLI
 
@@ -121,7 +99,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 - An unsigned document with a self-computed binding, a signed receipt with its signature removed (with and without a recomputed binding), and a signed receipt with a different outer nullifier are not verified. Every receipt fixture keeps `overall` and `verdict` in step (0 verified, 1 failed, 2 partial). Fixtures that expected `verified` without a signature now sign with a throwaway test key.
 - A detached signature under a caller key, under a caller key that claims the production kid, and with a supplied history that does not verify is not trusted. A redirected inclusion and tree head (CLI) and a redirected issuer history (library) are not followed. Assertions that expected library `verified` now expect `partial` with every library check passing (`test/library-pass.mjs`). Two gateway tests that call the library (`receipt-audit-path`, `receipt-public-surface`) expect the same.
 
-## 0.4.10 — Anchor lookup resilience
+## 0.4.10: Anchor lookup resilience
 
 ### Changed
 - **One confirmed anchor is enough.** A head that claims both Base and Solana used to be `COULD_NOT_CHECK` (exit 2) whenever either chain's RPC lookup failed, even when the other chain confirmed the root. A stranger on the public Solana RPC saw that on about half of runs. Now, when one chain confirms and the other chain's lookup failed only at the RPC (`*_rpc_error`, `*_rpc_timeout`, `*_rpc_null`), the anchor check passes, `proves` names only the chain that confirmed, and `--json` lists the failed lookup in `log.warnings`. The anchor result carries it as `anchor_warnings`. A positive mismatch on either chain is still `failed` (exit 1) and is never outvoted. Other unchecked reasons (not finalized, too shallow, not found, inconsistent) are not covered. No chain confirmed is still exit 2.
@@ -136,7 +114,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 - **Upgrade hint names the current minimum.** `unsupported_version` now ends with `this receipt requires a newer verifier (minimum @xfuel/verify 0.4.9); run npx chit402-verify@latest`, built from `VERIFIER_MIN`. It used to name 0.3.5.
 - Exit codes 0, 1, 2 and the flags `--issuer-history` and `--json` are unchanged. `BUILD_DIGEST.txt` moved because `src/anchor-witness.ts`, `src/check-input.ts`, `src/verdict.ts`, `src/rpc-deadline.ts` and `src/receipt-version.ts` changed. Test fixtures now use well-formed Solana signatures. The pinned epoch genesis digests did not. `@xfuel/verify` 0.4.10 depends on exactly `"chit402-verify": "0.4.10"`. Not published. No deploy.
 
-## 0.4.9 — Signed party binding
+## 0.4.9: Signed party binding
 
 ### Changed
 - **Outer payTo and payer must match the signature.** On a receipt payment, an outer `payTo` must equal the signed payee and an outer `payer` the signed payer (two 0x-hex EVM addresses compare without case; every other value compares exactly, with no Unicode folding). A missing signed counterpart is `failed`.
@@ -160,7 +138,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 - payTo/payer binding, the untyped and x402 typs in the receipt slot, reason pass-through, and the public attestation header allowlist. Issued receipts keep their verdicts. Not published. No deploy.
 - Sealed-snapshot pins: a v1 pin checks against v2; a changed hash, version or seq, a current body that does not verify, an early issue time, and a history or receipt under another key do not.
 
-## 0.4.8 — Issuer JWS slot typing
+## 0.4.8: Issuer JWS slot typing
 
 ### Changed
 - **Each issuer-JWS slot checks its `typ`.** `verifyIssuerJws(jws, jwk, { expectTyp })` takes the accepted typ set for the slot; any other typ is `typ_mismatch`. Receipts accept `chit402-receipt+jwt`, plus the earlier `JWT` typ and a header with no typ. Tree heads, epochs, issuer history, refusals, freeze control records and anchor-wallet documents each accept only their own typ. The sets are exported as `ISSUER_JWS_TYP`. Calls without `expectTyp` behave as in 0.4.7.
@@ -174,7 +152,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 - Cross-typ JWS in the receipt slot is `failed` in the library and exit 1 `INVALID` `typ_mismatch` in the CLI. Typ case and whitespace variants, non-string typ, cty, crit/b64, `payment: {}`, and untyped offer and x402 receipt-extension payloads are covered.
 - Issued receipts of payload v5, v6, v7, v8, v9, v10 and a v10 foreign payout keep their 0.4.7 verdicts. `BUILD_DIGEST.txt` moved because the verifier sources changed. Not published. No deploy.
 
-## 0.4.7 — Public attestation fail-closed edges
+## 0.4.7: Public attestation fail-closed edges
 
 ### Changed
 - **The signed epoch must be confirmed.** With a public attestation, a log that serves no epoch on either the inclusion or the head is exit 2 `log_epoch_mismatch`. Before, the signed epoch went unchecked in that case.
@@ -184,7 +162,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 ### Tests
 - The on-chain check now covers a wrong chainId, 11 against 12 confirmations, a relayer `tx.from` against the token sender, one payee Transfer plus a non-payee Transfer (passes), and a removed log.
 
-## 0.4.6 — Public receipt attestation, VERIFIED_PUBLIC
+## 0.4.6: Public receipt attestation, VERIFIED_PUBLIC
 
 ### Added
 - **`VERIFIED_PUBLIC`, exit 0.** A public shell with a `public_attestation` JWS is checked on its own path. The scope is the signed public fields: amount, payee, tx, and log position. The payer and fulfillment are not claimed; the verdict says `payer: not_claimed` and shows the on-chain sender, truncated, as a chain fact. The link from the receipt id to the log leaf rests on the issuer signature. Base only.
@@ -201,7 +179,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 ### Changed
 - `@xfuel/verify` 0.4.6 depends on exactly `"chit402-verify": "0.4.6"`. `--version` prints `chit402-verify 0.4.6`.
 
-## 0.4.5 — Signed ids, unsigned row hash, claim mismatch
+## 0.4.5: Signed ids, unsigned row hash, claim mismatch
 
 ### Security
 - **Verdict ids come from the signed task id.** `receipt_id` and `display_id` in the CLI verdict, `--json`, the library result, and `POST /v1/receipts/check` are the verified `task_id` (v11 uses the signed `receipt_id` when the payload has no task id). They are null when the signature is not valid. An outer `display_id`, `receipt_id`, or `task_id` is not copied into those fields. An outer `receipt_id` that disagrees with the signed id is a claim mismatch. `BUILD_DIGEST.txt` moved because the verifier sources changed. The pinned epoch genesis digests did not. Not published. No deploy.
@@ -213,7 +191,7 @@ Not published. The bundled `version-windows.json` is test-signed in this build; 
 ### Changed
 - `@xfuel/verify` 0.4.5 depends on exactly `"chit402-verify": "0.4.5"`. `--version` prints `chit402-verify 0.4.5`. Not published. No deploy.
 
-## 0.4.4 — Payer check is on in the CLI
+## 0.4.4: Payer check is on in the CLI
 
 Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 
@@ -232,19 +210,19 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 ### Changed
 - `@xfuel/verify` 0.4.4 depends on exactly `"chit402-verify": "0.4.4"`. `--version` prints `chit402-verify 0.4.4`. Not published. No deploy.
 
-## 0.4.3 — Anchors must be mined, successful, and final
+## 0.4.3: Anchors must be mined, successful, and final
 
 ### Security
 - **A Base anchor is accepted only when its receipt succeeded and the block is at least 12 below the tip.** `fetchBaseAnchorTransaction` reads `eth_getTransactionReceipt`, `eth_chainId`, and `eth_blockNumber` for the hash the head named. Status must be `0x1`, `blockNumber` must be present, and `tip - blockNumber` must be at least `BASE_ANCHOR_MIN_CONFIRMATIONS` (12). Twelve confirmations means the receipt is mined and successful. It is not finality. A requirement that the block be at or below the `safe` tag is a follow-up. Base blocks are about 2 seconds, so a fresh anchor stays `COULD_NOT_CHECK` for about 24 seconds. Pending, no receipt, a null block, a null tip, or a shallow block is `could_not_check`. A reverted receipt (`0x0`) is `tx_reverted` and is not verified. A null or unparseable chain id is `chain_id_missing` and is not skipped. A different chain id, or a transaction chain id that disagrees with `eth_chainId`, stays `chain_mismatch`. A receipt hash, sender, or block that disagrees with the transaction is `anchor_inconsistent`. A receipt with no transaction body is the same code and is `could_not_check`, because there is no calldata to compare. A null RPC, a thrown RPC, and a timeout are `base_rpc_null`, `base_rpc_error`, and `base_rpc_timeout`. None of those fall back to an older anchor hash. `BUILD_DIGEST.txt` moved because `src/anchor-witness.ts` changed. The pinned epoch genesis digests did not. Not published. No deploy.
 - **A Solana anchor is fetched at `finalized`.** `getTransaction` sends `commitment: "finalized"`. Each Solana anchor call has its own budget, `SOLANA_ANCHOR_RPC_TIMEOUT_MS` (30 seconds). A historical `getTransaction` on the public mainnet-beta RPC takes about 11–15 seconds, so the 8 second Base budget is not used for Solana. A null body or a `confirmationStatus` other than `finalized` is `could_not_check`. `meta.err` on a finalized transaction still fails. The full genesis hash comparison is unchanged. The fee-payer list is unchanged: `BHTnbPu6UZ7zQZ7Qpkpz4LcUQbMN73YDsMtvaNXpEioD` stays first.
 - **The Base payer check is unchanged.** It still uses `getTransactionReceipt` with no confirmation depth. That path is separate from the anchor JSON-RPC, and another change is already editing the payer-check default and the RPC timeout. Depth there would collide with that work.
 
-## 0.4.2 — Solana anchor fee-payer pin is a list
+## 0.4.2: Solana anchor fee-payer pin is a list
 
 ### Changed
 - **The Solana anchor pin is append-only.** `PINNED_SOLANA_ANCHOR_FEE_PAYERS` is `[BHTnbPu6UZ7zQZ7Qpkpz4LcUQbMN73YDsMtvaNXpEioD, 8ef3GtYNuQ6P2ANxLMPUXTAo9BhfJJqMx6cdDVh7JM4U]`. The second entry is the rotated anchor fee payer, effective 2026-10-15. A head anchored by either payer passes offline. `PINNED_SOLANA_ANCHOR_FEE_PAYER` still exports the first entry. A head is still trusted only through its issuer ES256 signature; the pin only names which memo signer may carry the root. The bundled issuer-history snapshot is unchanged. Flags stay `--issuer-history` and `--json`; exit codes stay 0, 1, 2. `BUILD_DIGEST.txt` moved because `src/anchor-trust.ts` and `src/index.ts` changed. The pinned epoch genesis digests did not. Not published. No deploy.
 
-## 0.4.1 — COULD_NOT_CHECK does not read as INVALID
+## 0.4.1: COULD_NOT_CHECK does not read as INVALID
 
 ### Added
 - **`checkReceiptInput` is the locked check.** The CLI and the free receipt-check box both call it. A public caller can pass receipt JSON, an id, or a URL on a host the verifier already trusts. It does not read a local file. `BUILD_DIGEST.txt` moved because `src/check-input.ts` and `src/cli.ts` changed. The pinned epoch genesis digests did not. Not published. No deploy.
@@ -253,7 +231,7 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **A public issuer-history read error is `COULD_NOT_CHECK`.** When the bundled snapshot cannot be read, `checkReceiptInput` with a public caller returns exit 2, reason `issuer_history_unavailable`. The lines say the history could not be read and the receipt could not be checked. They do not contain `invalid` or `INVALID`. A local `--issuer-history` file that cannot be opened is still exit 1. `BUILD_DIGEST.txt` moved because `src/check-input.ts` and `src/verdict.ts` changed. The pinned epoch genesis digests did not. Not published. No deploy.
 - **Exit 2 no longer says the receipt was found invalid.** The fetch failure used to append `It was NOT found invalid.`, and human output added a stray `NOT found invalid` line. Both read as `INVALID`. Human text and the JSON `message` are the same: the receipt could not be fetched, and `COULD_NOT_CHECK` says the receipt could not be checked. That output does not contain `invalid` or `INVALID`. `result`, `reason`, `exit_code`, and the verdict keys are unchanged. A failed fetch is still exit 2, reason `receipt_unavailable`, and every check is `could_not_check`. Flags stay `--issuer-history` and `--json`. `BUILD_DIGEST.txt` moved because `src/verdict.ts` and `src/cli.ts` changed. The pinned epoch genesis digests did not. `@xfuel/verify` 0.4.1 depends on exactly `"chit402-verify": "0.4.1"`. Not published. No deploy.
 
-## 0.4.0 — Locked verifier verdict
+## 0.4.0: Locked verifier verdict
 
 ### Breaking
 - **Exit codes are 0, 1, and 2.** 0 is `VERIFIED` (every check passed). 1 is `INVALID` (tamper, a bad signature, a revoked or out-of-window key, `kid_status_regression`, a payment mismatch, `NOT_IN_LOG`, `id_prefix_version_mismatch`, `intent_on_legacy_version`). 2 is `COULD_NOT_CHECK` (no history covers the key, the log or anchor was not fetched or did not verify, `unsupported_version`). Exit 3 is removed. `VERIFIED_NO_KEY_WINDOW` is retired. A log check that did not run is not a pass.
@@ -269,14 +247,14 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **A pre-log receipt is `NOT_IN_LOG`.** `chit-1ebc5616` and the other payments issued before the public log are not leaves. A log check exits 1. The payment row in the book is unchanged: the receipt is not re-signed, and the book does not drop or rewrite the payment.
 - **Publish is no longer held.** The owner approves the release. This change does not publish, merge, or deploy.
 
-## 0.3.6 — Inclusion size is checked before the head
+## 0.3.6: Inclusion size is checked before the head
 
 ### Security
 - **A size mismatch is `tree_size_mismatch`, including a null proof.** `verifyReceipt` compares the head size with the inclusion size before `suppliedHeadCovers`. A null proof no longer hides that mismatch behind `tree_head_mismatch` or `inclusion_failed`, and it is not VERIFIED. A null proof whose size matches the head stays `inclusion_failed` and is not an inclusion. Pending-anchor CLI output is unchanged: the anchor check does not pass the inclusion into `verifyReceipt` a second time. Not published.
 - **`inclusion.head` is a head only when its JWS verifies under JWKS or a pinned kid.** The named summary is not a tree-head document. The verified payload is the head. A key carried in that summary is ignored unless the kid is pinned. An untrusted summary is not a head. A caller-supplied head wins.
 - **A failed anchor or refusal does not print the affirmative “What this proves” block.** `PARTIAL` and `PENDING` still print it. Not published.
 
-## 0.3.5 — Unsupported receipt versions fail closed
+## 0.3.5: Unsupported receipt versions fail closed
 
 ### Security
 - **Versions the gateway never issued are `unsupported_version`, exit 1, before any RPC.** One exact-type allowlist reads the signed payload only. Privacy receipts must carry `v` as the JSON number 11 and must not carry `payload_version`. Legacy receipts must carry `payload_version` as an integer 1 through 10, or 11 only when `issuer_root` is present and an object. `Number()` is not used. JSON `11.0` and `1.1e1` are the number 11; the string `"11"` is not. `BUILD_DIGEST.txt` moved because `src/receipt-version.ts` and the verifier entry points changed. The pinned epoch genesis digests did not. Ship this as 0.3.5. Do not fold it into 0.3.4. Not published.
@@ -287,7 +265,7 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **Refusals use the same exact-type rule.** `payload_version` must be the integer 1, 2, or 3. The string `"2"` and `true` are `unsupported_version`.
 - **Gateway self-checks use the same exact rule** and responses carry an unsigned `verifier_min` hint (`0.3.5`). The hint is not a trust input. Do not enable `ISSUER_ROOT` or emit v11 from production paths until this package is published.
 
-## 0.3.4 — Shell holder trust
+## 0.3.4: Shell holder trust
 
 ### Security
 - **`xfuel-verify shell.json --jws holder` does not print VERIFIED for a holder signed by an untrusted key.** The key inside the holder, including an `issuer_jwk` on an owner-view response, is not a trust root. VERIFIED requires a pinned kid or a JWKS entry, a passing inclusion proof, and a signed payment that matches the shell. A shell with no proof, a bad proof, or a leaf that does not match the proof is not VERIFIED. A shell without `--jws` stays `INCLUDED_SHELL`. Publish 0.3.4 before a gateway that serves the public shell. Not published.
@@ -303,7 +281,7 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **A pending leaf does not skip the issuer pin or the epoch record.** `pending` is only a leaf past the anchored head whose head trust, wallets, epoch link, newest memo, and issuer pin all pass. A claimed `issuer_key_pin` with no pin file is `ISSUER_PIN_DOWNGRADE` and is not `pending`. A head that names an epoch and has no epoch record is `epoch_record_missing` and is not `pending`. A checked chain that does not match still fails.
 - **Public tree preimage is an inclusion audit path.** `verifyPublishedPreimages` recomputes `tree_head_hash` from this receipt's leaf body plus `audit_path` (`index`, `tree_size`, sibling hashes, root). Index and tree size choose the side. A `position` label on that path is ignored. Inclusion proofs still reject a label that names the other side. A tampered sibling, a swapped index, a wrong `tree_size`, or a forged leaf body fails. The leaf is bound to this receipt from its canonical bytes, not from one encoding: `leaf.task_id` is `task_id`, and the body is `task_id|` the row hash `boundRowHash` agrees (top-level `row_hash`, `book_chain.row_hash`, and `inclusion.row_hash`). A null row, an empty string, or a disagreement fails closed and is not hashed as `task_id|`. The body may be utf8, hex, or `0x00 ||` that body. Utf8 and hex must name the same body. Any other encoding, an invalid hex string, or a body that itself starts with `0x00` fails closed with `leaf_not_bound`. When present, `inclusion.leaf` and `inclusion.leaf_index` match that same body and `audit_path.index`. Inclusion tree size is not compared. A different leaf in the same prefix fails closed with `leaf_not_bound`. A saved response that still publishes the ordered `leaves` array still verifies. `BUILD_DIGEST.txt` moved because `src/preimage.ts` and `src/anchor-witness.ts` changed. The pinned epoch genesis digests did not. Not published.
 
-## 0.3.2 — Tree head signature and anchor wallets
+## 0.3.2: Tree head signature and anchor wallets
 
 ### Security
 - **A foreign payer cannot mark an honest head stale, and a failed receipt is not PENDING.** `--rpc` counts a Solana memo only when its fee payer is the head's signed `anchors.solana.fee_payer` and that payer is on the signed anchor-wallet list. A memo from any other payer is ignored and is not a newer anchor. `--json` reports `receipt_check.overall` as the receipt failure when the signature, a signed field, or a preimage fails. `PENDING` (exit 2) is only a valid receipt whose leaf is past the anchored size.
@@ -340,7 +318,7 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **Specimen key gate cannot be waived by a prior pin.** A prior whose kid is not the published Sepolia specimen is `ISSUER_ROTATION_UNCONTROLLED`, including a same-kid copy of an attacker pin. The prior file must name a 40-hex commit and the file hash (`--issuer-prior-commit`, `--issuer-prior-sha256`). `--issuer-witnesses` and the other pin flags do not start the check and do not downgrade a receipt that does not claim `issuer_key_pin`.
 - **Content-addressed issuer pin in anchor mode.** A receipt or head that carries `issuer_key_pin` must match `docs/well-known/issuer-key.json` at a 40-hex commit whose SHA-256 is the pin file. A branch name is `ISSUER_PIN_MUTABLE_REF` and is not fetched. A hash mismatch is `ISSUER_PIN_HASH_MISMATCH`. A different issuer key, `issuer_root.kid`, or `/api/witnesses` kid is `ISSUER_PIN_MISMATCH`. A registration self-signature that does not verify is `ISSUER_SELF_SIG_INVALID`. A claimed era with no pin is `ISSUER_PIN_DOWNGRADE`. A new key without a `chit402.freeze.v1` event (`purpose: citizen_issuer_key`) signed by the previous key is `ISSUER_ROTATION_UNCONTROLLED`. The pin chain is `eip155:84532`. Receipts that do not claim the era are unchanged. Not published.
 
-## 0.3.1 — Epoch record on `--rpc`, full Solana genesis hash
+## 0.3.1: Epoch record on `--rpc`, full Solana genesis hash
 
 ### Security
 - **Epoch 1 proofs fail closed.** A head may omit `epoch` only when it is `chit402.tree_head.v1` or payload version 1. A version 2 head with no `epoch` fails `epoch_missing`, including inside `verifyAnchoredRoot`. An epoch-1 inclusion root must be a pinned prefix: size 1 is the genesis leaf of digest `422cceb1`, size 2 is `ecf9a330…`, size 4 is `dd20e39a…`. Size 3 and every other size fail.
@@ -353,7 +331,7 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - **Unpublished head and `not_in_tree`.** A head whose `status` is `not_yet_published` is reported as that. An inclusion document `{ "error": "not_in_tree" }` (the inclusion endpoint's 404 body) is `not_in_tree`.
 - **`BUILD_DIGEST.txt` tracks these sources.** The historical epoch 1 genesis `422cceb1` and the epoch 2 opening root `f2043ee9` are not this file.
 
-## 0.3.0 — Canonical preimage, issuer-history pin, refusals
+## 0.3.0: Canonical preimage, issuer-history pin, refusals
 
 ### Added
 - **Fail closed on a bad canonical preimage or a missing v10 pin.** `verifyReceipt` sets `overall` to `failed` when the stored canonical object or `--canonical-preimage` does not hash to the signed `payload_hash`, so `xfuel-verify` exits nonzero. A payload version 10 receipt with no `issuer_history` pin fails `issuer_history_pin_missing` even when no history file was passed.
@@ -372,12 +350,12 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 ### Changed
 - **`prepack` builds `dist`.** `npm pack` and `npm publish` compile TypeScript before the tarball is assembled, so a clean checkout ships `dist/` and does not ship sources, tests, or secrets.
 
-## 0.2.1 — Reconcile only trusted JWS claims
+## 0.2.1: Reconcile only trusted JWS claims
 
 ### Security
 - **`reconcileSettledTransfer()`** uses `payment` claims from `issuer_signature.jws` only after the same key-trust check as `verifyReceipt()` (JWKS by `kid`, or an embedded key whose RFC 7638 thumbprint is a pinned kid). An untrusted or invalid JWS is not compared to the chain, and the unsigned outer `payment` object is not a fallback for those claims. Pass `trustedKids` or `jwks` when the issuer key is not the default production pin.
 
-## 0.2.0 — Trusted keys only
+## 0.2.0: Trusted keys only
 
 ### Security
 - **Embedded `issuer_jwk` is not a trust root.** A signature is valid only when the verifying key matches a JWKS entry by `kid` (file, `--jwks-url`, or `--fetch-jwks` from an allowlisted issuer host) or its RFC 7638 thumbprint equals a pinned trusted kid. The default offline pin is production kid `IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q` (`trustedKids` overrides it in the library; the `--trusted-kid` CLI flag of this release was removed in 0.4). Anything else is `key untrusted`.
@@ -389,27 +367,27 @@ Numbered 0.4.4, above the 0.4.3 anchor-finality release.
 - A paid USDC receipt with `binding.expected_commitment: null` is reported as having no payment-binding commitment. It is not described as unmetered or TFUEL.
 - Legacy detached `issuer_signature.value` receipts still verify against a JWKS entry matched by kid.
 
-## 0.1.1 — Pin-first offline verify
+## 0.1.1: Pin-first offline verify
 
 ### Added
-- **Pin-first issuer verification** — `verifyReceipt()` uses `issuer_signature.issuer_jwk`
+- **Pin-first issuer verification**: `verifyReceipt()` uses `issuer_signature.issuer_jwk`
   embedded in the receipt for offline ES256/JWS verification. No JWKS file or network fetch
   required for receipts issued after gateway PR #314.
-- **`resolvePinnedIssuerJwk()` / `verifyIssuerJws()`** — helpers for pinned-key JWS verification.
+- **`resolvePinnedIssuerJwk()` / `verifyIssuerJws()`**: helpers for pinned-key JWS verification.
 
 ### Notes
 - Legacy receipts without `issuer_jwk` still verify with `--jwks-file` / `options.jwks`.
 - Tampered pinned receipts fail signature verification.
 
-## 0.1.0 — Initial release
+## 0.1.0: Initial release
 
 First public release of the Chit402 offline receipt verifier.
 
 ### Features
-- **Binding verification** — `verifyBinding()` recomputes the payment commitment locally.
-- **Nullifier verification** — `verifyNullifier()` checks on-chain nullifier anchor (requires network).
-- **Full verification** — `verifyReceipt()` combines binding + optional nullifier check.
-- **CLI** — `npx xfuel-verify receipt.json` for command-line verification.
+- **Binding verification**: `verifyBinding()` recomputes the payment commitment locally.
+- **Nullifier verification**: `verifyNullifier()` checks on-chain nullifier anchor (requires network).
+- **Full verification**: `verifyReceipt()` combines binding + optional nullifier check.
+- **CLI**: `npx xfuel-verify receipt.json` for command-line verification.
 
 ### Verification
 - Payment-only binding: `keccak256(payment_ref, task_id, rail, amount)`.

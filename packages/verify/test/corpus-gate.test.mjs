@@ -772,7 +772,7 @@ test('deferred unlock, PR-1: an appended declaration equal to the deferred value
     const first = await appendRun(inputs, p1);
     assert.ok(has(first, `${U6LIB} may not be declared ${JSON.stringify(value)}, which makes no decision by the case rule`), `${value}: ${first.join('; ')}`);
     if (value === 'log_unreachable') assert.ok(has(first, `${U6LIB} is deferred as "log_unreachable"`), first.join('; '));
-    else assert.ok(has(first, BOUND(U6LIB, value, 'log_unreachable')), `${value}: ${first.join('; ')}`);
+    else assert.ok(has(first, BOUND(U6LIB, value, 'issuer history: version_window_closed')), `${value}: ${first.join('; ')}`);
   }
   const want = pin.deferred.find((e) => pinKeyOf(e) === 'timing-l5-backdated-iat|library').expect;
   const p1 = clone(pin);
@@ -789,7 +789,7 @@ test('deferred unlock, two PRs: PR-1 appends any other value and is rejected by 
     p1.declarations.push(withDigest({ case: U6, path: 'library', expect: value }));
     const pr1 = withExpect(headInputs, U6, { library: value });
     const first = await appendRun(pr1, p1);
-    assert.ok(has(first, BOUND(U6LIB, value, 'log_unreachable')), `${value}: ${first.join('; ')}`);
+    assert.ok(has(first, BOUND(U6LIB, value, 'issuer history: version_window_closed')), `${value}: ${first.join('; ')}`);
     // PR-1 appending together with the input swap: the input changed, and the digest pin moved.
     const swapped = V13_DOC(pr1, U6);
     const p1s = clone(pin);
@@ -838,7 +838,7 @@ test('a deferred path is declared once the merged verifier reaches its rule: the
   // PR-A itself: a src change tightening the deferred row 2 -> 1 with a new reason and cause passes.
   assert.deepEqual(run({ ...pinned(), headBaseline: afterA, headChanges: withEntries(entry(U6LIB, afterA[U6LIB], { kind: 'tighten' })), changedFiles: [SRC] }), []);
   // Before PR-A, the same append is refused.
-  assert.ok(has(await appendRun(pr, p1), BOUND(U6LIB, 'version_window_closed', 'log_unreachable')));
+  assert.ok(has(await appendRun(pr, p1), BOUND(U6LIB, 'version_window_closed', 'issuer history: version_window_closed')));
   // No merge-base outcomes: fails closed.
   assert.ok(has(run({ ...pinned(pr), headPin: p1, baseOnHead: null }), 'a pin append needs the merge-base verifier outcomes'));
 });
@@ -875,7 +875,7 @@ test('golden-corpus.test.mjs is a verifier path: a PR-1 edit to it cannot ride w
   const p1 = clone(pin);
   p1.declarations.push(withDigest({ case: U6, path: 'library', expect: 'unsupported_version' }));
   const first = await appendRun(withExpect(headInputs, U6, { library: 'unsupported_version' }), p1, { changedFiles: ['packages/verify/test/golden-corpus.test.mjs', DECLARATIONS_PIN, 'packages/verify/test/corpus/synthetic.mjs'] });
-  assert.ok(has(first, BOUND(U6LIB, 'unsupported_version', 'log_unreachable')), first.join('; '));
+  assert.ok(has(first, BOUND(U6LIB, 'unsupported_version', 'issuer history: version_window_closed')), first.join('; '));
   // A corpus correction next to a golden-corpus edit is rejected as a verifier change.
   assert.ok(run({ ...fixScenario(), changedFiles: [...TEST_ONLY, 'packages/verify/test/golden-corpus.test.mjs'] }).some((p) => p.includes(SAME_CHANGE)));
 });

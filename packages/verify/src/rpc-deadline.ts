@@ -4,12 +4,15 @@
  * suite cannot POST to a production RPC. Loopback is the test server.
  */
 
+import { assertOnline, isOfflineError } from './offline.js';
+
 export const RPC_TIMEOUT_MS = 12_000;
 
 /** One Solana payer JSON-RPC check. No retry. Anchor calls pass their own timeout into `jsonRpc`. */
 export const SOLANA_RPC_TIMEOUT_MS = 30_000;
 
 export function rpcFailureReason(err: unknown): string {
+  if (isOfflineError(err)) return 'rpc_error: rpc_network';
   const name = err && typeof err === 'object' && 'name' in err
     ? String((err as { name?: string }).name)
     : '';
@@ -72,6 +75,7 @@ export async function jsonRpc(
   signal?: AbortSignal,
   timeoutMs: number = RPC_TIMEOUT_MS,
 ): Promise<unknown> {
+  assertOnline('jsonRpc');
   assertHermeticRpc(url);
   const owned = signal ? null : openRpcDeadline(timeoutMs);
   const active = (signal ?? owned?.signal) as AbortSignal;
@@ -100,7 +104,7 @@ async function jsonRpcCall(url: string, method: string, params: unknown[], activ
   {
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await globalThis.fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
