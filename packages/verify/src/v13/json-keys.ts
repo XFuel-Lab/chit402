@@ -63,9 +63,14 @@ export function jsonHasDuplicateKeys(text: string): boolean {
   }
 }
 
-/** Source byte length differs from the UTF-8 length of the decoded string. */
-export function utf8WasReplaced(sourceByteLength: number, decoded: string): boolean {
-  return sourceByteLength !== Buffer.byteLength(decoded, 'utf8');
+/** True when the bytes are not valid UTF-8. A fatal decode, not a length compare. */
+export function utf8WasReplaced(source: Uint8Array): boolean {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(source);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 export interface PreparedText {
@@ -81,7 +86,7 @@ export interface PreparedText {
  */
 export function prepareExternalText(input: string | Buffer): PreparedText {
   const decoded = Buffer.isBuffer(input) ? input.toString('utf8') : input;
-  const utf8Replaced = Buffer.isBuffer(input) ? utf8WasReplaced(input.length, decoded) : false;
+  const utf8Replaced = Buffer.isBuffer(input) ? utf8WasReplaced(input) : false;
   const text = stripOneLeadingBom(decoded);
   return { text, scan: scanJson(text), utf8Replaced };
 }

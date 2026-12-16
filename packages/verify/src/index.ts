@@ -12,7 +12,7 @@
  */
 
 import { jcsCanonicalize } from './jcs.js';
-import { scanJson, suppliedJsonRejected } from './v13/json-keys.js';
+import { prepareExternalText, scanJson, suppliedJsonRejected } from './v13/json-keys.js';
 import { JsonRpcProvider, Contract, keccak256, toUtf8Bytes } from 'ethers';
 import { leafHash, verifyMerkleInclusion, type InclusionStep } from './anchor-witness.js';
 import { boundRowHash } from './row-hash.js';
@@ -867,11 +867,12 @@ export function pinnedLegacyHistory(options: {
   let supplied = options.issuerHistory ?? null;
   let suppliedRejected = false;
   if (!supplied && typeof options.issuerHistoryBytes === 'string') {
-    if (suppliedJsonRejected(options.issuerHistoryBytes)) {
+    const prepared = prepareExternalText(options.issuerHistoryBytes);
+    if (suppliedJsonRejected(prepared.text)) {
       suppliedRejected = true;
     } else {
       try {
-        supplied = JSON.parse(options.issuerHistoryBytes) as IssuerHistoryDocument;
+        supplied = JSON.parse(prepared.text) as IssuerHistoryDocument;
       } catch {
         supplied = null;
       }

@@ -19,7 +19,6 @@ import {
   verifyRefusal,
   isRefusalDocument,
   signedReceiptId,
-  unsignedOuterFields,
   DEFAULT_TRUSTED_ISSUER_KIDS,
   DEFAULT_TRUSTED_JWKS_HOSTS,
   type XFuelReceipt,
@@ -66,9 +65,6 @@ import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
 import { stampSessionCoverage, stripOneLeadingBom } from './session-coverage.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
-  LONE_SURROGATE_LABEL,
-  UTF8_REPLACEMENT_LABEL,
-  hasLoneSurrogate,
   legacyOuterFate,
   prepareExternalText,
   scanJson,
@@ -77,6 +73,7 @@ import {
   utf8WasReplaced,
   type JsonScan,
 } from './v13/json-keys.js';
+import { applyLegacyDefects, jwsSegment, openTrustedJws, parses, textVerdict, withPrint } from './legacy-defects.js';
 import {
   parsePublicAttestation,
   sameReceiptId,
@@ -829,9 +826,8 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     throw err;
   }
   const fileBytes = readFileSync(target);
-  const decoded = fileBytes.toString('utf8');
-  const utf8Replaced = utf8WasReplaced(fileBytes.length, decoded);
-  const text = stripOneLeadingBom(decoded);
+  const utf8Replaced = utf8WasReplaced(fileBytes);
+  const text = stripOneLeadingBom(fileBytes.toString('utf8'));
   const scan = scanJson(text); // file-path scan
   if (isBarePendingJws(text)) {
     const err = new Error('bare pending');
@@ -1008,186 +1004,6 @@ function servedOptions(options: CheckReceiptOptions) {
   };
 }
 
-function textVerdict(exit: 1 | 2, reason: string, message: string): VerifyVerdict {
-  const could: CheckState = 'could_not_check';
-  return {
-    result: exit === 1 ? 'invalid' : 'could_not_check',
-    exit_code: exit,
-    reason,
-    message,
-    next_step: null,
-    receipt_id: null,
-    display_id: null,
-    payload_version: null,
-    checks: {
-      signature: exit === 1 ? 'fail' : could,
-      key_window: could,
-      payment_binding: could,
-      log_inclusion: could,
-      anchor: could,
-      shape: exit === 1 ? 'fail' : could,
-    },
-    history: { source: null, head_hash: null, entry_count: null, as_of: null },
-    log: null,
-    verifier: { name: 'chit402-verify', version: packageVersion() },
-  };
-}
-
-function withPrint(verdict: VerifyVerdict, line: string): VerifyVerdict {
-  const prints = verdict.prints ?? [];
-  if (prints.includes(line)) return verdict;
-  return { ...verdict, prints: [...prints, line] };
-}
-
-function jwsSegment(part: string): { text: string; bytes: Buffer } | null {
-  if (!part || !/^[A-Za-z0-9_-]+$/.test(part)) return null;
-  const bytes = Buffer.from(part, 'base64url');
-  if (bytes.toString('base64url') !== part) return null;
-  return { text: bytes.toString('utf8'), bytes };
-}
-
-function parses(text: string): boolean {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function collectIssues(value: unknown, path: string, utf8: boolean, out: string[]): void {
-  if (typeof value === 'string') {
-    if (hasLoneSurrogate(value) || (utf8 && value.includes('\uFFFD'))) out.push(path);
-    return;
-  }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => collectIssues(item, path ? `${path}.${index}` : String(index), utf8, out));
-    return;
-  }
-  if (!value || typeof value !== 'object') return;
-  const rec = value as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (hasLoneSurrogate(key) || (utf8 && key.includes('\uFFFD'))) out.push(path ? `${path}.${key}` : key);
-    collectIssues(rec[key], path ? `${path}.${key}` : key, utf8, out);
-  }
-}
-
-function payloadContains(payload: unknown, value: string): boolean {
-  if (typeof payload === 'string') return payload.includes(value);
-  if (Array.isArray(payload)) return payload.some((item) => payloadContains(item, value));
-  if (!payload || typeof payload !== 'object') return false;
-  return Object.entries(payload as Record<string, unknown>).some(([key, child]) => (
-    key.includes(value) || payloadContains(child, value)
-  ));
-}
-
-function pathValue(root: unknown, path: string): unknown {
-  let cur = root;
-  for (const part of path.split('.')) {
-    if (!cur || typeof cur !== 'object') return undefined;
-    cur = (cur as Record<string, unknown>)[part];
-  }
-  return cur;
-}
-
-function outerIssuePaths(receipt: unknown, utf8: boolean): string[] {
-  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return [];
-  const out: string[] = [];
-  const rec = receipt as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key === 'issuer_signature') continue;
-    collectIssues(rec[key], key, utf8, out);
-  }
-  return out;
-}
-
-function onlyUnsigned(paths: string[], unsigned: readonly string[]): boolean {
-  if (paths.length === 0) return false;
-  return paths.every((path) => unsigned.some((row) => row === path || path.startsWith(`${row}.`) || row.startsWith(`${path}.`)));
-}
-
-function openTrustedJws(receipt: XFuelReceipt, trustedKids: readonly string[]): Record<string, unknown> | null {
-  const jws = receipt.issuer_signature?.jws;
-  if (typeof jws !== 'string' || jws.length === 0) return null;
-  const embedded = receipt.issuer_signature?.issuer_jwk;
-  if (!embedded || typeof embedded !== 'object') return null;
-  const kid = typeof (embedded as { kid?: unknown }).kid === 'string' ? (embedded as { kid: string }).kid : '';
-  if (!kid || !trustedKids.includes(kid)) return null;
-  const checked = verifyIssuerJws(jws, embedded as Es256Jwk);
-  if (!checked.valid || !checked.payload) return null;
-  return checked.payload;
-}
-
-function versionClass(
-  payload: Record<string, unknown> | null | undefined,
-  verified: boolean,
-  outer: unknown = null,
-): 'l1' | 'v11' | 'unknown' {
-  if (!verified || !payload) return 'unknown';
-  // Held so a test can show this tag is not the version. The signed integer is.
-  const unsignedTag = outer && typeof outer === 'object'
-    ? (outer as { issuer_signature?: { payload_version?: unknown } }).issuer_signature?.payload_version
-    : undefined;
-  void unsignedTag;
-  const version = payload.payload_version;
-  if (typeof version !== 'number' || !Number.isInteger(version)) return 'unknown';
-  if (version >= 1 && version <= 10) return 'l1';
-  if (version >= 11) return 'v11';
-  return 'unknown';
-}
-
-function applyLegacyDefects(
-  verdict: VerifyVerdict,
-  input: {
-    receipt: XFuelReceipt;
-    outerScan: JsonScan;
-    outerUtf8: boolean;
-    headerScan: JsonScan | null;
-    payloadScan: JsonScan | null;
-    payloadUtf8: boolean;
-    verified: boolean;
-    payload: Record<string, unknown> | null;
-    claims: Record<string, unknown> | null;
-  },
-): VerifyVerdict {
-  const payloadDefect = input.payloadScan?.loneSurrogate === true || input.payloadUtf8;
-  const headerDefect = input.headerScan?.loneSurrogate === true;
-  const outerPaths = (input.outerScan.loneSurrogate || input.outerUtf8)
-    ? outerIssuePaths(input.receipt, input.outerUtf8)
-    : [];
-  const unsigned = input.claims ? unsignedOuterFields(input.receipt, input.claims) : [];
-  const outerUnsigned = outerPaths.length > 0 && input.verified && onlyUnsigned(outerPaths, unsigned);
-  const outerOther = outerPaths.length > 0 && !outerUnsigned;
-  let labelSurrogate = false;
-  let labelUtf8 = false;
-  let force: 1 | 2 | null = null;
-  if (payloadDefect) {
-    const kind = versionClass(input.payload, input.verified, input.receipt);
-    if (kind === 'l1') {
-      if (input.payloadScan?.loneSurrogate) labelSurrogate = true;
-      if (input.payloadUtf8) labelUtf8 = true;
-    } else if (kind === 'v11') force = 1;
-    else force = 2;
-  }
-  if (headerDefect) force = force === 2 ? 2 : 1;
-  if (outerUnsigned) {
-    if (input.outerScan.loneSurrogate) labelSurrogate = true;
-    if (input.outerUtf8) labelUtf8 = true;
-  } else if (outerOther && force == null) {
-    const copied = versionClass(input.payload, input.verified, input.receipt) === 'l1'
-      && outerPaths.every((path) => {
-        const value = pathValue(input.receipt, path);
-        return typeof value === 'string' && input.payload != null && payloadContains(input.payload, value);
-      });
-    if (!copied) force = 1;
-  }
-  if (force === 1) verdict = textVerdict(1, 'invalid', 'The receipt text is not accepted.');
-  else if (force === 2) verdict = textVerdict(2, 'unsupported_version', 'The signed receipt version is an unknown form.');
-  if (labelSurrogate) verdict = withPrint(verdict, LONE_SURROGATE_LABEL);
-  if (labelUtf8) verdict = withPrint(verdict, UTF8_REPLACEMENT_LABEL);
-  return verdict;
-}
-
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
   const servedText = typeof options.servedResponseText === 'string' ? options.servedResponseText : null;
   const servedScan = servedText != null ? scanJson(servedText) : null;
@@ -1333,6 +1149,9 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     }));
     return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
   }
+  if (receipt == null || typeof receipt !== 'object') {
+    return linesOutcome(noteServed(textVerdict(1, 'unreadable', 'The receipt text is not accepted.')));
+  }
   let headerScan: JsonScan | null = null;
   let payloadScan: JsonScan | null = null;
   let payloadUtf8 = false;
@@ -1346,7 +1165,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     }
     if (payload && parses(payload.text)) {
       payloadScan = scanJson(payload.text);
-      payloadUtf8 = payload.bytes.length !== Buffer.byteLength(payload.text, 'utf8');
+      payloadUtf8 = utf8WasReplaced(payload.bytes);
     }
   }
   const segmentDuplicate = headerScan?.duplicate === true || payloadScan?.duplicate === true;

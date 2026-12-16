@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { jcsCanonicalize } from './jcs.js';
+import { prepareExternalText, strictTextRefuse } from './v13/json-keys.js';
 import { fetchNoRedirect } from './fetch-guard.js';
 import {
   verifyIssuerJws,
@@ -1136,11 +1137,15 @@ export async function resolveIssuerHistory({
 } = {}): Promise<ResolvedIssuerHistory> {
   const bundled = bundledOverride ?? loadBundledIssuerHistory();
   if (fileBytes != null) {
+    const prepared = prepareExternalText(fileBytes);
+    if (strictTextRefuse(prepared.scan, prepared.utf8Replaced)) {
+      return resolvedFrom('file', null, prepared.text, null, true, 'issuer_history_invalid');
+    }
     let doc: IssuerHistoryDocument;
     try {
-      doc = JSON.parse(fileBytes) as IssuerHistoryDocument;
+      doc = JSON.parse(prepared.text) as IssuerHistoryDocument;
     } catch {
-      return resolvedFrom('file', null, fileBytes, null, true, 'issuer_history_unreadable');
+      return resolvedFrom('file', null, prepared.text, null, true, 'issuer_history_unreadable');
     }
     const signed = verifyIssuerHistoryDocument(doc, pinnedHistoryTrust(trustedKids, jwks));
     if (!signed.valid) {

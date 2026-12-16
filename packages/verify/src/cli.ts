@@ -13,7 +13,7 @@
 
 import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, packageVersion } from './check-input.js';
-import { prepareExternalText } from './v13/json-keys.js';
+import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
 import { buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
 
@@ -260,10 +260,11 @@ export async function runCli(): Promise<number> {
   let issuerHistoryBytes: string | null = null;
   if (args.issuerHistoryFile) {
     try {
-      const prepared = prepareExternalText(readFileSync(args.issuerHistoryFile));
-      // A string cannot carry the byte-length flag. A leading lone surrogate
-      // makes the history scan refuse, with the same invalid-file result.
-      issuerHistoryBytes = prepared.utf8Replaced ? `\uD800${prepared.text}` : prepared.text;
+      const historyBytes = readFileSync(args.issuerHistoryFile);
+      if (utf8WasReplaced(historyBytes)) {
+        return lockedError(args.json, 1, 'The issuer-history document is invalid.', 'issuer_history_invalid');
+      }
+      issuerHistoryBytes = prepareExternalText(historyBytes).text;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return lockedError(args.json, 1, `Error reading issuer history: ${message}`, 'unreadable');
