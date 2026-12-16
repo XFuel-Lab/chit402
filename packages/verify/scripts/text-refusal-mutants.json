@@ -22,14 +22,14 @@
   },
   {
     "name": "M4",
-    "file": "src/check-input.ts",
+    "file": "src/legacy-defects.ts",
     "find": "    if (kind === 'l1') {\n      if (input.payloadScan?.loneSurrogate) labelSurrogate = true;\n      if (input.payloadUtf8) labelUtf8 = true;\n    } else if (kind === 'v11') force = 1;",
     "replace": "    if (kind === 'l1') {\n      force = 1;\n    } else if (kind === 'v11') force = 1;",
     "tests": ["test/text-refusal.test.mjs"]
   },
   {
     "name": "M5",
-    "file": "src/check-input.ts",
+    "file": "src/legacy-defects.ts",
     "find": "    } else if (kind === 'v11') force = 1;",
     "replace": "    } else if (kind === 'v11') {\n      if (input.payloadScan?.loneSurrogate) labelSurrogate = true;\n      if (input.payloadUtf8) labelUtf8 = true;\n    }",
     "tests": ["test/text-refusal.test.mjs"]
@@ -43,9 +43,9 @@
   },
   {
     "name": "M7",
-    "file": "src/check-input.ts",
-    "find": "  const version = payload.payload_version;",
-    "replace": "  const version = unsignedTag;",
+    "file": "src/legacy-defects.ts",
+    "find": "    const kind = versionClass(input.payload, input.verified);",
+    "replace": "    const kind = versionClass(input.payload ? { ...input.payload, payload_version: input.receipt.issuer_signature?.payload_version } : input.payload, input.verified);",
     "tests": ["test/text-refusal.test.mjs"]
   },
   {
@@ -58,8 +58,8 @@
   {
     "name": "M9",
     "file": "src/check-input.ts",
-    "find": "  const text = stripOneLeadingBom(decoded);",
-    "replace": "  const text = decoded;",
+    "find": "  const text = stripOneLeadingBom(fileBytes.toString('utf8'));",
+    "replace": "  const text = fileBytes.toString('utf8');",
     "tests": ["test/text-refusal.test.mjs"]
   },
   {
@@ -72,7 +72,7 @@
   {
     "name": "M11",
     "file": "src/v13/json-keys.ts",
-    "find": "  return sourceByteLength !== Buffer.byteLength(decoded, 'utf8');",
+    "find": "  try {\n    new TextDecoder('utf-8', { fatal: true }).decode(source);\n    return false;\n  } catch {\n    return true;\n  }",
     "replace": "  return false;",
     "tests": ["test/text-refusal.test.mjs"]
   },

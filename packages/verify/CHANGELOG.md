@@ -9,7 +9,11 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 - A duplicate member name at any depth is exit 1 on every path that still has the raw text, including a legacy receipt. Names are compared after unescaping, so an escape and the character it names are the same member.
 - A lone surrogate is exit 1, except two cases that keep their exit and print `lone_surrogate_present`: a signature-verified legacy payload whose `payload_version` is a JSON integer from 1 to 10, and unsigned fields of the legacy outer JSON. A missing, non-integer, or unknown signed version with a surrogate is exit 2.
 - A receipt file that is not valid UTF-8 follows that same split. The two cases above print `utf8_replacement_present`. Every other path is exit 1. `--served-response` stays `served: not_checked`.
-- A supplied issuer-history file with a duplicate name or a lone surrogate is an invalid history file. It is not replaced by the bundled snapshot.
+- A supplied issuer-history file with a duplicate name, a lone surrogate, or bytes that are not UTF-8 is an invalid history file. It is not replaced by the bundled snapshot.
+- A bad signature stays exit 1 when the same receipt also has a lone surrogate. Exit 1 is not lowered to exit 2.
+- These inputs are not scanned, because the raw text is already gone or the read is a live GET: a library call that is given a parsed object, `verifyV13Document` without `rawText`, `services/gateway/scripts/verify-receipt-payer.mjs`, and live GETs for issuer history, JWKS, and log proofs. Bundled snapshots stay sha-pinned and are not scanned.
+- Three duplicate-name rows from the chit402-jcs-v1 edge vectors (#762) move from exit 2 to exit 1: a top-level duplicate, a nested duplicate, and a name written as `\u0061` next to `a`.
+- The gateway loads `packages/verify/dist`. `BUILD_DIGEST.txt` is a digest of `src/*.ts`, not of `dist`. The host must rebuild dist (`cd packages/verify && npm ci --ignore-scripts && npm run build`) before the server-side check refuses these inputs. No page or `llms.txt` should claim that until the rebuild has run.
 - Version is `0.5.1-pre.0`. Not published.
 
 ### Added: served record
