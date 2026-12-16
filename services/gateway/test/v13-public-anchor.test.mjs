@@ -406,13 +406,23 @@ test('G8 by-tx redirects a released v13 payment and misses every other v13 payme
   const txReleased = 'a2'.repeat(32);
   const txLegacy = 'a3'.repeat(32);
   const txUnknown = 'a4'.repeat(32);
+  const txRetired = 'a5'.repeat(32);
   const pendingId = '91'.repeat(16);
   const releasedId = '92'.repeat(16);
+  const retiredId = '95'.repeat(16);
   try {
     const releasedRow = row({ pendingId: releasedId, receiptId: 'f2'.repeat(16), epoch: 1 });
+    const retiredRow = row({
+      pendingId: retiredId,
+      state: 'retired',
+      receiptId: 'f5'.repeat(16),
+      epoch: 1,
+      retiredReason: 'legacy_receipt_exists',
+    });
     writeRows(box.dir, [
       row({ pendingId, state: 'refund_owed' }),
       releasedRow,
+      retiredRow,
     ]);
     box.store.epochs.set('1', {
       epoch: 1, released: true, hourStart: 0, size: 1,
@@ -424,16 +434,27 @@ test('G8 by-tx redirects a released v13 payment and misses every other v13 payme
       saltedBook: '11'.repeat(32), slotKey: '22'.repeat(32), slotValue: '33'.repeat(32),
       slotProof: '44'.repeat(32),
     });
+    box.store.receipts.set(retiredRow.receiptId, {
+      id: retiredRow.receiptId, bookId: BOOK.id, epoch: 1, index: 0, line: retiredRow.line,
+      proof: [], epochProof: '00'.repeat(32), paymentProof: '00'.repeat(32),
+      saltedBook: '11'.repeat(32), slotKey: '22'.repeat(32), slotValue: '33'.repeat(32),
+      slotProof: '44'.repeat(32),
+    });
     use(box);
     plantTask('task-pending', txPending, { receiptTrack: 'v13', pendingId });
     plantTask('task-released', txReleased, { receiptTrack: 'v13', pendingId: releasedId });
+    plantTask('task-retired', txRetired, { receiptTrack: 'v13', pendingId: retiredId });
     plantTask('task-legacy', txLegacy, {});
     for (const accept of ['application/json', 'text/html']) {
       const unknown = await hit(`/receipt/by-tx?tx=0x${txUnknown}`, { accept }, { redirect: 'manual' });
       const hidden = await hit(`/receipt/by-tx?tx=0x${txPending}`, { accept }, { redirect: 'manual' });
+      const retired = await hit(`/receipt/by-tx?tx=0x${txRetired}`, { accept }, { redirect: 'manual' });
       assert.equal(hidden.status, 404);
       assert.deepEqual(shape(hidden), shape(unknown));
       assert.equal(hidden.headers.get('location'), null);
+      assert.equal(retired.status, 404);
+      assert.deepEqual(shape(retired), shape(unknown));
+      assert.equal(retired.headers.get('location'), null);
     }
     const released = await hit(`/receipt/by-tx?tx=0x${txReleased}`, jsonHeaders(), { redirect: 'manual' });
     assert.equal(released.status, 302);
@@ -442,7 +463,7 @@ test('G8 by-tx redirects a released v13 payment and misses every other v13 payme
     assert.equal(legacy.status, 302);
     assert.match(legacy.headers.get('location') || '', /\/receipt\/task-legacy$/);
   } finally {
-    for (const id of ['task-pending', 'task-released', 'task-legacy']) getAIListener().activeTasks.delete(id);
+    for (const id of ['task-pending', 'task-released', 'task-retired', 'task-legacy']) getAIListener().activeTasks.delete(id);
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
   }
