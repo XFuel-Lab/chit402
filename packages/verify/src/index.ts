@@ -12,7 +12,7 @@
  */
 
 import { jcsCanonicalize } from './jcs.js';
-import { assertOnline, enterOffline } from './offline.js';
+import { assertOnline, withOffline } from './offline.js';
 import { prepareExternalText, scanJson, suppliedJsonRejected } from './v13/json-keys.js';
 import { JsonRpcProvider, Contract, keccak256, toUtf8Bytes } from 'ethers';
 import { leafHash, verifyMerkleInclusion, type InclusionStep } from './anchor-witness.js';
@@ -1149,13 +1149,7 @@ export async function verifyNullifier(
   receipt: XFuelReceipt,
   options: { rpcUrl?: string; verifierAddress?: string; offline?: boolean } = {},
 ): Promise<NullifierVerification> {
-  if (options.offline !== true) return verifyNullifierNow(receipt, options);
-  const leave = enterOffline();
-  try {
-    return await verifyNullifierNow(receipt, options);
-  } finally {
-    leave();
-  }
+  return withOffline(options.offline, () => verifyNullifierNow(receipt, options));
 }
 
 async function verifyNullifierNow(
@@ -1613,13 +1607,7 @@ export async function loadIssuerJwks(
     offline?: boolean;
   } = {},
 ): Promise<{ jwks?: Jwks; errors: string[] }> {
-  if (options.offline !== true) return loadIssuerJwksNow(source, options);
-  const leave = enterOffline();
-  try {
-    return await loadIssuerJwksNow(source, options);
-  } finally {
-    leave();
-  }
+  return withOffline(options.offline, () => loadIssuerJwksNow(source, options));
 }
 
 async function loadIssuerJwksNow(
@@ -2076,13 +2064,7 @@ export async function verifyReceipt(
   receipt: XFuelReceipt,
   options: VerifyReceiptOptions = {},
 ): Promise<ReceiptVerification> {
-  if (options.offline !== true) return verifyReceiptNow(receipt, options);
-  const leave = enterOffline();
-  try {
-    return await verifyReceiptNow(receipt, options);
-  } finally {
-    leave();
-  }
+  return withOffline(options.offline, () => verifyReceiptNow(receipt, options));
 }
 
 async function verifyReceiptNow(

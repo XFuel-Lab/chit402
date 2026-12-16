@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchNoRedirect } from '../fetch-guard.js';
-import { assertOnline, enterOffline } from '../offline.js';
+import { assertOnline, withOffline } from '../offline.js';
 import {
   extensionNarrowsBundle,
   historyPrefixExtends,
@@ -883,13 +883,7 @@ export function verdictOf(result: V13Result, version: string): VerifyVerdict {
 }
 
 export async function verifyV13Document(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {
-  if (options.offline !== true) return verifyV13DocumentNow(receipt, options);
-  const leave = enterOffline();
-  try {
-    return await verifyV13DocumentNow(receipt, options);
-  } finally {
-    leave();
-  }
+  return withOffline(options.offline, () => verifyV13DocumentNow(receipt, options));
 }
 
 async function verifyV13DocumentNow(receipt: unknown, options: V13Options = {}): Promise<VerifyVerdict> {

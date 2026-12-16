@@ -6,7 +6,7 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 ## 0.5.0
 
 ### Added: offline mode
-- `--offline` does not open a socket. A check that needs the network keeps its existing not-checked reason. Exit codes stay 0 (`VERIFIED`), 1 (`INVALID`), and 2 (`COULD_NOT_CHECK`). An http or https URL with `--offline` exits 2, reason `offline_url_input`. `checkReceiptInput`, `verifyReceipt`, `verifyV13Document`, `verifyNullifier`, and `loadIssuerJwks` take `offline: true` for the same switch.
+- `--offline` does not open a socket. A check that needs the network keeps its existing not-checked reason. Exit codes stay 0 (`VERIFIED`), 1 (`INVALID`), and 2 (`COULD_NOT_CHECK`). An http or https URL with `--offline` exits 2, reason `offline_url_input`. `checkReceiptInput`, `verifyReceipt`, `verifyV13Document`, `verifyNullifier`, and `loadIssuerJwks` take `offline: true` for that call and the helpers it awaits. A concurrent call that did not pass `offline: true` still performs its network checks. `--offline` on the CLI still applies for the rest of the process.
 
 ### Newly refused inputs
 - A duplicate member name at any depth is exit 1 on every path that still has the raw text, including a legacy receipt. Names are compared after unescaping, so an escape and the character it names are the same member.

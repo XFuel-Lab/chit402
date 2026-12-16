@@ -115,6 +115,36 @@ test('without --offline the stubbed live history fetch still happens', () => {
   assert.ok(history.length >= 1, `calls: ${JSON.stringify(run.calls)} status=${run.status} stderr=${run.stderr}`);
 });
 
+test('an offline call does not make a concurrent call offline', async () => {
+  setOffline(false);
+  const offlineCalls = [];
+  const onlineCalls = [];
+  let offlineSettled = false;
+  let onlineSawOffline = null;
+  const offline = verifyV13Document(holder, {
+    offline: true,
+    fetchImpl: async (input) => {
+      offlineCalls.push(String(input));
+      return new Response('no', { status: 599 });
+    },
+  }).finally(() => {
+    offlineSettled = true;
+  });
+  const online = verifyV13Document(holder, {
+    fetchImpl: async (input) => {
+      onlineSawOffline = isOffline();
+      assert.equal(offlineSettled, false);
+      onlineCalls.push(String(input));
+      return new Response('no', { status: 599 });
+    },
+  });
+  await Promise.all([offline, online]);
+  assert.equal(offlineCalls.length, 0);
+  assert.ok(onlineCalls.length >= 1, `online calls: ${onlineCalls.join(' ')}`);
+  assert.equal(onlineSawOffline, false);
+  assert.equal(isOffline(), false);
+});
+
 test('fetchNoRedirect is called when offline is off', async () => {
   setOffline(false);
   let n = 0;
