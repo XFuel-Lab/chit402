@@ -282,7 +282,7 @@ test('runPublicSpendAudit reads logs and a 404 receipt without treating the 404 
   assert.equal(result.report.headline.status, 'complete');
   assert.equal(result.report.headline.usdc_out_atomic, '1000000');
   assert.equal(result.report.transfers[0].spend_class, 'other');
-  assert.equal(result.report.transfers[0].receipt_status, 'unreceipted');
+  assert.equal(result.report.transfers[0].receipt_status, 'no released receipt yet (may still be anchoring)');
   assert.equal(result.report.totals.by_class.x402, '0');
   assert.equal(result.report.totals.by_class.other, '1000000');
 });

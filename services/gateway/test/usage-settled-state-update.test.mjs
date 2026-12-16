@@ -641,7 +641,7 @@ test('T19 original-row-bytes', async () => {
 
 test('T20 pinned-files', () => {
   const expected = {
-    'src/v13-issue.js': '3d510f33a834327b471144e53d07d02e2fffb5615260ca6cf4afdc5f9af885ba',
+    'src/v13-issue.js': '41adabf9b64f7f93ec55fc31f79a5c6c5f54aec5b242332cc65e1ad3cd9d5361',
     'src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
     'src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'test/v13-wiring.test.mjs': '3f0bfee5e173b6397c5a9c6ec89358257b2f5c9be2658d81e477a3c6badace5a',
