@@ -4,11 +4,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * Offline switch for chit402-verify.
  *
  * The CLI sets a process pin from `--offline`. A public library call with
- * `offline: true` sets the flag for that async call and the helpers it
- * awaits. A concurrent call that did not pass `offline: true` does not see
- * it. While the flag is on, every network entry throws OfflineError before
- * it opens a socket. Callers report the same not-checked reason a failed
- * read already used.
+ * `offline: true` sets the flag on that call's async context. A verifier
+ * call nested inside that context, including one the caller starts from a
+ * fetch implementation or another callback, runs offline. A timer or a
+ * detached task started inside the call stays offline after the call
+ * returns, and fails closed: it does not open a socket. A concurrent call
+ * that did not pass `offline: true`, and was not started inside that
+ * context, does not see the flag. While the flag is on, every network entry
+ * throws OfflineError before it opens a socket. Callers report the same
+ * not-checked reason a failed read already used.
  *
  * When the flag is off, assertOnline returns immediately.
  */
@@ -38,9 +42,10 @@ export function setOffline(on: boolean): void {
 }
 
 /**
- * Library: on for this async call when `enabled` is true, including helpers
- * it awaits. Does not clear the CLI pin, and does not affect another
- * concurrent call.
+ * Library: on for this async context when `enabled` is true. Nested verifier
+ * calls, and timers or detached tasks started here, stay offline and fail
+ * closed. Does not clear the CLI pin, and does not affect another concurrent
+ * call.
  */
 export function withOffline<T>(enabled: boolean | undefined, run: () => Promise<T>): Promise<T> {
   if (enabled !== true) return run();

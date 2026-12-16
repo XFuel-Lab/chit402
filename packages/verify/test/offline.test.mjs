@@ -115,6 +115,66 @@ test('without --offline the stubbed live history fetch still happens', () => {
   assert.ok(history.length >= 1, `calls: ${JSON.stringify(run.calls)} status=${run.status} stderr=${run.stderr}`);
 });
 
+function runLibrary(entry, mode) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'chit402-offline-lib-'));
+  const trace = path.join(dir, 'trace.jsonl');
+  const reportPath = path.join(dir, 'report.json');
+  writeFileSync(trace, '');
+  const script = fileURLToPath(new URL('./offline-library-entries.mjs', import.meta.url));
+  const env = { ...process.env, CHIT402_NET_TRACE: trace, CHIT402_OFFLINE_REPORT: reportPath };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.CHIT402_HERMETIC;
+  const run = spawnSync(process.execPath, ['--import', pathToFileURL(harness).href, script, entry, mode], {
+    cwd: root,
+    env,
+    encoding: 'utf8',
+    timeout: 8000,
+  });
+  assert.equal(run.status, 0, `${entry} ${mode} status=${run.status} stderr=${run.stderr} stdout=${run.stdout}`);
+  return JSON.parse(readFileSync(reportPath, 'utf8'));
+}
+
+function libraryEntry(entry) {
+  setOffline(false);
+  const offline = runLibrary(entry, 'offline');
+  const solo = runLibrary(entry, 'solo');
+  const pair = runLibrary(entry, 'pair');
+  assert.equal(offline.calls, 0, `${entry} offline calls ${JSON.stringify(offline)}`);
+  assert.ok(solo.calls >= 1, `${entry} online made no network attempt ${JSON.stringify(solo)}`);
+  assert.equal(pair.calls, solo.calls, `${entry} overlap count offline=${offline.calls} solo=${solo.calls} pair=${pair.calls}`);
+  assert.deepEqual(pair.result, solo.result, `${entry} online result diverged`);
+  assert.equal(isOffline(), false);
+  return { offline, solo, pair };
+}
+
+test('checkReceiptInput offline is the call, not the CLI pin', () => {
+  const report = libraryEntry('checkReceiptInput');
+  assert.equal(report.solo.result.exit_code, 2);
+  assert.equal(report.solo.result.reason, 'receipt_unavailable');
+  assert.equal(report.offline.result.reason, 'receipt_unavailable');
+});
+
+test('verifyNullifier offline is the call, not the CLI pin', () => {
+  const report = libraryEntry('verifyNullifier');
+  assert.equal(report.solo.result.verified, false);
+  assert.equal(report.offline.result.verified, false);
+  assert.match(report.offline.result.reason, /offline:nullifier/);
+  assert.doesNotMatch(report.solo.result.reason, /offline:nullifier/);
+});
+
+test('loadIssuerJwks offline is the call, not the CLI pin', () => {
+  const report = libraryEntry('loadIssuerJwks');
+  assert.ok(report.solo.result.errors.some((error) => error.includes('jwks_fetch_failed')), JSON.stringify(report.solo));
+  assert.ok(report.offline.result.errors.some((error) => error.includes('offline:jwks')), JSON.stringify(report.offline));
+});
+
+test('verifyReceipt offline is the call, not the CLI pin', () => {
+  const report = libraryEntry('verifyReceipt');
+  assert.equal(report.solo.result.payer_checked, false);
+  assert.ok(report.solo.result.payer_reason, JSON.stringify(report.solo));
+  assert.match(String(report.offline.result.payer_reason), /offline|rpc_network|unchecked/i);
+});
+
 test('an offline call does not make a concurrent call offline', async () => {
   setOffline(false);
   const offlineCalls = [];
