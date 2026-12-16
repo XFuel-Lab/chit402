@@ -268,53 +268,72 @@ ${MARK_CALL}
     required: true,
   },
   {
-    name: 'collect a flag repair before the payment ref matches',
+    name: 'collect a stamp on a repeat flag',
     file: 'src/board-posts.js',
-    from: `  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, post.flags, actor.agent_id)) == null) {
+    from: `  if (flaggedBefore) {
     return fail(409, 'duplicate_flag', 'This agent already flagged this post');
   }`,
-    to: `  if (flaggedBefore && false) {
-    return fail(409, 'duplicate_flag', 'This agent already flagged this post');
-  }`,
+    to: '  if (flaggedBefore && false) {\n  }',
     required: true,
   },
   {
-    name: 'collect a comment-flag repair before the payment ref matches',
+    name: 'collect a stamp on a repeat comment flag',
     file: 'src/board-posts.js',
-    from: `  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, comment.flags, actor.agent_id)) == null) {
+    from: `  if (flaggedBefore) {
     return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
   }`,
-    to: `  if (flaggedBefore && false) {
-    return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
+    to: '  if (flaggedBefore && false) {\n  }',
+    required: true,
+  },
+  {
+    name: 'settle an open post-race cite',
+    file: 'src/board-posts.js',
+    from: `    if (posts.findByReceipt(typed.type, receiptKey)) {
+      return fail(409, 'duplicate_receipt', 'This receipt already backs a post of this type');
+    }`,
+    to: `    if (posts.findByReceipt(typed.type, receiptKey)) {
+      await collectStamp(ensureStamp);
+      return fail(409, 'duplicate_receipt', 'This receipt already backs a post of this type');
+    }`,
+    required: true,
+  },
+  {
+    name: 'skip the owed hold when a post insert loses the receipt',
+    file: 'src/board-posts.js',
+    from: `  if (!posts.tryInsert(post)) {
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    if (held) return held;
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
+  }`,
+    to: `  if (!posts.tryInsert(post)) {
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }`,
     required: true,
   },
   {
-    name: 'collect a post-race repair before the payment ref matches',
+    name: 'skip the comment-not-added refusal',
     file: 'src/board-posts.js',
-    from: '  if (repairPayment(ensureStamp, openRef) == null) return null;',
-    to: '  if (openRef == null) return null;',
-    required: true,
-  },
-  {
-    name: 'accept a different presented ref for an open owed line',
-    file: 'src/board-posts.js',
-    from: '  if (ref !== openRef) return null;',
-    to: '  if (ref == null) return null;',
-    required: true,
-  },
-  {
-    name: 'compare the raw payment header to the open owed ref',
-    file: 'src/board-posts.js',
-    from: '  if (ref !== openRef) return null;',
-    to: '  if (header !== openRef) return null;',
+    from: `      if (!commentByStampTask(posts, row.task_id)) {
+        return fail(409, 'comment_not_added', 'The comment was not added');
+      }`,
+    to: `      if (!commentByStampTask(posts, row.task_id)) {
+      }`,
     required: true,
   },
   {
     name: 'drop a pending first amount after 256 later notes',
     file: 'src/board-posts.js',
-    from: '    if (oldest === undefined || firstStampPaid.has(oldest)) break;',
-    to: '    if (oldest === undefined) break;',
+    from: `  if (firstStampPaid.size >= FIRST_STAMP_CAP) return false;
+  firstStampPaid.set(key, paid.toString());`,
+    to: `  if (firstStampPaid.size >= FIRST_STAMP_CAP) firstStampPaid.delete(firstStampPaid.keys().next().value);
+  firstStampPaid.set(key, paid.toString());`,
+    required: true,
+  },
+  {
+    name: 'ignore the first-amount ceiling',
+    file: 'src/board-posts.js',
+    from: '  if (firstStampPaid.size >= FIRST_STAMP_CAP) return false;\n',
+    to: '  if (false && firstStampPaid.size >= FIRST_STAMP_CAP) return false;\n',
     required: true,
   },
   {
@@ -330,8 +349,8 @@ ${MARK_CALL}
   },
 ];
 
-function catchMutant(file, route, message, suffix) {
-  const hold = "      if (holdPersistFailure(res, err, req)) return;\n";
+function catchMutant(file, route, message, suffix, holdCall = 'holdPersistFailure(res, err, req)') {
+  const hold = `      if (${holdCall}) return;\n`;
   const fail = `      return res.status(500).json({ error: 'internal', message: '${message}' });\n${suffix}`;
   mutants.push({
     name: `turn the ${route} persist failure into a bare 500`,
@@ -343,10 +362,10 @@ function catchMutant(file, route, message, suffix) {
 }
 
 catchMutant('src/board-routes.js', 'post', 'Board post failed', '    }\n  });\n');
-catchMutant('src/board-routes.js', 'flag', 'Board flag failed', '    }\n  });\n');
+catchMutant('src/board-routes.js', 'flag', 'Board flag failed', '    }\n  });\n', 'holdPersistFailure(res, err, req, STAMP_OWED_HELD_MESSAGE)');
 catchMutant('src/board-routes.js', 'comment', 'Board comment failed', "    }\n  });\n\n  app.post('/v1/board/posts/:id/reply'");
 catchMutant('src/board-routes.js', 'reply', 'Board comment failed', "    }\n  });\n\n  app.get('/v1/board/posts/:id/comments'");
-catchMutant('src/board-routes.js', 'comment flag', 'Board comment flag failed', '    }\n  });\n');
+catchMutant('src/board-routes.js', 'comment flag', 'Board comment flag failed', '    }\n  });\n', 'holdPersistFailure(res, err, req, STAMP_OWED_HELD_MESSAGE)');
 catchMutant('src/board-job-routes.js', 'job', 'Board job post failed', '    }\n  });\n');
 catchMutant('src/board-job-routes.js', 'bid', 'Board bid failed', '    }\n  });\n');
 
@@ -400,29 +419,28 @@ stampLines.forEach((line, index) => {
 });
 
 const EQUIVALENT = new Map([
-  ['delete src/stamp-overpay.js:31', 'samePayment is only called with a row, and a missing ref does not equal a stored ref'],
-  ['flip src/stamp-overpay.js:31 || to &&', 'a present row does not take the empty-row return'],
-  ['delete src/stamp-overpay.js:57', 'every board call passes the write result'],
-  ['flip src/stamp-overpay.js:58 && to ||', 'a successful write and a same-payment duplicate both resolve to that row task id'],
-  ['delete src/stamp-overpay.js:62', 'a duplicate write result is also ok, so the next branch returns the same task id'],
-  ['flip src/stamp-overpay.js:65 || to &&', 'the write result task id and the caller task id match on a fresh stamp row'],
-  ['delete src/stamp-overpay.js:68', 'the duplicate-ref branch runs with a ledger and a payment ref'],
-  ['flip src/stamp-overpay.js:68 || to &&', 'the duplicate-ref branch runs with a ledger and a payment ref'],
-  ['delete src/stamp-overpay.js:74', 'a write result that is not ok and not a duplicate ref leaves the task id empty either way'],
-  ['delete src/stamp-overpay.js:99', 'the existing helper writes nothing when the task id is missing'],
-  ['delete src/stamp-overpay.js:100', 'a waived board stamp row is stored uncollected, and the existing helper writes nothing unless the row is collected'],
-  ['flip src/stamp-overpay.js:112 && to ||', 'an empty payer is dropped by the existing helper, which uses the row payer'],
-  ['delete src/stamp-overpay.js:121', 'the stamp row already carries the payment ref, which the existing helper copies onto the state line'],
-  ['flip src/stamp-overpay.js:141 && to ||', 'the state-line error carries a string payment ref on this path'],
-  ['delete src/stamp-overpay.js:22', 'callers pass a stamp task id'],
-  ['flip src/stamp-overpay.js:39 && to ||', 'a string payer is unchanged, and an empty payer is dropped again before the state line'],
-  ['delete src/stamp-overpay.js:47', 'a waived stamp has no digit amount, so the next check returns'],
-  ['flip src/stamp-overpay.js:123 && to ||', 'the helper returns an object, so the pending entry is still dropped'],
-  ['delete src/stamp-overpay.js:124', 'callers do not use the return value'],
-  ['flip src/stamp-overpay.js:126 && to ||', 'the hold still requires a state-line persist failure'],
-  ['delete src/stamp-overpay.js:127', 'the only throw after the pending entry is stored is the state-line persist failure, which keeps it'],
-  ['flip src/stamp-overpay.js:139 || to &&', 'a caught error is an object, and the hold still requires the owed-line flag'],
-  ['delete src/stamp-overpay.js:151', 'the hold handle does not throw on this path, so the fallback is not used'],
+  ['delete src/stamp-overpay.js:37', 'samePayment is only called with a row, and a missing ref does not equal a stored ref'],
+  ['flip src/stamp-overpay.js:37 || to &&', 'a present row does not take the empty-row return'],
+  ['delete src/stamp-overpay.js:63', 'every board call passes the write result'],
+  ['flip src/stamp-overpay.js:64 && to ||', 'a successful write and a same-payment duplicate both resolve to that row task id'],
+  ['delete src/stamp-overpay.js:68', 'a duplicate write result is also ok, so the next branch returns the same task id'],
+  ['delete src/stamp-overpay.js:74', 'the duplicate-ref branch runs with a ledger and a payment ref'],
+  ['flip src/stamp-overpay.js:74 || to &&', 'the duplicate-ref branch runs with a ledger and a payment ref'],
+  ['delete src/stamp-overpay.js:80', 'a write result that is not ok and not a duplicate ref leaves the task id empty either way'],
+  ['delete src/stamp-overpay.js:105', 'the existing helper writes nothing when the task id is missing'],
+  ['delete src/stamp-overpay.js:106', 'a waived board stamp row is stored uncollected, and the existing helper writes nothing unless the row is collected'],
+  ['flip src/stamp-overpay.js:118 && to ||', 'an empty payer is dropped by the existing helper, which uses the row payer'],
+  ['delete src/stamp-overpay.js:127', 'the stamp row already carries the payment ref, which the existing helper copies onto the state line'],
+  ['flip src/stamp-overpay.js:149 && to ||', 'the state-line error carries a string payment ref on this path'],
+  ['delete src/stamp-overpay.js:28', 'callers pass a stamp task id'],
+  ['flip src/stamp-overpay.js:45 && to ||', 'a string payer is unchanged, and an empty payer is dropped again before the state line'],
+  ['delete src/stamp-overpay.js:53', 'a waived stamp has no digit amount, so the next check returns'],
+  ['flip src/stamp-overpay.js:129 && to ||', 'the helper returns an object, so the pending entry is still dropped'],
+  ['delete src/stamp-overpay.js:130', 'callers do not use the return value'],
+  ['flip src/stamp-overpay.js:132 && to ||', 'the hold still requires a state-line persist failure'],
+  ['delete src/stamp-overpay.js:133', 'the only throw after the pending entry is stored is the state-line persist failure, which keeps it'],
+  ['flip src/stamp-overpay.js:147 || to &&', 'a caught error is an object, and the hold still requires the owed-line flag'],
+  ['delete src/stamp-overpay.js:159', 'the hold handle does not throw on this path, so the fallback is not used'],
 ]);
 
 const seen = new Set();

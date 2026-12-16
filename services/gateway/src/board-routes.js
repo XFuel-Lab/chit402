@@ -8,7 +8,7 @@ import { STAMP_FEE_UNITS } from './pricing.js';
 import config from './config.js';
 import { isBindingRefusal, paymentFailureStatus, decisionHoldResult, bindingEnforced, samePayee, setHoldRetryAfter } from './x402-flags.js';
 import { terminalStampHold } from './hold-handle.js';
-import { stampOverpayPersistHold } from './stamp-overpay.js';
+import { STAMP_OWED_HELD_MESSAGE, stampOverpayPersistHold } from './stamp-overpay.js';
 import { withStampAttempt } from './x402-server.js';
 import { testSwitchesOn } from './test-switch.js';
 import { claimFromRequest } from './agent-book.js';
@@ -182,8 +182,8 @@ export function registerBoardRoutes(app, deps) {
     };
   }
 
-  function holdPersistFailure(res, err, req) {
-    const held = stampOverpayPersistHold(err, baseUrlFor(req));
+  function holdPersistFailure(res, err, req, message) {
+    const held = stampOverpayPersistHold(err, baseUrlFor(req), message);
     if (!held) return false;
     sendResult(res, held);
     return true;
@@ -265,7 +265,7 @@ export function registerBoardRoutes(app, deps) {
       });
       return sendResult(res, result);
     } catch (err) {
-      if (holdPersistFailure(res, err, req)) return;
+      if (holdPersistFailure(res, err, req, STAMP_OWED_HELD_MESSAGE)) return;
       return res.status(500).json({ error: 'internal', message: 'Board flag failed' });
     }
   });
@@ -393,7 +393,7 @@ export function registerBoardRoutes(app, deps) {
       });
       return sendResult(res, result);
     } catch (err) {
-      if (holdPersistFailure(res, err, req)) return;
+      if (holdPersistFailure(res, err, req, STAMP_OWED_HELD_MESSAGE)) return;
       return res.status(500).json({ error: 'internal', message: 'Board comment flag failed' });
     }
   });

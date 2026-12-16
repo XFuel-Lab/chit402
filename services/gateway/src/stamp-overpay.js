@@ -17,6 +17,12 @@ const DIGITS = /^\d+$/;
 const STATE_DIGITS = /^\d{1,40}$/;
 const pendingOwed = new Map();
 
+/** A later request on this route still writes the owed line. */
+export const STAMP_OWED_RETRY_MESSAGE = 'Do not pay again. Retry the same request without paying again.';
+
+/** The payment is collected. This route does not write the owed line on a retry. */
+export const STAMP_OWED_HELD_MESSAGE = 'Do not pay again.';
+
 /** The owed line for this stamp task still has to be written. */
 export function boardStampOverpayPending(taskId) {
   if (!taskId) return null;
@@ -130,12 +136,14 @@ export function recordBoardStampOverpay(ledger, {
 }
 
 /**
- * A stamp row was stored and the state line was not. The payer retries the
- * same request and is not told to pay again.
+ * A stamp row was stored and the state line was not.
+ * The default text is for a route whose retry writes the line.
+ * A route that does not write the line on retry passes the held message.
  * @param {unknown} err
  * @param {string} [baseUrl]
+ * @param {string} [message]
  */
-export function stampOverpayPersistHold(err, baseUrl = '') {
+export function stampOverpayPersistHold(err, baseUrl = '', message = STAMP_OWED_RETRY_MESSAGE) {
   if (!err || err.code !== 'persist_failed' || err.owed_line !== true) return null;
   try { noteRefundPersistFailure(); } catch { /* the response stays the retry hold */ }
   const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
@@ -151,7 +159,7 @@ export function stampOverpayPersistHold(err, baseUrl = '') {
     held = { ok: false, status: 409, error: 'book_persist_failed', code: 'book_persist_failed' };
   }
   held.retryAfter = 5;
-  held.message = 'Do not pay again. Retry the same request without paying again.';
+  held.message = message;
   return held;
 }
 
