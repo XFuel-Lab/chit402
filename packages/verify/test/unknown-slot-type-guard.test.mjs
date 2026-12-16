@@ -47,7 +47,7 @@ const { hashChit } = await import(new URL('../../chit-seller/eip712.mjs', import
 const { createTree, putLeaf, prove, rootBytes } = await import(new URL('../vendor/cs2-core/smt/tree.mjs', import.meta.url));
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 
-const HOUR = 1_699_999_200;
+const HOUR = 1_796_302_800;
 const CONTRACT = `0x${'11'.repeat(20)}`;
 const CHECKPOINT = `0x${'22'.repeat(20)}`;
 const USDC = '0x036cbd53842c5426634e7929541ec2318f3dcf7e';

@@ -26,8 +26,8 @@ const { leafHash } = await import(new URL('../../cs2-core/merkle/index.js', impo
 spawnSync('ip', ['addr', 'add', '127.0.0.2/8', 'dev', 'lo'], { stdio: 'ignore' });
 
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-const HOUR = 1_699_999_200;
-const BLOCK_TIME = 1_700_000_000;
+const HOUR = 1_796_302_800;
+const BLOCK_TIME = 1_796_303_600;
 const DEADLINE = HOUR + 10800;
 const IAT = HOUR + 60;
 const TX = `0x${'cd'.repeat(32)}`;

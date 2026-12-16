@@ -6,6 +6,7 @@
  * as authority (x402 exact-svm) without trusting Chit logs.
  */
 
+import { assertOnline } from './offline.js';
 import { jsonRpc, openRpcDeadline, rpcFailureReason, SOLANA_RPC_TIMEOUT_MS } from './rpc-deadline.js';
 
 /** Solana mainnet USDC mint (SPL, 6 decimals). */
@@ -249,6 +250,7 @@ export async function fetchSolanaTransaction(
   rpcUrl?: string,
   signal?: AbortSignal,
 ): Promise<SolanaRpcGetTransactionResult | null> {
+  assertOnline('solana-payer');
   const url = resolveRpcUrl(rpcUrl);
   const owned = signal ? null : openRpcDeadline(SOLANA_RPC_TIMEOUT_MS);
   try {

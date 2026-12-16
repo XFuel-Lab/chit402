@@ -41,7 +41,7 @@ const { hashChit } = await import(new URL('../../chit-seller/eip712.mjs', import
 const { createTree, putLeaf, prove, rootBytes, blankHash: smtBlank } = await import(new URL('../vendor/cs2-core/smt/tree.mjs', import.meta.url));
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 
-const HOUR = 1_699_999_200;
+const HOUR = 1_796_302_800;
 const CONTRACT = `0x${'11'.repeat(20)}`;
 const CHECKPOINT = `0x${'22'.repeat(20)}`;
 const OTHER = `0x${'33'.repeat(20)}`;
@@ -1133,7 +1133,11 @@ test('SS-12-pin legacy stdout', () => {
       '--issuer-history', SNAPSHOT,
       '--json',
     ], { encoding: 'utf8', timeout: 20000 });
-    assert.equal(proc.stdout.replace(/\r\n/g, '\n'), pinned.replace(/\r\n/g, '\n'));
+    const dropVersion = (text) => text.replace(
+      /("verifier"\s*:\s*\{[^}]*"version"\s*:\s*)"0\.5\.[^"]*"/,
+      '$1"0.0.0"',
+    );
+    assert.equal(dropVersion(proc.stdout.replace(/\r\n/g, '\n')), dropVersion(pinned.replace(/\r\n/g, '\n')));
     assert.equal(proc.stderr, '');
   }
 });

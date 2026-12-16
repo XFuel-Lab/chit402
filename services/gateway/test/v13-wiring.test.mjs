@@ -623,7 +623,11 @@ test('T11 the live hash is post-hardening and a getter revert is not "not frozen
   assert.equal(parsed.pins[0].checkpointVersions[0], 1);
   assert.equal(parsed.pins[0].genesisHourStart, 1700006400);
   const snapshot = JSON.parse(readFileSync(new URL('../../../packages/verify/issuer-history.snapshot.json', import.meta.url), 'utf8'));
-  assert.equal(Object.hasOwn(snapshot, 'contracts'), false);
+  assert.equal(snapshot.version, 3);
+  assert.equal(snapshot.seq, 3);
+  assert.equal(snapshot.contracts.length, 1);
+  assert.equal(snapshot.contracts[0].chainId, 8453);
+  assert.equal(snapshot.contracts[0].genesisHourStart, 1796299200);
 });
 
 test('T12 a different caller with the same public id gets the same not-found body', async () => {

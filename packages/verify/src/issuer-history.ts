@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { jcsCanonicalize } from './jcs.js';
 import { prepareExternalText, strictTextRefuse } from './v13/json-keys.js';
 import { fetchNoRedirect } from './fetch-guard.js';
+import { assertOnline } from './offline.js';
 import {
   verifyIssuerJws,
   ISSUER_JWS_TYP,
@@ -507,6 +508,7 @@ async function loadIssuerHistoryBody({
     };
   }
   try {
+    assertOnline('issuer-history');
     const res = await fetchNoRedirect(url, { signal: AbortSignal.timeout(4000) }, fetchImpl);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     raw = await res.text();
@@ -993,11 +995,33 @@ function plainKeys(value: unknown): string[] {
   return Object.keys(value as object);
 }
 
-function hasMember(value: unknown, name: string, depth = 0): boolean {
-  if (depth > 8 || !value || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some((item) => hasMember(item, name, depth + 1));
-  if (Object.prototype.hasOwnProperty.call(value, name)) return true;
-  return Object.values(value as object).some((item) => hasMember(item, name, depth + 1));
+function contractsOf(doc: IssuerHistoryDocument): unknown {
+  return (doc as { contracts?: unknown }).contracts ?? null;
+}
+
+function canonicalMember(value: unknown): string {
+  return JSON.stringify(sortedMember(value));
+}
+
+function contractsAdded(bundled: unknown, supplied: unknown): boolean {
+  if (supplied == null) return false;
+  if (bundled == null) return true;
+  return canonicalMember(bundled) !== canonicalMember(supplied);
+}
+
+function sortedMember(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => sortedMember(item));
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as object).sort()) {
+    const child = (value as Record<string, unknown>)[key];
+    if (child !== undefined) out[key] = sortedMember(child);
+  }
+  return out;
+}
+
+function strictlyLaterDocument(bundled: IssuerHistoryDocument, current: IssuerHistoryDocument): boolean {
+  return Number(current?.version) > Number(bundled?.version) && Number(current?.seq) > Number(bundled?.seq);
 }
 
 function unknownKey(actual: string[], allowed: Set<string>): string | null {
@@ -1008,9 +1032,9 @@ function unknownKey(actual: string[], allowed: Set<string>): string | null {
 }
 
 /**
- * Fail closed on a `contracts` member or any field the bundled document does
- * not already use. Checked before row meaning, so a new shape is not read as
- * a key.
+ * Fail closed when contracts differ from the bundle, or when a field the
+ * bundled document does not already use appears. Checked before row meaning,
+ * so a new shape is not read as a key.
  */
 function extensionShapeReason(
   bundled: IssuerHistoryDocument,
@@ -1018,9 +1042,11 @@ function extensionShapeReason(
 ): string | null {
   const bundledPayload = signedHistoryPayload(bundled);
   const suppliedPayload = signedHistoryPayload(supplied);
-  if (hasMember(supplied, 'contracts') || hasMember(suppliedPayload, 'contracts')) {
-    return 'extension_adds_contract';
-  }
+  // Repeating the bundled contracts is not adding one. A new list, or a
+  // different list, is. A missing or null member is not a new list: v13
+  // reads pins from the bundled signed payload, so the omission leaves them.
+  if (contractsAdded(contractsOf(bundled), contractsOf(supplied))) return 'extension_adds_contract';
+  if (contractsAdded(bundledPayload?.contracts ?? null, suppliedPayload?.contracts ?? null)) return 'extension_adds_contract';
   const badDoc = unknownKey(plainKeys(supplied), new Set(plainKeys(bundled)));
   if (badDoc) return badDoc;
   const entryKeys = new Set<string>();
@@ -1175,12 +1201,15 @@ export async function resolveIssuerHistory({
     }
     if (hostOk) {
       try {
+        assertOnline('issuer-history-live');
         const res = await fetchNoRedirect(liveUrl, { signal: AbortSignal.timeout(timeoutMs) }, fetchImpl);
         if (res.ok) {
           const bytes = await res.text();
           const doc = JSON.parse(bytes) as IssuerHistoryDocument;
           const signed = verifyIssuerHistoryDocument(doc, pinnedHistoryTrust(trustedKids, jwks));
-          if (signed.valid && historyPrefixExtends(bundled.document, doc) && laterThanBundled(bundled.document, doc)) {
+          // An identical live body is the snapshot we already have, not a
+          // successor. Only a higher version and seq can replace it.
+          if (signed.valid && historyPrefixExtends(bundled.document, doc) && strictlyLaterDocument(bundled.document, doc)) {
             const liveNarrow = extensionNarrowsBundle(bundled.document, doc);
             if (liveNarrow.ok) {
               return resolvedFrom('live', doc, bytes, null, false, null);

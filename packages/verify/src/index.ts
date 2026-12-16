@@ -12,6 +12,7 @@
  */
 
 import { jcsCanonicalize } from './jcs.js';
+import { assertOnline, enterOffline } from './offline.js';
 import { prepareExternalText, scanJson, suppliedJsonRejected } from './v13/json-keys.js';
 import { JsonRpcProvider, Contract, keccak256, toUtf8Bytes } from 'ethers';
 import { leafHash, verifyMerkleInclusion, type InclusionStep } from './anchor-witness.js';
@@ -1146,7 +1147,20 @@ export function verifyBinding(receipt: XFuelReceipt): BindingVerification {
  */
 export async function verifyNullifier(
   receipt: XFuelReceipt,
-  options: { rpcUrl?: string; verifierAddress?: string } = {},
+  options: { rpcUrl?: string; verifierAddress?: string; offline?: boolean } = {},
+): Promise<NullifierVerification> {
+  if (options.offline !== true) return verifyNullifierNow(receipt, options);
+  const leave = enterOffline();
+  try {
+    return await verifyNullifierNow(receipt, options);
+  } finally {
+    leave();
+  }
+}
+
+async function verifyNullifierNow(
+  receipt: XFuelReceipt,
+  options: { rpcUrl?: string; verifierAddress?: string; offline?: boolean } = {},
 ): Promise<NullifierVerification> {
   const nullifier = receipt.proof?.nullifier ?? null;
 
@@ -1172,6 +1186,7 @@ export async function verifyNullifier(
   const verifierAddress = options.verifierAddress || ZK_VERIFIER_ADDRESS;
 
   try {
+    assertOnline('nullifier');
     const provider = new JsonRpcProvider(rpcUrl);
     const contract = new Contract(verifierAddress, ZK_VERIFIER_ABI, provider);
     const isUsed: boolean = await contract.usedNullifiers(nullifier);
@@ -1594,6 +1609,31 @@ export async function loadIssuerJwks(
     fetchJwks?: boolean;
     trustedJwksHosts?: readonly string[];
     fetchImpl?: typeof fetch;
+    /** Do not open a socket. A JWKS fetch that would have run is not checked. */
+    offline?: boolean;
+  } = {},
+): Promise<{ jwks?: Jwks; errors: string[] }> {
+  if (options.offline !== true) return loadIssuerJwksNow(source, options);
+  const leave = enterOffline();
+  try {
+    return await loadIssuerJwksNow(source, options);
+  } finally {
+    leave();
+  }
+}
+
+async function loadIssuerJwksNow(
+  source: {
+    verification?: { jwks_uri?: string | null };
+    issuer_signature?: { jws?: string };
+  } | null | undefined,
+  options: {
+    jwks?: Jwks;
+    jwksUri?: string;
+    fetchJwks?: boolean;
+    trustedJwksHosts?: readonly string[];
+    fetchImpl?: typeof fetch;
+    offline?: boolean;
   } = {},
 ): Promise<{ jwks?: Jwks; errors: string[] }> {
   const errors: string[] = [];
@@ -1624,6 +1664,7 @@ export async function fetchIssuerJwks(
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<Jwks> {
   if (!httpsUrl(uri)) throw new Error('jwks_uri must be https');
+  assertOnline('jwks');
   const res = await fetchNoRedirect(uri, {}, fetchImpl);
   if (!res.ok) throw new Error(`jwks_fetch_failed: ${res.status}`);
   const body = await res.json() as Jwks;
@@ -1645,6 +1686,8 @@ export function receiptPayerClaims(receipt: XFuelReceipt): ReceiptPayerClaims {
 }
 
 export interface VerifyReceiptOptions {
+  /** Do not open a socket. A check that needs the network is not checked. */
+  offline?: boolean;
   /** Caller-supplied JWKS. Every key in it is a trust root, matched by kid. */
   jwks?: Jwks;
   /**
@@ -2030,6 +2073,19 @@ function libraryFromV13(verdict: VerifyVerdict): ReceiptVerification {
 }
 
 export async function verifyReceipt(
+  receipt: XFuelReceipt,
+  options: VerifyReceiptOptions = {},
+): Promise<ReceiptVerification> {
+  if (options.offline !== true) return verifyReceiptNow(receipt, options);
+  const leave = enterOffline();
+  try {
+    return await verifyReceiptNow(receipt, options);
+  } finally {
+    leave();
+  }
+}
+
+async function verifyReceiptNow(
   receipt: XFuelReceipt,
   options: VerifyReceiptOptions = {},
 ): Promise<ReceiptVerification> {

@@ -78,7 +78,7 @@ const {
 } = await import(new URL('../vendor/cs2-core/smt/tree.mjs', import.meta.url));
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 
-const HOUR = 1_699_999_200;
+const HOUR = 1_796_302_800;
 const CONTRACT = `0x${'11'.repeat(20)}`;
 const CHECKPOINT = `0x${'22'.repeat(20)}`;
 const OTHER = `0x${'33'.repeat(20)}`;
@@ -264,6 +264,14 @@ function receiptOf(line, extra = {}) {
   };
 }
 
+function reverseKeys(value) {
+  if (Array.isArray(value)) return value.map(reverseKeys);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const key of Object.keys(value).reverse()) out[key] = reverseKeys(value[key]);
+  return out;
+}
+
 function listen(handler) {
   const seen = [];
   const server = createServer((req, res) => {
@@ -278,7 +286,11 @@ function listen(handler) {
         res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: result.code ?? -32000, message: result.error } }));
         return;
       }
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: result ?? null }));
+      const wire = handler.reorder && String(req.socket?.localAddress || '').endsWith('.2')
+        && result && typeof result === 'object' && !result.error
+        ? reverseKeys(result)
+        : result;
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: wire ?? null }));
     });
   });
   return new Promise((resolve) => {
@@ -938,6 +950,34 @@ test('a live document that adds a pin is refused and the bundled pin still verif
   assert.equal(attacker.verdict.reason, 'contract_not_pinned');
 });
 
+test('a later history that omits contracts keeps the bundled v13 pin', async () => {
+  const key = makeKey();
+  const built = signedLine();
+  const doc = bundleFor(key);
+  doc.contracts = [pinOf()];
+  const narrowed = signDoc(key, [
+    ...doc.entries,
+    historyEntry(key, doc.head_hash, { not_after: '2026-01-01T00:00:00.000Z' }),
+  ], { narrowing: [] });
+  const log = anchoredLog({ root: built.leaf, stateRoot: built.stateRoot, kind: 0, prior: built.prior });
+  const files = [narrowed, { ...narrowed, contracts: null }];
+  for (const file of files) {
+    const out = await withChain({ payment: built.payment, logs: [log] }, (server) => (
+      checkReceiptInput(
+        JSON.stringify(v13Receipt(built)),
+        optionsFor(key, doc, server.url, JSON.stringify(file)),
+      )
+    ));
+    assert.equal(out.verdict.exit_code, 0, out.verdict.reason);
+    const attacker = await checkReceiptInput(
+      JSON.stringify(v13Receipt(built, { contract: OTHER })),
+      optionsFor(key, doc, 'http://127.0.0.1:9', JSON.stringify(file)),
+    );
+    assert.equal(attacker.verdict.exit_code, 2);
+    assert.equal(attacker.verdict.reason, 'contract_not_pinned');
+  }
+});
+
 test('an extension signed by a retired kid is refused', async () => {
   const key = makeKey();
   const active = historyEntry(key, null);
@@ -1211,6 +1251,7 @@ function sceneHandler(s) {
     }
     return null;
   };
+  h.reorder = !!s.reorderKeys;
   return { h, calls };
 }
 
@@ -1485,7 +1526,7 @@ test('exit 2 is could_not_check and the library overall is partial', async () =>
   }
 });
 
-test('pv13 floor is the anchored hour and is off until windows are enforceable', async () => {
+test('pv13 floor accepts an anchored hour inside the production window', async () => {
   const key = makeKey();
   const built = signedLine();
   const doc = bundleFor(key);
@@ -3076,6 +3117,25 @@ test('T17 a keyed URL must agree, and a dead keyed URL does not block two public
   } finally {
     await Promise.all(servers.map((server) => server.close()));
   }
+});
+
+test('two RPCs that return the same answer in a different key order agree', async () => {
+  const key = makeKey();
+  const built = signedLine();
+  const doc = bundleFor(key);
+  const agree = await runScene(
+    { payment: built.payment, logs: [okLog(built)], reorderKeys: true },
+    v13Receipt(built),
+    (url) => optionsFor(key, doc, url),
+  );
+  assert.equal(agree.v.exit_code, 0, agree.v.reason);
+  const split = await runScene(
+    { payment: built.payment, logs: [okLog(built)], chainMismatch: true },
+    v13Receipt(built),
+    (url) => optionsFor(key, doc, url),
+  );
+  assert.equal(split.v.exit_code, 2);
+  assert.equal(split.v.reason, 'rpc_disagreement');
 });
 
 test('T18 a fake key in the URL path and query is not printed', async () => {

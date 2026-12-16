@@ -133,7 +133,7 @@ test('the shipped snapshot is signed and chain-checked', () => {
   const onDisk = JSON.parse(readFileSync(snapshotPath, 'utf8'));
   assert.equal(loaded.document.head_hash, onDisk.head_hash);
   assert.equal(BUNDLED_HISTORY_AS_OF, '2026-10-14');
-  assert.equal(loaded.document.version, 2);
+  assert.equal(loaded.document.version, 3);
   assert.equal(loaded.document.head_hash, '349d7bb495bad55aaa25d05ee91134575e6e7d300795b37b41f4bcf29af80f0e');
   const signed = verifyIssuerHistoryDocument(loaded.document, { trustedKids: [PRODUCTION_KID] });
   assert.equal(signed.valid, true, signed.reason);
@@ -160,8 +160,10 @@ test('a live body must prefix-extend the bundled snapshot', async () => {
     },
   });
   assert.equal(calls, 1);
-  assert.equal(live.source, 'live');
-  assert.equal(live.asOf, null);
+  // A live copy of the current snapshot is not a later history. The bundled
+  // document stands. A higher seq that is validly signed is accepted below.
+  assert.equal(live.source, 'bundled');
+  assert.equal(live.asOf, '2026-10-14');
   assert.equal(live.headHash, bundled.document.head_hash);
 
   const moved = structuredClone(bundled.document);
@@ -183,6 +185,133 @@ test('a live body must prefix-extend the bundled snapshot', async () => {
   });
   assert.equal(offline.source, 'bundled');
   assert.equal(offline.asOf, '2026-10-14');
+});
+
+test('a later live history at seq 4, signed by the bundle signer, is accepted', async () => {
+  const key = issuerKey();
+  const contracts = [{
+    address: '0xc16010f028a00a3addb37609c38d010ec1df93b1',
+    chainId: 8453,
+    genesisHourStart: 1796299200,
+    retireHourStart: null,
+  }];
+  const firstBody = {
+    kid: key.kid,
+    jwk: key.publicJwk,
+    alg: 'ES256',
+    not_before: '2026-09-04T08:52:05Z',
+    not_after: null,
+    status: 'active',
+    revoked_at: null,
+    reason: null,
+    prev_hash: null,
+  };
+  const first = { ...firstBody, entry_hash: issuerHistoryEntryHash(firstBody) };
+  const retiredBody = {
+    ...firstBody,
+    status: 'retired',
+    not_after: '2026-12-01T00:00:00.000Z',
+    prev_hash: first.entry_hash,
+  };
+  const retired = { ...retiredBody, entry_hash: issuerHistoryEntryHash(retiredBody) };
+  const pack = (entries, version, seq) => {
+    const head = entries[entries.length - 1].entry_hash;
+    const claims = {
+      schema: 'chit402.issuer_history.v1',
+      payload_version: 1,
+      entry_count: entries.length,
+      head_hash: head,
+      version,
+      seq,
+      contracts,
+    };
+    const doc = {
+      schema: 'chit402.issuer_history.v1',
+      payload_version: 1,
+      version,
+      seq,
+      entries,
+      head_hash: head,
+      contracts,
+      issuer_signature: {
+        alg: 'ES256',
+        typ: 'chit402-issuer-history+jwt',
+        payload_version: 1,
+        jws: signClaims(claims, key, 'chit402-issuer-history+jwt'),
+        kid: key.kid,
+        issuer_jwk: key.publicJwk,
+      },
+    };
+    return { document: doc, bytes: JSON.stringify(doc) };
+  };
+  const bundle = pack([first], 3, 3);
+  const later = pack([first, retired], 4, 4);
+  const receipt = { verify_url: 'https://api.chit402.com/receipt/chit-seq4' };
+  const accepted = await resolveIssuerHistory({
+    bundledOverride: bundle,
+    receipt,
+    trustedKids: [key.kid],
+    fetchImpl: async () => ({ ok: true, text: async () => later.bytes }),
+  });
+  assert.equal(accepted.source, 'live');
+  assert.equal(accepted.invalid, false);
+  assert.equal(accepted.document.version, 4);
+  assert.equal(accepted.document.seq, 4);
+  assert.equal(accepted.document.entries.length, 2);
+  const copy = await resolveIssuerHistory({
+    bundledOverride: bundle,
+    receipt,
+    trustedKids: [key.kid],
+    fetchImpl: async () => ({ ok: true, text: async () => bundle.bytes }),
+  });
+  assert.equal(copy.source, 'bundled');
+});
+
+test('a foreign-signed, unsigned, or forged seq-4 history leaves bundled v3 in place', async () => {
+  const bundled = loadBundledIssuerHistory();
+  const receipt = { verify_url: 'https://api.chit402.com/receipt/chit-seq4-bad' };
+  const foreignKey = issuerKey();
+  const claims = {
+    schema: bundled.document.schema,
+    payload_version: bundled.document.payload_version,
+    entry_count: bundled.document.entries.length,
+    head_hash: bundled.document.head_hash,
+    version: 4,
+    seq: 4,
+  };
+  const foreign = structuredClone(bundled.document);
+  foreign.version = 4;
+  foreign.seq = 4;
+  foreign.issuer_signature = {
+    ...foreign.issuer_signature,
+    kid: foreignKey.kid,
+    issuer_jwk: foreignKey.publicJwk,
+    jws: signClaims(claims, foreignKey, 'chit402-issuer-history+jwt'),
+  };
+  const unsigned = structuredClone(bundled.document);
+  unsigned.version = 4;
+  unsigned.seq = 4;
+  delete unsigned.issuer_signature;
+  const forged = structuredClone(bundled.document);
+  forged.version = 4;
+  forged.seq = 4;
+  const cases = [
+    ['foreign-signed', foreign],
+    ['unsigned', unsigned],
+    ['forged', forged],
+  ];
+  for (const [label, doc] of cases) {
+    const live = await resolveIssuerHistory({
+      receipt,
+      trustedKids: [PRODUCTION_KID],
+      fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify(doc) }),
+    });
+    assert.equal(live.source, 'bundled', label);
+    assert.equal(live.invalid, false, label);
+    assert.equal(live.headHash, bundled.document.head_hash, label);
+    assert.equal(live.document.version, bundled.document.version, label);
+    assert.equal(live.document.seq, bundled.document.seq, label);
+  }
 });
 
 test('a supplied history file that does not verify is invalid', async () => {
@@ -248,7 +377,7 @@ test('--json uses the 0.4 schema and a log that did not run is exit 2', () => {
   assert.equal(body.checks.key_window, 'pass');
   assert.equal(body.result === 'verified', false);
   assert.equal(body.verifier.name, 'chit402-verify');
-  assert.equal(body.verifier.version, '0.5.1-pre.0');
+  assert.equal(body.verifier.version, '0.5.0');
   assert.equal(body.history.source, 'bundled');
   assert.equal(body.history.as_of, '2026-10-14');
   assert.doesNotMatch(run.stdout, /verified_no_key_window/);

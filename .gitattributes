@@ -39,3 +39,7 @@ packages/verify/vendor/cs2-core/ecdsa/bytes.js text eol=lf
 packages/verify/vendor/cs2-core/ecdsa/curves.js text eol=lf
 packages/verify/vendor/cs2-core/ecdsa/recover.js text eol=lf
 packages/verify/vendor/cs2-core/key-status/status.mjs text eol=lf
+packages/verify/issuer-history.snapshot.json text eol=lf
+packages/verify/issuer-history.v1.snapshot.json text eol=lf
+packages/verify/issuer-history.v2.snapshot.json text eol=lf
+packages/verify/version-windows.json text eol=lf

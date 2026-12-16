@@ -1,6 +1,6 @@
 # chit402-verify
 
-Offline verification for Chit402 receipts — verify payment binding and output commitment without calling the API.
+Offline verification for Chit402 receipts: verify payment binding and output commitment without calling the API.
 
 npm: `chit402-verify` · License: Apache-2.0 · Docs: https://chit402.com
 
@@ -56,6 +56,10 @@ npx chit402-verify receipt.json --json
 
 # From stdin
 npx chit402-verify - < receipt.json
+
+# Do not use the network. A check that needs it is not checked.
+# An http or https URL is not read, and that run exits 2.
+npx chit402-verify receipt.json --offline
 ```
 
 ## What This Verifies
@@ -77,9 +81,9 @@ npx chit402-verify - < receipt.json
 Receipts include `issuer_signature.jws` (compact ES256 / P-256). The signature
 counts only when the verifying key is trusted:
 
-1. **JWKS by kid** — a key supplied to `verifyReceipt` as `jwks`, matched by `kid`.
+1. **JWKS by kid**: a key supplied to `verifyReceipt` as `jwks`, matched by `kid`.
    The CLI does not take `--jwks-file`.
-2. **Pinned thumbprint** — the embedded `issuer_jwk` is used only when its
+2. **Pinned thumbprint**: the embedded `issuer_jwk` is used only when its
    RFC 7638 thumbprint equals a trusted kid. The default offline pin is the
    production kid `IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q`.
 
@@ -154,12 +158,12 @@ a signed claim disagrees with the outer copy.
 
 These fields are immutable once set and verifiable by any third party:
 
-- `task_id` — unique task identifier
-- `route.provider` — compute hub (theta-edgecloud, akash-network)
-- `route.model` — model that served the request
-- `payment.gross_amount` — total charged in USDC atomic units
-- `payment.ref` — settlement reference (network:txHash)
-- `output.hash` — commitment to model output
+- `task_id`: unique task identifier
+- `route.provider`: compute hub (theta-edgecloud, akash-network)
+- `route.model`: model that served the request
+- `payment.gross_amount`: total charged in USDC atomic units
+- `payment.ref`: settlement reference (network:txHash)
+- `output.hash`: commitment to model output
 - `proof.nullifier`: settlement proof add-on (coming soon, not active)
 
 ## Verification Algorithm
@@ -175,7 +179,7 @@ keccak256(abi.encodePacked(
   amount
 ))
 
-// PBR (Payment-Bound Receipt) — includes model + output
+// PBR (Payment-Bound Receipt): includes model + output
 keccak256(abi.encodePacked(
   keccak256(payment_ref),
   keccak256(task_id),
@@ -197,7 +201,7 @@ This matches `SP1ProofHooks.computePaymentCommitment` on-chain.
 | 1 | `INVALID`. Tamper, a bad signature, a revoked key, a payer mismatch, `NOT_IN_LOG` |
 | 2 | `COULD_NOT_CHECK`. The log, the anchor, or the payer was not checked. An RPC timeout, a null or error result, a missing payer field, an unsigned public shell, or an unsupported rail is this code |
 
-The command is `chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--served-response <file>] [--served-salt <hex>] [--json]`. `-h`/`--help` and `-V`/`--version` exit 0. `--released` without a file is exit 2. Any other flag, and any argument after `--`, exits 1. `unsupported_version` is exit 2 and is decided before any chain RPC. No flag turns it into a pass. A statement by itself does not ask an RPC. In pair mode, a transaction that every RPC reports as null is exit 1.
+The command is `chit402-verify <id|url|file|-> [--issuer-history <file>] [--released <file>] [--served-response <file>] [--served-salt <hex>] [--json] [--offline]`. `-h`/`--help` and `-V`/`--version` exit 0. `--released` without a file is exit 2. `--offline` does not open a socket: a check that needs the network is not checked, and an http or https URL exits 2. Any other flag, and any argument after `--`, exits 1. `unsupported_version` is exit 2 and is decided before any chain RPC. No flag turns it into a pass. A statement by itself does not ask an RPC. In pair mode, a transaction that every RPC reports as null is exit 1.
 
 Already-served paid copies may carry a top-level possession `session` (64 lowercase hex) that was attached after signing, while the signed claim is `null`. `chit402-verify` 0.5.0 labels that one path `not covered by signature`. The exit code stays whatever the other checks give, and the label does not turn a failure into a pass. The session value is not printed. Public `verify_url` bodies never included that field, so their results are unchanged. Any other difference, including a `session` that is not that exact pair, is still `claim_mismatch`.
 
@@ -221,12 +225,12 @@ A v13 receipt that also carries `chit402_pending` stays a receipt. The extra key
 
 A statement may end with an optional `served` record and an optional `supersedes` hex. Without them, existing cases are byte-identical; new cases appended. `--served-response` is the saved response JSON and `--served-salt` is 64 hex characters. Both together rebuild the commitment. A match prints `served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)`. A mismatch prints `served: does not match what you supplied` and the receipt keeps its own exit. A missing record, salt, or response prints `served: not_checked` and does not change the exit. `received: not_signed` is printed with a record and is not a co-signature. A salt that is not 64 hex, or a response that is not a known form, is exit 2. When a released line is also supplied, `served.digest` must equal that line's content digest. A superseding chain shares the binding id, the served digest, and the served time, and each `supersedes` value is the sha256 of the previous statement. The binding id is the decimal chain id, a colon, and the tx hash as 64 lowercase hex with no `0x` prefix. A chain id is a non-negative safe integer, a bigint in that range, or a string of digits. The tx hash may carry a `0x` prefix or a colon-separated prefix, and mixed case is lowercased. The digest domain is `chit402-served/v1`. The log index is not part of the id. Each later `iat` is greater than or equal to the one before it. The copied fields are `schema`, `state`, `pending_id`, and the payment chain, tx hash, amount, and pay-to. A difference there is exit 1: `The superseding statements do not share the copied statement fields.` A chain or tx hash that differs is exit 1: `The superseding statements do not name the same payment transaction (chain and tx hash).` A rebook may change the log index, the leaf hash, the hour, the deadline, and finality. A superseding statement supplied without its predecessor keeps that statement's own exit. Without a salt and a response it prints `served: not_checked (salt_and_response_not_supplied)`. When both are supplied, the served check prints matched only if the rebuilt digest equals the record, and otherwise prints the mismatch line. Supply the full chain to compare a statement against a released line. A supplied predecessor with the wrong hash is exit 1. A statement array holds at most 32 statements. A longer array is exit 1. An exit 1 verdict prints `served: not_checked (verdict_invalid)` and does not print `served: matched`. Unsigned copies also drop U+200B through U+200F, U+061C, and U+FEFF. Publish chit402-verify 0.5.0 before either served flag is enabled on a gateway.
 
-- `pending_anchor` — no anchor was given with the statement. Exit 2. The human line is PENDING.
-- `anchor_overdue` — the signed deadline has passed and no anchor was given. Exit 2. The human line is PENDING. `--json` sets `deadline_passed` true. The clock does not make this exit 1.
-- `leaf_mismatch` — the statement leaf hash is not the leaf hash of the released line. Exit 1. The leaf is SHA-256 of a `0x00` prefix plus the line bytes.
-- `hour_start_mismatch` — `hour_start` is not the hour of the payment block (`floor(block time / 3600) * 3600`). Exit 1.
-- `pending_statement_invalid` — the statement does not match the signed statement rules, or an envelope copy differs from the signed value. Exit 1.
-- `unsupported_alg` — the signature algorithm is not ES256, so it was not checked. Exit 2.
+- `pending_anchor`: no anchor was given with the statement. Exit 2. The human line is PENDING.
+- `anchor_overdue`: the signed deadline has passed and no anchor was given. Exit 2. The human line is PENDING. `--json` sets `deadline_passed` true. The clock does not make this exit 1.
+- `leaf_mismatch`: the statement leaf hash is not the leaf hash of the released line. Exit 1. The leaf is SHA-256 of a `0x00` prefix plus the line bytes.
+- `hour_start_mismatch`: `hour_start` is not the hour of the payment block (`floor(block time / 3600) * 3600`). Exit 1.
+- `pending_statement_invalid`: the statement does not match the signed statement rules, or an envelope copy differs from the signed value. Exit 1.
+- `unsupported_alg`: the signature algorithm is not ES256, so it was not checked. Exit 2.
 
 A released receipt that verifies on its own is exit 0. If the anchor block time is after the signed deadline, the exit stays 0 and the pair adds `anchored_late`. An anchor time equal to the deadline is on time. The statement's signed chain, tx hash, local log index, amount, and payTo must equal the released line. A mismatch is exit 1. A released line that is not 2,048 lowercase hex characters is `bad_receipt`. `hour_start` must not be later than `iat`, and `anchor_deadline` must be at least 7200 seconds after `hour_start`. A receipt that exits 1 or 2 on its own keeps that exit. In pair mode, a payment transaction that every configured RPC reports as null is exit 1 `tx_not_found`. `reorged` is a transaction that was seen and then lost or moved. One RPC URL, or RPCs that do not agree on the fields the decision reads, is exit 2.
 

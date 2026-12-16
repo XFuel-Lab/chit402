@@ -4,6 +4,8 @@
  * treated as unreachable, so the check it feeds is could_not_check.
  */
 
+import { assertOnline } from './offline.js';
+
 export const REDIRECT_REFUSED = 'redirect_refused';
 
 export class RedirectRefusedError extends Error {
@@ -33,6 +35,7 @@ export async function fetchNoRedirect(
   init: RequestInit = {},
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<Response> {
+  assertOnline('fetchNoRedirect');
   let res: Response;
   try {
     res = await fetchImpl(url, { ...init, redirect: 'error' });

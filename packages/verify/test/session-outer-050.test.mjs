@@ -372,7 +372,7 @@ test('B-T8 a session that is not 64 lowercase hex is claim_mismatch', async () =
 test('B-T9 the label does not change exit 0, 1, or 2 and can sit beside pq: not_checked', async () => {
   const entry = [LABEL];
   const verified = buildVerifyVerdict({
-    version: '0.5.0-pre.0',
+    version: '0.5.0',
     signatureValid: true,
     signatureChecked: true,
     historyChecked: true,
@@ -397,7 +397,7 @@ test('B-T9 the label does not change exit 0, 1, or 2 and can sit beside pq: not_
   assert.equal(verified.checks.signature, 'pass');
 
   const invalid = buildVerifyVerdict({
-    version: '0.5.0-pre.0',
+    version: '0.5.0',
     signatureValid: false,
     signatureChecked: true,
     errors: ['key untrusted'],
@@ -415,7 +415,7 @@ test('B-T9 the label does not change exit 0, 1, or 2 and can sit beside pq: not_
   assert.ok(humanVerdictLines(invalid).includes('pq: not_checked'));
 
   const unchecked = buildVerifyVerdict({
-    version: '0.5.0-pre.0',
+    version: '0.5.0',
     signatureValid: true,
     signatureChecked: true,
     historyChecked: true,
@@ -502,7 +502,7 @@ test('B-T11 public shells and receipts without the pair omit the new key', async
         payload_version: null,
         history: { source: null, head_hash: null, entry_count: null, as_of: null },
         log: null,
-        verifier: { name: 'chit402-verify', version: '0.5.0-pre.0' },
+        verifier: { name: 'chit402-verify', version: '0.5.0' },
       });
       assert.equal(lines.includes(ADVISORY), false, rel);
     }
