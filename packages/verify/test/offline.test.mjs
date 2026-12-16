@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { fetchBaseAnchorTransaction } from '../dist/anchor-witness.js';
 import { fetchBaseTransactionReceipt } from '../dist/base-payer.js';
@@ -27,7 +27,7 @@ import { verifyV13Document } from '../dist/v13/verify.js';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const cli = path.join(root, 'dist', 'cli.js');
 const harness = fileURLToPath(new URL('./offline-net-harness.mjs', import.meta.url));
-const fixture = (name) => fileURLToPath(new URL(`./fixtures/offline/${name}`, import.meta.url));
+const fixture = (name) => fileURLToPath(new URL(`./offline-data/${name}`, import.meta.url));
 const v11 = fileURLToPath(new URL('./fixtures/issuer-history-050/cli-v11.json', import.meta.url));
 const prelog = fileURLToPath(new URL('./fixtures/public/chit-43c98110-prelog-shell.json', import.meta.url));
 const holder = JSON.parse(readFileSync(fixture('v13-holder.json'), 'utf8'));
@@ -44,7 +44,7 @@ function runCli(args, { stubHistory = false } = {}) {
   delete env.CHIT402_HERMETIC;
   if (stubHistory) env.CHIT402_STUB_HISTORY = '1';
   else delete env.CHIT402_STUB_HISTORY;
-  const run = spawnSync(process.execPath, ['--import', harness, cli, ...args], {
+  const run = spawnSync(process.execPath, ['--import', pathToFileURL(harness).href, cli, ...args], {
     encoding: 'utf8',
     env,
     timeout: 20000,

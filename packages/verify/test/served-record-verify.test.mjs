@@ -987,6 +987,7 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
       solana: { status: 'pending', signature: 'served-log-time' },
     },
   }, facts.signer);
+  let omitSolanaTime = false;
   const server = http.createServer((req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -1001,7 +1002,7 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
         let result = null;
         if (msg.method === 'getTransaction' && hash === 'served-log-time') {
           result = {
-            blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000),
+            ...(omitSolanaTime ? {} : { blockTime: Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000) }),
             meta: { err: null },
             transaction: {
               message: {
@@ -1057,7 +1058,24 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
   };
   try {
     const ok = await checkReceiptInput(file, servedArgs);
+    assert.equal(ok.verdict.payload_version, 8);
     assert.equal(ok.verdict.exit_code, 0, ok.verdict.reason);
+    assert.equal(ok.verdict.checks.log_inclusion, 'pass');
+    omitSolanaTime = true;
+    const missing = await checkReceiptInput(file, servedArgs);
+    omitSolanaTime = false;
+    assert.equal(missing.verdict.exit_code, 2, missing.verdict.reason);
+    assert.equal(missing.verdict.reason, 'log_time_unavailable');
+    assert.equal(missing.verdict.checks.log_inclusion, 'pass');
+    const { setOffline } = await import('../dist/offline.js');
+    setOffline(true);
+    try {
+      const off = await checkReceiptInput(file, servedArgs);
+      assert.equal(off.verdict.exit_code, 2, off.verdict.reason);
+      assert.notEqual(off.verdict.reason, 'log_time_unavailable');
+    } finally {
+      setOffline(false);
+    }
     assert.equal(hasLine(ok, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);
     assert.equal(hasLine(ok, 'received: not_signed'), true);
     const wrongSalt = await checkReceiptInput(file, { ...servedArgs, servedSalt: OTHER.toString('hex') });

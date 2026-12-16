@@ -9,7 +9,7 @@
   "payload_version": 10,
   "checks": {
     "signature": "fail",
-    "key_window": "fail",
+    "key_window": "could_not_check",
     "payment_binding": "could_not_check",
     "log_inclusion": "could_not_check",
     "anchor": "could_not_check",
@@ -24,6 +24,6 @@
   "log": null,
   "verifier": {
     "name": "chit402-verify",
-    "version": "0.5.0"
+    "version": "0.5.1-pre.0"
   }
 }

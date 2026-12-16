@@ -871,7 +871,7 @@
     "overall": "failed"
    },
    "pr": "#768",
-   "spec": "production-signed version windows refuse a v6 iat after the v6 window (exit 2 log_unreachable to exit 1). This case was not verified."
+   "spec": "The production-signed v6 window is closed. This synthetic receipt is signed as v6 with an iat after that window. It was exit 2 could_not_check log_unreachable because the window was not enforced yet, and it was never a verified receipt. The window check now returns exit 1 invalid version_window_closed before the log is fetched. No other corpus row moves."
   }
  ]
 }

@@ -160,8 +160,8 @@ test('a live body must prefix-extend the bundled snapshot', async () => {
     },
   });
   assert.equal(calls, 1);
-  // The production document carries contracts. A live copy of those bytes is
-  // extension_adds_contract, so the bundled document stands.
+  // A live copy of the current snapshot is not a later history. The bundled
+  // document stands. A higher seq that is validly signed is accepted below.
   assert.equal(live.source, 'bundled');
   assert.equal(live.asOf, '2026-10-14');
   assert.equal(live.headHash, bundled.document.head_hash);
@@ -185,6 +185,86 @@ test('a live body must prefix-extend the bundled snapshot', async () => {
   });
   assert.equal(offline.source, 'bundled');
   assert.equal(offline.asOf, '2026-10-14');
+});
+
+test('a later live history at seq 4, signed by the bundle signer, is accepted', async () => {
+  const key = issuerKey();
+  const contracts = [{
+    address: '0xc16010f028a00a3addb37609c38d010ec1df93b1',
+    chainId: 8453,
+    genesisHourStart: 1796299200,
+    retireHourStart: null,
+  }];
+  const firstBody = {
+    kid: key.kid,
+    jwk: key.publicJwk,
+    alg: 'ES256',
+    not_before: '2026-09-04T08:52:05Z',
+    not_after: null,
+    status: 'active',
+    revoked_at: null,
+    reason: null,
+    prev_hash: null,
+  };
+  const first = { ...firstBody, entry_hash: issuerHistoryEntryHash(firstBody) };
+  const retiredBody = {
+    ...firstBody,
+    status: 'retired',
+    not_after: '2026-12-01T00:00:00.000Z',
+    prev_hash: first.entry_hash,
+  };
+  const retired = { ...retiredBody, entry_hash: issuerHistoryEntryHash(retiredBody) };
+  const pack = (entries, version, seq) => {
+    const head = entries[entries.length - 1].entry_hash;
+    const claims = {
+      schema: 'chit402.issuer_history.v1',
+      payload_version: 1,
+      entry_count: entries.length,
+      head_hash: head,
+      version,
+      seq,
+      contracts,
+    };
+    const doc = {
+      schema: 'chit402.issuer_history.v1',
+      payload_version: 1,
+      version,
+      seq,
+      entries,
+      head_hash: head,
+      contracts,
+      issuer_signature: {
+        alg: 'ES256',
+        typ: 'chit402-issuer-history+jwt',
+        payload_version: 1,
+        jws: signClaims(claims, key, 'chit402-issuer-history+jwt'),
+        kid: key.kid,
+        issuer_jwk: key.publicJwk,
+      },
+    };
+    return { document: doc, bytes: JSON.stringify(doc) };
+  };
+  const bundle = pack([first], 3, 3);
+  const later = pack([first, retired], 4, 4);
+  const receipt = { verify_url: 'https://api.chit402.com/receipt/chit-seq4' };
+  const accepted = await resolveIssuerHistory({
+    bundledOverride: bundle,
+    receipt,
+    trustedKids: [key.kid],
+    fetchImpl: async () => ({ ok: true, text: async () => later.bytes }),
+  });
+  assert.equal(accepted.source, 'live');
+  assert.equal(accepted.invalid, false);
+  assert.equal(accepted.document.version, 4);
+  assert.equal(accepted.document.seq, 4);
+  assert.equal(accepted.document.entries.length, 2);
+  const copy = await resolveIssuerHistory({
+    bundledOverride: bundle,
+    receipt,
+    trustedKids: [key.kid],
+    fetchImpl: async () => ({ ok: true, text: async () => bundle.bytes }),
+  });
+  assert.equal(copy.source, 'bundled');
 });
 
 test('a supplied history file that does not verify is invalid', async () => {

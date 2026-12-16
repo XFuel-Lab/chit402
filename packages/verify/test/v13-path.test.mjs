@@ -264,6 +264,14 @@ function receiptOf(line, extra = {}) {
   };
 }
 
+function reverseKeys(value) {
+  if (Array.isArray(value)) return value.map(reverseKeys);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const key of Object.keys(value).reverse()) out[key] = reverseKeys(value[key]);
+  return out;
+}
+
 function listen(handler) {
   const seen = [];
   const server = createServer((req, res) => {
@@ -278,7 +286,11 @@ function listen(handler) {
         res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: result.code ?? -32000, message: result.error } }));
         return;
       }
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: result ?? null }));
+      const wire = handler.reorder && String(req.socket?.localAddress || '').endsWith('.2')
+        && result && typeof result === 'object' && !result.error
+        ? reverseKeys(result)
+        : result;
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: wire ?? null }));
     });
   });
   return new Promise((resolve) => {
@@ -1211,6 +1223,7 @@ function sceneHandler(s) {
     }
     return null;
   };
+  h.reorder = !!s.reorderKeys;
   return { h, calls };
 }
 
@@ -3076,6 +3089,25 @@ test('T17 a keyed URL must agree, and a dead keyed URL does not block two public
   } finally {
     await Promise.all(servers.map((server) => server.close()));
   }
+});
+
+test('two RPCs that return the same answer in a different key order agree', async () => {
+  const key = makeKey();
+  const built = signedLine();
+  const doc = bundleFor(key);
+  const agree = await runScene(
+    { payment: built.payment, logs: [okLog(built)], reorderKeys: true },
+    v13Receipt(built),
+    (url) => optionsFor(key, doc, url),
+  );
+  assert.equal(agree.v.exit_code, 0, agree.v.reason);
+  const split = await runScene(
+    { payment: built.payment, logs: [okLog(built)], chainMismatch: true },
+    v13Receipt(built),
+    (url) => optionsFor(key, doc, url),
+  );
+  assert.equal(split.v.exit_code, 2);
+  assert.equal(split.v.reason, 'rpc_disagreement');
 });
 
 test('T18 a fake key in the URL path and query is not printed', async () => {

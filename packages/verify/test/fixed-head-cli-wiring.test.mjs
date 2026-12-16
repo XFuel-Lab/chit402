@@ -162,7 +162,7 @@ const inclusions = {
   [PUBLIC_TASK]: { task_id: PUBLIC_TASK, epoch: 2, leaf_index: 1, tree_size: 2, root, leaf: publicLeaf.toString('hex'), proof: [{ hash: holderLeaf.toString('hex'), position: 'left' }] },
 };
 
-const world = { fixedHead: undefined, gets: [], posts: 0 };
+const world = { fixedHead: undefined, gets: [], posts: 0, omitSolanaTime: false };
 let server;
 let origin;
 before(async () => {
@@ -181,7 +181,7 @@ before(async () => {
         let result = null;
         if (msg.method === 'getTransaction' && hash === 'fixed-head-log-time') {
           result = {
-            blockTime: Math.floor(Date.parse('2026-09-10T12:00:00Z') / 1000),
+            ...(world.omitSolanaTime ? {} : { blockTime: Math.floor(Date.parse('2026-09-10T12:00:00Z') / 1000) }),
             meta: { err: null },
             transaction: {
               message: {
@@ -310,6 +310,32 @@ const forged = () => {
   return x;
 };
 const stale = () => fixedHeadFor({ ...headClaims, tree_size: 1 }, key);
+
+test('pv6 log inclusion: online passes, a missing Solana log time is exit 2, offline does not fetch', async () => {
+  world.omitSolanaTime = false;
+  const online = await runFull(undefined);
+  assert.equal(online.payload_version, 6);
+  assert.equal(online.exit_code, 0, JSON.stringify(online));
+  assert.equal(online.checks.log_inclusion, 'pass');
+  world.omitSolanaTime = true;
+  const missing = await runFull(undefined);
+  world.omitSolanaTime = false;
+  assert.equal(missing.exit_code, 2, JSON.stringify(missing));
+  assert.equal(missing.reason, 'log_time_unavailable');
+  assert.equal(missing.checks.log_inclusion, 'pass');
+  const { setOffline, clearOfflineSites } = await import('../dist/offline.js');
+  clearOfflineSites();
+  setOffline(true);
+  const before = offHost.length;
+  try {
+    const off = await runFull(undefined);
+    assert.equal(off.exit_code, 2, JSON.stringify(off));
+    assert.notEqual(off.reason, 'log_time_unavailable');
+    assert.equal(offHost.length, before);
+  } finally {
+    setOffline(false);
+  }
+});
 
 test('control: the fixed head signs the JWS head claims', () => {
   assert.deepEqual(E.verifyFixedHeadEip712(goodFixed, { claims: headClaims, kid: key.kid, jwk: key.publicJwk }), { ok: true });

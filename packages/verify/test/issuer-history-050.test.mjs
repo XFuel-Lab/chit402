@@ -781,6 +781,9 @@ test('cli flags stay --issuer-history and --json, and v10-v12 --json output is b
     assert.equal(proc.status, version === 10 ? 1 : 2);
     // The pin is the JSON. Git on Windows checks the fixture out with CRLF;
     // the CLI prints LF. Compare the normalized text.
-    assert.equal(proc.stdout.replace(/\r\n/g, '\n'), pinned.replace(/\r\n/g, '\n'));
+    // The pin is the verdict. The package version is printed from package.json
+    // and is checked by the version banner test.
+    const dropVersion = (text) => text.replace(/"version": "0\.5\.[^"]*"/, '"version": "0.0.0"');
+    assert.equal(dropVersion(proc.stdout.replace(/\r\n/g, '\n')), dropVersion(pinned.replace(/\r\n/g, '\n')));
   }
 });

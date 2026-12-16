@@ -301,6 +301,26 @@ function rpcError(code: string): Error {
   return Object.assign(new Error(code), { code });
 }
 
+/** Same bytes as JSON.stringify once object keys are sorted at every level. */
+function canonicalRpcJson(value: unknown): string {
+  return JSON.stringify(canonicalRpcValue(value));
+}
+
+function canonicalRpcValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalRpcValue(item)));
+  }
+  if (!value || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as object).sort()) {
+    const child = (value as Record<string, unknown>)[key];
+    if (child !== undefined) out[key] = canonicalRpcValue(child);
+  }
+  return out;
+}
+
 type RpcSlot = { url: string; keyed: boolean };
 
 async function rpc(slots: RpcSlot[], method: string, params: unknown[]): Promise<unknown> {
@@ -318,9 +338,9 @@ async function rpc(slots: RpcSlot[], method: string, params: unknown[]): Promise
   if (answers.length < 2) {
     throw rpcError('rpc_unreachable');
   }
-  const first = JSON.stringify(answers[0]);
+  const first = canonicalRpcJson(answers[0]);
   for (const answer of answers.slice(1)) {
-    if (JSON.stringify(answer) !== first) throw rpcError('rpc_disagreement');
+    if (canonicalRpcJson(answer) !== first) throw rpcError('rpc_disagreement');
   }
   return answers[0];
 }
