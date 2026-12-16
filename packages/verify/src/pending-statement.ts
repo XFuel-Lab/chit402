@@ -1505,12 +1505,16 @@ async function readPendingDocument(
     });
   }
   if (textRefused(released.text)) {
+    const releasedScan = scanJson(released.text);
+    const message = releasedScan.loneSurrogate && !releasedScan.duplicate
+      ? 'The released file has a lone surrogate.'
+      : 'The released file has a duplicate field.';
     return statementVerdict({
       version,
       result: 'invalid',
       exit: 1,
       reason: 'pending_statement_invalid',
-      message: 'The released file has a duplicate field.',
+      message,
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'fail' },

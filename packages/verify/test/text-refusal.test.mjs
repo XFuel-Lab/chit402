@@ -36,6 +36,18 @@ function write(name, text) {
   return path;
 }
 
+async function checked(target, options = opts) {
+  let thrown = null;
+  let out;
+  try {
+    out = await checkReceiptInput(target, options);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.equal(thrown, null);
+  return out;
+}
+
 function localText(doc = receipt) {
   const next = structuredClone(doc);
   delete next.verify_url;
@@ -157,7 +169,7 @@ test('signed v10 payload surrogate keeps the exit and prints the label', async (
     claims.route.model = 'test-hub/test-model\uD800';
   });
   doc.route.model = 'test-hub/test-model\uD800';
-  const out = await checkReceiptInput(write('payload-surrogate.json', JSON.stringify(doc)), opts);
+  const out = await checked(write('payload-surrogate.json', JSON.stringify(doc)));
   assert.equal(out.verdict.exit_code, clean.verdict.exit_code);
   assert.equal(out.verdict.reason, clean.verdict.reason);
   assert.ok(out.lines.includes('lone_surrogate_present'));
@@ -198,6 +210,10 @@ test('served response duplicate leaves the receipt exit and prints served: not_c
   assert.equal(out.verdict.reason, clean.verdict.reason);
   assert.ok(out.lines.some((line) => line === 'served: not_checked'));
   assert.equal(out.lines.some((line) => line.includes('old_receipt')), false);
+  const surrogate = await checked(basePath, { ...opts, servedResponseText: '{"note":"\\uD800"}' });
+  assert.equal(surrogate.verdict.exit_code, clean.verdict.exit_code);
+  assert.equal(surrogate.verdict.reason, clean.verdict.reason);
+  assert.ok(surrogate.lines.some((line) => line === 'served: not_checked'));
 });
 
 test('v13 duplicate or surrogate is exit 1', async () => {
@@ -335,6 +351,56 @@ test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1',
   assert.equal(releasedDup.verdict.exit_code, 1);
   assert.equal(releasedDup.verdict.reason, 'pending_statement_invalid');
   assert.equal(releasedDup.verdict.message, 'The released file has a duplicate field.');
+
+  const releasedSur = await checkReceiptInput(JSON.stringify(envelope), {
+    ...pendingOpts,
+    releasedPath: write('released-surrogate.json', '{"v":13,"schema":"chit402.cs2.receipt.v1","note":"\\uD800"}'),
+  });
+  assert.equal(releasedSur.verdict.exit_code, 1);
+  assert.equal(releasedSur.verdict.reason, 'pending_statement_invalid');
+  assert.equal(releasedSur.verdict.message, 'The released file has a lone surrogate.');
+
+  const releasedBom = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from('{"a":1,"a":1}'),
+  ]);
+  const releasedBomOut = await checkReceiptInput(JSON.stringify(envelope), {
+    ...pendingOpts,
+    releasedPath: write('released-bom.json', releasedBom),
+  });
+  assert.equal(releasedBomOut.verdict.exit_code, 1);
+  assert.equal(releasedBomOut.verdict.reason, 'pending_statement_invalid');
+  assert.equal(releasedBomOut.verdict.message, 'The released file has a duplicate field.');
+
+  const headerBytes = b64({ alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: signer.kid, note: '\uD800' });
+  const headerStatement = `${headerBytes}.${b64(payload)}`;
+  const headerSig = sign('sha256', Buffer.from(headerStatement), { key: signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  const headerEnv = { ...envelope, jws: `${headerStatement}.${headerSig.toString('base64url')}` };
+  const headerPending = await checkReceiptInput(JSON.stringify(headerEnv), pendingOpts);
+  assert.equal(headerPending.verdict.exit_code, 1);
+  assert.equal(headerPending.verdict.reason, 'pending_statement_invalid');
+  assert.match(headerPending.verdict.message, /duplicate field/);
+
+  const payloadMarked = { ...payload, note: '\uD800' };
+  const payloadStatement = `${b64({ alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: signer.kid })}.${b64(payloadMarked)}`;
+  const payloadSig = sign('sha256', Buffer.from(payloadStatement), { key: signer.privateKey, dsaEncoding: 'ieee-p1363' });
+  const payloadEnv = { ...envelope, jws: `${payloadStatement}.${payloadSig.toString('base64url')}` };
+  const payloadPending = await checkReceiptInput(JSON.stringify(payloadEnv), pendingOpts);
+  assert.equal(payloadPending.verdict.exit_code, 1);
+  assert.equal(payloadPending.verdict.reason, 'pending_statement_invalid');
+  assert.match(payloadPending.verdict.message, /duplicate field/);
+
+  const pendingFile = Buffer.from(JSON.stringify(envelope));
+  const urlAt = pendingFile.indexOf('example.test');
+  assert.ok(urlAt > 0);
+  pendingFile[urlAt] = 0xff;
+  const pendingBytes = await checkReceiptInput(write('pending-trunc.json', pendingFile), {
+    ...pendingOpts,
+    publicInput: false,
+  });
+  assert.equal(pendingBytes.verdict.exit_code, 1);
+  assert.equal(pendingBytes.verdict.reason, 'pending_statement_invalid');
+  assert.match(pendingBytes.verdict.message, /duplicate field/);
 });
 
 test('invalid bytes in an issuer-history file are exit 1 and are not a fallback', () => {
@@ -434,9 +500,42 @@ test('a fractional signed payload_version with a surrogate is exit 2', async () 
 test('a legacy header surrogate is exit 1', async () => {
   const header = JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid, note: '\uD800' });
   const doc = withClaims(JSON.parse(localText()), () => {}, header);
-  const out = await checkReceiptInput(write('header-surrogate.json', JSON.stringify(doc)), opts);
+  const out = await checked(write('header-surrogate.json', JSON.stringify(doc)));
   assert.equal(out.verdict.exit_code, 1);
   assert.match(out.verdict.message, /not accepted/);
+});
+
+test('a duplicate name in the signed payload is exit 1', async () => {
+  const doc = JSON.parse(localText());
+  const claims = claimsOf(doc);
+  const payloadText = JSON.stringify(claims).replace('{', '{"zz":1,"zz":1,');
+  const header = JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid });
+  doc.issuer_signature.jws = signPayload(payloadText, header);
+  const out = await checked(write('payload-dup.json', JSON.stringify(doc)));
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'claim_mismatch');
+  assert.equal(out.verdict.message, 'A duplicate member name is not accepted.');
+});
+
+test('depth 65 in a legacy header or payload is exit 2', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const header = `{"alg":"ES256","typ":"chit402-receipt+jwt","kid":${JSON.stringify(key.kid)},"extra":${nest(65)}}`;
+  const headerDoc = withClaims(JSON.parse(localText()), () => {}, header);
+  const headerOut = await checked(write('header-depth.json', JSON.stringify(headerDoc)));
+  assert.equal(headerOut.verdict.exit_code, 2);
+  assert.equal(headerOut.verdict.reason, 'could_not_check');
+  assert.equal(headerOut.verdict.message, 'The receipt could not be scanned.');
+  const claims = claimsOf(JSON.parse(localText()));
+  const payloadText = JSON.stringify(claims).replace(/}$/, `,"extra":${nest(65)}}`);
+  const payloadDoc = JSON.parse(localText());
+  payloadDoc.issuer_signature.jws = signPayload(
+    payloadText,
+    JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid }),
+  );
+  const payloadOut = await checked(write('payload-depth.json', JSON.stringify(payloadDoc)));
+  assert.equal(payloadOut.verdict.exit_code, 2);
+  assert.equal(payloadOut.verdict.message, 'The receipt could not be scanned.');
+  assert.notEqual(payloadOut.verdict.reason, clean.verdict.reason);
 });
 
 test('a lone surrogate in a root key is exit 1', async () => {
@@ -445,11 +544,31 @@ test('a lone surrogate in a root key is exit 1', async () => {
   assert.match(out.verdict.message, /not accepted/);
 });
 
-test('depth 65 on a v13 receipt is exit 1', async () => {
-  const out = await checkReceiptInput(
-    write('v13-deep.json', `{"v":13,"schema":"chit402.cs2.receipt.v1","extra":${nest(65)}}`),
-    opts,
-  );
+test('a lone surrogate in a parseable v13 field is the text refusal', async () => {
+  const line = 'ab'.repeat(1024);
+  const contract = `0x${'11'.repeat(20)}`;
+  const body = {
+    v: 13,
+    schema: 'chit402.cs2.receipt.v1',
+    line,
+    index: 0,
+    epoch: 1,
+    contract,
+    proof: [],
+    signedDomain: {
+      name: 'Chit',
+      version: '1',
+      chainId: 84532,
+      verifyingContract: `0x${'22'.repeat(20)}`,
+    },
+  };
+  const v13Opts = { checkPayer: false, fetchImpl: opts.fetchImpl };
+  const clean = await checked(write('v13-shape.json', JSON.stringify(body)), v13Opts);
+  assert.equal(clean.verdict.exit_code, 1);
+  assert.equal(clean.verdict.reason, 'sigma_not_core');
+  const marked = structuredClone(body);
+  marked.signedDomain.name = 'Chit\uD800';
+  const out = await checked(write('v13-domain-surrogate.json', JSON.stringify(marked)), v13Opts);
   assert.equal(out.verdict.exit_code, 1);
   assert.equal(out.verdict.reason, 'bad_receipt');
   assert.equal(out.verdict.message, 'The v13 receipt fields are not the exact type.');
@@ -472,7 +591,7 @@ test('a truncated UTF-8 prefix is flagged on a legacy receipt and refused on v13
 });
 
 test('JSON null prints a verdict line and exits 1', async () => {
-  const out = await checkReceiptInput(write('null.json', 'null'), opts);
+  const out = await checked(write('null.json', 'null'));
   assert.equal(out.report, 'lines');
   assert.equal(out.verdict.exit_code, 1);
   assert.equal(out.verdict.reason, 'unreadable');
@@ -497,6 +616,74 @@ test('a bare number, string, or boolean keeps the unsigned-document result', asy
     assert.equal(out.lines[0], 'COULD_NOT_CHECK', name);
     assert.equal(JSON.stringify(out).includes('TypeError'), false, name);
   }
+});
+
+test('a lone surrogate in a refusal header is exit 1', async () => {
+  const claims = {
+    schema: 'chit402.refusal.v1',
+    payload_version: 1,
+    kind: 'refusal',
+    refusal_id: 'rfs-abc',
+    nonce: 'n'.repeat(32),
+    issued_at: '2026-10-03T00:00:00.000Z',
+    refusal_code: 'daily_cap_exceeded',
+    reason: 'over the cap',
+    agent_id: 7,
+    book_id: 7,
+    task_id: 'blocked-1',
+    amount_requested: '2000',
+    asset: 'USDC',
+    model: 'test-hub/test-model',
+    hub: 'test-hub',
+    chain_id: 8453,
+    anchor: {
+      status: 'observed',
+      rail: 'base',
+      chain_id: 8453,
+      block_number: '16',
+      block_hash: `0x${'ab'.repeat(32)}`,
+      state_root: `0x${'cd'.repeat(32)}`,
+      observed_at: '2026-10-03T00:00:00.000Z',
+      reason: null,
+    },
+    book_row: {
+      task_id: 'blocked-1',
+      seq: 4,
+      prev_hash: null,
+      row_hash: 'a'.repeat(64),
+      event: 'policy_blocked',
+    },
+    charged: false,
+    amount_charged: '0',
+  };
+  const plainHeader = { alg: 'ES256', typ: 'chit402-refusal+jwt', kid: key.kid };
+  const plainJws = signPayload(JSON.stringify(claims), JSON.stringify(plainHeader));
+  const doc = {
+    ...claims,
+    issuer_signature: {
+      alg: 'ES256',
+      typ: 'chit402-refusal+jwt',
+      payload_version: 1,
+      jws: plainJws,
+      kid: key.kid,
+      issuer_jwk: key.publicJwk,
+    },
+  };
+  const plain = await checked(write('refusal.json', JSON.stringify(doc)));
+  assert.equal(plain.verdict.exit_code, 2);
+  assert.equal(plain.verdict.reason, 'kid_not_in_history');
+  const markedHeader = { ...plainHeader, note: '\uD800' };
+  const marked = {
+    ...doc,
+    issuer_signature: {
+      ...doc.issuer_signature,
+      jws: signPayload(JSON.stringify(claims), JSON.stringify(markedHeader)),
+    },
+  };
+  const out = await checked(write('refusal-header.json', JSON.stringify(marked)));
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'signature_invalid');
+  assert.equal(out.verdict.message, 'The receipt does not match what the issuer signed.');
 });
 
 test('package version is 0.5.1-pre.0', () => {
