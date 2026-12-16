@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { syntheticIssuerKey } from './fixtures/slot-typing/synthetic-key.mjs';
 import { tempDir } from './tmp-dirs.mjs';
 
@@ -294,6 +294,41 @@ test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1',
   const marked = { ...envelope, verify_url: 'https://example.test/\uD800' };
   const surrogate = await checkReceiptInput(JSON.stringify(marked), pendingOpts);
   assert.equal(surrogate.verdict.exit_code, 1);
+
+  const dupHistory = JSON.stringify(history).replace('{', '{"zz":1,"zz":2,');
+  const badHistory = await checkReceiptInput(JSON.stringify(envelope), { ...pendingOpts, issuerHistoryBytes: dupHistory });
+  assert.equal(badHistory.verdict.exit_code, 1);
+  assert.equal(badHistory.verdict.reason, 'issuer_history_invalid');
+
+  const released = Buffer.from('{"v":13,"schema":"chit402.cs2.receipt.v1","note":"abc"}');
+  released.set([0xf0, 0x90, 0x80], released.indexOf('abc'));
+  const releasedOut = await checkReceiptInput(JSON.stringify(envelope), {
+    ...pendingOpts,
+    releasedPath: write('released-trunc.json', released),
+  });
+  assert.equal(releasedOut.verdict.exit_code, 1);
+});
+
+test('invalid bytes in an issuer-history file are exit 1 and are not a fallback', () => {
+  const raw = readFileSync(new URL('../issuer-history.snapshot.json', import.meta.url));
+  const at = raw.indexOf('"status"');
+  assert.ok(at > 0);
+  const bytes = Buffer.from(raw);
+  bytes.set([0xf0, 0x90, 0x80], at);
+  const historyPath = write('history-trunc.json', bytes);
+  const run = spawnSync(process.execPath, [cli, basePath, '--issuer-history', historyPath, '--json'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      CHIT402_HERMETIC: '1',
+      BASE_RPC_URL: 'http://127.0.0.1:9,http://127.0.0.1:9',
+    },
+  });
+  assert.equal(run.status, 1, run.stderr);
+  const body = JSON.parse(run.stdout);
+  assert.equal(body.reason, 'issuer_history_invalid');
+  assert.equal(body.exit_code, 1);
+  assert.equal(JSON.stringify(body).includes('TypeError'), false);
 });
 
 test('invalid bytes: exit 1 outside the legacy label, label on the legacy splits, served file stays not_checked', async () => {
@@ -342,6 +377,81 @@ test('invalid bytes: exit 1 outside the legacy label, label on the legacy splits
   assert.equal(JSON.stringify(printed).includes('old_receipt'), false);
 });
 
+test('a bad signature with a lone surrogate stays exit 1', async () => {
+  const doc = JSON.parse(localText());
+  const claims = claimsOf(doc);
+  claims.route.model = `${claims.route.model}\uD800`;
+  const header = JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid });
+  const parts = doc.issuer_signature.jws.split('.');
+  doc.issuer_signature.jws = `${Buffer.from(header).toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${parts[2]}`;
+  doc.route.model = claims.route.model;
+  const out = await checkReceiptInput(write('bad-sig-surrogate.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.notEqual(out.verdict.reason, 'unsupported_version');
+  assert.doesNotMatch(out.verdict.message, /unknown form/);
+});
+
+test('a fractional signed payload_version with a surrogate is exit 2', async () => {
+  const doc = withClaims(JSON.parse(localText()), (claims) => {
+    claims.payload_version = 10.5;
+    claims.route.model = `${claims.route.model}\uD800`;
+  });
+  doc.route.model = JSON.parse(Buffer.from(doc.issuer_signature.jws.split('.')[1], 'base64url').toString('utf8')).route.model;
+  doc.issuer_signature.payload_version = 10;
+  const out = await checkReceiptInput(write('fractional.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, 2);
+  assert.match(out.verdict.message, /unknown form/);
+});
+
+test('a legacy header surrogate is exit 1', async () => {
+  const header = JSON.stringify({ alg: 'ES256', typ: 'chit402-receipt+jwt', kid: key.kid, note: '\uD800' });
+  const doc = withClaims(JSON.parse(localText()), () => {}, header);
+  const out = await checkReceiptInput(write('header-surrogate.json', JSON.stringify(doc)), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /not accepted/);
+});
+
+test('a lone surrogate in a root key is exit 1', async () => {
+  const out = await checkReceiptInput(write('root-key.json', localText().replace('{', '{"\\uD800":1,')), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.match(out.verdict.message, /not accepted/);
+});
+
+test('depth 65 on a v13 receipt is exit 1', async () => {
+  const out = await checkReceiptInput(
+    write('v13-deep.json', `{"v":13,"schema":"chit402.cs2.receipt.v1","extra":${nest(65)}}`),
+    opts,
+  );
+  assert.equal(out.verdict.exit_code, 1);
+});
+
+test('a truncated UTF-8 prefix is flagged on a legacy receipt and refused on v13', async () => {
+  const clean = await checkReceiptInput(basePath, opts);
+  const outer = Buffer.from(localText());
+  const at = outer.indexOf('xfuel/auto');
+  assert.ok(at > 0);
+  outer.set([0xf0, 0x90, 0x80], at);
+  const labeled = await checkReceiptInput(write('trunc-legacy.json', outer), opts);
+  assert.equal(labeled.verdict.exit_code, clean.verdict.exit_code);
+  assert.ok(labeled.lines.includes('utf8_replacement_present'));
+
+  const v13 = Buffer.from('{"v":13,"schema":"chit402.cs2.receipt.v1","note":"abc"}');
+  v13.set([0xf0, 0x90, 0x80], v13.indexOf('abc'));
+  const strict = await checkReceiptInput(write('trunc-v13.json', v13), opts);
+  assert.equal(strict.verdict.exit_code, 1);
+});
+
+test('JSON null prints a verdict line and exits 1', async () => {
+  const out = await checkReceiptInput(write('null.json', 'null'), opts);
+  assert.equal(out.report, 'lines');
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.lines[0], 'INVALID');
+  assert.equal(JSON.stringify(out).includes('TypeError'), false);
+  const other = await checkReceiptInput(write('true.json', 'true'), opts);
+  assert.equal(other.verdict.exit_code, 1);
+  assert.equal(other.report, 'lines');
+});
+
 test('package version is 0.5.1-pre.0', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.version, '0.5.1-pre.0');
@@ -351,7 +461,7 @@ test('receiptFacts is empty when the verdict refused a duplicate', async () => {
   const loader = write('facts-loader.mjs', `
     import { register } from 'node:module';
     register(new URL('./facts-hook.mjs', import.meta.url).href);
-    const { receiptFacts } = await import(${JSON.stringify(fileURLToPath(new URL('../../../services/gateway/src/receipt-check.js', import.meta.url)))});
+    const { receiptFacts } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../../../services/gateway/src/receipt-check.js', import.meta.url))).href)});
     const facts = receiptFacts('{"a":1,"a":2,"issuer_signature":{"kid":"not-a-secret"}}', 'json', {
       exit_code: 1,
       receipt_id: 'r',

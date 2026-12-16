@@ -24,7 +24,7 @@ function sites() {
   const found = [];
   for (const path of walk(join(root, 'src'))) {
     const lines = readFileSync(path, 'utf8').split('\n');
-    const rel = path.slice(root.length);
+    const rel = path.slice(root.length).replace(/\\/g, '/');
     lines.forEach((line, index) => {
       if (!/JSON\.parse\(|readFileSync\(/.test(line)) return;
       const start = Math.max(0, index - 20);
@@ -45,7 +45,6 @@ const EXEMPT = [
   ['src/anchor-trust.ts', 'return JSON.parse(Buffer.from(part', 'log JWS decoded after the receipt text was scanned'],
   ['src/check-input.ts', 'function kidFromJws', 'kid probe of a log head; a receipt JWS duplicate already exited'],
   ['src/check-input.ts', 'function epochRecordSignatureOk', 'epoch header kid probe; the receipt text was scanned first'],
-  ['src/check-input.ts', 'JSON.parse(text);', 'parse probe; scanJson already ran on this text'],
   ['src/issuer-history.ts', 'function jwsHeaderKid', 'kid probe; a supplied history file is refused before resolveIssuerHistory'],
   ['src/issuer-history.ts', 'doc = JSON.parse(raw)', 'live history fetch; this build does not change that GET'],
   ['src/issuer-history.ts', 'readFileSync(require.resolve(file)', 'sha-pinned snapshot file; no scan'],
@@ -53,9 +52,9 @@ const EXEMPT = [
   ['src/issuer-history.ts', 'readFileSync(require.resolve(\'../issuer-history.snapshot.json\')', 'sha-pinned snapshot file; no scan'],
   ['src/issuer-history.ts', 'return { document: JSON.parse(bytes)', 'sha-pinned snapshot parse; no scan'],
   ['src/issuer-history.ts', 'const parsed = JSON.parse(Buffer.from(part', 'signed history payload after the file was accepted or refused'],
-  ['src/issuer-history.ts', 'doc = JSON.parse(fileBytes)', 'file bytes are refused in checkReceiptInput before this parse'],
   ['src/issuer-history.ts', 'const doc = JSON.parse(bytes)', 'live history body; this build does not change that GET'],
   ['src/issuer-pin.ts', 'raw = JSON.parse(bytes)', 'issuer pin document, not a receipt'],
+  ['src/legacy-defects.ts', 'JSON.parse(text)', 'parse probe after scanJson already ran on this text'],
   ['src/jws.ts', 'return JSON.parse(Buffer.from(headerB64', 'header decode; checkReceiptInput refuses a duplicate segment first'],
   ['src/jws.ts', 'header = JSON.parse(Buffer.from(headerB64', 'header decode during signature check after the receipt scan'],
   ['src/jws.ts', 'payload = JSON.parse(Buffer.from(payloadB64', 'payload decode during signature check after the receipt scan'],
@@ -96,7 +95,7 @@ test('each external JSON.parse and readFileSync is scanned or exempt', () => {
     }
     const hit = EXEMPT.findIndex((row, index) => (
       !used.has(index)
-      && row[0] === site.rel
+      && row[0].replace(/\\/g, '/') === site.rel.replace(/\\/g, '/')
       && site.near.includes(row[1])
     ));
     assert.notEqual(hit, -1, `unclassified ${site.rel}:${site.line} ${site.text}`);
