@@ -301,13 +301,11 @@ ${MARK_CALL}
     name: 'skip the owed hold when a post insert loses the receipt',
     file: 'src/board-posts.js',
     from: `  if (!posts.tryInsert(post)) {
-    releaseFirstBoardStampAmount(stampRef);
-    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE, { remember: false });
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
     if (held) return held;
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }`,
     to: `  if (!posts.tryInsert(post)) {
-    releaseFirstBoardStampAmount(stampRef);
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }`,
     required: true,
@@ -363,6 +361,83 @@ ${MARK_CALL}
     file: 'src/board-posts.js',
     from: '  try { paid = BigInt(amount); } catch { return true; }\n',
     to: '  paid = BigInt(amount);\n',
+    required: true,
+  },
+  {
+    name: 'drop the first amount when a lost insert owed write fails',
+    file: 'src/board-posts.js',
+    from: `  if (!posts.tryInsert(post)) {
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    if (held) return held;
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
+  }`,
+    to: `  if (!posts.tryInsert(post)) {
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    if (held) {
+      releaseFirstBoardStampAmount(stampRef);
+      return held;
+    }
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
+  }`,
+    required: true,
+  },
+  {
+    name: 'forget a lost insert amount before the owed write',
+    file: 'src/board-posts.js',
+    from: `  if (!posts.tryInsert(post)) {
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    if (held) return held;
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
+  }`,
+    to: `  if (!posts.tryInsert(post)) {
+    releaseFirstBoardStampAmount(stampRef);
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE, { remember: false });
+    if (held) return held;
+    return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
+  }`,
+    required: true,
+  },
+  {
+    name: 'book a lost-insert retry from its own settled amount',
+    file: 'src/board-posts.js',
+    from: `      const existing = postByStamp(posts, stampRef);
+      recordOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, stampRef);`,
+    to: `      const existing = postByStamp(posts, stampRef);
+      recordOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, stampRef, { remember: false });`,
+    required: true,
+  },
+  {
+    name: 'refuse a full-map job before the stamp row',
+    file: 'src/board-jobs.js',
+    from: `  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
+
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;`,
+    to: `  if (noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null) === false) {
+    return fail(409, 'stamp_not_recorded', 'Job stamp could not be written to the book');
+  }
+
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;`,
+    required: true,
+  },
+  {
+    name: 'shorten the held stamp message',
+    file: 'src/stamp-overpay.js',
+    from: "export const STAMP_OWED_HELD_MESSAGE = 'Do not pay again.';\n",
+    to: "export const STAMP_OWED_HELD_MESSAGE = 'Do not pay again';\n",
+    required: true,
+  },
+  {
+    name: 'empty the held stamp message',
+    file: 'src/stamp-overpay.js',
+    from: "export const STAMP_OWED_HELD_MESSAGE = 'Do not pay again.';\n",
+    to: "export const STAMP_OWED_HELD_MESSAGE = '';\n",
+    required: true,
+  },
+  {
+    name: 'use the held text as the retry message',
+    file: 'src/stamp-overpay.js',
+    from: "export const STAMP_OWED_RETRY_MESSAGE = 'Do not pay again. Retry the same request without paying again.';\n",
+    to: "export const STAMP_OWED_RETRY_MESSAGE = 'Do not pay again.';\n",
     required: true,
   },
   {
