@@ -423,9 +423,7 @@ export async function createBoardJob(body = {}, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
-  if (noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null) === false) {
-    return fail(409, 'stamp_not_recorded', 'Job stamp could not be written to the book');
-  }
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
 
   const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
   const prior = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
@@ -556,9 +554,7 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
-  if (noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null) === false) {
-    return fail(409, 'stamp_not_recorded', 'Bid stamp could not be written to the book');
-  }
+  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
   const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
   if (!stamp.waived && !paidRef) return fail(402, 'stamp_payment_required', 'Stamp payment has no ref');
   if (existing && paidRef && (existing.stamp_refs || []).includes(paidRef)) {

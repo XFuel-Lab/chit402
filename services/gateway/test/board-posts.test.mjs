@@ -13,7 +13,7 @@ import { bindBookVerifier, bookHmacPayload, readAgentBook, totalsOf } from '../s
 import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.js';
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
-import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, FIRST_STAMP_CAP, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, noteFirstBoardStampOverpay, planHouseSeed, resetBoardStampAmountMemoryForTests, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
+import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, FIRST_STAMP_CAP, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, firstBoardStampAmount, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, noteFirstBoardStampOverpay, planHouseSeed, releaseFirstBoardStampAmount, resetBoardStampAmountMemoryForTests, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
 import { registerBoardRoutes } from '../src/board-routes.js';
 import { boardStampOverpayPending, recordBoardStampOverpay, resetBoardStampOverpayMemoryForTests, STAMP_OWED_HELD_MESSAGE } from '../src/stamp-overpay.js';
 import { evmAuthorizationHeader, solanaAuthorizationHeader } from './sdk-payment-header.mjs';
@@ -1406,6 +1406,33 @@ async function assertOpenLineRefused(ctx, openRef, run, { error, message }) {
     assert.equal(owedLines(ctx.dir).length, beforeLines, item.name);
     assert.equal(ctx.ledger.findByRef(openRef).settled_amount, undefined, item.name);
   }
+}
+
+function fillFirstAmountMap() {
+  for (let i = 0; i < FIRST_STAMP_CAP; i += 1) {
+    assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, `base:cap-${i}`), true);
+  }
+  assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, 'base:cap-extra'), false);
+}
+
+async function sdkOverpayStamp(amount = ABOVE_FEE) {
+  const header = await evmAuthorizationHeader(amount);
+  const decoded = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+  const value = String(decoded.authorization?.message?.value);
+  const payer = decoded.authorization?.message?.from;
+  const ref = `base:sdk-${crypto.randomBytes(4).toString('hex')}`;
+  let calls = 0;
+  return {
+    header,
+    ref,
+    value,
+    payer,
+    calls: () => calls,
+    async ensure() {
+      calls += 1;
+      return { ok: true, waived: false, settlement: { paymentRef: ref, amount: value, payer } };
+    },
+  };
 }
 
 function paidStamp(amount, payer = STAMP_PAYER) {
@@ -3105,30 +3132,59 @@ test('an open comment-flag owed line is not settled from a presented header', as
   }
 });
 
-test('a later post with the same payment writes the open flag owed line', async () => {
+test('a replayed payment header does not write an open flag owed line', async () => {
   const ctx = await diskBoard();
   const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
   const id = created.body.post.id;
-  const stamp = paidStamp(ABOVE_FEE);
+  const spent = await sdkOverpayStamp();
   const fail = armStateFailure();
   try {
     await assert.rejects(() => flagBoardPost(id, {
       posts: ctx.posts,
       ledger: ctx.ledger,
       actor: ctx.other,
-      ensureStamp: stamp.ensure,
+      ensureStamp: spent.ensure,
     }), owedHold);
     fail.disarm();
-    const before = ctx.posts.list().length;
-    const posted = await postReport(ctx, {
-      endpoint: 'https://shop.example/later',
-      outcome: 'success',
-      text: 'later',
-    }, { ensureStamp: stamp.ensure });
-    assert.equal(posted.status, 409, posted.message);
-    assert.equal(posted.error, 'duplicate_stamp');
-    assert.equal(ctx.posts.list().length, before);
-    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+    const beforePosts = ctx.posts.list().length;
+    const beforeLines = owedLines(ctx.dir).length;
+    let settled = 0;
+    await withBoardServer(ctx, async (req) => {
+      if (req.headers['x-payment'] === spent.header) {
+        return { kind: 'failed', reason: 'payment_replayed', code: 'payment_replayed', preSettle: true };
+      }
+      settled += 1;
+      return {
+        kind: 'settled',
+        confirmed: true,
+        paymentRef: `base:fresh-${crypto.randomBytes(3).toString('hex')}`,
+        settledAmount: ABOVE_FEE,
+        payerWallet: STAMP_PAYER,
+        payTo: `0x${'11'.repeat(20)}`,
+      };
+    }, async (base) => {
+      const res = await fetch(`${base}/v1/board/posts`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-xfuel-session': ctx.agent.session,
+          'x-payment': spent.header,
+        },
+        body: JSON.stringify({
+          endpoint: 'https://shop.example/later',
+          outcome: 'success',
+          text: 'later',
+        }),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 409, JSON.stringify(body));
+      assert.equal(body.error, 'payment_replayed');
+      assert.equal(body.code, 'payment_replayed');
+    });
+    assert.equal(settled, 0);
+    assert.equal(ctx.posts.list().length, beforePosts);
+    assert.equal(owedLines(ctx.dir).length, beforeLines);
+    assert.equal(ctx.ledger.findByRef(spent.ref).settled_amount, undefined);
   } finally {
     fail.restore();
     fs.rmSync(ctx.dir, { recursive: true, force: true });
@@ -3169,30 +3225,137 @@ test('a pending first amount stays after more than 256 later notes', async () =>
   }
 });
 
-test('a full first-amount map refuses a new note', async () => {
+test('a full first-amount map still writes the post stamp row', async () => {
   resetBoardStampAmountMemoryForTests();
   const ctx = world();
   try {
-    for (let i = 0; i < FIRST_STAMP_CAP; i += 1) {
-      assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, `base:cap-${i}`), true);
-    }
-    assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, 'base:cap-extra'), false);
-    const ref = `base:capped-${crypto.randomBytes(4).toString('hex')}`;
-    const created = await postReport(ctx, stampPostBody(), {
-      ensureStamp: async () => ({
-        ok: true,
-        waived: false,
-        settlement: { paymentRef: ref, amount: '9000', payer: STAMP_PAYER },
-      }),
-    });
-    assert.equal(created.status, 409, created.message);
-    assert.equal(created.error, 'stamp_not_recorded');
-    assert.equal(created.message, 'Board stamp could not be written to the book');
-    assert.equal(created.message.includes('Retry'), false);
-    assert.equal(created.message.toLowerCase().includes('pay again'), false);
-    assert.equal(ctx.ledger.findByRef(ref), null);
-    assert.equal(ctx.posts.list().length, 0);
+    fillFirstAmountMap();
+    const stamp = await sdkOverpayStamp();
+    const created = await postReport(ctx, stampPostBody(), { ensureStamp: stamp.ensure });
+    assert.equal(created.status, 201, created.message);
+    assert.equal(stamp.calls(), 1);
+    assert.equal(ctx.posts.list().length, 1);
+    const excess = (BigInt(stamp.value) - BigInt(STAMP_FEE_UNITS)).toString();
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: stamp.value, excess, payer: stamp.payer });
+    assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, 'base:cap-after-post'), false);
   } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
+test('a full first-amount map still writes the flag stamp row', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+    fillFirstAmountMap();
+    const stamp = await sdkOverpayStamp();
+    const flagged = await flagBoardPost(created.body.post.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(flagged.status, 201, flagged.message);
+    assert.equal(stamp.calls(), 1);
+    assert.equal(ctx.posts.get(created.body.post.id).flags.length, 1);
+    assert.equal(ctx.ledger.findByRef(stamp.ref)?.event, 'board_stamp');
+    assert.equal(firstBoardStampAmount({ settlement: { amount: '9000' } }, stamp.ref), '9000');
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
+test('a full first-amount map still writes the comment stamp row', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+    fillFirstAmountMap();
+    const stamp = await sdkOverpayStamp();
+    const comment = await createBoardComment(created.body.post.id, { text: 'ceiling' }, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    });
+    assert.equal(comment.status, 201, comment.message);
+    assert.equal(stamp.calls(), 1);
+    assert.equal(ctx.posts.commentsFor(created.body.post.id).length, 1);
+    const excess = (BigInt(stamp.value) - BigInt(STAMP_FEE_UNITS)).toString();
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: stamp.value, excess, payer: stamp.payer });
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
+test('an open flag, comment-flag, or cited-post line does not keep a first-amount key', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  const comment = await createBoardComment(created.body.post.id, { text: 'open flag' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.other,
+    ensureStamp: paidStamp(FEE_TEXT).ensure,
+  });
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id, { taskId: 'chit-task-cap', ref: 'base:cited-cap' });
+  const fail = armStateFailure();
+  try {
+    const flag = paidStamp(ABOVE_FEE);
+    await assert.rejects(() => flagBoardPost(created.body.post.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: flag.ensure,
+    }), owedHold);
+    assert.equal(firstBoardStampAmount({ settlement: { amount: '9000' } }, flag.ref), '9000');
+    releaseFirstBoardStampAmount(flag.ref);
+
+    const commentFlag = paidStamp(ABOVE_FEE);
+    await assert.rejects(() => flagBoardComment(comment.body.comment.id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.agent,
+      ensureStamp: commentFlag.ensure,
+    }), owedHold);
+    assert.equal(firstBoardStampAmount({ settlement: { amount: '9000' } }, commentFlag.ref), '9000');
+    releaseFirstBoardStampAmount(commentFlag.ref);
+
+    const race = paidStamp(ABOVE_FEE);
+    const raced = await postReport(ctx, {
+      receipt_ref: 'chit-task-cap',
+      endpoint: 'https://api.chit402.com/v1',
+      outcome: 'success',
+      text: 'race',
+    }, {
+      ensureStamp: async () => {
+        ctx.posts.claimBacking('base:cited-cap', { kind: 'post', id: 'other-post' });
+        return race.ensure();
+      },
+    });
+    assert.equal(raced.code, 'book_persist_failed');
+    assert.equal(firstBoardStampAmount({ settlement: { amount: '9000' } }, race.ref), '9000');
+  } finally {
+    fail.restore();
+    resetBoardStampAmountMemoryForTests();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a paid amount that cannot be read does not take a first-amount key', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const native = globalThis.BigInt;
+  globalThis.BigInt = function BigInt(value) {
+    if (value === '8000') throw new SyntaxError('bad');
+    return native(value);
+  };
+  try {
+    assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, 'base:bad-amount'), true);
+    globalThis.BigInt = native;
+    assert.equal(firstBoardStampAmount({ settlement: { amount: '9000' } }, 'base:bad-amount'), '9000');
+  } finally {
+    globalThis.BigInt = native;
     resetBoardStampAmountMemoryForTests();
   }
 });

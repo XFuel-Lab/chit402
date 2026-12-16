@@ -301,11 +301,13 @@ ${MARK_CALL}
     name: 'skip the owed hold when a post insert loses the receipt',
     file: 'src/board-posts.js',
     from: `  if (!posts.tryInsert(post)) {
-    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    releaseFirstBoardStampAmount(stampRef);
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE, { remember: false });
     if (held) return held;
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }`,
     to: `  if (!posts.tryInsert(post)) {
+    releaseFirstBoardStampAmount(stampRef);
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }`,
     required: true,
@@ -334,6 +336,33 @@ ${MARK_CALL}
     file: 'src/board-posts.js',
     from: '  if (firstStampPaid.size >= FIRST_STAMP_CAP) return false;\n',
     to: '  if (false && firstStampPaid.size >= FIRST_STAMP_CAP) return false;\n',
+    required: true,
+  },
+  {
+    name: 'refuse a full-map bid before the stamp row',
+    file: 'src/board-jobs.js',
+    from: `  noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
+  if (!stamp.waived && !paidRef) return fail(402, 'stamp_payment_required', 'Stamp payment has no ref');`,
+    to: `  if (noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null) === false) {
+    return fail(409, 'stamp_not_recorded', 'Bid stamp could not be written to the book');
+  }
+  const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
+  if (!stamp.waived && !paidRef) return fail(402, 'stamp_payment_required', 'Stamp payment has no ref');`,
+    required: true,
+  },
+  {
+    name: 'treat a bad paid amount as over the ceiling',
+    file: 'src/board-posts.js',
+    from: '  try { paid = BigInt(amount); } catch { return true; }\n',
+    to: '  try { paid = BigInt(amount); } catch { return false; }\n',
+    required: true,
+  },
+  {
+    name: 'let a bad paid amount throw',
+    file: 'src/board-posts.js',
+    from: '  try { paid = BigInt(amount); } catch { return true; }\n',
+    to: '  paid = BigInt(amount);\n',
     required: true,
   },
   {
@@ -436,7 +465,7 @@ const EQUIVALENT = new Map([
   ['flip src/stamp-overpay.js:45 && to ||', 'a string payer is unchanged, and an empty payer is dropped again before the state line'],
   ['delete src/stamp-overpay.js:53', 'a waived stamp has no digit amount, so the next check returns'],
   ['flip src/stamp-overpay.js:129 && to ||', 'the helper returns an object, so the pending entry is still dropped'],
-  ['delete src/stamp-overpay.js:130', 'callers do not use the return value'],
+  ['delete src/stamp-overpay.js:130', 'the owed line is already written; recordOwed and recordJobOwed use this return only to drop the in-memory first-amount key, which the ledger does not read'],
   ['flip src/stamp-overpay.js:132 && to ||', 'the hold still requires a state-line persist failure'],
   ['delete src/stamp-overpay.js:133', 'the only throw after the pending entry is stored is the state-line persist failure, which keeps it'],
   ['flip src/stamp-overpay.js:147 || to &&', 'a caught error is an object, and the hold still requires the owed-line flag'],

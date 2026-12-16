@@ -12,7 +12,8 @@ import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
 import { bindBookVerifier } from '../src/agent-book.js';
-import { resetBoardStampAmountMemoryForTests } from '../src/board-posts.js';
+import { FIRST_STAMP_CAP, noteFirstBoardStampOverpay, resetBoardStampAmountMemoryForTests } from '../src/board-posts.js';
+import { evmAuthorizationHeader } from './sdk-payment-header.mjs';
 import { BoardJobStore, JOB_BUDGET_MAX, authorizeInbound, awardBoardBid, buildJobPayoutReceipt, challengeBoardJob, createBoardJob, deliverBoardJob, feeLegAmount, getAgentRecord, getBoardJob, ingestExternalCompletion, payBoardJob, placeBoardBid, revealBoardJob, sha256Prefixed } from '../src/board-jobs.js';
 import { resetBoardStampOverpayMemoryForTests } from '../src/stamp-overpay.js';
 import { registerBoardJobRoutes } from '../src/board-job-routes.js';
@@ -60,6 +61,29 @@ function deps(ctx, actor, extra = {}) {
     chitPayTo: TREASURY,
     ...extra,
   };
+}
+
+async function sdkOverpayStamp(amount = '5000') {
+  const header = await evmAuthorizationHeader(amount);
+  const decoded = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+  const value = String(decoded.authorization.message.value);
+  const payer = decoded.authorization.message.from;
+  const ref = `base:sdk-${crypto.randomBytes(4).toString('hex')}`;
+  let calls = 0;
+  return {
+    ref,
+    calls: () => calls,
+    async ensure() {
+      calls += 1;
+      return { ok: true, waived: false, settlement: { paymentRef: ref, amount: value, payer } };
+    },
+  };
+}
+
+function fillFirstAmountMap() {
+  for (let i = 0; i < FIRST_STAMP_CAP; i += 1) {
+    assert.equal(noteFirstBoardStampOverpay({ settlement: { amount: '8000' } }, `base:job-cap-${i}`), true);
+  }
 }
 
 function futureDeadline() {
@@ -1070,4 +1094,36 @@ test('a settled amount longer than the state line does not write the job', async
   assert.equal(ctx.ledger.findByRef(ref), null);
   assert.equal(ctx.jobs.list().length, 0);
   assert.equal(ctx.ledger.entries.some((entry) => entry.event === 'board_stamp'), false);
+});
+
+test('a full first-amount map still writes the job stamp row', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    fillFirstAmountMap();
+    const stamp = await sdkOverpayStamp();
+    const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+    assert.equal(created.status, 201, created.message);
+    assert.equal(stamp.calls(), 1);
+    assert.equal(ctx.jobs.list().length, 1);
+    assert.equal(ctx.ledger.findByRef(stamp.ref)?.event, 'board_stamp');
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
+test('a full first-amount map still writes the bid stamp row', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    const { id } = await openJob(ctx);
+    fillFirstAmountMap();
+    const stamp = await sdkOverpayStamp();
+    const bid = await placeBoardBid(id, { price: '1000000', pitch: 'ceiling' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+    assert.equal(bid.status, 201, bid.message);
+    assert.equal(stamp.calls(), 1);
+    assert.equal(ctx.ledger.findByRef(stamp.ref)?.event, 'board_stamp');
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
 });

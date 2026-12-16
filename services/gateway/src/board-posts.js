@@ -873,8 +873,9 @@ export const FIRST_STAMP_CAP = 256;
 
 /**
  * The first amount for a payment ref is the one a later write records.
- * Pending keys stay. A new key past the ceiling is refused.
- * @returns {boolean} false when the ceiling refuses a new note
+ * Pending keys stay. A new key past the ceiling is not stored.
+ * The stamp row is still written. The owed line then uses the settled amount.
+ * @returns {boolean} false when the ceiling does not store a new note
  */
 export function noteFirstBoardStampOverpay(stamp, paymentRef) {
   const key = paymentRef == null ? '' : String(paymentRef);
@@ -889,7 +890,8 @@ export function noteFirstBoardStampOverpay(stamp, paymentRef) {
   return true;
 }
 
-export function firstBoardStampAmount(stamp, paymentRef) {
+export function firstBoardStampAmount(stamp, paymentRef, { remember = true } = {}) {
+  if (!remember) return stamp?.settlement?.amount || null;
   noteFirstBoardStampOverpay(stamp, paymentRef);
   const key = paymentRef == null ? '' : String(paymentRef);
   const noted = key ? firstStampPaid.get(key) : null;
@@ -906,28 +908,21 @@ export function resetBoardStampAmountMemoryForTests() {
   firstStampPaid.clear();
 }
 
-function stampNoteRefusal(stamp, paymentRef, message) {
-  if (noteFirstBoardStampOverpay(stamp, paymentRef) === false) {
-    return fail(409, 'stamp_not_recorded', message);
-  }
-  return null;
-}
-
 function paidAboveFee(stamp) {
   const amount = stamp?.settlement?.amount;
   if (typeof amount !== 'string' || !/^\d{1,40}$/.test(amount)) return false;
   try { return BigInt(amount) > BigInt(STAMP_FEE_UNITS); } catch { return false; }
 }
 
-function recordOwed(ledger, stamp, written, paymentRef) {
+function recordOwed(ledger, stamp, written, paymentRef, { remember = true } = {}) {
   const recorded = recordBoardStampOverpay(ledger, {
     written,
     waived: stamp?.waived === true,
-    paidAmount: firstBoardStampAmount(stamp, paymentRef),
+    paidAmount: firstBoardStampAmount(stamp, paymentRef, { remember }),
     payer: settlementPayer(stamp?.settlement),
     paymentRef,
   });
-  if (recorded && recorded.ok === true) releaseFirstBoardStampAmount(paymentRef);
+  if (remember && recorded && recorded.ok === true) releaseFirstBoardStampAmount(paymentRef);
   return recorded;
 }
 
@@ -937,9 +932,9 @@ function paymentText(stamp) {
   return String(ref);
 }
 
-function owedOrHold(ledger, stamp, written, paymentRef, message) {
+function owedOrHold(ledger, stamp, written, paymentRef, message, options) {
   try {
-    recordOwed(ledger, stamp, written, paymentRef);
+    recordOwed(ledger, stamp, written, paymentRef, options);
     return null;
   } catch (err) {
     if (!err?.owed_line) throw err;
@@ -1219,11 +1214,7 @@ export async function createEndpointReport(body = {}, deps = {}) {
     }
   }
 
-  if (!freeRepost) {
-    ensureSettledAmountFits(stamp);
-    const refused = stampNoteRefusal(stamp, stampRef, 'Board stamp could not be written to the book');
-    if (refused) return refused;
-  }
+  if (!freeRepost) ensureSettledAmountFits(stamp);
 
   if (!freeRepost && cited && (posts.findByReceipt(typed.type, receiptKey) || posts.isReceiptTaken(receiptKey))) {
     const raced = await writeStampRow(ledger, {
@@ -1234,10 +1225,12 @@ export async function createEndpointReport(body = {}, deps = {}) {
       purpose: 'post',
       postId: null,
     });
-    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE);
+    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE, { remember: false });
     if (held) return held;
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post of this type');
   }
+
+  if (!freeRepost) noteFirstBoardStampOverpay(stamp, stampRef);
 
   if (!freeRepost) {
     const ledgerHit = typeof ledger?.findByRef === 'function' && ledger.findByRef(stampRef);
@@ -1321,7 +1314,8 @@ export async function createEndpointReport(body = {}, deps = {}) {
     return fail(409, stamped?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Board stamp could not be written to the book');
   }
   if (!posts.tryInsert(post)) {
-    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE);
+    releaseFirstBoardStampAmount(stampRef);
+    const held = owedOrHold(ledger, stamp, stamped, stampRef, STAMP_OWED_HELD_MESSAGE, { remember: false });
     if (held) return held;
     return fail(409, 'duplicate_receipt', 'This receipt already backs a post or a confirm');
   }
@@ -1428,8 +1422,6 @@ export async function flagBoardPost(id, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
-  const refused = stampNoteRefusal(stamp, stamp.settlement?.paymentRef || null, 'Flag stamp could not be written to the book');
-  if (refused) return refused;
   if ((post.flags || []).some((f) => f.agent_id === actor.agent_id)) {
     const raced = await writeStampRow(ledger, {
       agentId: actor.agent_id,
@@ -1440,7 +1432,7 @@ export async function flagBoardPost(id, deps = {}) {
       postId: post.id,
     });
     posts.update(post);
-    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE);
+    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE, { remember: false });
     if (held) return held;
     return fail(409, 'duplicate_flag', 'This agent already flagged this post');
   }
@@ -1466,7 +1458,7 @@ export async function flagBoardPost(id, deps = {}) {
   if (stamp.waiverKey === true && typeof commitStampWaiver === 'function') {
     try { commitStampWaiver(); } catch { /* cap file must not fail a written row */ }
   }
-  recordOwed(ledger, stamp, stamped, stamp.settlement?.paymentRef || null);
+  recordOwed(ledger, stamp, stamped, stamp.settlement?.paymentRef || null, { remember: false });
   return flagResult(post.id, stampTaskId);
 }
 
@@ -1581,8 +1573,8 @@ export async function createBoardComment(postId, body = {}, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
-  const refused = stampNoteRefusal(stamp, stamp.settlement?.paymentRef || null, 'Comment stamp could not be written to the book');
-  if (refused) return refused;
+  const paymentRef = stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
+  noteFirstBoardStampOverpay(stamp, paymentRef);
   const again = posts.get(postId);
   if (!again || again.status !== 'live') {
     const raced = await writeStampRow(ledger, {
@@ -1603,7 +1595,6 @@ export async function createBoardComment(postId, body = {}, deps = {}) {
 
   const id = newCommentId();
   const stampTaskId = `board-stamp-comment-${id}`;
-  const paymentRef = stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
   const stamped = await writeStampRow(ledger, {
     agentId: actor.agent_id,
     taskId: stampTaskId,
@@ -1733,8 +1724,6 @@ export async function flagBoardComment(commentId, deps = {}) {
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
-  const refused = stampNoteRefusal(stamp, stamp.settlement?.paymentRef || null, 'Flag stamp could not be written to the book');
-  if (refused) return refused;
   if ((posts.getComment(commentId)?.flags || []).some((f) => f.agent_id === actor.agent_id)) {
     const raced = await writeStampRow(ledger, {
       agentId: actor.agent_id,
@@ -1745,7 +1734,7 @@ export async function flagBoardComment(commentId, deps = {}) {
       postId: comment.post_id,
     });
     posts.addComment(comment);
-    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE);
+    const held = owedOrHold(ledger, stamp, raced, stamp.settlement?.paymentRef || null, STAMP_OWED_HELD_MESSAGE, { remember: false });
     if (held) return held;
     return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
   }
@@ -1767,7 +1756,7 @@ export async function flagBoardComment(commentId, deps = {}) {
   if (stamp.waiverKey === true && typeof commitStampWaiver === 'function') {
     try { commitStampWaiver(); } catch { /* cap file must not fail a written row */ }
   }
-  recordOwed(ledger, stamp, stamped, stamp.settlement?.paymentRef || null);
+  recordOwed(ledger, stamp, stamped, stamp.settlement?.paymentRef || null, { remember: false });
   return flagResult(comment.id, stampTaskId);
 }
 
