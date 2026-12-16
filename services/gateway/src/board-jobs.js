@@ -18,7 +18,7 @@ import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { atomicUnits, canonicalPaidRoute, chainCoversPrice, sameQuotedPrice } from './paid-route.js';
-import { findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay } from './board-posts.js';
+import { findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay, releaseFirstBoardStampAmount } from './board-posts.js';
 import { collectedStampHold, presentedStampHold, terminalHold, terminalStampHold } from './hold-handle.js';
 import { ensureSettledAmountFits, recordBoardStampOverpay, settlementPayer } from './stamp-overpay.js';
 import { buildReceipt, buildVerifyUrl } from './receipt.js';
@@ -269,7 +269,7 @@ function jobByStamp(jobs, ref) {
 }
 
 function recordJobOwed(ledger, stamp, written, ref, taskId) {
-  return recordBoardStampOverpay(ledger, {
+  const recorded = recordBoardStampOverpay(ledger, {
     written,
     waived: stamp?.waived === true,
     paidAmount: firstBoardStampAmount(stamp, ref),
@@ -277,6 +277,8 @@ function recordJobOwed(ledger, stamp, written, ref, taskId) {
     paymentRef: ref,
     taskId,
   });
+  if (recorded && recorded.ok === true) releaseFirstBoardStampAmount(ref);
+  return recorded;
 }
 
 function jobResult(job, baseUrl) {
