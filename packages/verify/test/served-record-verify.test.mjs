@@ -517,7 +517,7 @@ test('prior statements are read from the priorStatements option', async () => {
   }));
   const authority = pairAuthority();
   const out = await verifyPendingDocument(second, JSON.stringify(second), {
-    version: '0.5.0-pre.0',
+    version: '0.5.0',
     now: hour + 60,
     ...authority,
     snapshotOptions: authority,

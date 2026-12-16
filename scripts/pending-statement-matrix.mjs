@@ -153,7 +153,7 @@ for (const name of names) {
 const localCli = join(root, 'packages/verify/dist/cli.js');
 const localEnvelope = runOne(localCli, envelopePath);
 const localBare = runOne(localCli, barePath);
-rows.push({ name: 'repo packages/verify', version: '0.5.0-pre.0', envelope: localEnvelope, bare: localBare });
+rows.push({ name: 'repo packages/verify', version: '0.5.0', envelope: localEnvelope, bare: localBare });
 if (localEnvelope === 0 || localBare === 0) stopped = true;
 
 console.log('| package | version | json envelope | bare jws |');

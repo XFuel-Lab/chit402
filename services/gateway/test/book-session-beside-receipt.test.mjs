@@ -637,7 +637,7 @@ test('A-T paid doors keep the possession session beside the receipt', async () =
 
   const localVerify = await loadVerifier(join(REPO, 'packages/verify/dist/index.js'));
   const localMiss = await sessionMismatches(localVerify, success.first.body.xfuel);
-  assert.deepEqual(localMiss, [], 'A-T8 local 0.5.0-pre.0');
+  assert.deepEqual(localMiss, [], 'A-T8 local 0.5.0');
 
   const oldDist = ensureVerify0411();
   if (oldDist) {
