@@ -314,6 +314,8 @@ function canonicalRpcValue(value: unknown): unknown {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return value;
   const out: Record<string, unknown> = {};
+  // `__proto__` is not an own enumerable key after JSON.parse, so Object.keys
+  // drops it and two answers that differ only there still match. Any other key does not.
   for (const key of Object.keys(value as object).sort()) {
     const child = (value as Record<string, unknown>)[key];
     if (child !== undefined) out[key] = canonicalRpcValue(child);

@@ -34,7 +34,11 @@ function pin(name, file) {
   assert.equal(human.stdout, readFileSync(`${dir}${name}.human.stdout`, 'utf8'));
   assert.equal(human.stderr, readFileSync(`${dir}${name}.human.stderr`, 'utf8'));
   assert.equal(String(json.status), readFileSync(`${dir}${name}.json.status`, 'utf8'));
-  const dropVersion = (text) => String(text).replace(/"version": "0\.5\.[^"]*"/g, '"version": "0.0.0"');
+  // Only verifier.version. A payload version field stays part of the pin.
+  const dropVersion = (text) => String(text).replace(
+    /("verifier"\s*:\s*\{[^}]*"version"\s*:\s*)"0\.5\.[^"]*"/,
+    '$1"0.0.0"',
+  );
   assert.equal(dropVersion(json.stdout), dropVersion(readFileSync(`${dir}${name}.json.stdout`, 'utf8')));
   assert.equal(json.stderr, readFileSync(`${dir}${name}.json.stderr`, 'utf8'));
 }

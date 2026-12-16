@@ -1068,12 +1068,22 @@ test('a signed legacy receipt carries output.served on exit 0 and does not print
     assert.equal(missing.verdict.reason, 'log_time_unavailable');
     assert.equal(missing.verdict.checks.log_inclusion, 'pass');
     const { setOffline } = await import('../dist/offline.js');
+    const offHost = [];
+    const realFetch = globalThis.fetch.bind(globalThis);
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+      const host = new URL(String(url)).hostname;
+      if (host !== '127.0.0.1' && host !== '127.0.0.2') offHost.push(String(url));
+      return realFetch(input, init);
+    };
     setOffline(true);
     try {
       const off = await checkReceiptInput(file, servedArgs);
       assert.equal(off.verdict.exit_code, 2, off.verdict.reason);
-      assert.notEqual(off.verdict.reason, 'log_time_unavailable');
+      assert.equal(off.verdict.reason, 'log_unreachable');
+      assert.equal(offHost.length, 0);
     } finally {
+      globalThis.fetch = realFetch;
       setOffline(false);
     }
     assert.equal(hasLine(ok, 'served: matched (Chit committed to these bytes at serve time; not acknowledged by the payer)'), true);

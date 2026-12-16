@@ -330,7 +330,7 @@ test('pv6 log inclusion: online passes, a missing Solana log time is exit 2, off
   try {
     const off = await runFull(undefined);
     assert.equal(off.exit_code, 2, JSON.stringify(off));
-    assert.notEqual(off.reason, 'log_time_unavailable');
+    assert.equal(off.reason, 'log_unreachable');
     assert.equal(offHost.length, before);
   } finally {
     setOffline(false);

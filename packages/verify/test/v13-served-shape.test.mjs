@@ -1133,7 +1133,10 @@ test('SS-12-pin legacy stdout', () => {
       '--issuer-history', SNAPSHOT,
       '--json',
     ], { encoding: 'utf8', timeout: 20000 });
-    const dropVersion = (text) => text.replace(/"version": "0\.5\.[^"]*"/, '"version": "0.0.0"');
+    const dropVersion = (text) => text.replace(
+      /("verifier"\s*:\s*\{[^}]*"version"\s*:\s*)"0\.5\.[^"]*"/,
+      '$1"0.0.0"',
+    );
     assert.equal(dropVersion(proc.stdout.replace(/\r\n/g, '\n')), dropVersion(pinned.replace(/\r\n/g, '\n')));
     assert.equal(proc.stderr, '');
   }

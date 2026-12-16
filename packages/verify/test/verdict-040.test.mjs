@@ -267,6 +267,53 @@ test('a later live history at seq 4, signed by the bundle signer, is accepted', 
   assert.equal(copy.source, 'bundled');
 });
 
+test('a foreign-signed, unsigned, or forged seq-4 history leaves bundled v3 in place', async () => {
+  const bundled = loadBundledIssuerHistory();
+  const receipt = { verify_url: 'https://api.chit402.com/receipt/chit-seq4-bad' };
+  const foreignKey = issuerKey();
+  const claims = {
+    schema: bundled.document.schema,
+    payload_version: bundled.document.payload_version,
+    entry_count: bundled.document.entries.length,
+    head_hash: bundled.document.head_hash,
+    version: 4,
+    seq: 4,
+  };
+  const foreign = structuredClone(bundled.document);
+  foreign.version = 4;
+  foreign.seq = 4;
+  foreign.issuer_signature = {
+    ...foreign.issuer_signature,
+    kid: foreignKey.kid,
+    issuer_jwk: foreignKey.publicJwk,
+    jws: signClaims(claims, foreignKey, 'chit402-issuer-history+jwt'),
+  };
+  const unsigned = structuredClone(bundled.document);
+  unsigned.version = 4;
+  unsigned.seq = 4;
+  delete unsigned.issuer_signature;
+  const forged = structuredClone(bundled.document);
+  forged.version = 4;
+  forged.seq = 4;
+  const cases = [
+    ['foreign-signed', foreign],
+    ['unsigned', unsigned],
+    ['forged', forged],
+  ];
+  for (const [label, doc] of cases) {
+    const live = await resolveIssuerHistory({
+      receipt,
+      trustedKids: [PRODUCTION_KID],
+      fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify(doc) }),
+    });
+    assert.equal(live.source, 'bundled', label);
+    assert.equal(live.invalid, false, label);
+    assert.equal(live.headHash, bundled.document.head_hash, label);
+    assert.equal(live.document.version, bundled.document.version, label);
+    assert.equal(live.document.seq, bundled.document.seq, label);
+  }
+});
+
 test('a supplied history file that does not verify is invalid', async () => {
   const bad = await resolveIssuerHistory({
     fileBytes: '{"schema":"chit402.issuer_history.v1","entries":[{"kid":"x"}]}',

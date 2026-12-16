@@ -1043,7 +1043,8 @@ function extensionShapeReason(
   const bundledPayload = signedHistoryPayload(bundled);
   const suppliedPayload = signedHistoryPayload(supplied);
   // Repeating the bundled contracts is not adding one. A new list, or a
-  // different list, is. Omitting the member leaves the bundled pins in place.
+  // different list, is. A missing or null member is not a new list: v13
+  // reads pins from the bundled signed payload, so the omission leaves them.
   if (contractsAdded(contractsOf(bundled), contractsOf(supplied))) return 'extension_adds_contract';
   if (contractsAdded(bundledPayload?.contracts ?? null, suppliedPayload?.contracts ?? null)) return 'extension_adds_contract';
   const badDoc = unknownKey(plainKeys(supplied), new Set(plainKeys(bundled)));

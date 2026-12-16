@@ -950,6 +950,34 @@ test('a live document that adds a pin is refused and the bundled pin still verif
   assert.equal(attacker.verdict.reason, 'contract_not_pinned');
 });
 
+test('a later history that omits contracts keeps the bundled v13 pin', async () => {
+  const key = makeKey();
+  const built = signedLine();
+  const doc = bundleFor(key);
+  doc.contracts = [pinOf()];
+  const narrowed = signDoc(key, [
+    ...doc.entries,
+    historyEntry(key, doc.head_hash, { not_after: '2026-01-01T00:00:00.000Z' }),
+  ], { narrowing: [] });
+  const log = anchoredLog({ root: built.leaf, stateRoot: built.stateRoot, kind: 0, prior: built.prior });
+  const files = [narrowed, { ...narrowed, contracts: null }];
+  for (const file of files) {
+    const out = await withChain({ payment: built.payment, logs: [log] }, (server) => (
+      checkReceiptInput(
+        JSON.stringify(v13Receipt(built)),
+        optionsFor(key, doc, server.url, JSON.stringify(file)),
+      )
+    ));
+    assert.equal(out.verdict.exit_code, 0, out.verdict.reason);
+    const attacker = await checkReceiptInput(
+      JSON.stringify(v13Receipt(built, { contract: OTHER })),
+      optionsFor(key, doc, 'http://127.0.0.1:9', JSON.stringify(file)),
+    );
+    assert.equal(attacker.verdict.exit_code, 2);
+    assert.equal(attacker.verdict.reason, 'contract_not_pinned');
+  }
+});
+
 test('an extension signed by a retired kid is refused', async () => {
   const key = makeKey();
   const active = historyEntry(key, null);
