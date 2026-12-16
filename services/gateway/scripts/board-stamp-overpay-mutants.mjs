@@ -268,6 +268,56 @@ ${MARK_CALL}
     required: true,
   },
   {
+    name: 'collect a flag repair before the payment ref matches',
+    file: 'src/board-posts.js',
+    from: `  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, post.flags, actor.agent_id)) == null) {
+    return fail(409, 'duplicate_flag', 'This agent already flagged this post');
+  }`,
+    to: `  if (flaggedBefore && false) {
+    return fail(409, 'duplicate_flag', 'This agent already flagged this post');
+  }`,
+    required: true,
+  },
+  {
+    name: 'collect a comment-flag repair before the payment ref matches',
+    file: 'src/board-posts.js',
+    from: `  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, comment.flags, actor.agent_id)) == null) {
+    return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
+  }`,
+    to: `  if (flaggedBefore && false) {
+    return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
+  }`,
+    required: true,
+  },
+  {
+    name: 'collect a post-race repair before the payment ref matches',
+    file: 'src/board-posts.js',
+    from: '  if (repairPayment(ensureStamp, openRef) == null) return null;',
+    to: '  if (openRef == null) return null;',
+    required: true,
+  },
+  {
+    name: 'accept a different presented ref for an open owed line',
+    file: 'src/board-posts.js',
+    from: '  if (ref !== openRef) return null;',
+    to: '  if (ref == null) return null;',
+    required: true,
+  },
+  {
+    name: 'compare the raw payment header to the open owed ref',
+    file: 'src/board-posts.js',
+    from: '  if (ref !== openRef) return null;',
+    to: '  if (header !== openRef) return null;',
+    required: true,
+  },
+  {
+    name: 'drop a pending first amount after 256 later notes',
+    file: 'src/board-posts.js',
+    from: '    if (oldest === undefined || firstStampPaid.has(oldest)) break;',
+    to: '    if (oldest === undefined) break;',
+    required: true,
+  },
+  {
     name: 'let a retry rewrite the owed amount',
     file: 'src/stamp-overpay.js',
     from: MARK_CALL,

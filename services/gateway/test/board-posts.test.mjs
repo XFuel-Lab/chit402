@@ -13,7 +13,7 @@ import { bindBookVerifier, bookHmacPayload, readAgentBook, totalsOf } from '../s
 import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.js';
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
-import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, planHouseSeed, resetBoardStampAmountMemoryForTests, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
+import { BoardPostStore, PUBLIC_LIVE_KEYS, BACKING_STAMP, BACKING_SPEND, confirmBoardReport, createBoardComment, createEndpointReport, findLink, findSecret, flagBoardComment, flagBoardPost, getBoardPost, hideBoardComment, hideBoardPost, listBoardComments, listBoardPosts, noteFirstBoardStampOverpay, planHouseSeed, resetBoardStampAmountMemoryForTests, takedownBoardComment, takedownBoardPost, toggleBoardLike, toPublicPost } from '../src/board-posts.js';
 import { registerBoardRoutes } from '../src/board-routes.js';
 import { boardStampOverpayPending, recordBoardStampOverpay, resetBoardStampOverpayMemoryForTests } from '../src/stamp-overpay.js';
 import config from '../src/config.js';
@@ -1352,6 +1352,33 @@ const FEE_TEXT = String(STAMP_FEE_UNITS);
 const ABOVE_FEE = String(BigInt(STAMP_FEE_UNITS) + 3000n);
 const FEE_PLUS_ONE = String(BigInt(STAMP_FEE_UNITS) + 1n);
 
+function presentHeader(ensure, header) {
+  const fn = async () => ensure();
+  fn.stampAttempt = {
+    presented: true,
+    paymentHeader: header,
+    network: 'base',
+    nonce: '',
+    baseUrl: '',
+  };
+  return fn;
+}
+
+function canonicalPay(amount = ABOVE_FEE) {
+  const tx = `0x${crypto.randomBytes(32).toString('hex')}`;
+  const ref = `base:${tx}`;
+  const header = Buffer.from(JSON.stringify({ network: 'eip155:8453', transaction: tx })).toString('base64');
+  return {
+    ref,
+    header,
+    ensure: async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: ref, amount, payer: STAMP_PAYER },
+    }),
+  };
+}
+
 function paidStamp(amount, payer = STAMP_PAYER) {
   const ref = `base:stamp-${crypto.randomBytes(6).toString('hex')}`;
   const settlement = { paymentRef: ref, payer };
@@ -2110,7 +2137,7 @@ test('a failed comment flag and comment-flag state line tells the payer to retry
         failState = false;
         const second = await fetch(`${base}${item.path}`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'x-payment': currentRef },
           body: JSON.stringify(item.body),
         });
         const secondBody = await second.json();
@@ -2564,7 +2591,7 @@ test('a restart writes the open flag owed line and delivers the flag', async () 
       posts: ctx.posts,
       ledger: ctx.ledger,
       actor: ctx.other,
-      ensureStamp: stamp.ensure,
+      ensureStamp: presentHeader(stamp.ensure, stamp.ref),
     });
     assert.equal(again.status, 201, again.message);
     assert.equal(again.body.flagged, true);
@@ -2619,7 +2646,7 @@ test('a restart writes the open comment-flag owed line and delivers the flag', a
       posts: ctx.posts,
       ledger: ctx.ledger,
       actor: ctx.agent,
-      ensureStamp: stamp.ensure,
+      ensureStamp: presentHeader(stamp.ensure, stamp.ref),
     });
     assert.equal(again.status, 201, again.message);
     assert.equal(again.body.flagged, true);
@@ -2917,6 +2944,257 @@ test('a comment race retry after restart adds the comment and one owed line', as
   await commentRaceRepair({ restart: true });
 });
 
+function refuse402() {
+  let calls = 0;
+  return {
+    calls: () => calls,
+    ensure: async () => {
+      calls += 1;
+      return { ok: false, status: 402, error: 'stamp_payment_required', message: 'Board stamp payment failed' };
+    },
+  };
+}
+
+test('an open flag owed line is settled only for that payment ref', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  const id = created.body.post.id;
+  const stamp = canonicalPay();
+  const other = canonicalPay();
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(() => flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    }), owedHold);
+    fail.disarm();
+    assert.equal(ctx.posts.get(id).flags[0].owed_ref, stamp.ref);
+    const before = ctx.ledger.entries.length;
+    const unpaidStamp = refuse402();
+    const unpaid = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: unpaidStamp.ensure,
+    });
+    assert.equal(unpaid.status, 409);
+    assert.equal(unpaid.error, 'duplicate_flag');
+    assert.equal(unpaid.message, 'This agent already flagged this post');
+    assert.equal(unpaidStamp.calls(), 0);
+    let calls = 0;
+    const different = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return other.ensure();
+      }, other.header),
+    });
+    assert.equal(different.status, 409);
+    assert.equal(different.error, 'duplicate_flag');
+    assert.equal(different.message, 'This agent already flagged this post');
+    assert.equal(calls, 0);
+    assert.equal(ctx.ledger.findByRef(other.ref), null);
+    assert.equal(ctx.ledger.entries.length, before);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    const own = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return stamp.ensure();
+      }, stamp.header),
+    });
+    assert.equal(own.status, 201, own.message);
+    assert.equal(calls, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('an open comment-flag owed line is settled only for that payment ref', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  const comment = await createBoardComment(created.body.post.id, { text: 'a note' }, {
+    posts: ctx.posts,
+    ledger: ctx.ledger,
+    actor: ctx.agent,
+    ensureStamp: paidStamp(FEE_TEXT).ensure,
+  });
+  assert.equal(comment.status, 201, comment.message);
+  const commentId = comment.body.comment.id;
+  const stamp = canonicalPay();
+  const other = canonicalPay();
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(() => flagBoardComment(commentId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    }), owedHold);
+    fail.disarm();
+    assert.equal(ctx.posts.getComment(commentId).flags[0].owed_ref, stamp.ref);
+    const before = ctx.ledger.entries.length;
+    const unpaidStamp = refuse402();
+    const unpaid = await flagBoardComment(commentId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: unpaidStamp.ensure,
+    });
+    assert.equal(unpaid.status, 409);
+    assert.equal(unpaid.error, 'duplicate_flag');
+    assert.equal(unpaid.message, 'This agent already flagged this comment');
+    assert.equal(unpaidStamp.calls(), 0);
+    let calls = 0;
+    const different = await flagBoardComment(commentId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return other.ensure();
+      }, other.header),
+    });
+    assert.equal(different.status, 409);
+    assert.equal(different.error, 'duplicate_flag');
+    assert.equal(different.message, 'This agent already flagged this comment');
+    assert.equal(calls, 0);
+    assert.equal(ctx.ledger.findByRef(other.ref), null);
+    assert.equal(ctx.ledger.entries.length, before);
+    const own = await flagBoardComment(commentId, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return stamp.ensure();
+      }, stamp.header),
+    });
+    assert.equal(own.status, 201, own.message);
+    assert.equal(calls, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('an open post-race owed line is settled only for that payment ref', async () => {
+  const ctx = await diskBoard();
+  await addChitReceipt(ctx.ledger, ctx.agent.agent_id, { taskId: 'chit-task-open', ref: 'base:cited-open' });
+  const stamp = canonicalPay();
+  const other = canonicalPay();
+  const body = {
+    receipt_ref: 'chit-task-open',
+    endpoint: 'https://api.chit402.com/v1',
+    outcome: 'success',
+    text: 'race',
+  };
+  const fail = armStateFailure();
+  try {
+    const held = await postReport(ctx, body, {
+      ensureStamp: async () => {
+        ctx.posts.tryInsert({
+          id: 'winner-open',
+          type: 'endpoint_report',
+          status: 'live',
+          receipt_key: 'base:cited-open',
+          agent_id: ctx.agent.agent_id,
+          flags: [],
+        });
+        return stamp.ensure();
+      },
+    });
+    assert.equal(held.code, 'book_persist_failed');
+    fail.disarm();
+    const before = ctx.ledger.entries.length;
+    const unpaidStamp = refuse402();
+    const unpaid = await postReport(ctx, body, { ensureStamp: unpaidStamp.ensure });
+    assert.equal(unpaid.status, 409);
+    assert.equal(unpaid.error, 'duplicate_receipt');
+    assert.equal(unpaid.message, 'This receipt already backs a post of this type');
+    assert.equal(unpaidStamp.calls(), 0);
+    let calls = 0;
+    const different = await postReport(ctx, body, {
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return other.ensure();
+      }, other.header),
+    });
+    assert.equal(different.status, 409);
+    assert.equal(different.error, 'duplicate_receipt');
+    assert.equal(different.message, 'This receipt already backs a post of this type');
+    assert.equal(calls, 0);
+    assert.equal(ctx.ledger.findByRef(other.ref), null);
+    assert.equal(ctx.ledger.entries.length, before);
+    assert.equal(ctx.ledger.findByRef(stamp.ref).settled_amount, undefined);
+    const own = await postReport(ctx, body, {
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return stamp.ensure();
+      }, stamp.header),
+    });
+    assert.equal(own.status, 409);
+    assert.equal(own.error, 'duplicate_receipt');
+    assert.equal(calls, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: ABOVE_FEE, excess: '3000', payer: STAMP_PAYER });
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a pending first amount stays after more than 256 later notes', async () => {
+  const ctx = await diskBoard();
+  const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
+  const id = created.body.post.id;
+  const stamp = canonicalPay('5000');
+  const fail = armStateFailure();
+  try {
+    await assert.rejects(() => flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: stamp.ensure,
+    }), owedHold);
+    fail.disarm();
+    for (let i = 0; i < 300; i += 1) {
+      noteFirstBoardStampOverpay(
+        { settlement: { amount: '8000' } },
+        `base:fill-${i}-${crypto.randomBytes(2).toString('hex')}`,
+      );
+    }
+    let calls = 0;
+    const again = await flagBoardPost(id, {
+      posts: ctx.posts,
+      ledger: ctx.ledger,
+      actor: ctx.other,
+      ensureStamp: presentHeader(async () => {
+        calls += 1;
+        return {
+          ok: true,
+          waived: false,
+          settlement: { paymentRef: stamp.ref, amount: '14000', payer: STAMP_PAYER },
+        };
+      }, stamp.header),
+    });
+    assert.equal(again.status, 201, again.message);
+    assert.equal(calls, 1);
+    assertOwed(ctx.ledger.findByRef(stamp.ref), { settled: '5000', excess: '3000', payer: STAMP_PAYER });
+  } finally {
+    fail.restore();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
 async function flagRaceRepair({ restart }) {
   const ctx = await diskBoard();
   const created = await postReport(ctx, stampPostBody(), { ensureStamp: paidStamp(FEE_TEXT).ensure });
@@ -2951,10 +3229,10 @@ async function flagRaceRepair({ restart }) {
     fail.disarm();
     if (restart) await restartBoard(ctx);
     let calls = 0;
-    const ensureStamp = async () => {
+    const ensureStamp = presentHeader(async () => {
       calls += 1;
       return stamp.ensure();
-    };
+    }, stamp.ref);
     const again = await flagBoardPost(id, {
       posts: ctx.posts,
       ledger: ctx.ledger,
@@ -3023,10 +3301,10 @@ async function commentFlagRaceRepair({ restart }) {
     fail.disarm();
     if (restart) await restartBoard(ctx);
     let calls = 0;
-    const ensureStamp = async () => {
+    const ensureStamp = presentHeader(async () => {
       calls += 1;
       return stamp.ensure();
-    };
+    }, stamp.ref);
     const again = await flagBoardComment(commentId, {
       posts: ctx.posts,
       ledger: ctx.ledger,
@@ -3088,10 +3366,10 @@ async function postRaceRepair({ restart }) {
     fail.disarm();
     if (restart) await restartBoard(ctx);
     let calls = 0;
-    const ensureStamp = async () => {
+    const ensureStamp = presentHeader(async () => {
       calls += 1;
       return stamp.ensure();
-    };
+    }, stamp.ref);
     const again = await postReport(ctx, body, { ensureStamp });
     assert.equal(again.status, 409, again.message);
     assert.equal(again.error, 'duplicate_receipt');

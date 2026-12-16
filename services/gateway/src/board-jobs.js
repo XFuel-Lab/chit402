@@ -263,9 +263,11 @@ function stampRef(stamp, taskId) {
   return stamp.settlement?.paymentRef || null;
 }
 
-function jobByStamp(jobs, ref) {
+function jobByStamp(jobs, ref, agentId) {
   if (!ref || typeof jobs?.list !== 'function') return null;
-  return jobs.list().find((job) => job && job.stamp_ref === String(ref)) || null;
+  return jobs.list().find((job) => job
+    && job.stamp_ref === String(ref)
+    && Number(job.poster_agent_id) === Number(agentId)) || null;
 }
 
 function recordJobOwed(ledger, stamp, written, ref, taskId) {
@@ -424,7 +426,7 @@ export async function createBoardJob(body = {}, deps = {}) {
   noteFirstBoardStampOverpay(stamp, stamp.settlement?.paymentRef || null);
 
   const paidRef = !stamp.waived && stamp.settlement?.paymentRef ? String(stamp.settlement.paymentRef) : null;
-  const prior = paidRef ? jobByStamp(jobs, paidRef) : null;
+  const prior = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
   if (prior) {
     const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
     recordJobOwed(ledger, stamp, row
@@ -477,10 +479,22 @@ export async function createBoardJob(body = {}, deps = {}) {
     board: { job_id: id, purpose: 'job_post', waived: stamp.waived === true, fee_units: String(STAMP_FEE_UNITS) },
   });
   if (ledger && !jobStamp?.ok) {
-    const again = paidRef ? jobByStamp(jobs, paidRef) : null;
+    const again = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
     if (again) {
       recordJobOwed(ledger, stamp, jobStamp, paidRef, taskId);
       return jobResult(again, baseUrl);
+    }
+    const owner = paidRef && typeof ledger.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
+    if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) !== Number(actor.agent_id)) {
+      jobs.insert(job);
+      await writeBoard(ledger, {
+        agentId: actor.agent_id,
+        kind: 'board_post',
+        taskId: `board-job-${id}`,
+        parentRef: ref,
+        board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
+      });
+      return jobResult(job, baseUrl);
     }
     return fail(409, jobStamp?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Job stamp could not be written to the book');
   }

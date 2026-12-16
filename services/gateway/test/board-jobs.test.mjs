@@ -675,6 +675,22 @@ test('a same-ref job retry leaves the owed difference and a later refund', async
   }
 });
 
+test('a second agent reusing a job stamp ref gets their own job', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(FEE_TEXT);
+  const first = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+  assert.equal(first.status, 201, first.message);
+  const second = await createBoardJob({ ...jobBody(), text: 'A different job.' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(second.status, 201, second.message);
+  assert.notEqual(second.body.job.id, first.body.job.id);
+  assert.equal(ctx.jobs.list().length, 2);
+  assert.equal(ctx.jobs.get(second.body.job.id).poster_agent_id, ctx.bidder.agent_id);
+  const stamps = ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref);
+  assert.equal(stamps.length, 1);
+  assert.equal(Number(stamps[0].agent_id), ctx.poster.agent_id);
+  assert.equal(stamps[0].settled_amount, undefined);
+});
+
 test('job routes keep the underpaid and wrong-payee hold', async () => {
   const prev = config.x402.payTo;
   config.x402.payTo = `0x${'11'.repeat(20)}`;

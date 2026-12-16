@@ -19,6 +19,7 @@ import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { collectedStampHold, presentedStampHold } from './hold-handle.js';
 import { ensureSettledAmountFits, recordBoardStampOverpay, settlementPayer, stampOverpayPersistHold } from './stamp-overpay.js';
+import { normalizePaymentRef, paymentRefIndexKey } from './payment-ref.js';
 import { deriveEvidence, BOOK_EVIDENCE } from './usage-settled.js';
 
 export const BOARD_TYPE_ENDPOINT_REPORT = 'endpoint_report';
@@ -884,7 +885,7 @@ export function noteFirstBoardStampOverpay(stamp, paymentRef) {
   firstStampPaid.set(key, paid.toString());
   while (firstStampPaid.size > FIRST_STAMP_CAP) {
     const oldest = firstStampPaid.keys().next().value;
-    if (oldest === undefined) break;
+    if (oldest === undefined || firstStampPaid.has(oldest)) break;
     firstStampPaid.delete(oldest);
   }
 }
@@ -946,6 +947,45 @@ function openFlagRepair(ledger, flags, agentId) {
   return String(ref);
 }
 
+function canonicalPresentedRef(header) {
+  if (typeof header !== 'string' || header.length === 0) return null;
+  let decoded = null;
+  try {
+    const parsed = JSON.parse(header);
+    if (parsed && typeof parsed === 'object') decoded = parsed;
+  } catch { /* a raw ref or a base64 payment */ }
+  if (!decoded) {
+    try {
+      const parsed = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+      if (parsed && typeof parsed === 'object') decoded = parsed;
+    } catch { /* not a payment object */ }
+  }
+  if (decoded) {
+    const network = decoded.accepted?.network ?? decoded.network ?? null;
+    const tx = decoded.transaction ?? decoded.tx ?? decoded.txHash ?? decoded.payload?.transaction ?? null;
+    if (network && tx != null) {
+      const norm = normalizePaymentRef(network, tx);
+      if (norm.ok) return norm.key;
+    }
+    const claimed = decoded.paymentRef ?? decoded.payment_ref ?? null;
+    if (typeof claimed === 'string' && claimed.length > 0) return paymentRefIndexKey(claimed) || claimed;
+  }
+  const indexed = paymentRefIndexKey(header);
+  if (indexed) return indexed;
+  if (header.includes(':') && header.length <= 200 && !/\s/.test(header)) return header;
+  return null;
+}
+
+/** The open owed ref, or null when this presented payment is not that ref. */
+function repairPayment(ensureStamp, openRef) {
+  if (typeof openRef !== 'string' || openRef.length === 0) return null;
+  const header = ensureStamp?.stampAttempt?.paymentHeader;
+  if (typeof header !== 'string' || header.length === 0) return null;
+  const ref = canonicalPresentedRef(header);
+  if (ref !== openRef) return null;
+  return openRef;
+}
+
 function raceOwedFile(posts) {
   if (!posts?.dir) return null;
   return path.join(posts.dir, 'board-race-owed.json');
@@ -990,7 +1030,7 @@ function openRacePayment(posts, ledger, receiptKey) {
 
 async function settleOpenRace(posts, ledger, ensureStamp, receiptKey, message) {
   const openRef = openRacePayment(posts, ledger, receiptKey);
-  if (!openRef) return null;
+  if (repairPayment(ensureStamp, openRef) == null) return null;
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
   ensureSettledAmountFits(stamp);
@@ -1512,7 +1552,7 @@ export async function flagBoardPost(id, deps = {}) {
   if (!post || post.status !== 'live') return fail(404, 'not_found', 'Post not found');
   const flaggedBefore = (post.flags || []).some((f) => f.agent_id === actor.agent_id);
   const stampTaskId = `board-stamp-flag-${post.id}-${actor.agent_id}`;
-  if (flaggedBefore && !openFlagRepair(ledger, post.flags, actor.agent_id)) {
+  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, post.flags, actor.agent_id)) == null) {
     return fail(409, 'duplicate_flag', 'This agent already flagged this post');
   }
   const stamp = await collectStamp(ensureStamp);
@@ -1824,7 +1864,7 @@ export async function flagBoardComment(commentId, deps = {}) {
   if (!comment || comment.status !== 'live') return fail(404, 'not_found', 'Comment not found');
   const flaggedBefore = (comment.flags || []).some((f) => f.agent_id === actor.agent_id);
   const stampTaskId = `board-stamp-cflag-${comment.id}-${actor.agent_id}`;
-  if (flaggedBefore && !openFlagRepair(ledger, comment.flags, actor.agent_id)) {
+  if (flaggedBefore && repairPayment(ensureStamp, openFlagRepair(ledger, comment.flags, actor.agent_id)) == null) {
     return fail(409, 'duplicate_flag', 'This agent already flagged this comment');
   }
   const stamp = await collectStamp(ensureStamp);
