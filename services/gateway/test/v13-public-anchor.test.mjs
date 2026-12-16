@@ -480,6 +480,8 @@ test('G9 the page names the server claim and does not refresh or promise a refun
     assert.match(pending.text, /not anchored yet/);
     const released = await hit(`/receipt/${releasedId}`, { accept: 'text/html' });
     assert.match(released.text, /Anchor: anchored/);
+    assert.match(released.text, /npx chit402-verify &lt;receipt-file&gt;/);
+    assert.equal(released.text.includes('<receipt-file>'), false);
     assert.equal(released.text.includes('Reload this page'), false);
   } finally {
     setV13Runtime(null);

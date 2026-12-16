@@ -1097,7 +1097,7 @@ export function renderPublicAnchorPage(claim) {
   const id = claim.body && claim.body.pending_id;
   if (typeof id !== 'string' || !PUBLIC_PENDING_ID.test(id)) return null;
   const sentence = claim.kind === 'anchored'
-    ? 'Anchor: anchored. Chit402 reports this receipt is anchored on Base. Check it yourself: npx chit402-verify <receipt-file>.'
+    ? 'Anchor: anchored. Chit402 reports this receipt is anchored on Base. Check it yourself: npx chit402-verify &lt;receipt-file&gt;.'
     : 'Anchor: not anchored yet. Chit402 reports this payment has no anchored receipt yet. Reload this page.';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;
 }
