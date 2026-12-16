@@ -14,6 +14,14 @@ import { markOverpayOwed, noteRefundPersistFailure } from './usage-settled.js';
 
 const FEE = BigInt(STAMP_FEE_UNITS);
 const DIGITS = /^\d+$/;
+const STATE_DIGITS = /^\d{1,40}$/;
+const pendingOwed = new Map();
+
+/** The owed line for this stamp task still has to be written. */
+export function boardStampOverpayPending(taskId) {
+  if (!taskId) return null;
+  return pendingOwed.get(String(taskId)) || null;
+}
 
 function digitAmount(value) {
   return typeof value === 'string' && DIGITS.test(value) ? value : null;
@@ -22,6 +30,27 @@ function digitAmount(value) {
 function samePayment(entry, paymentRef) {
   if (!entry || paymentRef == null) return false;
   return entry.payment_ref === String(paymentRef);
+}
+
+/** A settlement with no payer stays empty. The row payer is not invented. */
+export function settlementPayer(settlement) {
+  if (!settlement || typeof settlement !== 'object') return null;
+  const payer = settlement.payer != null ? settlement.payer : settlement.payerWallet;
+  return typeof payer === 'string' && payer ? payer : null;
+}
+
+/**
+ * A digit amount longer than the state line accepts cannot be recorded.
+ * Callers stop before writing the stamp row.
+ */
+export function ensureSettledAmountFits(stamp) {
+  if (stamp?.waived === true) return;
+  const amount = stamp?.settlement?.amount;
+  if (typeof amount !== 'string' || !DIGITS.test(amount) || STATE_DIGITS.test(amount)) return;
+  if (BigInt(amount) <= FEE) return;
+  const err = new Error('settled amount was not recorded');
+  err.code = 'overpay_amount';
+  throw err;
 }
 
 function stampTaskId(ledger, { written, paymentRef, taskId }) {
@@ -73,16 +102,31 @@ export function recordBoardStampOverpay(ledger, {
   if (!paidText) return null;
   const paid = BigInt(paidText);
   if (paid <= FEE) return null;
+  if (!STATE_DIGITS.test(paidText)) {
+    const err = new Error('settled amount was not recorded');
+    err.code = 'overpay_amount';
+    throw err;
+  }
   const settled = paid.toString();
   const excess = (paid - FEE).toString();
   const knownPayer = typeof payer === 'string' && payer ? payer : null;
-  return markOverpayOwed(ledger, {
-    taskId: id,
-    settled,
-    excess,
-    payer: knownPayer,
-    paymentRef: paymentRef != null ? String(paymentRef) : null,
-  });
+  const refText = paymentRef != null ? String(paymentRef) : null;
+  pendingOwed.set(id, { settled, excess, payer: knownPayer, paymentRef: refText });
+  try {
+    const recorded = markOverpayOwed(ledger, {
+      taskId: id,
+      settled,
+      excess,
+      payer: knownPayer,
+      paymentRef: refText,
+    });
+    if (recorded && recorded.ok === true) pendingOwed.delete(id);
+    return recorded;
+  } catch (err) {
+    if (err && err.code === 'persist_failed') err.owed_line = true;
+    else pendingOwed.delete(id);
+    throw err;
+  }
 }
 
 /**
@@ -92,15 +136,20 @@ export function recordBoardStampOverpay(ledger, {
  * @param {string} [baseUrl]
  */
 export function stampOverpayPersistHold(err, baseUrl = '') {
-  if (!err || err.code !== 'persist_failed') return null;
-  noteRefundPersistFailure();
+  if (!err || err.code !== 'persist_failed' || err.owed_line !== true) return null;
+  try { noteRefundPersistFailure(); } catch { /* the response stays the retry hold */ }
   const paymentRef = typeof err.payment_ref === 'string' && err.payment_ref ? err.payment_ref : null;
   const logFields = { code: 'refund_state_persist_failed' };
   if (paymentRef) {
     logFields.payment_ref_hash = crypto.createHash('sha256').update(paymentRef).digest('hex');
   }
-  logger.error(logFields, 'book refund state was not durable');
-  const held = collectedStampHold('book_persist_failed', paymentRef, { publicBaseUrl: baseUrl || '' });
+  try { logger.error(logFields, 'book refund state was not durable'); } catch { /* the response stays the retry hold */ }
+  let held;
+  try {
+    held = collectedStampHold('book_persist_failed', paymentRef, { publicBaseUrl: baseUrl || '' });
+  } catch {
+    held = { ok: false, status: 409, error: 'book_persist_failed', code: 'book_persist_failed' };
+  }
   held.retryAfter = 5;
   held.message = 'Do not pay again. Retry the same request without paying again.';
   return held;

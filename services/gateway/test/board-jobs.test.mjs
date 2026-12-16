@@ -628,7 +628,10 @@ test('a waived job stamp and a non-digit job amount record nothing', async () =>
   assert.equal(waivedRow.settled_amount, undefined);
   assert.equal(waivedRow.refund, undefined);
   const odd = paidJobStamp('12ab');
-  const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: odd.ensure }));
+  let created;
+  await assert.doesNotReject(async () => {
+    created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: odd.ensure }));
+  });
   assert.equal(created.status, 201, created.message);
   assert.equal(ctx.ledger.findByRef(odd.ref).amount, FEE_TEXT);
   assert.equal(ctx.ledger.findByRef(odd.ref).settled_amount, undefined);
@@ -791,14 +794,28 @@ test('a failed job stamp state line tells the payer to retry without paying agai
     assert.equal(logged[0].obj.payment_ref_hash, crypto.createHash('sha256').update(ref).digest('hex'));
     assert.equal(JSON.stringify(logged[0]).includes(ref), false);
     assert.equal(ctx.ledger.findByRef(ref).settled_amount, undefined);
+    assert.equal(ctx.jobs.list().length, 1);
     failState = false;
     const second = await fetch(`${base}/v1/board/jobs`, {
       method: 'POST',
       headers,
       body: JSON.stringify(jobBody()),
     });
-    assert.notEqual(second.status, 500);
+    const secondBody = await second.json();
+    assert.equal(second.status, 201, JSON.stringify(secondBody));
+    assert.equal(ctx.jobs.list().length, 1);
+    assert.equal(secondBody.job.id, ctx.jobs.list()[0].id);
     assertJobOwed(ctx.ledger.findByRef(ref));
+    assert.equal(jobStateLines(ctx.dir).length, 1);
+    const third = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(jobBody()),
+    });
+    const thirdBody = await third.json();
+    assert.equal(third.status, 201, JSON.stringify(thirdBody));
+    assert.equal(thirdBody.job.id, secondBody.job.id);
+    assert.equal(ctx.jobs.list().length, 1);
     assert.equal(jobStateLines(ctx.dir).length, 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -868,14 +885,21 @@ test('a failed bid stamp state line tells the payer to retry without paying agai
     assert.equal(firstBody.message, 'Do not pay again. Retry the same request without paying again.');
     assert.equal(first.headers.get('retry-after'), '5');
     assert.equal(ctx.ledger.findByRef(ref).settled_amount, undefined);
+    const held = ctx.jobs.get(opened.id).bids;
+    assert.equal(held.length, 1);
+    assert.equal(held[0].revision, 0);
     failState = false;
     const second = await fetch(`${base}/v1/board/jobs/${opened.id}/bid`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ price: '900000', pitch: 'retry' }),
+      body: JSON.stringify({ price: '1000000', pitch: 'hold' }),
     });
     const secondBody = await second.json();
-    assert.notEqual(second.status, 500, JSON.stringify(secondBody));
+    assert.equal(second.status, 201, JSON.stringify(secondBody));
+    const bids = ctx.jobs.get(opened.id).bids;
+    assert.equal(bids.length, 1);
+    assert.equal(bids[0].revision, 0);
+    assert.equal(secondBody.bid_id, bids[0].id);
     assertJobOwed(ctx.ledger.findByRef(ref));
     assert.equal(jobStateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
   } finally {
