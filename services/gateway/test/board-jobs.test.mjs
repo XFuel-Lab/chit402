@@ -1112,6 +1112,134 @@ test('a full first-amount map still writes the job stamp row', async () => {
   }
 });
 
+test('a bid past its one revision is refused before a new stamp is collected', async () => {
+  const ctx = world();
+  const stamp = stampOk();
+  const { id } = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const first = await placeBoardBid(id, { price: '1000000', pitch: 'first' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(first.status, 201, first.message);
+  const revise = await placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(revise.status, 200, revise.message);
+  const calls = stamp.calls();
+  const again = await placeBoardBid(id, { price: '800000', pitch: 'again' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(again.status, 409);
+  assert.equal(again.error, 'revision_used');
+  assert.equal(stamp.calls(), calls);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+  assert.equal(ctx.jobs.get(id).bids[0].revision, 1);
+});
+
+test('a same-ref retry of a revised bid still records the owed line', async () => {
+  const ctx = world();
+  const { id } = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const first = paidJobStamp(FEE_TEXT);
+  const opened = await placeBoardBid(id, { price: '1000000', pitch: 'first' }, deps(ctx, ctx.bidder, { ensureStamp: first.ensure }));
+  assert.equal(opened.status, 201, opened.message);
+  const revise = paidJobStamp(ABOVE_FEE);
+  const original = ctx.ledger.persistStateUpdate.bind(ctx.ledger);
+  ctx.ledger.persistStateUpdate = () => {
+    const err = new Error('disk');
+    err.code = 'persist_failed';
+    throw err;
+  };
+  await assert.rejects(
+    () => placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: revise.ensure })),
+    (err) => err && err.code === 'persist_failed',
+  );
+  ctx.ledger.persistStateUpdate = original;
+  const row = ctx.ledger.findByRef(revise.ref);
+  assert.equal(row.settled_amount, undefined);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+  assert.equal(ctx.jobs.get(id).bids[0].revision, 1);
+  revise.ensure.paymentRef = revise.ref;
+  const again = await placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: revise.ensure }));
+  assert.equal(again.status, 200, again.message);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+  assertJobOwed(ctx.ledger.findByRef(revise.ref));
+});
+
+test('a later retry by a second agent does not rewrite the first stamp row', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const first = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+  assert.equal(first.status, 201, first.message);
+  const row = ctx.ledger.findByRef(stamp.ref);
+  row.board = { ...row.board, stamp_overpay: true };
+  delete row.settled_amount;
+  delete row.refund;
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const shared = async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: stamp.ref, amount: '7000', payer: otherPayer },
+  });
+  const second = await createBoardJob({ ...jobBody(), text: 'A different job.' }, deps(ctx, ctx.bidder, { ensureStamp: shared }));
+  assert.equal(second.status, 201, second.message);
+  const third = await createBoardJob({ ...jobBody(), text: 'A different job.' }, deps(ctx, ctx.bidder, { ensureStamp: shared }));
+  assert.equal(third.status, 201, third.message);
+  assert.equal(third.body.job.id, second.body.job.id);
+  const after = ctx.ledger.findByRef(stamp.ref);
+  assert.equal(after.settled_amount, undefined);
+  assert.equal(after.refund, undefined);
+  assert.equal(after.payer, null);
+  assert.notEqual(after.payer, otherPayer);
+  assert.equal(Number(after.agent_id), ctx.poster.agent_id);
+  const stamps = ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref);
+  assert.equal(stamps.length, 1);
+  assert.equal(ctx.jobs.list().length, 2);
+});
+
+test('a same-agent retry creates the job when the stamp row is already written', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  let thrown = false;
+  const original = ctx.jobs.insert.bind(ctx.jobs);
+  ctx.jobs.insert = (job) => {
+    if (!thrown) {
+      thrown = true;
+      throw new Error('stop');
+    }
+    return original(job);
+  };
+  await assert.rejects(
+    () => createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure })),
+    (err) => err && err.message === 'stop',
+  );
+  assert.equal(ctx.jobs.list().length, 0);
+  assert.equal(ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref).length, 1);
+  const again = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+  assert.equal(again.status, 201, again.message);
+  assert.equal(ctx.jobs.list().length, 1);
+  assert.equal(ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref).length, 1);
+  assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+});
+
+test('an exact job stamp is not recorded as an overpay on a later higher amount', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    const stamp = paidJobStamp(FEE_TEXT);
+    const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+    assert.equal(created.status, 201, created.message);
+    resetBoardStampAmountMemoryForTests();
+    const higher = async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: stamp.ref, amount: '7000', payer: STAMP_PAYER },
+    });
+    const again = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: higher }));
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.job.id, created.body.job.id);
+    const row = ctx.ledger.findByRef(stamp.ref);
+    assert.equal(row.settled_amount, undefined);
+    assert.equal(row.refund, undefined);
+    assert.equal(row.board.stamp_overpay, undefined);
+    assert.equal(ctx.jobs.list().length, 1);
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
 test('a full first-amount map still writes the bid stamp row', async () => {
   resetBoardStampAmountMemoryForTests();
   const ctx = world();

@@ -118,10 +118,10 @@ const POST_CALL = `  recordOwed(ledger, stamp, stamped, stampRef);
 
 const EARLY_CALL = `      recordOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, stampRef);`;
 
-const JOB_CALL = `  recordJobOwed(ledger, stamp, jobStamp, ref, taskId);
+const JOB_CALL = `  recordJobOwed(ledger, stamp, jobStamp, ref, taskId, actor.agent_id);
   return jobResult(job, baseUrl);`;
 
-const BID_CALL = `  recordJobOwed(ledger, stamp, bidStamp, ref, taskId);
+const BID_CALL = `  recordJobOwed(ledger, stamp, bidStamp, ref, taskId, actor.agent_id);
   return { ok: true, status: existing ? 200 : 201, body: { job: toPublicJob(job), bid_id: bid.id } };`;
 
 const MARK_CALL = `    const recorded = markOverpayOwed(ledger, {
@@ -438,6 +438,72 @@ ${MARK_CALL}
     file: 'src/stamp-overpay.js',
     from: "export const STAMP_OWED_RETRY_MESSAGE = 'Do not pay again. Retry the same request without paying again.';\n",
     to: "export const STAMP_OWED_RETRY_MESSAGE = 'Do not pay again.';\n",
+    required: true,
+  },
+  {
+    name: 'collect a new stamp after the revision limit',
+    file: 'src/board-jobs.js',
+    from: `  if (existing && existing.revision >= 1 && !bidAlreadyPaidThisRef(existing, ensureStamp)) {
+    return fail(409, 'revision_used', 'A bid can be revised once');
+  }
+
+  const stamp = await collectStamp(ensureStamp);`,
+    to: `  const stamp = await collectStamp(ensureStamp);`,
+    required: true,
+  },
+  {
+    name: 'write a second agent amount onto the first stamp row',
+    file: 'src/board-jobs.js',
+    from: `  if (row && row.event === 'board_stamp' && actorId != null && row.agent_id != null
+    && Number(row.agent_id) !== Number(actorId)) {
+    return null;
+  }
+`,
+    to: '',
+    required: true,
+  },
+  {
+    name: 'leave a same-agent job retry refused when the stamp row exists',
+    file: 'src/board-jobs.js',
+    from: `    if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) === Number(actor.agent_id)) {
+      if (typeof owner.board?.job_id === 'string' && owner.board.job_id) job.id = owner.board.job_id;
+      jobs.insert(job);
+      await writeBoard(ledger, {
+        agentId: actor.agent_id,
+        kind: 'board_post',
+        taskId: \`board-job-\${id}\`,
+        parentRef: ref,
+        board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
+      });
+      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, paidRef || ref, owner.task_id, actor.agent_id);
+      return jobResult(job, baseUrl);
+    }
+`,
+    to: '',
+    required: true,
+  },
+  {
+    name: 'treat an exact stamp as an open overpay',
+    file: 'src/board-posts.js',
+    from: `  if (row.board?.stamp_overpay !== true) return false;
+`,
+    to: '',
+    required: true,
+  },
+  {
+    name: 'record a later amount on an exact post stamp',
+    file: 'src/board-posts.js',
+    from: `  if (paidAboveFee(stamp) && !boardStampAcceptsOverpay(ledger, paymentRef, written)) return null;
+`,
+    to: '',
+    required: true,
+  },
+  {
+    name: 'record a later amount on an exact job stamp',
+    file: 'src/board-jobs.js',
+    from: `  if (boardStampPaidAboveFee(stamp) && !boardStampAcceptsOverpay(ledger, ref, written)) return null;
+`,
+    to: '',
     required: true,
   },
   {

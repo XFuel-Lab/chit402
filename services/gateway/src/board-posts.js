@@ -856,6 +856,7 @@ async function writeStampRow(ledger, { agentId, taskId, stamp, parentRef, purpos
       waived,
       waived_reason: waived ? (stamp.waiverKey === true ? 'pilot' : 'ops_repost') : null,
       fee_units: String(STAMP_FEE_UNITS),
+      ...boardStampOverpayFields(stamp),
     },
   });
   return written;
@@ -865,6 +866,7 @@ function owedStillOpen(ledger, paymentRef) {
   if (!ledger || typeof ledger.findByRef !== 'function' || paymentRef == null) return false;
   const row = ledger.findByRef(String(paymentRef));
   if (!row || row.event !== 'board_stamp' || row.collected !== true) return false;
+  if (row.board?.stamp_overpay !== true) return false;
   return row.settled_amount == null || String(row.settled_amount) === '';
 }
 
@@ -908,13 +910,44 @@ export function resetBoardStampAmountMemoryForTests() {
   firstStampPaid.clear();
 }
 
+export function boardStampPaidAboveFee(stamp) {
+  return paidAboveFee(stamp);
+}
+
 function paidAboveFee(stamp) {
   const amount = stamp?.settlement?.amount;
   if (typeof amount !== 'string' || !/^\d{1,40}$/.test(amount)) return false;
   try { return BigInt(amount) > BigInt(STAMP_FEE_UNITS); } catch { return false; }
 }
 
+/** Present only on a stamp row whose payment was above the fee. Exact-fee rows omit it. */
+export function boardStampOverpayFields(stamp) {
+  return paidAboveFee(stamp) ? { stamp_overpay: true } : {};
+}
+
+function stampRowOf(ledger, paymentRef, written) {
+  if (written?.entry?.event === 'board_stamp') return written.entry;
+  if (paymentRef != null && typeof ledger?.findByRef === 'function') {
+    const row = ledger.findByRef(String(paymentRef));
+    if (row?.event === 'board_stamp') return row;
+  }
+  return null;
+}
+
+/**
+ * An exact-fee stamp has no settled amount and no overpay mark.
+ * A later higher amount must not be written onto that row.
+ * A row that already recorded its settled amount is left to the replay path.
+ */
+export function boardStampAcceptsOverpay(ledger, paymentRef, written) {
+  const row = stampRowOf(ledger, paymentRef, written);
+  if (!row || row.event !== 'board_stamp') return true;
+  if (row.settled_amount != null && String(row.settled_amount) !== '') return true;
+  return row.board?.stamp_overpay === true;
+}
+
 function recordOwed(ledger, stamp, written, paymentRef, { remember = true } = {}) {
+  if (paidAboveFee(stamp) && !boardStampAcceptsOverpay(ledger, paymentRef, written)) return null;
   const recorded = recordBoardStampOverpay(ledger, {
     written,
     waived: stamp?.waived === true,
