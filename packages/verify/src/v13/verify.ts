@@ -26,7 +26,7 @@ import { readTestSnapshot } from '../internal/test-seam.js';
 import { DEFAULT_TRUSTED_ISSUER_KIDS } from '../jws.js';
 import { activeVersionWindows, checkSignedTime, type VersionWindows } from '../version-windows.js';
 import type { VerifyVerdict } from '../verdict.js';
-import { jsonHasDuplicateKeys } from './json-keys.js';
+import { scanJson, strictTextRefuse, suppliedJsonRejected } from './json-keys.js';
 import { keySlotKey, parsePayToSlot, parseSlotValue } from './key-record.js';
 import { V13_RPC_DEFAULTS } from './rpc-defaults.js';
 import {
@@ -70,6 +70,8 @@ export interface V13Options {
    * caller passes to verifyReceipt.
    */
   rawText?: string | null;
+  /** The receipt bytes were not valid UTF-8. Same refusal as a duplicate name. */
+  utf8Replaced?: boolean;
   /**
    * When set, the v13 result's anchor block number is written here.
    * Omitted callers keep the same verdict bytes.
@@ -617,6 +619,7 @@ async function readExtension(
   bytes: string,
   trustedKids: readonly string[],
 ): Promise<{ ok: true; doc: IssuerHistoryDocument } | { ok: false; reason: string }> {
+  if (suppliedJsonRejected(bytes)) return { ok: false, reason: 'issuer_history_invalid' };
   let doc: IssuerHistoryDocument;
   try {
     doc = JSON.parse(bytes) as IssuerHistoryDocument;
@@ -899,7 +902,10 @@ export async function verifyV13Document(receipt: unknown, options: V13Options = 
   }
   void sourceDoc;
 
-  if (typeof options.rawText === 'string' && jsonHasDuplicateKeys(options.rawText)) {
+  if (
+    (typeof options.rawText === 'string' && strictTextRefuse(scanJson(options.rawText)))
+    || options.utf8Replaced === true
+  ) {
     const result = runV13(null, blankWorld(history, {
       snapshotSigned: true,
       bundledPayload: payload,

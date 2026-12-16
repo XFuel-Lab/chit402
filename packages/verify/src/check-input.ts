@@ -65,6 +65,16 @@ import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
 import { stampSessionCoverage, stripOneLeadingBom } from './session-coverage.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import {
+  legacyOuterFate,
+  prepareExternalText,
+  scanJson,
+  strictTextRefuse,
+  suppliedJsonRejected,
+  utf8WasReplaced,
+  type JsonScan,
+} from './v13/json-keys.js';
+import { applyLegacyDefects, jwsSegment, openTrustedJws, parses, textVerdict, withPrint } from './legacy-defects.js';
+import {
   parsePublicAttestation,
   sameReceiptId,
   verifyPublicAttestationTrust,
@@ -154,7 +164,11 @@ type LoadedReceipt = {
   receipt: XFuelReceipt;
   origin: string | null;
   text: string | null;
+  scan: JsonScan;
+  utf8Replaced: boolean;
 };
+
+const CLEAN_SCAN: JsonScan = { duplicate: false, loneSurrogate: false, unscannable: false };
 
 function missedLog(reason = 'log_unreachable'): FreshLog {
   return {
@@ -754,13 +768,14 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'UNREADABLE';
       throw err;
     }
-    const text = stripOneLeadingBom(readFileSync(0, 'utf8'));
+    const prepared = prepareExternalText(readFileSync(0));
+    const text = prepared.text;
     if (isBarePendingJws(text)) {
       const err = new Error('bare pending');
       (err as { code?: string }).code = 'BARE_PENDING';
       throw err;
     }
-    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
+    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text, scan: prepared.scan, utf8Replaced: prepared.utf8Replaced };
   }
   let url: string | null = null;
   if (/^https?:\/\//i.test(target)) url = receiptJsonUrl(target);
@@ -789,9 +804,16 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'REMOTE';
       throw err;
     }
-    const text = stripOneLeadingBom(await res.text());
+    const prepared = prepareExternalText(Buffer.from(await res.arrayBuffer()));
+    const text = prepared.text;
     try {
-      return { receipt: JSON.parse(text) as XFuelReceipt, origin: new URL(url).origin, text };
+      return {
+        receipt: JSON.parse(text) as XFuelReceipt,
+        origin: new URL(url).origin,
+        text,
+        scan: prepared.scan,
+        utf8Replaced: prepared.utf8Replaced,
+      };
     } catch {
       const err = new Error('receipt response was not JSON');
       (err as { code?: string }).code = 'REMOTE';
@@ -803,13 +825,16 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     (err as { code?: string }).code = 'UNREADABLE';
     throw err;
   }
-  const text = stripOneLeadingBom(readFileSync(target, 'utf8'));
+  const fileBytes = readFileSync(target);
+  const utf8Replaced = utf8WasReplaced(fileBytes);
+  const text = stripOneLeadingBom(fileBytes.toString('utf8'));
+  const scan = scanJson(text); // file-path scan
   if (isBarePendingJws(text)) {
     const err = new Error('bare pending');
     (err as { code?: string }).code = 'BARE_PENDING';
     throw err;
   }
-  return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text };
+  return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text, scan, utf8Replaced };
 }
 
 function inputFailure(err: unknown, target: string): { status: 1 | 2; message: string; reason: string } {
@@ -889,6 +914,8 @@ export interface CheckReceiptOptions {
   servedResponseText?: string | null;
   /** 64 lowercase hex from `--served-salt`. */
   servedSalt?: string | null;
+  /** The served-response file bytes were not valid UTF-8. */
+  servedResponseDefect?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -978,8 +1005,24 @@ function servedOptions(options: CheckReceiptOptions) {
 }
 
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
-  const usage = servedUsageVerdict(packageVersion(), options.servedSalt, options.servedResponseText);
+  const servedText = typeof options.servedResponseText === 'string' ? options.servedResponseText : null;
+  const servedScan = servedText != null ? scanJson(servedText) : null;
+  // A body that is not JSON stays with the served-form check. Only a
+  // duplicate or a lone surrogate, or invalid UTF-8 bytes, skips that check.
+  const servedDefect = options.servedResponseDefect === true
+    || (servedScan != null && (servedScan.duplicate || servedScan.loneSurrogate));
+  const usage = servedUsageVerdict(
+    packageVersion(),
+    options.servedSalt,
+    servedDefect ? null : options.servedResponseText,
+  );
   if (usage) return linesOutcome(usage);
+  const noteServed = (verdict: VerifyVerdict): VerifyVerdict => (
+    servedDefect ? withPrint(verdict, 'served: not_checked') : verdict
+  );
+  const servedCall = servedDefect
+    ? { servedResponseText: null, servedSalt: null }
+    : servedOptions(options);
   const publicInput = options.publicInput === true;
   const target = publicInput ? String(raw ?? '').trim() : String(raw ?? '');
   if (isBarePendingJws(target)) {
@@ -988,11 +1031,16 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
   let receipt: XFuelReceipt;
   let receiptOrigin: string | null = null;
   let rawText: string | null = null;
+  let scan: JsonScan = CLEAN_SCAN;
+  let utf8Replaced = false;
 
   try {
     if (publicInput && classifyReceiptInput(target) === 'json') {
       let parsed: unknown;
-      const body = stripOneLeadingBom(target);
+      const prepared = prepareExternalText(target);
+      const body = prepared.text;
+      scan = prepared.scan;
+      utf8Replaced = prepared.utf8Replaced;
       try {
         parsed = JSON.parse(body);
       } catch (err) {
@@ -1027,6 +1075,8 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       receipt = loaded.receipt;
       receiptOrigin = loaded.origin;
       rawText = loaded.text;
+      scan = loaded.scan;
+      utf8Replaced = loaded.utf8Replaced;
     }
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
@@ -1064,9 +1114,10 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       env: options.env,
       fetchImpl: options.fetchImpl,
       snapshotOptions: options,
-      ...servedOptions(options),
+      utf8Replaced,
+      ...servedCall,
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteServed(verdict));
   }
   if (pendingSchemaOf(receipt)) {
     const verdict = await verifyPendingDocument(receipt, rawText, {
@@ -1081,9 +1132,10 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       env: options.env,
       fetchImpl: options.fetchImpl,
       snapshotOptions: options,
-      ...servedOptions(options),
+      utf8Replaced,
+      ...servedCall,
     });
-    return linesOutcome(verdict);
+    return linesOutcome(noteServed(verdict));
   }
   if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
     const verdict = await verifyV13Document(withoutPendingKey(receipt), carryTestSnapshot(options, {
@@ -1093,10 +1145,53 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrl: options.rpcUrl,
       rpcUrls: options.rpcUrls,
       rawText,
+      utf8Replaced,
     }));
-    return linesOutcome(noteNonPending(verdict, receipt, options));
+    return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
+  }
+  // JSON null has no fields. A bare number, string, or boolean keeps the
+  // unsigned-document result from before this guard existed.
+  if (receipt === null) {
+    return linesOutcome(noteServed(textVerdict(1, 'unreadable', 'The receipt text is not accepted.')));
+  }
+  let headerScan: JsonScan | null = null;
+  let payloadScan: JsonScan | null = null;
+  let payloadUtf8 = false;
+  const jws = typeof receipt.issuer_signature?.jws === 'string' ? receipt.issuer_signature.jws : '';
+  const jwsParts = jws.split('.');
+  if (jwsParts.length >= 2) {
+    const header = jwsSegment(jwsParts[0] || '');
+    const payload = jwsSegment(jwsParts[1] || '');
+    if (header && parses(header.text)) {
+      headerScan = scanJson(header.text);
+    }
+    if (payload && parses(payload.text)) {
+      payloadScan = scanJson(payload.text);
+      payloadUtf8 = utf8WasReplaced(payload.bytes);
+    }
+  }
+  const segmentDuplicate = headerScan?.duplicate === true || payloadScan?.duplicate === true;
+  const segmentUnscannable = (headerScan != null && legacyOuterFate(headerScan, false) === 'unscannable')
+    || (payloadScan != null && legacyOuterFate(payloadScan, payloadUtf8) === 'unscannable');
+  const outerFate = legacyOuterFate(scan, utf8Replaced);
+  if (isRefusalDocument(receipt as unknown)) {
+    const refusalDefect = outerFate !== 'ok' || segmentDuplicate || segmentUnscannable
+      || headerScan?.loneSurrogate === true || payloadScan?.loneSurrogate === true || payloadUtf8;
+    if (refusalDefect) {
+      return linesOutcome(noteServed(textVerdict(1, 'signature_invalid', 'The receipt does not match what the issuer signed.')));
+    }
+  } else {
+    if (outerFate === 'duplicate' || segmentDuplicate) {
+      return linesOutcome(noteServed(textVerdict(1, 'claim_mismatch', 'A duplicate member name is not accepted.')));
+    }
+    if (outerFate === 'unscannable' || segmentUnscannable) {
+      return linesOutcome(noteServed(textVerdict(2, 'could_not_check', 'The receipt could not be scanned.')));
+    }
   }
   const checkPayer = options.checkPayer !== false;
+  if (typeof options.issuerHistoryBytes === 'string' && suppliedJsonRejected(options.issuerHistoryBytes)) {
+    return linesOutcome(noteServed(textVerdict(1, 'issuer_history_invalid', 'The issuer-history document is invalid.')));
+  }
   let resolved: ResolvedIssuerHistory;
   try {
     // A public shell has no verify_url. When it was fetched from a host,
@@ -1153,7 +1248,7 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       logInclusion: 'unclaimed',
       anchor: 'unclaimed',
     });
-    return linesOutcome(noteNonPending(verdict, receipt, options));
+    return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
   }
 
   const unsigned = typeof receipt.issuer_signature?.jws !== 'string' || receipt.issuer_signature.jws.length === 0;
@@ -1172,7 +1267,19 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       rpcUrl: options.rpcUrl,
       trustedKids,
     });
-    if (publicResult) return linesOutcome(noteNonPending(publicResult, receipt, options));
+    if (publicResult) {
+      return linesOutcome(noteServed(noteNonPending(applyLegacyDefects(publicResult, {
+        receipt,
+        outerScan: scan,
+        outerUtf8: utf8Replaced,
+        headerScan,
+        payloadScan,
+        payloadUtf8,
+        verified: false,
+        payload: null,
+        claims: null,
+      }), receipt, options)));
+    }
     let logInclusion: CheckState | 'unclaimed' = 'unclaimed';
     let anchorState: CheckState | 'unclaimed' = 'unclaimed';
     let logReason: string | null = 'signed_receipt_unavailable';
@@ -1196,7 +1303,17 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
       anchor: anchorState,
       notInLog: logReason === 'not_in_log',
     });
-    return linesOutcome(noteNonPending(verdict, receipt, options));
+    return linesOutcome(noteServed(noteNonPending(applyLegacyDefects(verdict, {
+      receipt,
+      outerScan: scan,
+      outerUtf8: utf8Replaced,
+      headerScan,
+      payloadScan,
+      payloadUtf8,
+      verified: false,
+      payload: null,
+      claims: null,
+    }), receipt, options)));
   }
 
   const result = await verifyReceipt(receipt, carryTestSnapshot(options, {
@@ -1272,7 +1389,32 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     };
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
-  return linesOutcome(noteNonPending(annotateLegacyServed(verdict, result, options), receipt, options));
+  let verified = result.issuer_signature.valid === true;
+  let signedPayload = verified && result.issuer_signature.payload
+    ? result.issuer_signature.payload
+    : null;
+  if (!verified && (payloadScan?.loneSurrogate === true || payloadUtf8)) {
+    const opened = openTrustedJws(receipt, trustedKids);
+    if (opened) {
+      verified = true;
+      signedPayload = opened;
+    }
+  }
+  const labeled = applyLegacyDefects(verdict, {
+    receipt,
+    outerScan: scan,
+    outerUtf8: utf8Replaced,
+    headerScan,
+    payloadScan,
+    payloadUtf8,
+    verified,
+    payload: signedPayload,
+    claims: signedPayload,
+  });
+  const servedNote = servedDefect
+    ? withPrint(labeled, 'served: not_checked')
+    : annotateLegacyServed(labeled, result, options);
+  return linesOutcome(noteNonPending(servedNote, receipt, options));
 }
 
 function annotateLegacyServed(

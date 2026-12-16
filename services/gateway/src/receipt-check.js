@@ -14,6 +14,8 @@ import {
   checkReceiptInput,
   classifyReceiptInput,
 } from '../../../packages/verify/dist/check-input.js';
+import { scanJson } from '../../../packages/verify/dist/v13/json-keys.js';
+import { stripOneLeadingBom } from '../../../packages/verify/dist/session-coverage.js';
 import {
   bucketRows,
   clampStatsHours,
@@ -132,6 +134,10 @@ function oneLine(value, max) {
   return text ? text.slice(0, max) : null;
 }
 
+function emptyFacts() {
+  return { receipt_id: null, receipt_version: null, issuer: null, chain: null };
+}
+
 export function receiptFacts(input, kind, verdict) {
   const facts = {
     receipt_id: oneLine(verdict?.receipt_id, 80),
@@ -139,6 +145,14 @@ export function receiptFacts(input, kind, verdict) {
     issuer: null,
     chain: null,
   };
+  if (kind === 'json' && verdict?.exit_code === 1) {
+    try {
+      const scan = scanJson(stripOneLeadingBom(String(input ?? '')));
+      if (scan.duplicate || scan.loneSurrogate) return emptyFacts();
+    } catch {
+      // A scan that throws is not itself a duplicate. Keep the parsed facts.
+    }
+  }
   if (kind !== 'json') return facts;
   let doc;
   try {
