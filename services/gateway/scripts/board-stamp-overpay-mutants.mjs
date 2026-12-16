@@ -446,6 +446,9 @@ ${MARK_CALL}
     from: `  if (existing && existing.revision >= 1 && !bidAlreadyPaidThisRef(existing, ensureStamp)) {
     return fail(409, 'revision_used', 'A bid can be revised once');
   }
+  if (existing && existing.revision >= 1) {
+    return finishHeldBidRevision(existing, ensureStamp, ledger, job, actor);
+  }
 
   const stamp = await collectStamp(ensureStamp);`,
     to: `  const stamp = await collectStamp(ensureStamp);`,
@@ -463,20 +466,39 @@ ${MARK_CALL}
     required: true,
   },
   {
+    name: 'write the recovered job post under a different id',
+    file: 'src/board-jobs.js',
+    from: `    const recoveredId = typeof owner.board?.job_id === 'string' && owner.board.job_id
+      ? owner.board.job_id
+      : job.id;
+    job.id = recoveredId;
+    jobs.insert(job);`,
+    to: `    const recoveredId = job.id;
+    if (typeof owner.board?.job_id === 'string' && owner.board.job_id) job.id = owner.board.job_id;
+    jobs.insert(job);`,
+    required: true,
+  },
+  {
+    name: 'insert the recovered job before adopting the stamp id',
+    file: 'src/board-jobs.js',
+    from: `    job.id = recoveredId;
+    jobs.insert(job);`,
+    to: `    jobs.insert(job);
+    job.id = recoveredId;`,
+    required: true,
+  },
+  {
+    name: 'treat every later bid as the settled revision',
+    file: 'src/board-jobs.js',
+    from: 'if (existing && existing.revision >= 1 && !bidAlreadyPaidThisRef(existing, ensureStamp))',
+    to: 'if (existing && existing.revision >= 1 && false)',
+    required: true,
+  },
+  {
     name: 'leave a same-agent job retry refused when the stamp row exists',
     file: 'src/board-jobs.js',
     from: `    if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) === Number(actor.agent_id)) {
-      if (typeof owner.board?.job_id === 'string' && owner.board.job_id) job.id = owner.board.job_id;
-      jobs.insert(job);
-      await writeBoard(ledger, {
-        agentId: actor.agent_id,
-        kind: 'board_post',
-        taskId: \`board-job-\${id}\`,
-        parentRef: ref,
-        board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
-      });
-      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, paidRef || ref, owner.task_id, actor.agent_id);
-      return jobResult(job, baseUrl);
+      return recoverSameAgentJob({ jobs, ledger, actor, stamp, job, owner, paidRef, ref, baseUrl });
     }
 `,
     to: '',

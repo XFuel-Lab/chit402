@@ -512,6 +512,41 @@ function replayAllowed(decision, { resourceHave, issued, paymentHeader }) {
 }
 
 /**
+ * Payment ref of a settlement this process already recorded for this header,
+ * nonce, and resource. Reads the challenge store only. Does not settle.
+ * A caller-supplied ref is not consulted.
+ * @returns {{ paymentRef: string, amount: string, payer: string|null }|null}
+ */
+export function settledReplayDecision({ nonce, paymentHeader, resource, store = null } = {}) {
+  if (typeof nonce !== 'string' || !nonce.trim()) return null;
+  if (typeof paymentHeader !== 'string' || !paymentHeader) return null;
+  const active = store || getActiveChallengeStore() || defaultStore;
+  if (!active || typeof active.replayRecord !== 'function') return null;
+  const rec = active.replayRecord(nonce.trim());
+  const settlement = rec?.settlement;
+  if (!rec || !settlement || typeof settlement !== 'object') return null;
+  if (settlement.replay === true || settlement.rejected) return null;
+  if (!settlement.txRef || settlement.amount == null || settlement.amount === '') return null;
+  const resourceHave = canonicalPaidRoute(rec.resource);
+  const want = canonicalPaidRoute(resource);
+  if (!resourceHave || !want || resourceHave !== want) return null;
+  const issued = atomicUnits(rec.amount);
+  if (issued == null) return null;
+  const quoted = settlement.quotedAmount != null ? String(settlement.quotedAmount) : String(rec.amount);
+  const decision = {
+    kind: 'settled',
+    confirmed: true,
+    paymentRef: String(settlement.txRef),
+    paymentHash: settlement.paymentHash || null,
+    route: resourceHave,
+    quotedAmount: quoted,
+  };
+  if (!replayAllowed(decision, { resourceHave, issued, paymentHeader })) return null;
+  const payer = typeof settlement.payer === 'string' && settlement.payer ? settlement.payer : null;
+  return { paymentRef: decision.paymentRef, amount: String(settlement.amount), payer };
+}
+
+/**
  * Exact proof is not enough. The route must opt in, and this process must
  * still hold the response (or be writing it). Anything else is payment_replayed.
  * @returns {object|null} a decision to return, or null when this is not an exact replay

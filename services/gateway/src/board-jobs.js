@@ -291,6 +291,48 @@ function recordJobOwed(ledger, stamp, written, ref, taskId, actorId) {
   return recorded;
 }
 
+const jobRecovering = new Map();
+
+async function recoverSameAgentJob({ jobs, ledger, actor, stamp, job, owner, paidRef, ref, baseUrl }) {
+  const key = String(paidRef || ref || '');
+  const pending = key ? jobRecovering.get(key) : null;
+  if (pending) {
+    await pending;
+    const existing = key ? jobByStamp(jobs, key, actor.agent_id) : null;
+    if (existing) {
+      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, key, owner.task_id, actor.agent_id);
+      return jobResult(existing, baseUrl);
+    }
+  }
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  if (key) jobRecovering.set(key, gate);
+  try {
+    const again = key ? jobByStamp(jobs, key, actor.agent_id) : null;
+    if (again) {
+      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, key, owner.task_id, actor.agent_id);
+      return jobResult(again, baseUrl);
+    }
+    const recoveredId = typeof owner.board?.job_id === 'string' && owner.board.job_id
+      ? owner.board.job_id
+      : job.id;
+    job.id = recoveredId;
+    jobs.insert(job);
+    await writeBoard(ledger, {
+      agentId: actor.agent_id,
+      kind: 'board_post',
+      taskId: `board-job-${recoveredId}`,
+      parentRef: ref,
+      board: { job_id: recoveredId, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
+    });
+    recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, paidRef || ref, owner.task_id, actor.agent_id);
+    return jobResult(job, baseUrl);
+  } finally {
+    release();
+    if (key && jobRecovering.get(key) === gate) jobRecovering.delete(key);
+  }
+}
+
 function jobResult(job, baseUrl) {
   return {
     ok: true,
@@ -511,17 +553,7 @@ export async function createBoardJob(body = {}, deps = {}) {
       return jobResult(job, baseUrl);
     }
     if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) === Number(actor.agent_id)) {
-      if (typeof owner.board?.job_id === 'string' && owner.board.job_id) job.id = owner.board.job_id;
-      jobs.insert(job);
-      await writeBoard(ledger, {
-        agentId: actor.agent_id,
-        kind: 'board_post',
-        taskId: `board-job-${id}`,
-        parentRef: ref,
-        board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
-      });
-      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, paidRef || ref, owner.task_id, actor.agent_id);
-      return jobResult(job, baseUrl);
+      return recoverSameAgentJob({ jobs, ledger, actor, stamp, job, owner, paidRef, ref, baseUrl });
     }
     return fail(409, jobStamp?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Job stamp could not be written to the book');
   }
@@ -578,9 +610,12 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
   }
   const existing = (job.bids || []).find((b) => b.agent_id === Number(actor.agent_id) && b.status !== 'hidden');
   // A new payment past the one revision is refused before the handshake.
-  // A retry that already names a payment ref on this bid still collects, so the owed line can be recorded.
+  // The same settled header, nonce, and resource records the owed line and does not settle again.
   if (existing && existing.revision >= 1 && !bidAlreadyPaidThisRef(existing, ensureStamp)) {
     return fail(409, 'revision_used', 'A bid can be revised once');
+  }
+  if (existing && existing.revision >= 1) {
+    return finishHeldBidRevision(existing, ensureStamp, ledger, job, actor);
   }
 
   const stamp = await collectStamp(ensureStamp);
@@ -670,10 +705,39 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
 }
 
 function knownBidPaymentRef(ensureStamp) {
-  if (!ensureStamp) return null;
-  const hinted = ensureStamp.paymentRef ?? ensureStamp.ref ?? ensureStamp.stampAttempt?.paymentRef ?? null;
-  if (hinted == null || hinted === '') return null;
-  return String(hinted);
+  const hinted = ensureStamp?.stampAttempt?.paymentRef;
+  if (typeof hinted !== 'string' || hinted === '') return null;
+  return hinted;
+}
+
+function finishHeldBidRevision(existing, ensureStamp, ledger, job, actor) {
+  const retry = heldBidRetry(existing, ensureStamp);
+  if (!retry) return fail(409, 'revision_used', 'A bid can be revised once');
+  const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(retry.ref) : null;
+  recordJobOwed(ledger, retry.stamp, row
+    ? { ok: true, duplicate: true, entry: row }
+    : { ok: false, code: 'duplicate_ref' }, retry.ref, row?.task_id, actor.agent_id);
+  return { ok: true, status: 200, body: { job: toPublicJob(job), bid_id: existing.id } };
+}
+
+function heldBidRetry(existing, ensureStamp) {
+  const ref = knownBidPaymentRef(ensureStamp);
+  if (!ref || !existing) return null;
+  const attempt = ensureStamp?.stampAttempt || {};
+  const amount = typeof attempt.settledAmount === 'string' && attempt.settledAmount ? attempt.settledAmount : null;
+  const payer = typeof attempt.payer === 'string' && attempt.payer ? attempt.payer : null;
+  return {
+    ref,
+    stamp: {
+      ok: true,
+      waived: false,
+      settlement: {
+        paymentRef: ref,
+        ...(amount ? { amount } : {}),
+        ...(payer ? { payer } : {}),
+      },
+    },
+  };
 }
 
 function bidAlreadyPaidThisRef(existing, ensureStamp) {
