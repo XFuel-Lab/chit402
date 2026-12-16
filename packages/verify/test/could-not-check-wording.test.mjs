@@ -115,7 +115,7 @@ test('offline COULD_NOT_CHECK human text and JSON message do not say invalid', (
 
   const version = runCli(['--version']);
   assert.equal(version.status, 0, version.text);
-  assert.match(version.stdout, /^chit402-verify 0\.5\.1-pre\.0\n/);
+  assert.match(version.stdout, /^chit402-verify 0\.5\.0\n/);
 
   const removed = runCli(['--strict', '--json']);
   assert.equal(removed.status, 1, removed.text);
