@@ -1,7 +1,7 @@
 {
   "name": "chit402-verify",
   "version": "0.5.0",
-  "description": "Offline verification for Chit402 receipts \u2014 verify payment binding and output hash without calling the API",
+  "description": "Check a Chit402 signed receipt offline, with no network calls: signature, payment binding and output hash.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
@@ -61,7 +61,7 @@
     "usdc",
     "base",
     "offline",
-    "zk"
+    "solana"
   ],
   "author": "XFuel Lab",
   "license": "Apache-2.0",
