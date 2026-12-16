@@ -1243,14 +1243,14 @@ test('A16 shell mismatches are receipt_mismatch and stay out of receipted_atomic
   assert.equal(twins.receipt_match.mismatch_count, 2);
 });
 
-test('A17 404 is unreceipted, errors are unavailable, and the 41st signature is not checked', async () => {
+test('A17 a by-tx 404 is no released receipt yet, errors are unavailable, and the 41st signature is not checked', async () => {
   const signature = sigOf(90);
   const base = {
     sigsFor: (who) => (who === WALLET ? [{ signature, slot: 4, blockTime: IN, failed: false }] : []),
     txs: new Map([[signature, outTx({ amount: '10', pre: '10', post: '0' })]]),
   };
   const missing = await scan(WALLET, base);
-  assert.equal(missing.result.report.transfers[0].receipt_status, 'unreceipted');
+  assert.equal(missing.result.report.transfers[0].receipt_status, 'no released receipt yet (may still be anchoring)');
 
   for (const gateway of [
     () => jsonRes({ error: 'slow' }, 429),
@@ -1787,7 +1787,7 @@ test('X20 a sponsored transferChecked without a receipt stays undetected', async
   const row = result.report.transfers[0];
   assert.equal(row.spend_class, 'undetected');
   assert.equal(row.settlement_method, 'spl_transfer_checked_sponsored');
-  assert.equal(row.receipt_status, 'unreceipted');
+  assert.equal(row.receipt_status, 'no released receipt yet (may still be anchoring)');
   const packed = reportToJson(result.report) + reportToCsv(result.report);
   assert.equal(packed.includes(FEE_PAYER), false);
   assert.equal(packed.includes(SPONSORED_FEE_CAPTION), false);

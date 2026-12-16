@@ -1,7 +1,7 @@
 /**
  * Live readers for the public spend audit.
  * Base RPC: https://mainnet.base.org (eth_getLogs on USDC Transfer).
- * Receipts: GET /receipt/by-tx on the public gateway. 404 is unreceipted.
+ * Receipts: GET /receipt/by-tx on the public gateway. A 404 is no released receipt yet (may still be anchoring).
  * A failed read is unavailable. It is never filled in as zero.
  */
 
@@ -14,6 +14,7 @@ import {
   AUDIT_WINDOW_BLOCKS,
   BASE_RPC_URL,
   BASE_USDC,
+  BY_TX_NOT_RELEASED,
   ERC20_TRANSFER_TOPIC,
   FAILED_RANGE_CODES,
   MAX_RECEIPT_LOOKUPS,
@@ -395,7 +396,7 @@ export async function lookupReceipt(apiHost, txHash, fetchImpl, signal, chain = 
   } else if (res.redirected === true && !shellLocationOk(apiHost, res.url)) {
     return { status: 'unavailable' };
   }
-  if (res.status === 404) return { status: 'missing' };
+  if (res.status === 404) return { status: 'missing', label: BY_TX_NOT_RELEASED };
   if (!res.ok) return { status: 'unavailable' };
   let body;
   try {

@@ -92,8 +92,10 @@ export const PUBLIC_AUDIT_SCHEMA = 'chit402.public_spend_audit.v1';
 /** 1F916 specimen 1 funder. Public in docs/integrations/1f916-link-v0.md. */
 export const SAMPLE_BASE_ADDRESS = '0x9f8951cb8b060f52fdf87297b3c5b00f7aa18f52';
 
+export const BY_TX_NOT_RELEASED = 'no released receipt yet (may still be anchoring)';
+
 const BOOK_NOTE =
-  'The possession book is not read. GET /receipt/by-tx is the only public Chit match. HTTP 404 means no public receipt for that transaction. It does not mean the book is empty.';
+  'The possession book is not read. GET /receipt/by-tx is the only public Chit match. A 404 is no released receipt yet (may still be anchoring). It does not mean the book is empty.';
 
 const CAPS_NOTE =
   'Spend caps live on the possession book (GET /v1/agents/:agent_id/book/policy). This page does not read them.';
@@ -445,7 +447,8 @@ function bindReceiptStatuses(rows, receipts, chain) {
       continue;
     }
     if (lookup.status === 'missing') {
-      for (const row of group) status.set(row, 'unreceipted');
+      const shown = typeof lookup.label === 'string' && lookup.label ? lookup.label : BY_TX_NOT_RELEASED;
+      for (const row of group) status.set(row, shown);
       continue;
     }
     if (lookup.status !== 'found') {
@@ -718,7 +721,7 @@ export function buildSpendAuditReport(input) {
 
   const classSum = (name) => sumAtomic(positive, (row) => row.spend_class === name).toString();
   const receipted = sumAtomic(positive, (row) => row.receipt_status === 'receipted');
-  const unreceipted = sumAtomic(positive, (row) => row.receipt_status === 'unreceipted');
+  const unreceipted = sumAtomic(positive, (row) => row.receipt_status === 'unreceipted' || row.receipt_status === BY_TX_NOT_RELEASED);
   const unavailableCount = transfers.filter((row) => row.receipt_status === 'unavailable').length;
   const notCheckedCount = transfers.filter((row) => row.receipt_status === 'not_checked').length;
   const mismatchCount = transfers.filter((row) => row.receipt_status === 'receipt_mismatch').length;
@@ -1160,7 +1163,7 @@ function buildSolanaAuditReport({ query, generatedAt, caps, solana, receipts }) 
     .sort((a, b) => (BigInt(a.usdc_out_atomic) > BigInt(b.usdc_out_atomic) ? -1 : 1));
   const classSum = (name) => sumAtomic(positive, (row) => row.spend_class === name).toString();
   const receipted = sumAtomic(positive, (row) => row.receipt_status === 'receipted');
-  const unreceipted = sumAtomic(positive, (row) => row.receipt_status === 'unreceipted');
+  const unreceipted = sumAtomic(positive, (row) => row.receipt_status === 'unreceipted' || row.receipt_status === BY_TX_NOT_RELEASED);
   const totalReady = scanComplete && !truncatedReport;
   let headlineStatus = 'incomplete';
   let headlineLabel = 'The scan is incomplete. No wallet total is shown. Missing reads are not zero.';

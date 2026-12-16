@@ -39,6 +39,7 @@ export type SpendClass = 'x402' | 'other' | 'undetected';
 export type ReceiptMatchStatus =
   | 'receipted'
   | 'unreceipted'
+  | 'no released receipt yet (may still be anchoring)'
   | 'unavailable'
   | 'not_checked'
   | 'receipt_mismatch';
