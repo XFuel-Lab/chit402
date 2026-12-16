@@ -1,6 +1,11 @@
 /**
  * Duplicate names and lone surrogates on the real check path.
  * Throwaway keys. No network. One defect per path.
+ *
+ * Equivalent mutants, left as they are: N1 is masked by the exit-1 guard
+ * in legacy-defects.ts:213, and N2 by the verified-unknown branch at
+ * legacy-defects.ts:197. N5 and N6 both end at exit 1 issuer_history_invalid.
+ * S3 has no caller that passes the invalid-bytes flag.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,6 +19,7 @@ import { tempDir } from './tmp-dirs.mjs';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const { checkReceiptInput } = await import('../dist/check-input.js');
+const { scanJson, strictTextRefuse } = await import('../dist/v13/json-keys.js');
 const { jwkThumbprint } = await import('../dist/jws.js');
 const { issuerHistoryEntryHash } = await import('../dist/issuer-history.js');
 const { TEST_SNAPSHOT } = await import('../dist/internal/test-seam.js');
@@ -379,7 +385,7 @@ test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1',
   const headerPending = await checkReceiptInput(JSON.stringify(headerEnv), pendingOpts);
   assert.equal(headerPending.verdict.exit_code, 1);
   assert.equal(headerPending.verdict.reason, 'pending_statement_invalid');
-  assert.match(headerPending.verdict.message, /duplicate field/);
+  assert.equal(headerPending.verdict.message, 'The statement header has a lone surrogate.');
 
   const payloadMarked = { ...payload, note: '\uD800' };
   const payloadStatement = `${b64({ alg: 'ES256', typ: 'chit402-pending-anchor+jwt', kid: signer.kid })}.${b64(payloadMarked)}`;
@@ -388,7 +394,15 @@ test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1',
   const payloadPending = await checkReceiptInput(JSON.stringify(payloadEnv), pendingOpts);
   assert.equal(payloadPending.verdict.exit_code, 1);
   assert.equal(payloadPending.verdict.reason, 'pending_statement_invalid');
-  assert.match(payloadPending.verdict.message, /duplicate field/);
+  assert.equal(payloadPending.verdict.message, 'The statement payload has a lone surrogate.');
+
+  const releasedDeep = await checkReceiptInput(JSON.stringify(envelope), {
+    ...pendingOpts,
+    releasedPath: write('released-deep.json', `{"v":13,"schema":"chit402.cs2.receipt.v1","extra":${nest(64)}}`),
+  });
+  assert.equal(releasedDeep.verdict.exit_code, 1);
+  assert.equal(releasedDeep.verdict.reason, 'pending_statement_invalid');
+  assert.equal(releasedDeep.verdict.message, 'The released file could not be scanned.');
 
   const pendingFile = Buffer.from(JSON.stringify(envelope));
   const urlAt = pendingFile.indexOf('example.test');
@@ -494,7 +508,36 @@ test('a fractional signed payload_version with a surrogate is exit 2', async () 
   doc.issuer_signature.payload_version = 10;
   const out = await checkReceiptInput(write('fractional.json', JSON.stringify(doc)), opts);
   assert.equal(out.verdict.exit_code, 2);
-  assert.match(out.verdict.message, /unknown form/);
+  assert.equal(out.verdict.reason, 'unsupported_version');
+  assert.equal(out.verdict.message, 'The signed receipt version is an unknown form.');
+});
+
+test('a non-integer signed payload_version of 11.5 or 1.5 with a surrogate is exit 2', async () => {
+  for (const version of [11.5, 1.5]) {
+    const doc = withClaims(JSON.parse(localText()), (claims) => {
+      claims.payload_version = version;
+      claims.route.model = `${claims.route.model}\uD800`;
+    });
+    doc.route.model = JSON.parse(Buffer.from(doc.issuer_signature.jws.split('.')[1], 'base64url').toString('utf8')).route.model;
+    doc.issuer_signature.payload_version = Math.trunc(version);
+    const out = await checked(write(`fractional-${version}.json`, JSON.stringify(doc)));
+    assert.equal(out.verdict.exit_code, 2, String(version));
+    assert.equal(out.verdict.reason, 'unsupported_version', String(version));
+    assert.equal(out.verdict.message, 'The signed receipt version is an unknown form.', String(version));
+  }
+});
+
+test('depth 65 is an unscannable refusal for a v13 receipt and a pending statement', () => {
+  const v13 = `{"v":13,"schema":"chit402.cs2.receipt.v1","extra":${nest(64)}}`;
+  const pending = `{"schema":"chit402.cs2.pending.v1","state":"pending_anchor","pending_id":"${'ab'.repeat(16)}","extra":${nest(64)}}`;
+  for (const text of [v13, pending]) {
+    const scan = scanJson(text);
+    assert.equal(scan.duplicate, false);
+    assert.equal(scan.loneSurrogate, false);
+    assert.equal(scan.unscannable, true);
+    assert.equal(strictTextRefuse(scan), true);
+    assert.equal(strictTextRefuse({ ...scan, unscannable: false }), false);
+  }
 });
 
 test('a legacy header surrogate is exit 1', async () => {

@@ -1170,12 +1170,16 @@ async function readPendingDocument(
     });
   }
   if (textRefused(headerText)) {
+    const headerScan = scanJson(headerText);
+    const message = headerScan.loneSurrogate && !headerScan.duplicate
+      ? 'The statement header has a lone surrogate.'
+      : 'The statement has a duplicate field.';
     return statementVerdict({
       version,
       result: 'invalid',
       exit: 1,
       reason: 'pending_statement_invalid',
-      message: 'The statement has a duplicate field.',
+      message,
       prints,
       check: { shape: 'fail' },
     });
@@ -1347,12 +1351,16 @@ async function readPendingDocument(
     });
   }
   if (textRefused(payloadText)) {
+    const payloadScan = scanJson(payloadText);
+    const message = payloadScan.loneSurrogate && !payloadScan.duplicate
+      ? 'The statement payload has a lone surrogate.'
+      : 'The statement has a duplicate field.';
     return statementVerdict({
       version,
       result: 'invalid',
       exit: 1,
       reason: 'pending_statement_invalid',
-      message: 'The statement has a duplicate field.',
+      message,
       prints,
       history,
       check: { signature: 'pass', shape: 'fail' },
@@ -1506,9 +1514,12 @@ async function readPendingDocument(
   }
   if (textRefused(released.text)) {
     const releasedScan = scanJson(released.text);
-    const message = releasedScan.loneSurrogate && !releasedScan.duplicate
-      ? 'The released file has a lone surrogate.'
-      : 'The released file has a duplicate field.';
+    let message = 'The released file has a duplicate field.';
+    if (!releasedScan.duplicate && releasedScan.loneSurrogate) {
+      message = 'The released file has a lone surrogate.';
+    } else if (!releasedScan.duplicate && releasedScan.unscannable) {
+      message = 'The released file could not be scanned.';
+    }
     return statementVerdict({
       version,
       result: 'invalid',
