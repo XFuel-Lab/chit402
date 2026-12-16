@@ -774,7 +774,6 @@
       },
       "body": {
         "state": "pending_anchor",
-        "finality": "pending",
         "pending_id": "<hex32>"
       }
     },
@@ -786,7 +785,6 @@
       },
       "body": {
         "state": "pending_anchor",
-        "finality": "pending",
         "pending_id": "<hex32>"
       }
     },

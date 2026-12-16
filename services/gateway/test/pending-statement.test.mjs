@@ -697,7 +697,7 @@ test('T11 a non-enrolled wallet keeps the golden completion shape', async () => 
   }
 });
 
-test('T12 no-header GET keeps the four public keys', async () => {
+test('T12 no-header GET keeps the public keys', async () => {
   const box = freshBox();
   const gate = await bootGateway(box, { flag: true });
   try {

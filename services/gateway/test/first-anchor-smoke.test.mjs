@@ -333,7 +333,7 @@ test('H-5 a /health request does no intake read, no store read and no RPC', asyn
   }
 });
 
-test('F-1 sealed but not released: a non-holder GET returns 202 pending_anchor with finality final', async () => {
+test('F-1 sealed but not released: a non-holder GET returns 202 pending_anchor with no finality', async () => {
   const world = fresh();
   try {
     const pendingId = 'a1'.repeat(16);
@@ -346,9 +346,9 @@ test('F-1 sealed but not released: a non-holder GET returns 202 pending_anchor w
     setV13Runtime({ store: world.store });
     const res = await getJson(receiptUrl(pendingId));
     assert.equal(res.status, 202);
-    assert.deepEqual(Object.keys(res.body), ['state', 'finality', 'pending_id']);
+    assert.deepEqual(Object.keys(res.body), ['state', 'pending_id']);
     assert.equal(res.body.state, 'pending_anchor');
-    assert.equal(res.body.finality, 'final');
+    assert.equal(Object.hasOwn(res.body, 'finality'), false);
     assert.equal(res.body.pending_id, pendingId);
   } finally {
     drop(world);
@@ -436,13 +436,13 @@ test('F-4 unsealed rows stay pending', async () => {
     const parked = await getJson(receiptUrl(parkedId));
     const open = await getJson(receiptUrl(openId));
     assert.equal(parked.status, 202);
-    assert.equal(parked.body.finality, 'pending');
+    assert.equal(Object.hasOwn(parked.body, 'finality'), false);
     assert.equal(parked.body.stage, undefined);
-    assert.deepEqual(Object.keys(parked.body), ['state', 'finality', 'pending_id']);
+    assert.deepEqual(Object.keys(parked.body), ['state', 'pending_id']);
     assert.equal(open.status, 202);
-    assert.equal(open.body.finality, 'pending');
+    assert.equal(Object.hasOwn(open.body, 'finality'), false);
     assert.equal(open.body.stage, undefined);
-    assert.deepEqual(Object.keys(open.body), ['state', 'finality', 'pending_id']);
+    assert.deepEqual(Object.keys(open.body), ['state', 'pending_id']);
   } finally {
     drop(world);
   }
@@ -494,17 +494,17 @@ test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and 
     const unsettled = await getJson(receiptUrl(rows[2].pendingId));
     const retired = await getJson(receiptUrl(rows[3].pendingId));
     assert.equal(reorged.status, 202);
-    assert.equal(reorged.body.finality, 'pending');
+    assert.equal(Object.hasOwn(reorged.body, 'finality'), false);
     assert.equal(reorged.body.state, 'pending_anchor');
     assert.equal(Object.hasOwn(reorged.body, 'stage'), false);
     assert.equal(refund.status, 202);
-    assert.equal(refund.body.finality, 'pending');
+    assert.equal(Object.hasOwn(refund.body, 'finality'), false);
     assert.equal(refund.body.state, 'pending_anchor');
     assert.equal(Object.hasOwn(refund.body, 'stage'), false);
     assert.equal(unsettled.status, 202);
-    assert.equal(unsettled.body.finality, 'pending');
+    assert.equal(Object.hasOwn(unsettled.body, 'finality'), false);
     assert.equal(unsettled.body.state, 'pending_anchor');
-    assert.deepEqual(Object.keys(unsettled.body), ['state', 'finality', 'pending_id']);
+    assert.deepEqual(Object.keys(unsettled.body), ['state', 'pending_id']);
     assert.equal(retired.status, 410);
     assert.deepEqual(retired.body, {
       state: 'retired',
@@ -518,7 +518,7 @@ test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and 
   }
 });
 
-test('F-6 a row stored with finality pending and a receiptId reads final', async () => {
+test('F-6 a row stored with finality pending and a receiptId is not rewritten', async () => {
   const world = fresh();
   try {
     const pendingId = 'a6'.repeat(16);
@@ -532,7 +532,9 @@ test('F-6 a row stored with finality pending and a receiptId reads final', async
     const before = readFileSync(file);
     setV13Runtime({ store: world.store });
     const res = await getJson(receiptUrl(pendingId));
-    assert.equal(res.body.finality, 'final');
+    assert.equal(res.status, 202);
+    assert.equal(res.body.state, 'pending_anchor');
+    assert.equal(Object.hasOwn(res.body, 'finality'), false);
     assert.equal(readFileSync(file).equals(before), true);
     const stored = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(stored.v, 1);
@@ -635,7 +637,9 @@ test('F-8 sealing and reading do not write final into the stored file', async ()
     assert.equal(parsed.leaves[0].finality, 'pending');
     setV13Runtime({ store: world.store });
     const res = await getJson(receiptUrl(booked.row.pendingId));
-    assert.equal(res.body.finality, 'final');
+    assert.equal(res.status, 202);
+    assert.equal(res.body.state, 'pending_anchor');
+    assert.equal(Object.hasOwn(res.body, 'finality'), false);
     assert.equal(readFileSync(file).equals(afterSeal), true);
   } finally {
     drop(world);

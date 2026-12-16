@@ -1087,7 +1087,7 @@ export function publicAnchorClaim(row, released) {
     kind: 'pending',
     status: 202,
     retryAfter: 30,
-    body: { state: 'pending_anchor', finality, pending_id: row.pendingId },
+    body: { state: 'pending_anchor', pending_id: row.pendingId },
   };
 }
 

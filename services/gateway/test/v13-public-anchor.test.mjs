@@ -138,19 +138,21 @@ function absent(text) {
 }
 
 function publicBody(pendingId) {
-  return { state: 'pending_anchor', finality: 'pending', pending_id: pendingId };
+  return { state: 'pending_anchor', pending_id: pendingId };
 }
 
 test('G1 public JSON is the same for every non-released row', async () => {
   const box = world();
   try {
-    const ids = ['11', '22', '33', '44', '55'].map((n) => n.repeat(16));
+    const ids = ['11', '22', '33', '44', '55', '66', '77'].map((n) => n.repeat(16));
     writeRows(box.dir, [
       row({ pendingId: ids[0], state: 'pending_anchor', anchorOverdue: false }),
       row({ pendingId: ids[1], state: 'pending_anchor', anchorOverdue: true }),
       row({ pendingId: ids[2], state: 'reorged' }),
       row({ pendingId: ids[3], state: 'refund_owed' }),
       row({ pendingId: ids[4], state: 'not_settled' }),
+      row({ pendingId: ids[5], state: 'pending_anchor', receiptId: 'f6'.repeat(16), epoch: 1, finality: 'pending' }),
+      row({ pendingId: ids[6], state: 'pending_anchor', finality: 'final', receiptId: null, epoch: null }),
     ]);
     use(box);
     const seen = [];
@@ -158,6 +160,8 @@ test('G1 public JSON is the same for every non-released row', async () => {
       const res = await hit(`/receipt/${id}`, jsonHeaders());
       assert.equal(res.status, 202);
       assert.equal(res.headers.get('retry-after'), '30');
+      assert.equal(Object.hasOwn(res.body, 'finality'), false);
+      assert.equal(Object.hasOwn(res.body, 'stage'), false);
       assert.equal(res.text, JSON.stringify(publicBody(id)));
       absent(res.text);
       seen.push(res.text.replace(id, 'ID'));
