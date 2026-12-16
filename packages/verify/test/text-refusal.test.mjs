@@ -104,6 +104,15 @@ test('supplied issuer-history duplicate is exit 1 and is not a bundled fallback'
   assert.equal(out.verdict.history.source, null);
 });
 
+test('a repeated known issuer-history field is refused like any other duplicate', async () => {
+  const raw = readFileSync(new URL('../issuer-history.snapshot.json', import.meta.url), 'utf8');
+  const dup = raw.replace('"entries":', '"entries":[],"entries":');
+  const out = await checkReceiptInput(basePath, { ...opts, issuerHistoryBytes: dup });
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'issuer_history_invalid');
+  assert.equal(out.verdict.history.source, null);
+});
+
 test('legacy depth 65 is exit 2 and depth 64 is not that refusal', async () => {
   const deep = await checkReceiptInput(write('depth64.json', nest(64)), opts);
   assert.notEqual(deep.verdict.exit_code, 1);
@@ -120,6 +129,15 @@ test('BOM plus a duplicate is exit 1 and BOM plus a clean receipt is unchanged',
   assert.equal(bomClean.verdict.reason, clean.verdict.reason);
   const bomDup = await checkReceiptInput(write('bom-dup.json', '\uFEFF{"a":1,"a":2}'), opts);
   assert.equal(bomDup.verdict.exit_code, 1);
+});
+
+test('a leading UTF-8 BOM is stripped before the duplicate-name refusal', async () => {
+  const body = Buffer.from('{"a":1,"a":2}');
+  const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]);
+  const out = await checkReceiptInput(write('bom-bytes-dup.json', bom), opts);
+  assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'claim_mismatch');
+  assert.equal(out.verdict.message, 'A duplicate member name is not accepted.');
 });
 
 test('v10 outer requested_model surrogate keeps the exit and prints the label', async () => {
@@ -307,6 +325,16 @@ test('pending statement alone is exit 2 and a duplicate or surrogate is exit 1',
     releasedPath: write('released-trunc.json', released),
   });
   assert.equal(releasedOut.verdict.exit_code, 1);
+  assert.equal(releasedOut.verdict.reason, 'pending_statement_invalid');
+  assert.equal(releasedOut.verdict.message, 'The released file is not valid UTF-8.');
+
+  const releasedDup = await checkReceiptInput(JSON.stringify(envelope), {
+    ...pendingOpts,
+    releasedPath: write('released-dup.json', '{"v":13,"schema":"chit402.cs2.receipt.v1","note":1,"note":2}'),
+  });
+  assert.equal(releasedDup.verdict.exit_code, 1);
+  assert.equal(releasedDup.verdict.reason, 'pending_statement_invalid');
+  assert.equal(releasedDup.verdict.message, 'The released file has a duplicate field.');
 });
 
 test('invalid bytes in an issuer-history file are exit 1 and are not a fallback', () => {
@@ -423,6 +451,8 @@ test('depth 65 on a v13 receipt is exit 1', async () => {
     opts,
   );
   assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'bad_receipt');
+  assert.equal(out.verdict.message, 'The v13 receipt fields are not the exact type.');
 });
 
 test('a truncated UTF-8 prefix is flagged on a legacy receipt and refused on v13', async () => {
@@ -445,11 +475,28 @@ test('JSON null prints a verdict line and exits 1', async () => {
   const out = await checkReceiptInput(write('null.json', 'null'), opts);
   assert.equal(out.report, 'lines');
   assert.equal(out.verdict.exit_code, 1);
+  assert.equal(out.verdict.reason, 'unreadable');
+  assert.equal(out.verdict.message, 'The receipt text is not accepted.');
   assert.equal(out.lines[0], 'INVALID');
   assert.equal(JSON.stringify(out).includes('TypeError'), false);
-  const other = await checkReceiptInput(write('true.json', 'true'), opts);
-  assert.equal(other.verdict.exit_code, 1);
-  assert.equal(other.report, 'lines');
+});
+
+test('a bare number, string, or boolean keeps the unsigned-document result', async () => {
+  const cases = [
+    ['top-number.json', '1'],
+    ['top-string.json', '"text"'],
+    ['top-true.json', 'true'],
+    ['top-false.json', 'false'],
+  ];
+  for (const [name, text] of cases) {
+    const out = await checkReceiptInput(write(name, text), opts);
+    assert.equal(out.report, 'lines', name);
+    assert.equal(out.verdict.exit_code, 2, name);
+    assert.equal(out.verdict.reason, 'signed_receipt_unavailable', name);
+    assert.equal(out.verdict.message, 'This document is the public shell. The signed receipt is on the owner view.', name);
+    assert.equal(out.lines[0], 'COULD_NOT_CHECK', name);
+    assert.equal(JSON.stringify(out).includes('TypeError'), false, name);
+  }
 });
 
 test('package version is 0.5.1-pre.0', () => {

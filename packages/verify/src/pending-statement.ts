@@ -1483,7 +1483,7 @@ async function readPendingDocument(
       result: 'invalid',
       exit: 1,
       reason: 'pending_statement_invalid',
-      message: 'The released file has a duplicate field.',
+      message: 'The released file is not valid UTF-8.',
       prints,
       history,
       check: { signature: 'pass', key_window: 'pass', shape: 'fail' },

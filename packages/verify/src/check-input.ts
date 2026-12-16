@@ -1149,7 +1149,9 @@ export async function checkReceiptInput(raw: string, options: CheckReceiptOption
     }));
     return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
   }
-  if (receipt == null || typeof receipt !== 'object') {
+  // JSON null has no fields. A bare number, string, or boolean keeps the
+  // unsigned-document result from before this guard existed.
+  if (receipt === null) {
     return linesOutcome(noteServed(textVerdict(1, 'unreadable', 'The receipt text is not accepted.')));
   }
   let headerScan: JsonScan | null = null;
