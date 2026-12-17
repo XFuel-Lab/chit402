@@ -679,6 +679,7 @@ test('SW-7 reorged settle block: promoted row becomes reorged, GET says reorged'
     assert.equal(page.status, 202);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
       state: 'pending_anchor',
+      finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
     assert.equal(page.body.stage, undefined);
@@ -1212,6 +1213,7 @@ test('GT-1 GET parked row: 202, state pending_anchor, Retry-After 30', async () 
     assert.equal(page.body.stage, undefined);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
       state: 'pending_anchor',
+      finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
   } finally {
@@ -1269,6 +1271,7 @@ test('GT-3 GET refund_owed: public pending_anchor', async () => {
     assert.equal(page.retryAfter, 30);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
       state: 'pending_anchor',
+      finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
   } finally {
@@ -1290,6 +1293,7 @@ test('GT-4 GET reorged: public pending_anchor', async () => {
     assert.equal(page.retryAfter, 30);
     assert.equal(JSON.stringify(page.body), JSON.stringify({
       state: 'pending_anchor',
+      finality: 'pending',
       pending_id: parked.body.pending_id,
     }));
   } finally {
@@ -1311,6 +1315,7 @@ test('GT-5 GET not_settled and released: byte-identical', async () => {
     assert.equal(unsettled.status, 202);
     assert.equal(JSON.stringify(unsettled.body), JSON.stringify({
       state: 'pending_anchor',
+      finality: 'pending',
       pending_id: pendingId,
     }));
     const receiptId = 'ee'.repeat(16);
