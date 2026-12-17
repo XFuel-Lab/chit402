@@ -274,6 +274,31 @@ test('GET and HEAD /chit402-icon.png serve the approved raster', async () => {
   assert.equal(head.headers['set-cookie'], undefined);
 });
 
+test('GET and HEAD /favicon.ico and /apple-touch-icon.png serve the icon PNG', async () => {
+  const icon = await rawRequest('GET', '/chit402-icon.png');
+  assert.equal(icon.status, 200);
+  for (const urlPath of ['/favicon.ico', '/apple-touch-icon.png']) {
+    const res = await rawRequest('GET', urlPath);
+    assert.equal(res.status, 200, urlPath);
+    assert.notEqual(res.status, 402, urlPath);
+    assert.match(String(res.headers['content-type']), /^image\/png\b/, urlPath);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff', urlPath);
+    assert.equal(res.headers['cache-control'], 'public, max-age=86400', urlPath);
+    assert.equal(res.headers['payment-required'], undefined, urlPath);
+    assert.equal(res.headers['set-cookie'], undefined, urlPath);
+    assert.ok(res.body.equals(icon.body), urlPath);
+    assert.equal(createHash('sha256').update(res.body).digest('hex'), PNG_SHA, urlPath);
+    const head = await rawRequest('HEAD', urlPath);
+    assert.equal(head.status, 200, urlPath);
+    assert.match(String(head.headers['content-type']), /^image\/png\b/, urlPath);
+    assert.equal(head.headers['x-content-type-options'], 'nosniff', urlPath);
+    assert.equal(head.headers['cache-control'], 'public, max-age=86400', urlPath);
+    assert.equal(head.headers['payment-required'], undefined, urlPath);
+    assert.equal(head.body.length, 0, urlPath);
+    assert.equal(head.headers['content-length'], String(icon.body.length), urlPath);
+  }
+});
+
 test('POST PUT DELETE /chit402-icon.png are 405 and are not the PNG', async () => {
   for (const method of ['POST', 'PUT', 'DELETE']) {
     const res = await rawRequest(method, '/chit402-icon.png');

@@ -100,6 +100,29 @@ test('demo key does not authorize POST /task-request without payment', async () 
   assert.equal(res.status, 402);
 });
 
+test('GET and HEAD /favicon.ico are free while x402 is enabled', async () => {
+  const icon = await fetch(`${base}/chit402-icon.png`);
+  assert.equal(icon.status, 200);
+  const iconBytes = Buffer.from(await icon.arrayBuffer());
+
+  for (const urlPath of ['/favicon.ico', '/apple-touch-icon.png']) {
+    const res = await fetch(`${base}${urlPath}`);
+    assert.equal(res.status, 200, urlPath);
+    assert.match(res.headers.get('content-type') || '', /^image\/png\b/, urlPath);
+    assert.equal(res.headers.get('payment-required'), null, urlPath);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', urlPath);
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=86400', urlPath);
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.ok(body.equals(iconBytes), urlPath);
+
+    const head = await fetch(`${base}${urlPath}`, { method: 'HEAD' });
+    assert.equal(head.status, 200, urlPath);
+    assert.equal(head.headers.get('payment-required'), null, urlPath);
+    assert.match(head.headers.get('content-type') || '', /^image\/png\b/, urlPath);
+    assert.equal(head.headers.get('content-length'), String(iconBytes.length), urlPath);
+  }
+});
+
 test('M2M routes keep the flat XFuel error shape', async () => {
   const res = await fetch(`${base}/task-status?task_id=nope`, {
     headers: { 'X-API-Key': 'not-a-real-key' },

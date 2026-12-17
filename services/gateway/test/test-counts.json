@@ -1,6 +1,6 @@
 {
   "about": "Tests each gateway test file reports. run-tests.mjs fails on any difference, and on more skipped or todo tests than `skipped`. Regenerate with npm run test:counts after a clean run.",
-  "total": 3563,
+  "total": 3565,
   "skipped": 3,
   "files": {
     "test/a2a-paid-door.test.mjs": 6,
@@ -55,7 +55,7 @@
     "test/cs2-p09-hook.test.mjs": 1,
     "test/cs2-seller-sigma.test.mjs": 1,
     "test/cs2-smt.test.mjs": 1,
-    "test/demo-mode.test.mjs": 6,
+    "test/demo-mode.test.mjs": 7,
     "test/discovery-copy-brand.test.mjs": 3,
     "test/doctor-delta-sol.test.mjs": 3,
     "test/doctor-delta-sol2.test.mjs": 5,
@@ -121,7 +121,7 @@
     "test/nak-nanaz-acceptance.test.mjs": 6,
     "test/nano-rail.test.mjs": 3,
     "test/offer-receipt.test.mjs": 8,
-    "test/openai-gateway.test.mjs": 23,
+    "test/openai-gateway.test.mjs": 24,
     "test/openai-metering.test.mjs": 12,
     "test/openai-settle-failure.test.mjs": 2,
     "test/openrouter-broadcast.test.mjs": 25,
