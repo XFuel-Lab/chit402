@@ -3,6 +3,13 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.1
+
+### Changed: offline embedded inclusion
+- `chit402-verify --offline` checks a saved public receipt that carries `inclusion.proof` and `inclusion.signed_head` without fetching a log head. The signed head's ES256 signature is checked under the pinned kid or a verified bundled issuer-history entry, including the key window. The signed head's epoch, tree size, and root must bind the proof, and the proof leaf must equal the signed leaf. The inclusion proof is checked locally in the RFC 6962 form against that root.
+- When that check passes, the process exits 0. The on-chain anchor, the live log head, and the on-chain transfer are reported as not checked offline. A missing embedded proof or signed head stays exit 2 (`log_unreachable`). A tampered, mismatched, forged, or untrusted embedded proof or signed head exits 1.
+- `--offline` still opens no socket. Online checks are unchanged.
+
 ## 0.5.0
 
 ### Added: offline mode

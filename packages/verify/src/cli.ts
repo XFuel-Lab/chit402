@@ -47,7 +47,8 @@ Flags:
   --served-response <file>  Saved response JSON for a served record
   --served-salt <hex>       64 hex characters from the served salt header
   --json                    Print the verdict JSON
-  --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2
+  --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
+                            A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain anchor is not checked offline.
   -h, --help
   -V, --version
 

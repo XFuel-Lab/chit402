@@ -36,6 +36,15 @@ export interface VerdictLog {
    * says the same as the JWS head under the same key.
    */
   fixed_head?: 'verified';
+  /**
+   * Set when `--offline` verified an embedded inclusion proof and did not
+   * read the chain or a live log head. These are labels, not passes.
+   */
+  not_checked_offline?: {
+    anchor: 'not_checked';
+    live_log_head: 'not_checked';
+    transfer: 'not_checked';
+  };
 }
 
 /** Payer binding next to the receipt (owner view). Absent when the receipt has none. */

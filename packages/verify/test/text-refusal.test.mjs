@@ -729,9 +729,9 @@ test('a lone surrogate in a refusal header is exit 1', async () => {
   assert.equal(out.verdict.message, 'The receipt does not match what the issuer signed.');
 });
 
-test('package version is 0.5.0', () => {
+test('package version is 0.5.1', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.5.0');
+  assert.equal(pkg.version, '0.5.1');
 });
 
 test('receiptFacts is empty when the verdict refused a duplicate', async () => {
