@@ -712,6 +712,8 @@ function pinnedHistoryJwk(
 type EmbeddedInclusion =
   | { status: 'absent' }
   | { status: 'fail'; reason: string; logInclusion: CheckState; anchor: CheckState }
+  /** Signed epoch missing or not the receipt epoch. Same rollover result as online: exit 2. */
+  | { status: 'unchecked'; reason: string }
   | { status: 'pass'; log: NonNullable<VerifyVerdict['log']> };
 
 function failEmbedded(reason: string): EmbeddedInclusion {
@@ -803,10 +805,25 @@ function verifyEmbeddedPublicInclusion(
   }
 
   const payloadEpoch = safeCount(signed.epoch);
-  const summaryEpoch = summary.epoch == null ? payloadEpoch : safeCount(summary.epoch);
-  if (payloadEpoch == null || summaryEpoch == null || summaryEpoch !== payloadEpoch) return failEmbedded('log_epoch_mismatch');
-  if (row.epoch != null && safeCount(row.epoch) !== payloadEpoch) return failEmbedded('log_epoch_mismatch');
-  if (payloadEpoch !== claims.log.epoch) return failEmbedded('log_epoch_mismatch');
+  // An unsigned outer epoch that disagrees with the signed payload is a
+  // tamper (exit 1). A missing outer copy is not a claim.
+  if (summary.epoch != null) {
+    const summaryEpoch = safeCount(summary.epoch);
+    if (payloadEpoch == null || summaryEpoch == null || summaryEpoch !== payloadEpoch) {
+      return failEmbedded('log_epoch_mismatch');
+    }
+  }
+  if (row.epoch != null) {
+    const listedEpoch = safeCount(row.epoch);
+    if (payloadEpoch == null || listedEpoch == null || listedEpoch !== payloadEpoch) {
+      return failEmbedded('log_epoch_mismatch');
+    }
+  }
+  // A validly signed head whose epoch is missing, or is not the receipt
+  // epoch, is the online rollover result (0.4.7 S5): exit 2, not a tamper.
+  if (payloadEpoch == null || payloadEpoch !== claims.log.epoch) {
+    return { status: 'unchecked', reason: 'log_epoch_mismatch' };
+  }
 
   const signedLeaf = claims.log.leaf_hash.toLowerCase();
   const proofLeaf = row.leaf ?? row.leaf_hash;
@@ -850,6 +867,7 @@ function verifyEmbeddedPublicInclusion(
 const OFFLINE_ANCHOR_LINE = 'On-chain anchor: not checked offline.';
 const OFFLINE_HEAD_LINE = 'Live log head: not checked offline.';
 const OFFLINE_TRANSFER_LINE = 'On-chain transfer: not checked offline.';
+const OFFLINE_PUBLIC_MESSAGE = 'The embedded inclusion proof verified offline. The on-chain transfer, the live log head, and the on-chain anchor were not checked.';
 
 /**
  * Public attestation path (0.4.6). Returns null when the document carries
@@ -930,6 +948,13 @@ export async function verifyPublicShell(
       anchor: embedded.anchor,
     }, null, null, null);
   }
+  if (embedded.status === 'unchecked') {
+    return publicVerdict(opts, 'could_not_check', embedded.reason, {
+      ...checks,
+      log_inclusion: 'could_not_check',
+      anchor: 'could_not_check',
+    }, null, null, null);
+  }
   if (embedded.status === 'pass') {
     embeddedPass = true;
     fresh = {
@@ -968,6 +993,8 @@ export async function verifyPublicShell(
     // signature, key window, and shape passed. The anchor is labeled, not passed.
     checks.payment_binding = 'could_not_check';
     const verdict = publicVerdict(opts, 'verified_public', null, checks, claims, fresh.log, null);
+    verdict.offline = true;
+    verdict.message = OFFLINE_PUBLIC_MESSAGE;
     return withPrint(withPrint(withPrint(verdict, OFFLINE_ANCHOR_LINE), OFFLINE_HEAD_LINE), OFFLINE_TRANSFER_LINE);
   }
 

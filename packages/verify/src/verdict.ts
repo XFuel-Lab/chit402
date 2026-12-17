@@ -99,6 +99,12 @@ export interface VerifyVerdict {
   not_covered_by_signature?: NotCoveredBySignature[];
   /** v13 only. The lines check 4 prints on a verified receipt. */
   prints?: string[];
+  /**
+   * Set on an offline `verified_public` result. The on-chain transfer, the
+   * live log head, and the on-chain anchor were not checked. Online verdicts
+   * omit this field.
+   */
+  offline?: true;
   /** Pending statement alone, after the signed deadline. Exit stays 2. */
   deadline_passed?: true;
   /** Released receipt verified, and the anchor block time is after the deadline. Exit stays 0. */

@@ -89,19 +89,28 @@ function attest(key, claims) {
 }
 
 const key = issuerKey();
-const stranger = issuerKey();
+const untrustedKey = issuerKey();
 const leaf = leafOf(`${TASK}|row-offline-embedded`);
 const sibling = leafOf('genesis');
 const root = node(sibling, leaf).toString('hex');
 const proof = [{ hash: sibling.toString('hex'), position: 'left' }];
-const embeddedJws = sealHead({
+const headClaims = {
   schema: 'chit402.tree_head.v1',
   payload_version: 1,
   root,
   tree_size: 2,
   epoch: 1,
   published_at: '2026-10-17T18:29:00.000Z',
-}, key);
+};
+const embeddedJws = sealHead(headClaims, key);
+const headWithoutEpoch = (() => {
+  const claims = { ...headClaims };
+  delete claims.epoch;
+  return sealHead(claims, key);
+})();
+const headEpochNine = sealHead({ ...headClaims, epoch: 9 }, key);
+const OFFLINE_MESSAGE = 'The embedded inclusion proof verified offline. The on-chain transfer, the live log head, and the on-chain anchor were not checked.';
+const ONLINE_MESSAGE = 'The public attestation verified: settled amount, payee, tx, and log position. The link from this id to the log leaf rests on the issuer signature. The payer and fulfillment are not claimed.';
 const serverHead = JSON.parse(Buffer.from(sealHead({
   schema: 'chit402.tree_head.v1',
   payload_version: 1,
@@ -287,6 +296,8 @@ test('online public inclusion still fetches the log and confirms the anchor', as
     assert.equal(value.checks.log_inclusion, 'pass');
     assert.equal(value.checks.anchor, 'pass');
     assert.equal(value.checks.payment_binding, 'pass');
+    assert.equal(value.message, ONLINE_MESSAGE);
+    assert.equal(value.offline, undefined);
     assert.ok(calls.length > 0, 'online still reads the log');
     assert.equal(calls.some((url) => url.includes('api.chit402.com')), false);
     assert.equal(value.log?.not_checked_offline, undefined);
@@ -305,6 +316,9 @@ test('offline embedded inclusion verifies with no fetch and labels the anchor', 
   assert.equal(value.exit_code, 0, JSON.stringify(value));
   assert.equal(value.result, 'verified_public');
   assert.equal(value.reason, null);
+  assert.equal(value.offline, true);
+  assert.equal(value.message, OFFLINE_MESSAGE);
+  assert.equal(value.log?.fixed_head, undefined);
   assert.equal(value.checks.signature, 'pass');
   assert.equal(value.checks.key_window, 'pass');
   assert.equal(value.checks.shape, 'pass');
@@ -318,6 +332,8 @@ test('offline embedded inclusion verifies with no fetch and labels the anchor', 
   assert.equal(value.log?.tree_size, 2);
   const lines = humanVerdictLines(value);
   assert.equal(lines[0], 'VERIFIED_PUBLIC');
+  assert.equal(lines[1], OFFLINE_MESSAGE);
+  assert.equal(lines.includes(ONLINE_MESSAGE), false);
   assert.ok(lines.includes('On-chain anchor: not checked offline.'));
   assert.ok(lines.includes('Live log head: not checked offline.'));
   assert.ok(lines.includes('On-chain transfer: not checked offline.'));
@@ -330,43 +346,49 @@ test('tampered embedded proof or signed head is exit 1 offline and does not fetc
       const shell = honest();
       shell.inclusion.proof = [{ hash: 'ab'.repeat(32), position: 'left' }];
       return shell;
-    }, 'inclusion_failed'],
+    }, 'inclusion_failed', 'fail', 'could_not_check'],
     ['root', () => {
       const shell = honest();
       shell.inclusion.signed_head.root = 'ab'.repeat(32);
       return shell;
-    }, 'root_mismatch'],
+    }, 'root_mismatch', 'fail', 'could_not_check'],
     ['tree_size', () => {
       const shell = honest();
       shell.inclusion.signed_head.tree_size = 9;
       return shell;
-    }, 'tree_size_mismatch'],
-    ['epoch', () => shellFor(attest(key, claims({ log: { epoch: 9, leaf_hash: leaf.toString('hex'), leaf_index: 1 } }))), 'log_epoch_mismatch'],
+    }, 'tree_size_mismatch', 'fail', 'could_not_check'],
     ['leaf', () => {
       const shell = honest();
       shell.inclusion.leaf = 'cd'.repeat(32);
       return shell;
-    }, 'leaf_not_bound'],
+    }, 'leaf_not_bound', 'fail', 'could_not_check'],
     ['signature', () => {
       const shell = honest();
       const payload = JSON.parse(Buffer.from(embeddedJws.split('.')[1], 'base64url').toString('utf8'));
       const header = { alg: 'ES256', typ: 'chit402-tree-head+jwt', kid: key.kid };
-      shell.inclusion.signed_head.signature = signRaw(stranger, header, JSON.stringify(payload));
+      shell.inclusion.signed_head.signature = signRaw(untrustedKey, header, JSON.stringify(payload));
       return shell;
-    }, 'head_signature_invalid'],
+    }, 'head_signature_invalid', 'could_not_check', 'fail'],
     ['unknown kid', () => {
       const shell = honest();
       const payload = JSON.parse(Buffer.from(embeddedJws.split('.')[1], 'base64url').toString('utf8'));
-      shell.inclusion.signed_head.signature = sealHead(payload, stranger);
+      shell.inclusion.signed_head.signature = sealHead(payload, untrustedKey);
       return shell;
-    }, 'head_key_untrusted'],
+    }, 'head_key_untrusted', 'could_not_check', 'fail'],
+    ['fixed head', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.fixed_head = { schema: 'not-a-fixed-head' };
+      return shell;
+    }, 'fixed_head_invalid', 'could_not_check', 'fail'],
   ];
-  for (const [name, build, reason] of cases) {
+  for (const [name, build, reason, logInclusion, anchor] of cases) {
     const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(build(), shellOpts())));
     assert.equal(calls.length, 0, name);
     assert.equal(value.exit_code, 1, `${name} ${value.reason} ${JSON.stringify(value.checks)}`);
     assert.equal(value.result, 'invalid', name);
     assert.equal(value.reason, reason, name);
+    assert.equal(value.checks.log_inclusion, logInclusion, name);
+    assert.equal(value.checks.anchor, anchor, name);
     assert.notEqual(value.reason, 'log_unreachable', name);
   }
 });
@@ -384,6 +406,8 @@ test('a signed head outside the key window is exit 1 offline', async () => {
   assert.equal(calls.length, 0);
   assert.equal(value.exit_code, 1, JSON.stringify(value));
   assert.equal(value.reason, 'head_kid_window');
+  assert.equal(value.checks.log_inclusion, 'could_not_check');
+  assert.equal(value.checks.anchor, 'fail');
 });
 
 test('a saved receipt without an embedded proof or signed head stays exit 2 offline', async () => {
@@ -403,6 +427,21 @@ test('a saved receipt without an embedded proof or signed head stays exit 2 offl
       shell.inclusion.signed_head = { root, tree_size: 2, signature: null };
       return shell;
     }],
+    ['empty signature', () => {
+      const shell = honest();
+      shell.inclusion.signed_head = { root, tree_size: 2, signature: '' };
+      return shell;
+    }],
+    ['stripped signature', () => {
+      const shell = honest();
+      delete shell.inclusion.signed_head.signature;
+      return shell;
+    }],
+    ['signed head key absent', () => {
+      const shell = honest();
+      delete shell.inclusion.signed_head;
+      return shell;
+    }],
   ];
   for (const [name, build] of cases) {
     const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(build(), shellOpts())));
@@ -410,6 +449,121 @@ test('a saved receipt without an embedded proof or signed head stays exit 2 offl
     assert.equal(value.exit_code, 2, `${name} ${value.reason}`);
     assert.equal(value.result, 'could_not_check', name);
     assert.equal(value.reason, 'log_unreachable', name);
+    assert.equal(value.checks.log_inclusion, 'could_not_check', name);
+    assert.equal(value.checks.anchor, 'could_not_check', name);
+  }
+});
+
+test('unsigned outer fields that disagree with the signed head are exit 1 offline', async () => {
+  const cases = [
+    ['inclusion.root', () => {
+      const shell = honest();
+      shell.inclusion.root = 'ab'.repeat(32);
+      return shell;
+    }, 'root_mismatch'],
+    ['inclusion.tree_size', () => {
+      const shell = honest();
+      shell.inclusion.tree_size = 9;
+      return shell;
+    }, 'tree_size_mismatch'],
+    ['inclusion.epoch', () => {
+      const shell = honest();
+      shell.inclusion.epoch = 4;
+      return shell;
+    }, 'log_epoch_mismatch'],
+    ['inclusion.leaf_index', () => {
+      const shell = honest();
+      shell.inclusion.leaf_index = 0;
+      return shell;
+    }, 'leaf_index_mismatch'],
+    ['signed_head.epoch', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.epoch = 4;
+      return shell;
+    }, 'log_epoch_mismatch'],
+    ['outer epoch with no signed epoch', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.signature = headWithoutEpoch;
+      shell.inclusion.epoch = 1;
+      return shell;
+    }, 'log_epoch_mismatch'],
+    ['summary epoch with no signed epoch', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.signature = headWithoutEpoch;
+      shell.inclusion.signed_head.epoch = 1;
+      return shell;
+    }, 'log_epoch_mismatch'],
+    ['leading zero tree_size', () => {
+      const shell = honest();
+      shell.inclusion.tree_size = '02';
+      return shell;
+    }, 'tree_size_mismatch'],
+    ['leading zero 0148', () => {
+      const shell = honest();
+      shell.inclusion.tree_size = '0148';
+      return shell;
+    }, 'tree_size_mismatch'],
+  ];
+  for (const [name, build, reason] of cases) {
+    const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(build(), shellOpts())));
+    assert.equal(calls.length, 0, name);
+    assert.equal(value.exit_code, 1, `${name} ${value.reason}`);
+    assert.equal(value.reason, reason, name);
+    assert.equal(value.checks.log_inclusion, 'fail', name);
+    assert.equal(value.checks.anchor, 'could_not_check', name);
+  }
+});
+
+test('a string or array signed_head is exit 1 offline', async () => {
+  for (const signedHead of ['head', []]) {
+    const shell = honest();
+    shell.inclusion.signed_head = signedHead;
+    const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(shell, shellOpts())));
+    assert.equal(calls.length, 0);
+    assert.equal(value.exit_code, 1, JSON.stringify(value));
+    assert.equal(value.reason, 'head_signature_invalid');
+    assert.equal(value.checks.log_inclusion, 'could_not_check');
+    assert.equal(value.checks.anchor, 'fail');
+  }
+});
+
+test('a signed head that omits the outer root still verifies offline', async () => {
+  const shell = honest();
+  delete shell.inclusion.signed_head.root;
+  const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(shell, shellOpts())));
+  assert.equal(calls.length, 0);
+  assert.equal(value.exit_code, 0, JSON.stringify(value));
+  assert.equal(value.result, 'verified_public');
+  assert.equal(value.log?.root, root);
+  assert.equal(value.log?.fixed_head, undefined);
+  assert.equal(value.offline, true);
+});
+
+test('a validly signed head with a missing or different epoch is exit 2 offline', async () => {
+  const cases = [
+    ['missing signed epoch', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.signature = headWithoutEpoch;
+      return shell;
+    }],
+    ['signed epoch differs from the receipt', () => {
+      const shell = honest();
+      shell.inclusion.signed_head.signature = headEpochNine;
+      return shell;
+    }],
+    ['receipt epoch differs from the signed head', () => shellFor(attest(key, claims({
+      log: { epoch: 9, leaf_hash: leaf.toString('hex'), leaf_index: 1 },
+    })))],
+  ];
+  for (const [name, build] of cases) {
+    const { value, calls } = await withFetchCount(() => withOffline(true, () => verifyPublicShell(build(), shellOpts())));
+    assert.equal(calls.length, 0, name);
+    assert.equal(value.exit_code, 2, `${name} ${value.reason} ${value.exit_code}`);
+    assert.equal(value.result, 'could_not_check', name);
+    assert.equal(value.reason, 'log_epoch_mismatch', name);
+    assert.equal(value.checks.log_inclusion, 'could_not_check', name);
+    assert.equal(value.checks.anchor, 'could_not_check', name);
+    assert.equal(value.offline, undefined, name);
   }
 });
 
@@ -425,6 +579,10 @@ test('CLI --offline verifies a saved public receipt from the corpus tape with no
   assert.equal(body.checks.log_inclusion, 'pass');
   assert.equal(body.checks.signature, 'pass');
   assert.equal(body.checks.key_window, 'pass');
+  assert.equal(body.checks.payment_binding, 'could_not_check');
+  assert.equal(body.offline, true);
+  assert.equal(body.message, OFFLINE_MESSAGE);
+  assert.equal(body.log.fixed_head, undefined);
   assert.equal(body.log.not_checked_offline.anchor, 'not_checked');
   assert.equal(body.log.not_checked_offline.live_log_head, 'not_checked');
   assert.ok(body.prints.includes('On-chain anchor: not checked offline.'));
@@ -458,12 +616,12 @@ test('CLI --offline rejects a tampered saved proof or signed head and does not f
     }, 'tree_size_mismatch'],
     ['signature', () => {
       const copy = structuredClone(saved);
-      copy.inclusion.signed_head.signature = signRaw(stranger, { alg: 'ES256', typ: 'chit402-tree-head+jwt', kid: prodKid }, JSON.stringify(payload));
+      copy.inclusion.signed_head.signature = signRaw(untrustedKey, { alg: 'ES256', typ: 'chit402-tree-head+jwt', kid: prodKid }, JSON.stringify(payload));
       return copy;
     }, 'head_signature_invalid'],
     ['unknown kid', () => {
       const copy = structuredClone(saved);
-      copy.inclusion.signed_head.signature = sealHead(payload, stranger);
+      copy.inclusion.signed_head.signature = sealHead(payload, untrustedKey);
       return copy;
     }, 'head_key_untrusted'],
   ];

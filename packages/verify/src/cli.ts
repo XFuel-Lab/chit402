@@ -48,7 +48,8 @@ Flags:
   --served-salt <hex>       64 hex characters from the served salt header
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
-                            A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain anchor is not checked offline.
+                            A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
+                            A signed head with a null, empty, or stripped signature exits 2. A public shell without public_attestation exits 2.
   -h, --help
   -V, --version
 
