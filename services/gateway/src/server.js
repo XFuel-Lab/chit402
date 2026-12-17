@@ -3482,7 +3482,7 @@ export async function createApp() {
       // A v13 ledger row uses this gate even when the task map no longer has it.
       if (trackOf(task, ledgerRow) === 'v13') {
         if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);
-        const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1);
+        const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1).split('?')[0];
         if (!v13ByTxRedirectAllowed(pendingId)) return sendPublicMissing(res, wantsJson);
         return res.redirect(302, receiptLocation(req, canonicalUrl));
       }
@@ -3717,16 +3717,19 @@ export async function createApp() {
         receiptId: rawTaskId,
         paymentHeader: extractPaymentHeader(req).header,
       });
+      if (housePending && wantsJson) {
+        if (housePending.retryAfter != null) res.set('Retry-After', String(housePending.retryAfter));
+        return res.status(housePending.status).json(housePending.body);
+      }
       if (housePending) {
         const claim = housePending.publicClaim;
-        const publicKind = claim && (claim.kind === 'anchored' || claim.kind === 'pending');
-        if (!publicKind) return sendPublicMissing(res, wantsJson);
-        if (wantsJson) {
-          if (housePending.retryAfter != null) res.set('Retry-After', String(housePending.retryAfter));
-          return res.status(housePending.status).json(housePending.body);
-        }
         const html = renderPublicAnchorPage(claim);
-        if (!html) return sendPublicMissing(res, false);
+        if (!html) {
+          if (!claim || claim.kind !== 'retired') return sendPublicMissing(res, false);
+          res.status(housePending.status);
+          res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+          return res.type('html').send('<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
+        }
         res.status(claim.status);
         if (claim.retryAfter != null) res.set('Retry-After', String(claim.retryAfter));
         res.set('Content-Security-Policy', RECEIPT_HTML_CSP);

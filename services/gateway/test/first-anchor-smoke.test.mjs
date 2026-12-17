@@ -448,7 +448,7 @@ test('F-4 unsealed rows stay pending', async () => {
   }
 });
 
-test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and a retired id is a generic miss', async () => {
+test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and retired answers match', async () => {
   const world = fresh();
   try {
     const rows = [
@@ -505,10 +505,14 @@ test('F-5 sealed rows in reorged, refund_owed and not_settled stay pending, and 
     assert.equal(unsettled.body.finality, 'pending');
     assert.equal(unsettled.body.state, 'pending_anchor');
     assert.deepEqual(Object.keys(unsettled.body), ['state', 'finality', 'pending_id']);
-    assert.equal(retired.status, 404);
-    assert.deepEqual(retired.body, { error: 'not_found' });
-    assert.equal(retired.text.includes('retired'), false);
-    assert.equal(retired.text.includes('legacy_receipt_exists'), false);
+    assert.equal(retired.status, 410);
+    assert.deepEqual(retired.body, {
+      state: 'retired',
+      code: 'retired',
+      reason: 'legacy_receipt_exists',
+      receipt_url: null,
+    });
+    assert.equal(Object.hasOwn(retired.body, 'finality'), false);
   } finally {
     drop(world);
   }

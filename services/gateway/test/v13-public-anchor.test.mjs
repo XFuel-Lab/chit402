@@ -641,13 +641,25 @@ test('G11 an unreadable intake is the same miss as an unknown id', async () => {
   }
 });
 
-test('public claim guards return null and a retired id is a generic miss', async () => {
+test('public claim guards return null and a retired id stays 410', async () => {
   const id = 'b8'.repeat(16);
   const retiredId = 'b9'.repeat(16);
-  assert.equal(publicAnchorClaim({ pendingId: 'AB'.repeat(16), state: 'pending_anchor' }, false), null);
+  const badId = 'AB'.repeat(16);
+  assert.equal(publicAnchorClaim({ pendingId: badId, state: 'pending_anchor' }, false), null);
   assert.equal(publicAnchorClaim({ pendingId: 'ab'.repeat(15), state: 'pending_anchor' }, false), null);
-  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired', retiredReason: 'legacy_receipt_exists' }, false), null);
-  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired' }, true), null);
+  const retiredRow = row({
+    pendingId: retiredId,
+    state: 'retired',
+    retiredReason: 'legacy_receipt_exists',
+    txHash: TX,
+  });
+  const retiredClaim = publicAnchorClaim(retiredRow, false);
+  assert.equal(retiredClaim.kind, 'retired');
+  assert.equal(retiredClaim.status, 410);
+  assert.equal(retiredClaim.body.state, 'retired');
+  assert.equal(Object.hasOwn(retiredClaim.body, 'receipt_url'), true);
+  assert.equal(renderPublicAnchorPage(retiredClaim), null);
+  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired' }, true).kind, 'retired');
 
   const pending = publicAnchorClaim(row({ pendingId: id, state: 'refund_owed' }), false);
   const anchored = publicAnchorClaim(row({ pendingId: id, state: 'pending_anchor' }), true);
@@ -655,7 +667,11 @@ test('public claim guards return null and a retired id is a generic miss', async
   assert.equal(typeof renderPublicAnchorPage(anchored), 'string');
   assert.equal(renderPublicAnchorPage(null), null);
   assert.equal(renderPublicAnchorPage({ ...pending, kind: 'retired' }), null);
-  assert.equal(renderPublicAnchorPage({ ...pending, body: { ...pending.body, pending_id: 'AB'.repeat(16) } }), null);
+  assert.equal(renderPublicAnchorPage({
+    ...pending,
+    body: { ...pending.body, pending_id: badId },
+    lines: [`ID ${badId}`, ...pending.lines.slice(1)],
+  }), null);
   assert.equal(renderPublicAnchorPage({ ...pending, body: { ...pending.body, state: 'released' } }), null);
   assert.equal(renderPublicAnchorPage({ ...anchored, body: { ...anchored.body, state: 'pending_anchor' } }), null);
   assert.equal(renderPublicAnchorPage({ ...pending, lines: [`NO ${id}`, ...pending.lines.slice(1)] }), null);
@@ -665,24 +681,20 @@ test('public claim guards return null and a retired id is a generic miss', async
 
   const box = world();
   try {
-    writeRows(box.dir, [row({
-      pendingId: retiredId,
-      state: 'retired',
-      retiredReason: 'legacy_receipt_exists',
-      txHash: TX,
-    })]);
+    writeRows(box.dir, [retiredRow]);
     use(box);
-    const unknown = await hit(`/receipt/${'ab'.repeat(16)}`, jsonHeaders());
-    for (const headers of [jsonHeaders(), { accept: 'text/html' }]) {
-      const retired = await hit(`/receipt/${retiredId}`, headers);
-      const miss = await hit(`/receipt/${'ab'.repeat(16)}`, headers);
-      assert.equal(retired.status, 404);
-      assert.deepEqual(shape(retired), shape(miss));
-      assert.equal(retired.text.includes('retired'), false);
-      assert.equal(retired.text.includes('legacy_receipt_exists'), false);
-      assert.equal(retired.text.includes(TX), false);
-    }
-    assert.equal(unknown.status, 404);
+    const json = await hit(`/receipt/${retiredId}`, jsonHeaders());
+    const held = await hit(`/receipt/${retiredId}`, jsonHeaders({ 'x-payment': HOLDER }));
+    const page = await hit(`/receipt/${retiredId}`, { accept: 'text/html' });
+    assert.equal(json.status, 410);
+    assert.equal(held.status, 410);
+    assert.equal(json.body.state, 'retired');
+    assert.equal(held.body.state, 'retired');
+    assert.equal(Object.hasOwn(json.body, 'receipt_url'), true);
+    assert.equal(Object.hasOwn(held.body, 'receipt_url'), true);
+    assert.equal(page.status, 410);
+    assert.equal(page.text, '<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
+    assert.equal(page.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
   } finally {
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
@@ -745,6 +757,9 @@ test('by-tx follows the ledger track when the task map has no row', async () => 
     const released = await hit(`/receipt/by-tx?tx=0x${txReleased}`, jsonHeaders(), { redirect: 'manual' });
     assert.equal(released.status, 302);
     assert.match(released.headers.get('location') || '', new RegExp(`/receipt/${releasedId}$`));
+    const releasedFmt = await hit(`/receipt/by-tx?tx=0x${txReleased}&format=json`, { accept: 'text/html' }, { redirect: 'manual' });
+    assert.equal(releasedFmt.status, 302);
+    assert.match(releasedFmt.headers.get('location') || '', new RegExp(`/receipt/${releasedId}(\\?|$)`));
   } finally {
     for (const entry of planted) ledger._forget(entry);
     setV13Runtime(null);
