@@ -31,7 +31,7 @@ import {
 import { parsePrivacyProduct, PRIVACY_PRODUCT_ATTEST } from './private-desk-attest.js';
 import { bindingEnforced, noteUnboundUse } from './x402-flags.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
-import { houseSettlementIdentity, quoteBodyHash, settleBoundPayment } from './x402-settle.js';
+import { houseSettlementIdentity, quoteBodyHash, settleBoundPayment, settledReplayDecision } from './x402-settle.js';
 import { canonicalPaidRoute } from './paid-route.js';
 import { readHeadBlock } from './x402-chain.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
@@ -126,12 +126,21 @@ export function extractPaymentNonce(req) {
  */
 export function withStampAttempt(fn, req, baseUrl = '') {
   const { header } = extractPaymentHeader(req);
+  const paymentHeader = typeof header === 'string' ? header : '';
+  const nonce = extractPaymentNonce(req) || '';
+  const resource = `${String(baseUrl || '').replace(/\/$/, '')}${req?.path || '/v1/board/jobs'}`;
+  const replay = settledReplayDecision({ nonce, paymentHeader, resource });
   fn.stampAttempt = {
-    presented: typeof header === 'string' && header.length > 0,
+    presented: paymentHeader.length > 0,
     network: config.x402?.network || 'base',
-    nonce: extractPaymentNonce(req) || '',
+    nonce,
     baseUrl: baseUrl || '',
-    paymentHeader: typeof header === 'string' ? header : '',
+    paymentHeader,
+    ...(replay ? {
+      paymentRef: replay.paymentRef,
+      settledAmount: replay.amount,
+      payer: replay.payer,
+    } : {}),
   };
   return fn;
 }

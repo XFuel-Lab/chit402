@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
 
 import { AgentRegistry } from '../src/agent-registry.js';
@@ -12,10 +14,14 @@ import { initIssuerSigner, _setIssuerSignerForTest } from '../src/issuer-signer.
 import logger from '../src/logger.js';
 import { STAMP_FEE_UNITS } from '../src/pricing.js';
 import { bindBookVerifier } from '../src/agent-book.js';
-import { FIRST_STAMP_CAP, noteFirstBoardStampOverpay, resetBoardStampAmountMemoryForTests } from '../src/board-posts.js';
-import { evmAuthorizationHeader } from './sdk-payment-header.mjs';
+import { FIRST_STAMP_CAP, boardStampAcceptsOverpay, noteFirstBoardStampOverpay, resetBoardStampAmountMemoryForTests } from '../src/board-posts.js';
+import { evmAuthorizationHeader, solanaAuthorizationHeader } from './sdk-payment-header.mjs';
+import { settledReplayDecision } from '../src/x402-settle.js';
+import { withStampAttempt } from '../src/x402-server.js';
+import { ChallengeStore } from '../src/x402-adapter.js';
+import { DurableChallengeStore, setActiveChallengeStore } from '../src/x402-durable-store.js';
 import { BoardJobStore, JOB_BUDGET_MAX, authorizeInbound, awardBoardBid, buildJobPayoutReceipt, challengeBoardJob, createBoardJob, deliverBoardJob, feeLegAmount, getAgentRecord, getBoardJob, ingestExternalCompletion, payBoardJob, placeBoardBid, revealBoardJob, sha256Prefixed } from '../src/board-jobs.js';
-import { resetBoardStampOverpayMemoryForTests } from '../src/stamp-overpay.js';
+import { STAMP_OWED_RETRY_MESSAGE, resetBoardStampOverpayMemoryForTests, settlementPayer, stampOverpayPersistHold } from '../src/stamp-overpay.js';
 import { registerBoardJobRoutes } from '../src/board-job-routes.js';
 import config from '../src/config.js';
 import { decodeReceiptClaims } from '../src/receipt.js';
@@ -980,6 +986,28 @@ async function diskJobs() {
   return ctx;
 }
 
+async function durableBidDesk() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-bid-restart-'));
+  fs.chmodSync(dir, 0o700);
+  const registry = new AgentRegistry({ dir, persist: true });
+  const poster = registry.allocate();
+  registry.bindWallet(poster.agent_id, { agentWallet: WALLET });
+  const bidder = registry.allocate();
+  registry.bindWallet(bidder.agent_id, { agentWallet: OTHER });
+  const ledger = new UsageSettledLedger({ dir, persist: true });
+  await ledger.ready;
+  const jobs = new BoardJobStore({ dir, persist: true });
+  return {
+    dir,
+    registry,
+    ledger,
+    jobs,
+    poster,
+    bidder,
+    storeFile: path.join(dir, 'x402-challenges.json'),
+  };
+}
+
 async function restartJobs(ctx) {
   resetBoardStampOverpayMemoryForTests();
   resetBoardStampAmountMemoryForTests();
@@ -1107,6 +1135,858 @@ test('a full first-amount map still writes the job stamp row', async () => {
     assert.equal(stamp.calls(), 1);
     assert.equal(ctx.jobs.list().length, 1);
     assert.equal(ctx.ledger.findByRef(stamp.ref)?.event, 'board_stamp');
+  } finally {
+    resetBoardStampAmountMemoryForTests();
+  }
+});
+
+test('a bid past its one revision is refused before a new stamp is collected', async () => {
+  const ctx = world();
+  const stamp = stampOk();
+  const { id } = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const first = await placeBoardBid(id, { price: '1000000', pitch: 'first' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(first.status, 201, first.message);
+  const revise = await placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(revise.status, 200, revise.message);
+  const calls = stamp.calls();
+  const again = await placeBoardBid(id, { price: '800000', pitch: 'again' }, deps(ctx, ctx.bidder, { ensureStamp: stamp.ensure }));
+  assert.equal(again.status, 409);
+  assert.equal(again.error, 'revision_used');
+  assert.equal(stamp.calls(), calls);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+  assert.equal(ctx.jobs.get(id).bids[0].revision, 1);
+});
+
+test('a caller-supplied payment ref does not reopen a revised bid', async () => {
+  const ctx = world();
+  const { id } = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const first = paidJobStamp(FEE_TEXT);
+  const opened = await placeBoardBid(id, { price: '1000000', pitch: 'first' }, deps(ctx, ctx.bidder, { ensureStamp: first.ensure }));
+  assert.equal(opened.status, 201, opened.message);
+  const revise = paidJobStamp(ABOVE_FEE);
+  const original = ctx.ledger.persistStateUpdate.bind(ctx.ledger);
+  ctx.ledger.persistStateUpdate = () => {
+    const err = new Error('disk');
+    err.code = 'persist_failed';
+    throw err;
+  };
+  await assert.rejects(
+    () => placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: revise.ensure })),
+    (err) => err && err.code === 'persist_failed',
+  );
+  ctx.ledger.persistStateUpdate = original;
+  const row = ctx.ledger.findByRef(revise.ref);
+  assert.equal(row.settled_amount, undefined);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+  assert.equal(ctx.jobs.get(id).bids[0].revision, 1);
+  revise.ensure.paymentRef = revise.ref;
+  const again = await placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: revise.ensure }));
+  assert.equal(again.status, 409);
+  assert.equal(again.error, 'revision_used');
+  assert.equal(ctx.ledger.findByRef(revise.ref).settled_amount, undefined);
+  assert.equal(ctx.jobs.get(id).bids.length, 1);
+});
+
+test('a later bid with no settled same-ref decision is refused before a stamp', async () => {
+  const ctx = world();
+  const { id } = await openJob(ctx, { async ensure() { return { ok: true, waived: true }; } });
+  const first = paidJobStamp(FEE_TEXT);
+  const opened = await placeBoardBid(id, { price: '1000000', pitch: 'first' }, deps(ctx, ctx.bidder, { ensureStamp: first.ensure }));
+  assert.equal(opened.status, 201, opened.message);
+  const revise = paidJobStamp(ABOVE_FEE);
+  const revised = await placeBoardBid(id, { price: '900000', pitch: 'revised' }, deps(ctx, ctx.bidder, { ensureStamp: revise.ensure }));
+  assert.equal(revised.status, 200, revised.message);
+  const otherRef = `base:other-${crypto.randomBytes(4).toString('hex')}`;
+  let calls = 0;
+  const ensure = async () => {
+    calls += 1;
+    return { ok: true, waived: false, settlement: { paymentRef: otherRef, amount: ABOVE_FEE, payer: STAMP_PAYER } };
+  };
+  ensure.stampAttempt = { paymentRef: otherRef, settledAmount: ABOVE_FEE, payer: STAMP_PAYER };
+  let result;
+  try {
+    result = await placeBoardBid(id, { price: '800000', pitch: 'again', payment_ref: otherRef }, deps(ctx, ctx.bidder, { ensureStamp: ensure }));
+  } catch (err) {
+    result = { status: 500, error: err && err.name };
+  }
+  assert.equal(result.status, 409);
+  assert.equal(result.error, 'revision_used');
+  assert.equal(calls, 0);
+  assert.equal(ctx.jobs.get(id).bids[0].revision, 1);
+  assert.equal(ctx.jobs.get(id).bids[0].stamp_refs.includes(otherRef), false);
+  assert.equal(ctx.ledger.findByRef(otherRef), null);
+});
+
+async function heldBidSameRequest(header, nonce, ref, opts = {}) {
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const ctx = await persistedJobs();
+  let handshake = 0;
+  let settles = 0;
+  let revised = false;
+  const fail = armJobStateFailure();
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const app = express();
+  app.use(express.json());
+  registerBoardJobRoutes(app, {
+    jobs: ctx.jobs,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: async (req) => {
+      handshake += 1;
+      const paid = req.headers['x-payment'];
+      const path = req.path || '';
+      if (paid === header) {
+        if (!path.endsWith('/bid') || store.isSpent(nonce)) {
+          return { kind: 'failed', reason: 'payment_replayed', code: 'payment_replayed', preSettle: true };
+        }
+        settles += 1;
+        revised = true;
+        const spentResource = opts.resource || path;
+        store.put(nonce, {
+          amount: FEE_TEXT,
+          resource: spentResource,
+          state: 'issued',
+          expiresAt: Date.now() + 60_000,
+        });
+        store.markSpent(nonce, {
+          txRef: ref,
+          amount: ABOVE_FEE,
+          payer: STAMP_PAYER,
+          payTo: config.x402.payTo,
+          quotedAmount: FEE_TEXT,
+          paymentHash: crypto.createHash('sha256').update(header, 'utf8').digest('hex'),
+          route: spentResource,
+        });
+        return {
+          kind: 'settled',
+          confirmed: true,
+          paymentRef: ref,
+          settledAmount: ABOVE_FEE,
+          payerWallet: STAMP_PAYER,
+          payTo: config.x402.payTo,
+        };
+      }
+      settles += 1;
+      return {
+        kind: 'settled',
+        confirmed: true,
+        paymentRef: `base:fresh-${handshake}`,
+        settledAmount: FEE_TEXT,
+        payerWallet: STAMP_PAYER,
+        payTo: config.x402.payTo,
+      };
+    },
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listenJobs(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const opened = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.poster.session,
+        'x-payment': 'dummy-job',
+      },
+      body: JSON.stringify(jobBody()),
+    });
+    const openedBody = await opened.json();
+    assert.equal(opened.status, 201, JSON.stringify(openedBody));
+    const first = await fetch(`${base}/v1/board/jobs/${openedBody.job.id}/bid`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.bidder.session,
+        'x-payment': 'dummy-bid',
+      },
+      body: JSON.stringify({ price: '1000000', pitch: 'first' }),
+    });
+    const firstBody = await first.json();
+    assert.equal(first.status, 201, JSON.stringify(firstBody));
+    const reviseHeaders = {
+      'content-type': 'application/json',
+      'x-xfuel-session': ctx.bidder.session,
+      'x-payment': header,
+      'x-payment-nonce': nonce,
+    };
+    const revise = await fetch(`${base}/v1/board/jobs/${openedBody.job.id}/bid`, {
+      method: 'POST',
+      headers: reviseHeaders,
+      body: JSON.stringify({ price: '900000', pitch: 'revised', payment_ref: 'client-supplied' }),
+    });
+    const reviseBody = await revise.json();
+    assert.equal(revise.status, 409, JSON.stringify(reviseBody));
+    assert.equal(reviseBody.code, 'book_persist_failed');
+    assert.equal(revised, true);
+    fail.disarm();
+    const calls = handshake;
+    const settled = settles;
+    const again = await fetch(`${base}/v1/board/jobs/${openedBody.job.id}/bid`, {
+      method: 'POST',
+      headers: reviseHeaders,
+      body: JSON.stringify({ price: '900000', pitch: 'revised', payment_ref: 'client-supplied' }),
+    });
+    const againBody = await again.json();
+    if (opts.resource) {
+      assert.equal(again.status, 409, JSON.stringify(againBody));
+      assert.equal(againBody.error, 'revision_used');
+      assert.equal(handshake, calls);
+      assert.equal(settles, settled);
+      const held = ctx.ledger.findByRef(ref);
+      assert.equal(held && held.settled_amount, undefined);
+      assert.equal(held && held.refund, undefined);
+      return;
+    }
+    assert.equal(again.status, 200, JSON.stringify(againBody));
+    assert.equal(handshake, calls);
+    assert.equal(settles, settled);
+    assert.equal(ctx.jobs.get(openedBody.job.id).bids.length, 1);
+    assertJobOwed(ctx.ledger.findByRef(ref));
+    const other = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.poster.session,
+        'x-payment': header,
+        'x-payment-nonce': nonce,
+      },
+      body: JSON.stringify(jobBody()),
+    });
+    const otherBody = await other.json();
+    assert.equal(other.status, 409, JSON.stringify(otherBody));
+    assert.equal(otherBody.error, 'payment_replayed');
+    assert.equal(otherBody.code, 'payment_replayed');
+    assert.equal(settles, settled);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fail.restore();
+    setActiveChallengeStore(null);
+    config.x402.payTo = prev;
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+}
+
+test('a same-request retry of a held revised bid records the owed line without a new settle', async () => {
+  const header = await evmAuthorizationHeader(ABOVE_FEE);
+  await heldBidSameRequest(header, `0x${'ab'.repeat(32)}`, `base:0x${'cd'.repeat(32)}`);
+});
+
+test('a same-request Solana retry of a held revised bid records the owed line without a new settle', async () => {
+  const header = solanaAuthorizationHeader(ABOVE_FEE);
+  await heldBidSameRequest(header, `sol-nonce-${'ab'.repeat(16)}`, `solana:${'cd'.repeat(32)}`);
+});
+
+test('a settled nonce from another route does not reopen a revised bid', async () => {
+  const header = await evmAuthorizationHeader(ABOVE_FEE);
+  await heldBidSameRequest(header, `0x${'ba'.repeat(32)}`, `base:0x${'dc'.repeat(32)}`, {
+    resource: '/v1/chat/completions',
+  });
+});
+
+function spendReplay(store, nonce, resource, settlement, amount = FEE_TEXT) {
+  store.put(nonce, {
+    amount,
+    resource,
+    state: 'issued',
+    expiresAt: Date.now() + 60_000,
+  });
+  if (settlement !== undefined) store.markSpent(nonce, settlement);
+}
+
+function lookupDecision(store, nonce, header, resource) {
+  try {
+    return {
+      threw: false,
+      value: settledReplayDecision({
+        nonce,
+        paymentHeader: header,
+        resource: resource ? `https://api.chit402.com${resource}` : resource,
+        store,
+      }),
+    };
+  } catch (err) {
+    return { threw: true, value: err && err.name };
+  }
+}
+
+function assertNoRef(got) {
+  assert.equal(got.threw, false);
+  assert.equal(got.value, null);
+}
+
+test('a settled replay names the settled amount for this header and route', async () => {
+  const header = await evmAuthorizationHeader(ABOVE_FEE);
+  const nonce = `0x${'ef'.repeat(32)}`;
+  const resource = '/v1/board/jobs/job-1/bid';
+  const ref = `base:0x${'11'.repeat(32)}`;
+  const hash = crypto.createHash('sha256').update(header, 'utf8').digest('hex');
+  const settlement = {
+    txRef: ref,
+    amount: ABOVE_FEE,
+    payer: STAMP_PAYER,
+    quotedAmount: FEE_TEXT,
+    paymentHash: hash,
+    route: resource,
+  };
+  const store = new ChallengeStore();
+  spendReplay(store, nonce, resource, settlement);
+  const named = lookupDecision(store, nonce, header, resource);
+  assert.equal(named.threw, false);
+  assert.equal(named.value && named.value.paymentRef, ref);
+  assert.equal(named.value && named.value.amount, ABOVE_FEE);
+  assert.notEqual(named.value && named.value.amount, FEE_TEXT);
+  assert.equal(named.value && named.value.payer, STAMP_PAYER);
+
+  const blankStore = new ChallengeStore();
+  spendReplay(blankStore, '   ', resource, settlement);
+  assertNoRef(lookupDecision(blankStore, '   ', header, resource));
+  assertNoRef(lookupDecision(store, nonce, '', resource));
+  assertNoRef(lookupDecision({}, nonce, header, resource));
+
+  const bare = new ChallengeStore();
+  bare.put(nonce, { amount: FEE_TEXT, resource, state: 'issued', expiresAt: Date.now() + 60_000 });
+  bare.markSpent(nonce, null);
+  assertNoRef(lookupDecision(bare, nonce, header, resource));
+
+  const replayed = new ChallengeStore();
+  spendReplay(replayed, nonce, resource, { ...settlement, replay: true });
+  assertNoRef(lookupDecision(replayed, nonce, header, resource));
+  const rejected = new ChallengeStore();
+  spendReplay(rejected, nonce, resource, { ...settlement, rejected: true });
+  assertNoRef(lookupDecision(rejected, nonce, header, resource));
+  const noRef = new ChallengeStore();
+  spendReplay(noRef, nonce, resource, { ...settlement, txRef: '' });
+  assertNoRef(lookupDecision(noRef, nonce, header, resource));
+  const noAmount = new ChallengeStore();
+  spendReplay(noAmount, nonce, resource, { ...settlement, amount: '' });
+  assertNoRef(lookupDecision(noAmount, nonce, header, resource));
+
+  const otherRoute = new ChallengeStore();
+  spendReplay(otherRoute, nonce, '/v1/chat/completions', { ...settlement, route: '/v1/chat/completions' });
+  assertNoRef(lookupDecision(otherRoute, nonce, header, resource));
+  const badQuote = new ChallengeStore();
+  spendReplay(badQuote, nonce, resource, { ...settlement, quotedAmount: '1' });
+  assertNoRef(lookupDecision(badQuote, nonce, header, resource));
+  const badIssued = new ChallengeStore();
+  spendReplay(badIssued, nonce, resource, settlement, 'nope');
+  assertNoRef(lookupDecision(badIssued, nonce, header, resource));
+  const wrongHash = new ChallengeStore();
+  spendReplay(wrongHash, nonce, resource, {
+    ...settlement,
+    paymentHash: crypto.createHash('sha256').update('different-header', 'utf8').digest('hex'),
+  });
+  assertNoRef(lookupDecision(wrongHash, nonce, header, resource));
+  assertNoRef(lookupDecision(store, 1, header, resource));
+  assertNoRef(lookupDecision({
+    replayRecord() {
+      return { state: 'spent', resource, amount: FEE_TEXT, settlement: null };
+    },
+  }, nonce, header, resource));
+  const missingTx = { ...settlement };
+  delete missingTx.txRef;
+  const noTx = new ChallengeStore();
+  spendReplay(noTx, nonce, resource, missingTx);
+  assertNoRef(lookupDecision(noTx, nonce, header, resource));
+  const emptyPayer = new ChallengeStore();
+  spendReplay(emptyPayer, nonce, resource, { ...settlement, payer: '' });
+  const paid = lookupDecision(emptyPayer, nonce, header, resource);
+  assert.equal(paid.threw, false);
+  assert.equal(paid.value && paid.value.amount, ABOVE_FEE);
+  assert.equal(paid.value && paid.value.payer, null);
+});
+
+test('a missing stamp row still accepts an overpay', () => {
+  let accepted = 'unset';
+  try {
+    accepted = boardStampAcceptsOverpay({ findByRef() { return null; } }, 'base:missing-row', null);
+  } catch (err) {
+    accepted = err && err.name;
+  }
+  assert.equal(accepted, true);
+  const recorded = { event: 'board_stamp', settled_amount: ABOVE_FEE, board: {} };
+  try {
+    accepted = boardStampAcceptsOverpay({ findByRef() { return recorded; } }, 'base:already', null);
+  } catch (err) {
+    accepted = err && err.name;
+  }
+  assert.equal(accepted, true);
+});
+
+test('a stamp attempt keeps the presented header, nonce, and network', async () => {
+  const header = await evmAuthorizationHeader(ABOVE_FEE);
+  const nonce = `0x${'ad'.repeat(32)}`;
+  const prev = config.x402.network;
+  config.x402.network = 'base-sepolia';
+  try {
+    const fn = withStampAttempt(async () => {}, {
+      headers: { 'x-payment': header, 'x-payment-nonce': nonce },
+      path: '/v1/board/jobs/job-1/bid',
+    }, 'https://api.chit402.com');
+    const attempt = fn && fn.stampAttempt;
+    assert.equal(attempt && attempt.presented, true);
+    assert.equal(attempt && attempt.network, 'base-sepolia');
+    assert.equal(attempt && attempt.nonce, nonce);
+    assert.equal(attempt && attempt.baseUrl, 'https://api.chit402.com');
+    assert.equal(attempt && attempt.paymentHeader, header);
+  } finally {
+    config.x402.network = prev;
+  }
+});
+
+test('a settlement payer is the string on the settlement or empty', () => {
+  function payerOf(settlement) {
+    try {
+      return { threw: false, value: settlementPayer(settlement) };
+    } catch (err) {
+      return { threw: true, value: err && err.name };
+    }
+  }
+  const missing = payerOf(null);
+  assert.equal(missing.threw, false);
+  assert.equal(missing.value, null);
+  const text = payerOf('wallet');
+  assert.equal(text.threw, false);
+  assert.equal(text.value, null);
+  assert.equal(payerOf({ payer: '' }).value, null);
+  assert.equal(payerOf({ payer: STAMP_PAYER }).value, STAMP_PAYER);
+});
+
+test('a state-line hold names the retry and the payment ref', () => {
+  const err = new Error('disk');
+  err.code = 'persist_failed';
+  err.owed_line = true;
+  err.payment_ref = `base:0x${'ab'.repeat(32)}`;
+  let held = 'unset';
+  try {
+    held = stampOverpayPersistHold(err, 'https://api.chit402.com');
+  } catch (error) {
+    held = error && error.name;
+  }
+  assert.equal(held && held.status, 409);
+  assert.equal(held && held.code, 'book_persist_failed');
+  assert.equal(held && held.message, STAMP_OWED_RETRY_MESSAGE);
+  assert.equal(held && held.retryAfter, 5);
+});
+
+function heldRetryChild(gatewayRoot) {
+  const src = (name) => pathToFileURL(path.join(gatewayRoot, 'src', name)).href;
+  return `import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import { DurableChallengeStore, setActiveChallengeStore } from '${src('x402-durable-store.js')}';
+import { UsageSettledLedger } from '${src('usage-settled.js')}';
+import { BoardJobStore } from '${src('board-jobs.js')}';
+import { AgentRegistry } from '${src('agent-registry.js')}';
+import { bindBookVerifier } from '${src('agent-book.js')}';
+import { registerBoardJobRoutes } from '${src('board-job-routes.js')}';
+import config from '${src('config.js')}';
+
+const require = createRequire(${JSON.stringify(path.join(gatewayRoot, 'package.json'))});
+const express = require('express');
+const dir = process.env.HOLD_DIR;
+const store = new DurableChallengeStore(process.env.HOLD_STORE, { createIfMissing: false });
+setActiveChallengeStore(store);
+config.x402.payTo = process.env.HOLD_PAYTO;
+const registry = new AgentRegistry({ dir, persist: true });
+const ledger = new UsageSettledLedger({ dir, persist: true });
+await ledger.ready;
+const jobs = new BoardJobStore({ dir, persist: true });
+let handshake = 0;
+let settles = 0;
+const app = express();
+app.use(express.json());
+registerBoardJobRoutes(app, {
+  jobs,
+  ledger,
+  registry,
+  verify: bindBookVerifier(registry),
+  isDemoKey: () => false,
+  x402Enabled: true,
+  runX402Handshake: async (req) => {
+    handshake += 1;
+    if (req.headers['x-payment'] === process.env.HOLD_HEADER) {
+      return { kind: 'failed', reason: 'payment_replayed', code: 'payment_replayed', preSettle: true };
+    }
+    settles += 1;
+    return {
+      kind: 'settled',
+      confirmed: true,
+      paymentRef: 'base:fresh-child',
+      settledAmount: '2000',
+      payerWallet: process.env.HOLD_PAYER,
+      payTo: config.x402.payTo,
+    };
+  },
+  setPaymentHeaders: () => {},
+  baseUrlFor: () => 'https://api.chit402.com',
+  peekStampWaiver: () => ({ eligible: false }),
+  commitStampWaiver: () => {},
+});
+const server = await new Promise((resolve) => {
+  const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+});
+let report;
+try {
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const res = await fetch(base + '/v1/board/jobs/' + process.env.HOLD_JOB + '/bid', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-xfuel-session': process.env.HOLD_SESSION,
+      'x-payment': process.env.HOLD_HEADER,
+      'x-payment-nonce': process.env.HOLD_NONCE,
+    },
+    body: JSON.stringify({ price: '900000', pitch: 'revised', payment_ref: 'client-supplied' }),
+  });
+  const body = await res.json();
+  const row = ledger.findByRef(process.env.HOLD_REF);
+  report = {
+    status: res.status,
+    error: body.error || null,
+    code: body.code || null,
+    handshake,
+    settles,
+    settled_amount: row && row.settled_amount != null ? row.settled_amount : null,
+    refund_amount: row && row.refund ? row.refund.amount : null,
+    refund_payer: row && row.refund ? row.refund.payer : null,
+  };
+} catch (err) {
+  report = { status: 0, error: err && err.name, handshake, settles, settled_amount: null, refund_amount: null, refund_payer: null };
+}
+await new Promise((resolve) => server.close(resolve));
+setActiveChallengeStore(null);
+fs.writeFileSync(process.env.HOLD_OUT, JSON.stringify(report));
+`;
+}
+
+test('a held revised bid books the settled amount after a fresh process', async () => {
+  const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const ctx = await durableBidDesk();
+  const store = new DurableChallengeStore(ctx.storeFile, { createIfMissing: true });
+  setActiveChallengeStore(store);
+  const header = await evmAuthorizationHeader(ABOVE_FEE);
+  const nonce = `0x${'ac'.repeat(32)}`;
+  const ref = `base:0x${'ce'.repeat(32)}`;
+  let handshake = 0;
+  let settles = 0;
+  const fail = armJobStateFailure();
+  const prev = config.x402.payTo;
+  config.x402.payTo = `0x${'11'.repeat(20)}`;
+  const app = express();
+  app.use(express.json());
+  registerBoardJobRoutes(app, {
+    jobs: ctx.jobs,
+    ledger: ctx.ledger,
+    registry: ctx.registry,
+    verify: bindBookVerifier(ctx.registry),
+    isDemoKey: () => false,
+    x402Enabled: true,
+    runX402Handshake: async (req) => {
+      handshake += 1;
+      const paid = req.headers['x-payment'];
+      const route = req.path || '';
+      if (paid === header) {
+        if (!route.endsWith('/bid') || store.isSpent(nonce)) {
+          return { kind: 'failed', reason: 'payment_replayed', code: 'payment_replayed', preSettle: true };
+        }
+        settles += 1;
+        store.put(nonce, {
+          amount: FEE_TEXT,
+          resource: route,
+          state: 'issued',
+          expiresAt: Date.now() + 60_000,
+        });
+        store.markSpent(nonce, {
+          txRef: ref,
+          amount: ABOVE_FEE,
+          payer: STAMP_PAYER,
+          payTo: config.x402.payTo,
+          quotedAmount: FEE_TEXT,
+          paymentHash: crypto.createHash('sha256').update(header, 'utf8').digest('hex'),
+          route,
+        });
+        return {
+          kind: 'settled',
+          confirmed: true,
+          paymentRef: ref,
+          settledAmount: ABOVE_FEE,
+          payerWallet: STAMP_PAYER,
+          payTo: config.x402.payTo,
+        };
+      }
+      settles += 1;
+      return {
+        kind: 'settled',
+        confirmed: true,
+        paymentRef: `base:fresh-${handshake}`,
+        settledAmount: FEE_TEXT,
+        payerWallet: STAMP_PAYER,
+        payTo: config.x402.payTo,
+      };
+    },
+    setPaymentHeaders: () => {},
+    baseUrlFor: () => 'https://api.chit402.com',
+    peekStampWaiver: () => ({ eligible: false }),
+    commitStampWaiver: () => {},
+  });
+  const server = await listenJobs(app);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const scriptPath = path.join(ctx.dir, 'held-retry.mjs');
+  const outFile = path.join(ctx.dir, 'held-retry.json');
+  try {
+    const opened = await fetch(`${base}/v1/board/jobs`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.poster.session,
+        'x-payment': 'dummy-job',
+      },
+      body: JSON.stringify(jobBody()),
+    });
+    const openedBody = await opened.json();
+    assert.equal(opened.status, 201, JSON.stringify(openedBody));
+    const first = await fetch(`${base}/v1/board/jobs/${openedBody.job.id}/bid`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.bidder.session,
+        'x-payment': 'dummy-bid',
+      },
+      body: JSON.stringify({ price: '1000000', pitch: 'first' }),
+    });
+    assert.equal(first.status, 201, JSON.stringify(await first.json()));
+    const revise = await fetch(`${base}/v1/board/jobs/${openedBody.job.id}/bid`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-xfuel-session': ctx.bidder.session,
+        'x-payment': header,
+        'x-payment-nonce': nonce,
+      },
+      body: JSON.stringify({ price: '900000', pitch: 'revised', payment_ref: 'client-supplied' }),
+    });
+    const reviseBody = await revise.json();
+    assert.equal(revise.status, 409, JSON.stringify(reviseBody));
+    assert.equal(reviseBody.code, 'book_persist_failed');
+    assert.equal(settles, 3);
+    assert.equal(ctx.ledger.findByRef(ref).settled_amount, undefined);
+    const dumped = JSON.parse(fs.readFileSync(ctx.storeFile, 'utf8'));
+    const spent = dumped.map.map((entry) => entry[1]).find((row) => row && row.settlement && row.settlement.txRef === ref);
+    assert.equal(spent && String(spent.amount), FEE_TEXT);
+    assert.equal(spent && spent.settlement && String(spent.settlement.amount), ABOVE_FEE);
+    fail.disarm();
+    await new Promise((resolve) => server.close(resolve));
+    resetBoardStampAmountMemoryForTests();
+    fs.writeFileSync(scriptPath, heldRetryChild(gatewayRoot));
+    const child = spawnSync(process.execPath, [scriptPath], {
+      encoding: 'utf8',
+      timeout: 20000,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        ISSUER_TEST_KEY: '1',
+        ISSUER_HISTORY_TEST_ROTATION: 'true',
+        HOLD_DIR: ctx.dir,
+        HOLD_STORE: ctx.storeFile,
+        HOLD_JOB: openedBody.job.id,
+        HOLD_HEADER: header,
+        HOLD_NONCE: nonce,
+        HOLD_SESSION: ctx.bidder.session,
+        HOLD_REF: ref,
+        HOLD_PAYTO: config.x402.payTo,
+        HOLD_PAYER: STAMP_PAYER,
+        HOLD_OUT: outFile,
+      },
+    });
+    assert.equal(child.status, 0, `${child.stderr || ''}\n${child.stdout || ''}`);
+    const report = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+    assert.equal(report.status, 200, JSON.stringify(report));
+    assert.equal(report.handshake, 0);
+    assert.equal(report.settles, 0);
+    assert.equal(report.settled_amount, ABOVE_FEE);
+    assert.notEqual(report.settled_amount, FEE_TEXT);
+    assert.equal(report.refund_amount, '3000');
+    assert.equal(report.refund_payer, STAMP_PAYER);
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    fail.restore();
+    setActiveChallengeStore(null);
+    config.x402.payTo = prev;
+    resetBoardStampAmountMemoryForTests();
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a later retry by a second agent does not rewrite the first stamp row', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const first = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+  assert.equal(first.status, 201, first.message);
+  const row = ctx.ledger.findByRef(stamp.ref);
+  row.board = { ...row.board, stamp_overpay: true };
+  delete row.settled_amount;
+  delete row.refund;
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const shared = async () => ({
+    ok: true,
+    waived: false,
+    settlement: { paymentRef: stamp.ref, amount: '7000', payer: otherPayer },
+  });
+  const second = await createBoardJob({ ...jobBody(), text: 'A different job.' }, deps(ctx, ctx.bidder, { ensureStamp: shared }));
+  assert.equal(second.status, 201, second.message);
+  const third = await createBoardJob({ ...jobBody(), text: 'A different job.' }, deps(ctx, ctx.bidder, { ensureStamp: shared }));
+  assert.equal(third.status, 201, third.message);
+  assert.equal(third.body.job.id, second.body.job.id);
+  const after = ctx.ledger.findByRef(stamp.ref);
+  assert.equal(after.settled_amount, undefined);
+  assert.equal(after.refund, undefined);
+  assert.equal(after.payer, null);
+  assert.notEqual(after.payer, otherPayer);
+  assert.equal(Number(after.agent_id), ctx.poster.agent_id);
+  const stamps = ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref);
+  assert.equal(stamps.length, 1);
+  assert.equal(ctx.jobs.list().length, 2);
+});
+
+test('a same-agent retry creates the job when the stamp row is already written', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  let thrown = false;
+  const original = ctx.jobs.insert.bind(ctx.jobs);
+  ctx.jobs.insert = (job) => {
+    if (!thrown) {
+      thrown = true;
+      throw new Error('stop');
+    }
+    return original(job);
+  };
+  await assert.rejects(
+    () => createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure })),
+    (err) => err && err.message === 'stop',
+  );
+  assert.equal(ctx.jobs.list().length, 0);
+  assert.equal(ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === stamp.ref).length, 1);
+  const again = await runRecoveredJob(ctx, stamp);
+  assert.equal(again.status, 201, again.message);
+  assertRecoveredJobIds(ctx, stamp.ref, again.body && again.body.job);
+  assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+});
+
+function readField(obj, key) {
+  if (!obj || typeof obj !== 'object' || !Object.prototype.hasOwnProperty.call(obj, key)) return undefined;
+  return obj[key];
+}
+
+async function runRecoveredJob(ctx, stamp) {
+  try {
+    return await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+  } catch (err) {
+    return { status: 0, message: err && err.name, error: err && err.name, body: {} };
+  }
+}
+
+function assertRecoveredJobIds(ctx, paymentRef, responseJob) {
+  const stamps = ctx.ledger.entries.filter((entry) => entry.event === 'board_stamp' && entry.payment_ref === paymentRef);
+  const posts = ctx.ledger.entries.filter((entry) => entry.event === 'board_post');
+  assert.equal(stamps.length, 1);
+  assert.equal(posts.length, 1);
+  const stampJobId = readField(readField(stamps[0], 'board'), 'job_id');
+  assert.equal(typeof stampJobId, 'string');
+  const stored = ctx.jobs.get(stampJobId);
+  assert.equal(readField(stored, 'id'), stampJobId);
+  assert.equal(readField(posts[0], 'task_id'), `board-job-${stampJobId}`);
+  assert.equal(readField(readField(posts[0], 'board'), 'job_id'), stampJobId);
+  assert.equal(readField(responseJob, 'id'), stampJobId);
+  assert.equal(ctx.jobs.list().length, 1);
+}
+
+function lostJobInsert(ctx) {
+  let thrown = false;
+  const original = ctx.jobs.insert.bind(ctx.jobs);
+  ctx.jobs.insert = (job) => {
+    if (!thrown) {
+      thrown = true;
+      throw new Error('stop');
+    }
+    return original(job);
+  };
+  return () => { ctx.jobs.insert = original; };
+}
+
+test('parallel same-agent retries of a lost job insert leave one job and one post', async () => {
+  const ctx = world();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const restore = lostJobInsert(ctx);
+  await assert.rejects(
+    () => createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure })),
+    (err) => err && err.message === 'stop',
+  );
+  restore();
+  const [left, right] = await Promise.all([
+    runRecoveredJob(ctx, stamp),
+    runRecoveredJob(ctx, stamp),
+  ]);
+  assert.equal(left.status, 201, left.message);
+  assert.equal(right.status, 201, right.message);
+  assert.equal(readField(left.body && left.body.job, 'id'), readField(right.body && right.body.job, 'id'));
+  assertRecoveredJobIds(ctx, stamp.ref, left.body && left.body.job);
+  assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+});
+
+test('parallel retries after restart of a lost job insert leave one job and one post', async () => {
+  const ctx = await diskJobs();
+  const stamp = paidJobStamp(ABOVE_FEE);
+  const restore = lostJobInsert(ctx);
+  try {
+    await assert.rejects(
+      () => createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure })),
+      (err) => err && err.message === 'stop',
+    );
+  } finally {
+    restore();
+  }
+  await restartJobs(ctx);
+  const [left, right] = await Promise.all([
+    runRecoveredJob(ctx, stamp),
+    runRecoveredJob(ctx, stamp),
+  ]);
+  assert.equal(left.status, 201, left.message);
+  assert.equal(right.status, 201, right.message);
+  assert.equal(readField(left.body && left.body.job, 'id'), readField(right.body && right.body.job, 'id'));
+  assertRecoveredJobIds(ctx, stamp.ref, left.body && left.body.job);
+  assertJobOwed(ctx.ledger.findByRef(stamp.ref));
+  assert.equal(jobStateLines(ctx.dir).filter((line) => line.set && line.set.settled_amount === ABOVE_FEE).length, 1);
+  fs.rmSync(ctx.dir, { recursive: true, force: true });
+});
+
+test('an exact job stamp is not recorded as an overpay on a later higher amount', async () => {
+  resetBoardStampAmountMemoryForTests();
+  const ctx = world();
+  try {
+    const stamp = paidJobStamp(FEE_TEXT);
+    const created = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: stamp.ensure }));
+    assert.equal(created.status, 201, created.message);
+    resetBoardStampAmountMemoryForTests();
+    const higher = async () => ({
+      ok: true,
+      waived: false,
+      settlement: { paymentRef: stamp.ref, amount: '7000', payer: STAMP_PAYER },
+    });
+    const again = await createBoardJob(jobBody(), deps(ctx, ctx.poster, { ensureStamp: higher }));
+    assert.equal(again.status, 201, again.message);
+    assert.equal(again.body.job.id, created.body.job.id);
+    const row = ctx.ledger.findByRef(stamp.ref);
+    assert.equal(row.settled_amount, undefined);
+    assert.equal(row.refund, undefined);
+    assert.equal(row.board.stamp_overpay, undefined);
+    assert.equal(ctx.jobs.list().length, 1);
   } finally {
     resetBoardStampAmountMemoryForTests();
   }

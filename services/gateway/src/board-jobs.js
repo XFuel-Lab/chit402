@@ -18,7 +18,7 @@ import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { STAMP_FEE_UNITS } from './pricing.js';
 import { atomicUnits, canonicalPaidRoute, chainCoversPrice, sameQuotedPrice } from './paid-route.js';
-import { findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay, releaseFirstBoardStampAmount } from './board-posts.js';
+import { boardStampAcceptsOverpay, boardStampOverpayFields, boardStampPaidAboveFee, findLink, findSecret, firstBoardStampAmount, noteFirstBoardStampOverpay, releaseFirstBoardStampAmount } from './board-posts.js';
 import { collectedStampHold, presentedStampHold, terminalHold, terminalStampHold } from './hold-handle.js';
 import { ensureSettledAmountFits, recordBoardStampOverpay, settlementPayer } from './stamp-overpay.js';
 import { buildReceipt, buildVerifyUrl } from './receipt.js';
@@ -270,7 +270,15 @@ function jobByStamp(jobs, ref, agentId) {
     && Number(job.poster_agent_id) === Number(agentId)) || null;
 }
 
-function recordJobOwed(ledger, stamp, written, ref, taskId) {
+function recordJobOwed(ledger, stamp, written, ref, taskId, actorId) {
+  const row = written?.entry?.event === 'board_stamp'
+    ? written.entry
+    : (ref != null && typeof ledger?.findByRef === 'function' ? ledger.findByRef(String(ref)) : null);
+  if (row && row.event === 'board_stamp' && actorId != null && row.agent_id != null
+    && Number(row.agent_id) !== Number(actorId)) {
+    return null;
+  }
+  if (boardStampPaidAboveFee(stamp) && !boardStampAcceptsOverpay(ledger, ref, written)) return null;
   const recorded = recordBoardStampOverpay(ledger, {
     written,
     waived: stamp?.waived === true,
@@ -281,6 +289,48 @@ function recordJobOwed(ledger, stamp, written, ref, taskId) {
   });
   if (recorded && recorded.ok === true) releaseFirstBoardStampAmount(ref);
   return recorded;
+}
+
+const jobRecovering = new Map();
+
+async function recoverSameAgentJob({ jobs, ledger, actor, stamp, job, owner, paidRef, ref, baseUrl }) {
+  const key = String(paidRef || ref || '');
+  const pending = key ? jobRecovering.get(key) : null;
+  if (pending) {
+    await pending;
+    const existing = key ? jobByStamp(jobs, key, actor.agent_id) : null;
+    if (existing) {
+      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, key, owner.task_id, actor.agent_id);
+      return jobResult(existing, baseUrl);
+    }
+  }
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  if (key) jobRecovering.set(key, gate);
+  try {
+    const again = key ? jobByStamp(jobs, key, actor.agent_id) : null;
+    if (again) {
+      recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, key, owner.task_id, actor.agent_id);
+      return jobResult(again, baseUrl);
+    }
+    const recoveredId = typeof owner.board?.job_id === 'string' && owner.board.job_id
+      ? owner.board.job_id
+      : job.id;
+    job.id = recoveredId;
+    jobs.insert(job);
+    await writeBoard(ledger, {
+      agentId: actor.agent_id,
+      kind: 'board_post',
+      taskId: `board-job-${recoveredId}`,
+      parentRef: ref,
+      board: { job_id: recoveredId, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
+    });
+    recordJobOwed(ledger, stamp, { ok: false, code: 'duplicate_ref' }, paidRef || ref, owner.task_id, actor.agent_id);
+    return jobResult(job, baseUrl);
+  } finally {
+    release();
+    if (key && jobRecovering.get(key) === gate) jobRecovering.delete(key);
+  }
 }
 
 function jobResult(job, baseUrl) {
@@ -431,7 +481,7 @@ export async function createBoardJob(body = {}, deps = {}) {
     const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
     recordJobOwed(ledger, stamp, row
       ? { ok: true, duplicate: true, entry: row }
-      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id);
+      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id, actor.agent_id);
     return jobResult(prior, baseUrl);
   }
 
@@ -476,12 +526,18 @@ export async function createBoardJob(body = {}, deps = {}) {
     amount: String(STAMP_FEE_UNITS),
     collected: !stamp.waived && !!ref,
     rail: stamp.waived ? null : 'usdc',
-    board: { job_id: id, purpose: 'job_post', waived: stamp.waived === true, fee_units: String(STAMP_FEE_UNITS) },
+    board: {
+      job_id: id,
+      purpose: 'job_post',
+      waived: stamp.waived === true,
+      fee_units: String(STAMP_FEE_UNITS),
+      ...boardStampOverpayFields(stamp),
+    },
   });
   if (ledger && !jobStamp?.ok) {
     const again = paidRef ? jobByStamp(jobs, paidRef, actor.agent_id) : null;
     if (again) {
-      recordJobOwed(ledger, stamp, jobStamp, paidRef, taskId);
+      recordJobOwed(ledger, stamp, jobStamp, paidRef, taskId, actor.agent_id);
       return jobResult(again, baseUrl);
     }
     const owner = paidRef && typeof ledger.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
@@ -496,6 +552,9 @@ export async function createBoardJob(body = {}, deps = {}) {
       });
       return jobResult(job, baseUrl);
     }
+    if (jobStamp?.code === 'duplicate_ref' && owner && Number(owner.agent_id) === Number(actor.agent_id)) {
+      return recoverSameAgentJob({ jobs, ledger, actor, stamp, job, owner, paidRef, ref, baseUrl });
+    }
     return fail(409, jobStamp?.code === 'duplicate_ref' ? 'duplicate_stamp' : 'stamp_not_recorded', 'Job stamp could not be written to the book');
   }
   jobs.insert(job);
@@ -506,7 +565,7 @@ export async function createBoardJob(body = {}, deps = {}) {
     parentRef: ref,
     board: { job_id: id, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash },
   });
-  recordJobOwed(ledger, stamp, jobStamp, ref, taskId);
+  recordJobOwed(ledger, stamp, jobStamp, ref, taskId, actor.agent_id);
   return jobResult(job, baseUrl);
 }
 
@@ -550,6 +609,14 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     return fail(400, 'price_above_budget', 'Bid price is above the job budget');
   }
   const existing = (job.bids || []).find((b) => b.agent_id === Number(actor.agent_id) && b.status !== 'hidden');
+  // A new payment past the one revision is refused before the handshake.
+  // The same settled header, nonce, and resource records the owed line and does not settle again.
+  if (existing && existing.revision >= 1 && !bidAlreadyPaidThisRef(existing, ensureStamp)) {
+    return fail(409, 'revision_used', 'A bid can be revised once');
+  }
+  if (existing && existing.revision >= 1) {
+    return finishHeldBidRevision(existing, ensureStamp, ledger, job, actor);
+  }
 
   const stamp = await collectStamp(ensureStamp);
   if (!stamp.ok) return stamp;
@@ -561,7 +628,7 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(paidRef) : null;
     recordJobOwed(ledger, stamp, row
       ? { ok: true, duplicate: true, entry: row }
-      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id);
+      : { ok: false, code: 'duplicate_ref' }, paidRef, row?.task_id, actor.agent_id);
     return { ok: true, status: existing.revision >= 1 ? 200 : 201, body: { job: toPublicJob(job), bid_id: existing.id } };
   }
   if (existing && existing.revision >= 1) {
@@ -584,10 +651,16 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     amount: String(STAMP_FEE_UNITS),
     collected: !stamp.waived && !!ref,
     rail: stamp.waived ? null : 'usdc',
-    board: { job_id: job.id, bid_id: bidId, purpose: revision ? 'bid_revise' : 'bid', waived: stamp.waived === true },
+    board: {
+      job_id: job.id,
+      bid_id: bidId,
+      purpose: revision ? 'bid_revise' : 'bid',
+      waived: stamp.waived === true,
+      ...boardStampOverpayFields(stamp),
+    },
   });
   if (ledger && !bidStamp?.ok && existing && paidRef && (existing.stamp_refs || []).includes(paidRef)) {
-    recordJobOwed(ledger, stamp, bidStamp, paidRef, taskId);
+    recordJobOwed(ledger, stamp, bidStamp, paidRef, taskId, actor.agent_id);
     return { ok: true, status: existing.revision >= 1 ? 200 : 201, body: { job: toPublicJob(job), bid_id: existing.id } };
   }
   if (ledger && !bidStamp?.ok) {
@@ -627,8 +700,50 @@ export async function placeBoardBid(jobId, body = {}, deps = {}) {
     amount: price.toString(),
     board: { job_id: job.id, bid_id: bid.id, price: price.toString(), revision: bid.revision },
   });
-  recordJobOwed(ledger, stamp, bidStamp, ref, taskId);
+  recordJobOwed(ledger, stamp, bidStamp, ref, taskId, actor.agent_id);
   return { ok: true, status: existing ? 200 : 201, body: { job: toPublicJob(job), bid_id: bid.id } };
+}
+
+function knownBidPaymentRef(ensureStamp) {
+  const hinted = ensureStamp?.stampAttempt?.paymentRef;
+  if (typeof hinted !== 'string' || hinted === '') return null;
+  return hinted;
+}
+
+function finishHeldBidRevision(existing, ensureStamp, ledger, job, actor) {
+  const retry = heldBidRetry(existing, ensureStamp);
+  if (!retry) return fail(409, 'revision_used', 'A bid can be revised once');
+  const row = typeof ledger?.findByRef === 'function' ? ledger.findByRef(retry.ref) : null;
+  recordJobOwed(ledger, retry.stamp, row
+    ? { ok: true, duplicate: true, entry: row }
+    : { ok: false, code: 'duplicate_ref' }, retry.ref, row?.task_id, actor.agent_id);
+  return { ok: true, status: 200, body: { job: toPublicJob(job), bid_id: existing.id } };
+}
+
+function heldBidRetry(existing, ensureStamp) {
+  const ref = knownBidPaymentRef(ensureStamp);
+  if (!ref || !existing) return null;
+  const attempt = ensureStamp?.stampAttempt || {};
+  const amount = typeof attempt.settledAmount === 'string' && attempt.settledAmount ? attempt.settledAmount : null;
+  const payer = typeof attempt.payer === 'string' && attempt.payer ? attempt.payer : null;
+  return {
+    ref,
+    stamp: {
+      ok: true,
+      waived: false,
+      settlement: {
+        paymentRef: ref,
+        ...(amount ? { amount } : {}),
+        ...(payer ? { payer } : {}),
+      },
+    },
+  };
+}
+
+function bidAlreadyPaidThisRef(existing, ensureStamp) {
+  const hinted = knownBidPaymentRef(ensureStamp);
+  if (!hinted || !existing) return false;
+  return (existing.stamp_refs || []).some((ref) => String(ref) === hinted);
 }
 
 export async function awardBoardBid(jobId, body = {}, deps = {}) {
