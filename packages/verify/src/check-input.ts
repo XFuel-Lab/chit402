@@ -48,7 +48,7 @@ import { SOLANA_RPC_URL } from './solana-payer.js';
 import { payerCheckOutcome } from './payer.js';
 import { type EpochRecord } from './epoch.js';
 import { fetchNoRedirect } from './fetch-guard.js';
-import { assertOnline, enterOffline } from './offline.js';
+import { assertOnline, withOffline } from './offline.js';
 import { jwkThumbprint, verifyIssuerJws, ISSUER_JWS_TYP, type Es256Jwk } from './jws.js';
 import {
   buildVerifyVerdict,
@@ -1011,13 +1011,7 @@ function servedOptions(options: CheckReceiptOptions) {
 }
 
 export async function checkReceiptInput(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
-  if (options.offline !== true) return checkReceiptInputNow(raw, options);
-  const leave = enterOffline();
-  try {
-    return await checkReceiptInputNow(raw, options);
-  } finally {
-    leave();
-  }
+  return withOffline(options.offline, () => checkReceiptInputNow(raw, options));
 }
 
 async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = {}): Promise<CheckReceiptOutcome> {
