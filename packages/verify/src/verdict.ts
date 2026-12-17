@@ -36,6 +36,15 @@ export interface VerdictLog {
    * says the same as the JWS head under the same key.
    */
   fixed_head?: 'verified';
+  /**
+   * Set when `--offline` verified an embedded inclusion proof and did not
+   * read the chain or a live log head. These are labels, not passes.
+   */
+  not_checked_offline?: {
+    anchor: 'not_checked';
+    live_log_head: 'not_checked';
+    transfer: 'not_checked';
+  };
 }
 
 /** Payer binding next to the receipt (owner view). Absent when the receipt has none. */
@@ -90,6 +99,12 @@ export interface VerifyVerdict {
   not_covered_by_signature?: NotCoveredBySignature[];
   /** v13 only. The lines check 4 prints on a verified receipt. */
   prints?: string[];
+  /**
+   * Set on an offline `verified_public` result. The on-chain transfer, the
+   * live log head, and the on-chain anchor were not checked. Online verdicts
+   * omit this field.
+   */
+  offline?: true;
   /** Pending statement alone, after the signed deadline. Exit stays 2. */
   deadline_passed?: true;
   /** Released receipt verified, and the anchor block time is after the deadline. Exit stays 0. */

@@ -44,6 +44,7 @@ function sites() {
 const EXEMPT = [
   ['src/anchor-trust.ts', 'return JSON.parse(Buffer.from(part', 'log JWS decoded after the receipt text was scanned'],
   ['src/check-input.ts', 'function kidFromJws', 'kid probe of a log head; a receipt JWS duplicate already exited'],
+  ['src/check-input.ts', 'const value = JSON.parse(Buffer.from(part', 'signed tree-head payload after the compact JWS shape check'],
   ['src/check-input.ts', 'function epochRecordSignatureOk', 'epoch header kid probe; the receipt text was scanned first'],
   ['src/issuer-history.ts', 'function jwsHeaderKid', 'kid probe; a supplied history file is refused before resolveIssuerHistory'],
   ['src/issuer-history.ts', 'doc = JSON.parse(raw)', 'live history fetch; this build does not change that GET'],

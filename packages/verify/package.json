@@ -1,6 +1,6 @@
 {
   "name": "chit402-verify",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Check a Chit402 signed receipt offline, with no network calls: signature, payment binding and output hash.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

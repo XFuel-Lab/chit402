@@ -26,17 +26,21 @@ import {
 } from './index.js';
 import {
   verifyAnchoredRoot,
+  verifyMerkleInclusion,
+  normalizeRoot,
   isUncheckedAnchorReason,
   type AnchorHead,
   type AnchorInclusion,
   type AnchorReceipt,
   type AnchorWitnessResult,
+  type InclusionStep,
   anchorRpcUrls,
 } from './anchor-witness.js';
 import { isReceiptShell } from './shell.js';
 import {
   callerHistoryForTrust,
   epochHistoryKeyAllowed,
+  historyRowMatchesKid,
   loadBundledIssuerHistory,
   resolveIssuerHistory,
   type IssuerHistoryDocument,
@@ -48,8 +52,16 @@ import { SOLANA_RPC_URL } from './solana-payer.js';
 import { payerCheckOutcome } from './payer.js';
 import { type EpochRecord } from './epoch.js';
 import { fetchNoRedirect } from './fetch-guard.js';
-import { assertOnline, withOffline } from './offline.js';
-import { jwkThumbprint, verifyIssuerJws, ISSUER_JWS_TYP, type Es256Jwk } from './jws.js';
+import { assertOnline, isOffline, withOffline } from './offline.js';
+import {
+  isCanonicalCompactEs256,
+  isPinnedTrustedJwk,
+  jwkThumbprint,
+  readJwsHeader,
+  verifyIssuerJws,
+  ISSUER_JWS_TYP,
+  type Es256Jwk,
+} from './jws.js';
 import {
   buildVerifyVerdict,
   humanVerdictLines,
@@ -59,7 +71,7 @@ import {
   type CheckState,
   type VerifyVerdict,
 } from './verdict.js';
-import { verifyTreeHeadTrust } from './anchor-trust.js';
+import { verifyTreeHeadTrust, type TreeHeadDocument } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
 import { carryTestSnapshot, readTestSnapshot } from './internal/test-seam.js';
@@ -647,6 +659,216 @@ function shellFieldMismatch(shell: Record<string, unknown>, claims: PublicReceip
   return null;
 }
 
+function signedHeadJws(head: unknown): string | null {
+  if (!head || typeof head !== 'object' || Array.isArray(head)) return null;
+  const row = head as { signature?: unknown; issuer_signature?: { jws?: unknown } };
+  if (typeof row.signature === 'string' && row.signature.length > 0) return row.signature;
+  if (row.signature && typeof row.signature === 'object' && !Array.isArray(row.signature)) {
+    const jws = (row.signature as { jws?: unknown }).jws;
+    if (typeof jws === 'string' && jws.length > 0) return jws;
+  }
+  if (typeof row.issuer_signature?.jws === 'string' && row.issuer_signature.jws.length > 0) {
+    return row.issuer_signature.jws;
+  }
+  return null;
+}
+
+/** Non-negative safe integer. A decimal string is the same integer. */
+function safeCount(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return null;
+}
+
+function decodeHeadPayload(jws: string): Record<string, unknown> | null {
+  const part = jws.split('.')[1];
+  if (!part) return null;
+  try {
+    const value = JSON.parse(Buffer.from(part, 'base64url').toString('utf8')) as unknown;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function pinnedHistoryJwk(
+  history: IssuerHistoryDocument | null,
+  kid: string | null,
+  trustedKids: readonly string[],
+): Es256Jwk | undefined {
+  if (!history || !kid) return undefined;
+  for (const entry of history.entries || []) {
+    if (!historyRowMatchesKid(entry, kid)) continue;
+    const jwk = entry?.jwk as Es256Jwk | undefined;
+    if (jwk && isPinnedTrustedJwk(jwk, trustedKids)) return jwk;
+  }
+  return undefined;
+}
+
+type EmbeddedInclusion =
+  | { status: 'absent' }
+  | { status: 'fail'; reason: string; logInclusion: CheckState; anchor: CheckState }
+  /** Signed epoch missing or not the receipt epoch. Same rollover result as online: exit 2. */
+  | { status: 'unchecked'; reason: string }
+  | { status: 'pass'; log: NonNullable<VerifyVerdict['log']> };
+
+function failEmbedded(reason: string): EmbeddedInclusion {
+  const head = /^(head_|published_at|issuer_history|key)/.test(reason) || reason === 'fixed_head_invalid';
+  const inclusion = /inclusion|leaf|root|tree_size|epoch|mismatch/.test(reason);
+  return {
+    status: 'fail',
+    reason,
+    logInclusion: inclusion || !head ? 'fail' : 'could_not_check',
+    anchor: head || !inclusion ? 'fail' : 'could_not_check',
+  };
+}
+
+/**
+ * Offline public inclusion. Absent when the file has no proof or no signed
+ * head to check (the live log stays unreachable). A present proof or signed
+ * head that does not verify is a failure, exit 1, and is not turned into
+ * `log_unreachable`.
+ */
+function verifyEmbeddedPublicInclusion(
+  shell: Record<string, unknown>,
+  claims: PublicReceiptClaims,
+  opts: PublicShellOptions,
+): EmbeddedInclusion {
+  const inclusion = shell.inclusion;
+  if (!inclusion || typeof inclusion !== 'object' || Array.isArray(inclusion)) return { status: 'absent' };
+  const row = inclusion as {
+    proof?: unknown;
+    leaf?: unknown;
+    leaf_hash?: unknown;
+    leaf_index?: unknown;
+    tree_size?: unknown;
+    size?: unknown;
+    root?: unknown;
+    epoch?: unknown;
+    signed_head?: unknown;
+  };
+  if (row.proof == null || row.signed_head == null) return { status: 'absent' };
+  if (typeof row.signed_head !== 'object' || Array.isArray(row.signed_head)) return failEmbedded('head_signature_invalid');
+  const summary = row.signed_head as {
+    root?: unknown;
+    tree_size?: unknown;
+    size?: unknown;
+    epoch?: unknown;
+    fixed_head?: unknown;
+  };
+  const jws = signedHeadJws(row.signed_head);
+  if (!jws) return { status: 'absent' };
+  if (!isCanonicalCompactEs256(jws)) return failEmbedded('head_signature_invalid');
+  const payload = decodeHeadPayload(jws);
+  if (!payload) return failEmbedded('head_signature_invalid');
+
+  const pins = opts.trustedKids ?? DEFAULT_TRUSTED_ISSUER_KIDS;
+  const headerKid = readJwsHeader(jws)?.kid || null;
+  const embeddedKey = pinnedHistoryJwk(opts.history, typeof headerKid === 'string' ? headerKid : null, pins);
+  const head = {
+    ...(payload as TreeHeadDocument),
+    ...(summary.fixed_head !== undefined ? { fixed_head: summary.fixed_head } : {}),
+    issuer_signature: {
+      jws,
+      ...(typeof headerKid === 'string' ? { kid: headerKid } : {}),
+      ...(embeddedKey ? { issuer_jwk: embeddedKey } : {}),
+    },
+  } as TreeHeadDocument;
+  const trust = verifyTreeHeadTrust(head, {
+    trustedKids: pins,
+    issuerHistory: opts.history,
+  });
+  if (!trust.ok || !trust.payload) return failEmbedded(trust.reason || 'head_signature_invalid');
+
+  const signed = trust.payload;
+  const payloadRoot = normalizeRoot(typeof signed.root === 'string' ? signed.root : null);
+  const summaryRoot = summary.root == null
+    ? payloadRoot
+    : normalizeRoot(typeof summary.root === 'string' ? summary.root : null);
+  if (!payloadRoot || summaryRoot !== payloadRoot) return failEmbedded('root_mismatch');
+  if (row.root != null && normalizeRoot(typeof row.root === 'string' ? row.root : null) !== payloadRoot) {
+    return failEmbedded('root_mismatch');
+  }
+
+  const payloadSize = safeCount(signed.tree_size ?? signed.size);
+  const summarySize = summary.tree_size == null && summary.size == null
+    ? payloadSize
+    : safeCount(summary.tree_size ?? summary.size);
+  if (payloadSize == null || summarySize == null || summarySize !== payloadSize) return failEmbedded('tree_size_mismatch');
+  if (row.tree_size != null || row.size != null) {
+    const listed = safeCount(row.tree_size ?? row.size);
+    if (listed == null || listed !== payloadSize) return failEmbedded('tree_size_mismatch');
+  }
+
+  const payloadEpoch = safeCount(signed.epoch);
+  // An unsigned outer epoch that disagrees with the signed payload is a
+  // tamper (exit 1). A missing outer copy is not a claim.
+  if (summary.epoch != null) {
+    const summaryEpoch = safeCount(summary.epoch);
+    if (payloadEpoch == null || summaryEpoch == null || summaryEpoch !== payloadEpoch) {
+      return failEmbedded('log_epoch_mismatch');
+    }
+  }
+  if (row.epoch != null) {
+    const listedEpoch = safeCount(row.epoch);
+    if (payloadEpoch == null || listedEpoch == null || listedEpoch !== payloadEpoch) {
+      return failEmbedded('log_epoch_mismatch');
+    }
+  }
+  // A validly signed head whose epoch is missing, or is not the receipt
+  // epoch, is the online rollover result (0.4.7 S5): exit 2, not a tamper.
+  if (payloadEpoch == null || payloadEpoch !== claims.log.epoch) {
+    return { status: 'unchecked', reason: 'log_epoch_mismatch' };
+  }
+
+  const signedLeaf = claims.log.leaf_hash.toLowerCase();
+  const proofLeaf = row.leaf ?? row.leaf_hash;
+  const leafHex = proofLeaf == null ? '' : String(proofLeaf).replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(signedLeaf) || leafHex !== signedLeaf) return failEmbedded('leaf_not_bound');
+  if (row.leaf_index != null && safeCount(row.leaf_index) !== claims.log.leaf_index) {
+    return failEmbedded('leaf_index_mismatch');
+  }
+  if (!Array.isArray(row.proof)) return failEmbedded('inclusion_failed');
+  const included = verifyMerkleInclusion(
+    Buffer.from(signedLeaf, 'hex'),
+    claims.log.leaf_index,
+    payloadSize,
+    payloadRoot,
+    row.proof as InclusionStep[],
+  );
+  if (!included) return failEmbedded('inclusion_failed');
+
+  const fixed = fixedHeadOutcome(head as AnchorHead, opts.history, pins);
+  if (fixed && !fixed.ok) return failEmbedded('fixed_head_invalid');
+
+  // The signed head may name an anchor transaction. That claim is not a
+  // chain confirmation, so the anchor stays not checked.
+  return {
+    status: 'pass',
+    log: {
+      ...(fixed && fixed.ok ? { fixed_head: 'verified' as const } : {}),
+      leaf_index: claims.log.leaf_index,
+      tree_size: payloadSize,
+      root: payloadRoot,
+      anchors: { base: null, solana: null },
+      not_checked_offline: {
+        anchor: 'not_checked',
+        live_log_head: 'not_checked',
+        transfer: 'not_checked',
+      },
+    },
+  };
+}
+
+const OFFLINE_ANCHOR_LINE = 'On-chain anchor: not checked offline.';
+const OFFLINE_HEAD_LINE = 'Live log head: not checked offline.';
+const OFFLINE_TRANSFER_LINE = 'On-chain transfer: not checked offline.';
+const OFFLINE_PUBLIC_MESSAGE = 'The embedded inclusion proof verified offline. The on-chain transfer, the live log head, and the on-chain anchor were not checked.';
+
 /**
  * Public attestation path (0.4.6). Returns null when the document carries
  * no `public_attestation`; the caller keeps the 0.4.5 result. A present but
@@ -712,18 +934,48 @@ export async function verifyPublicShell(
   }
 
   // Fresh log: the proof is for the signed leaf at the signed index.
-  let host = opts.origin || null;
-  if (!host) host = 'https://api.chit402.com';
-  const verifyUrl = `${host}/receipt/${encodeURIComponent(claims.task_id)}`;
+  // Under --offline, a saved proof and signed head are checked here and the
+  // live log is not fetched. A bad embedded proof stays exit 1.
   let fresh: FreshLog;
-  if (!historyHostAllowed(verifyUrl, { loopback: opts.publicInput !== true })) {
-    fresh = missedLog();
+  let embeddedPass = false;
+  const embedded = isOffline()
+    ? verifyEmbeddedPublicInclusion(shell, claims, opts)
+    : { status: 'absent' as const };
+  if (embedded.status === 'fail') {
+    return publicVerdict(opts, 'invalid', embedded.reason, {
+      ...checks,
+      log_inclusion: embedded.logInclusion,
+      anchor: embedded.anchor,
+    }, null, null, null);
+  }
+  if (embedded.status === 'unchecked') {
+    return publicVerdict(opts, 'could_not_check', embedded.reason, {
+      ...checks,
+      log_inclusion: 'could_not_check',
+      anchor: 'could_not_check',
+    }, null, null, null);
+  }
+  if (embedded.status === 'pass') {
+    embeddedPass = true;
+    fresh = {
+      logInclusion: 'pass',
+      anchor: 'could_not_check',
+      logReason: null,
+      log: embedded.log,
+    };
   } else {
-    fresh = await freshPublicLog(
-      { verify_url: verifyUrl, task_id: claims.task_id },
-      opts.history,
-      { signedLeaf: claims.log, trustedKids: opts.trustedKids },
-    );
+    let host = opts.origin || null;
+    if (!host) host = 'https://api.chit402.com';
+    const verifyUrl = `${host}/receipt/${encodeURIComponent(claims.task_id)}`;
+    if (!historyHostAllowed(verifyUrl, { loopback: opts.publicInput !== true })) {
+      fresh = missedLog();
+    } else {
+      fresh = await freshPublicLog(
+        { verify_url: verifyUrl, task_id: claims.task_id },
+        opts.history,
+        { signedLeaf: claims.log, trustedKids: opts.trustedKids },
+      );
+    }
   }
   checks.log_inclusion = fresh.logInclusion;
   checks.anchor = fresh.anchor;
@@ -735,6 +987,15 @@ export async function verifyPublicShell(
   // failure here too, as on the full path.
   if (fresh.fixedHeadInvalid) {
     return publicVerdict(opts, 'invalid', 'fixed_head_invalid', { ...checks, log_inclusion: 'fail' }, null, null, null);
+  }
+  if (embeddedPass) {
+    // The chain was not read. Exit stays 0 because the embedded proof,
+    // signature, key window, and shape passed. The anchor is labeled, not passed.
+    checks.payment_binding = 'could_not_check';
+    const verdict = publicVerdict(opts, 'verified_public', null, checks, claims, fresh.log, null);
+    verdict.offline = true;
+    verdict.message = OFFLINE_PUBLIC_MESSAGE;
+    return withPrint(withPrint(withPrint(verdict, OFFLINE_ANCHOR_LINE), OFFLINE_HEAD_LINE), OFFLINE_TRANSFER_LINE);
   }
 
   // On chain: exactly one matching Transfer of the signed settled amount.
