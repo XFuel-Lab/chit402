@@ -1,6 +1,15 @@
 import config from './config.js';
 import { pendingStatementEnabled } from './pending-statement.js';
-import { isX402Enabled, defaultRail, toCaip2Network, usdcFor, BAZAAR_DISCOVERY_TAGS } from './x402-adapter.js';
+import {
+  isX402Enabled,
+  defaultRail,
+  toCaip2Network,
+  usdcFor,
+  BAZAAR_DISCOVERY_TAGS,
+  RESPONSES_RESOURCE_DESCRIPTION,
+  A2A_RESOURCE_DESCRIPTION,
+  TASK_REQUEST_RESOURCE_DESCRIPTION,
+} from './x402-adapter.js';
 import { buildIconUrl } from './xfuel-icon.js';
 import { LISTING_VARIANT_A, LISTING_VARIANT_B } from './listing-copy.js';
 import { defaultFacilitatorUrlForNetwork, PAYAI_FACILITATOR_URL, PAYAI_DEFAULT_FEE_PAYER } from './x402-facilitator.js';
@@ -18,10 +27,12 @@ import {
  * - `GET /openapi.json` — x402scan OpenAPI 3.1 (`buildOpenApiSpec`). x402scan
  *   ignores `/.well-known/x402` and registers from this document.
  *
- * Paid resources (chat first — that is the public door):
- * - `POST /v1/chat/completions` — Chat completions (recommended for agents)
- * - `POST /a2a-message` — A2A card URL; same x402 handshake + fulfillment as /v1
- * - `POST /task-request` — M2M task request (lower-level, returns task_id)
+ * Paid resources (chat completions is the default):
+ * - `POST /v1/chat/completions` Chat completions
+ * - `POST /v1/responses` Responses API format
+ * - `POST /a2a-message` A2A agent card address
+ * - `POST /task-request` task route with a status check
+ * All four return the same signed receipt: who paid which call.
  *
  * Dual-network support (2026-08-23): when X402_SOLANA_ENABLED, the bazaar
  * manifest advertises Base (CDP) and Solana (PayAI). OpenAPI `x-payment-info`
@@ -969,11 +980,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description:
-          'Signed spend receipt / x402 payment receipt on every call — hub, model, amount, verify_url — '
-          + 'same treasury desk as /v1/chat/completions. '
-          + 'Responses API shape. Accepts input (string or message array), max_output_tokens. '
-          + 'x402 USDC on Base or Solana. Stateless one-shot.',
+        description: RESPONSES_RESOURCE_DESCRIPTION,
         accepts,
         input: RESPONSES_INPUT_SCHEMA,
         outputSchema: RESPONSES_OUTPUT_SCHEMA,
@@ -986,9 +993,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description:
-          'Signed spend receipt / x402 payment receipt on every call — hub, model, amount, verify_url. '
-          + 'A2A card URL; same receipt floor as /v1/chat/completions. x402 USDC. Collected rows land on the possession book. Unauthenticated POST {} returns HTTP 402.',
+        description: A2A_RESOURCE_DESCRIPTION,
         accepts,
         input: CHAT_COMPLETIONS_INPUT_SCHEMA,
         outputSchema: CHAT_COMPLETIONS_OUTPUT_SCHEMA,
@@ -1001,10 +1006,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description:
-          'Signed spend receipt / x402 payment receipt for an M2M paid task — public verify_url (who paid which job). '
-          + '$0.002 per signed receipt — pay USDC on Base or Solana (x402 exact scheme). '
-          + 'Returns task_id + verify_url; poll /task-status. The on-chain settlement proof add-on is coming soon.',
+        description: TASK_REQUEST_RESOURCE_DESCRIPTION,
         accepts,
         input: TASK_REQUEST_INPUT_SCHEMA,
         outputSchema: TASK_REQUEST_OUTPUT_SCHEMA,
@@ -1166,13 +1168,13 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const chatPost = {
     operationId: 'chatCompletions',
-    summary: 'Signed spend receipt / x402 payment receipt — chat completions (public x402 door)',
+    summary: 'Signed receipt for who paid which call. Chat completions (default).',
     description:
-      'Signed spend receipt / x402 payment receipt on every call: hub, model, amount and a public verify_url '
-      + '(who paid which call, verifiable by a third party). '
+      'Signed receipt for who paid which call. Chat completions is the default: send model and messages, '
+      + 'get the answer plus a signed receipt with a public verify_url. '
       + 'No account. No API key. A wallet that can pay the 402 is enough. '
       + 'Pay per request in USDC on Base or Solana (x402 exact scheme). '
-      + 'Returns a chat.completion (OpenAI-compatible wire) plus the signed Chit receipt. '
+      + 'Returns a chat.completion plus the signed Chit receipt. '
       + 'Unauthenticated calls receive HTTP 402 before body validation.',
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
@@ -1202,13 +1204,8 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const a2aPost = {
     operationId: 'a2aMessage',
-    summary: 'Signed spend receipt / x402 payment receipt — A2A paid door (same x402 as /v1)',
-    description:
-      'Signed spend receipt / x402 payment receipt on every call: hub, model, amount, verify_url. '
-      + 'A2A card URL. Same x402 floor and chat fulfillment as POST /v1/chat/completions. '
-      + 'No account. No API key. A wallet that can pay the 402 is enough. '
-      + 'You hold hub, model, and amount. Unauthenticated POST {} returns HTTP 402. '
-      + 'Collected rows are bookable via GET|POST /v1/agents/{agent_id}/book.',
+    summary: 'Signed receipt for who paid which call. A2A agent card address.',
+    description: A2A_RESOURCE_DESCRIPTION,
     tags: ['A2A'],
     'x-payment-info': paymentInfo,
     parameters: [paidIdempotencyParameter],
@@ -1236,10 +1233,8 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const taskPost = {
     operationId: 'taskRequest',
-    summary: 'Signed spend receipt / x402 payment receipt — M2M verifiable inference task (lower-level)',
-    description:
-      'Signed spend receipt / x402 payment receipt for a verifiable AI inference task. Returns task_id for polling. '
-      + 'Agents should prefer POST /v1/chat/completions.',
+    summary: 'Signed receipt for who paid which call. Task with status check.',
+    description: TASK_REQUEST_RESOURCE_DESCRIPTION,
     tags: ['Tasks'],
     'x-payment-info': paymentInfo,
     requestBody: {
@@ -1261,13 +1256,8 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const responsesPost = {
     operationId: 'responses',
-    summary: 'Signed spend receipt / x402 payment receipt — Responses API (public x402 door)',
-    description:
-      'Signed spend receipt / x402 payment receipt on every call — same x402 + receipt as /v1/chat/completions. '
-        + 'Responses API drop-in. '
-        + 'No account. No API key. A wallet that can pay the 402 is enough. '
-        + 'Accepts input (string or message array), max_output_tokens. '
-        + 'Returns Responses-shaped output + Chit receipt with verify_url. Stateless one-shot.',
+    summary: 'Signed receipt for who paid which call. Responses API format.',
+    description: RESPONSES_RESOURCE_DESCRIPTION,
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
     parameters: [paidIdempotencyParameter],
@@ -1304,8 +1294,12 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'Treasury desk for agent spend — export, policy, evidence. '
         + 'Possession book for principals. No account. No API key. A wallet that can pay the 402 is enough. '
         + 'Register is only to hold the possession book after a collected receipt. '
+        + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); '
+        + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); '
+        + 'All four return the same signed receipt: who paid which call. '
         + 'Use POST /v1/chat/completions with a standard chat-completions JSON body '
-        + '({ model, messages }). POST /a2a-message is the A2A card URL with the same x402 floor. '
+        + '({ model, messages }). POST /v1/responses takes model and input. '
+        + 'POST /a2a-message is the A2A card URL with the same x402 floor. '
         + 'Unauthenticated callers get HTTP 402 with x402 '
         + 'payment requirements (USDC; Base and Solana when enabled). '
         + 'Retry with X-PAYMENT or PAYMENT-SIGNATURE. POST /v1/agents/register is fail-closed: '
@@ -1317,7 +1311,7 @@ export function buildOpenApiSpec(baseUrl = '') {
       + 'Receipts carry dual signatures; co_signature enables verify if Chit disappears. '
       + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust '
       + 'POST /task-request is a lower-level M2M alternative that returns task_id for '
-        + 'polling — do not treat it as the public door.',
+        + 'polling. Do not treat it as the public door.',
       contact: {
         name: 'Chit402',
         email: 'hello@chit402.com',

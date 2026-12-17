@@ -115,7 +115,11 @@ test('shared layout and homepage copy do not call paid /v1 unmetered, a free pat
   assert.doesNotMatch(pricing, /hop floor/i, 'Pricing must not frame receipt as hop floor');
   assert.doesNotMatch(pricing, /1000 bps|10%/, 'Pricing must not show legacy 10% routing');
   assert.doesNotMatch(pricing, /amount <code>10000<\/code>/, 'Pricing must not show legacy $0.01 floor');
-  assert.doesNotMatch(pricing, /OpenAI/i, 'Pricing must not use vendor-specific wire branding');
+  assert.doesNotMatch(
+    pricing.replace(/Call it like an OpenAI API \(default\)/g, ''),
+    /OpenAI/i,
+    'Pricing must not use vendor-specific wire branding',
+  );
   assert.doesNotMatch(pricing, /product surface/i, 'Pricing must not call /v1 the product surface');
 });
 
@@ -139,7 +143,11 @@ test('public marketing pages keep book-first wire copy', () => {
     const source = readPage(rel);
     assert.doesNotMatch(source, /OpenAI-compatible/i, `${rel} must not say OpenAI-compatible`);
     assert.doesNotMatch(source, /OpenAI \/v1/i, `${rel} must not lead with OpenAI /v1`);
-    assert.doesNotMatch(source, /\bOpenAI\b/i, `${rel} must not name OpenAI in user copy`);
+    assert.doesNotMatch(
+      source.replace(/Call it like an OpenAI API \(default\)/g, ''),
+      /\bOpenAI\b/i,
+      `${rel} must not name OpenAI in user copy`,
+    );
   }
 });
 
@@ -159,7 +167,7 @@ test('homepage title and hero lead with treasury desk, not wallet-move', () => {
   assert.match(home, /Your agents spent \$400 this week\. On what, and with whom\?/);
   assert.match(home, /Chit puts a receipt on every payment and keeps it in your book, not theirs\. Open it any time and check each line\. \$0\.002 a receipt\./);
   assert.match(home, /See what your agent spent/);
-  assert.match(home, /https:\/\/api\.chit402\.com\/receipt\/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
+  assert.match(home, /https:\/\/api\.chit402\.com\/receipt\/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
   assert.doesNotMatch(home, /customer data/i, 'illustrative $400 must not be labelled customer data');
   assert.doesNotMatch(home, /Not a smart router/);
   assert.doesNotMatch(home, /Not a model shop/);
@@ -232,7 +240,7 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   assert.ok(/^(?![\s\S]*Treasury desk and spend ledger for agent teams)[\s\S]*$/.test(chitHome), 'ChitHome drops the old lead');
   assert.ok(/^(?![\s\S]*Every collected inference returns hub, model, amount, and a verify link you can export, policy, and evidence-pack\.)[\s\S]*$/.test(chitHome), 'ChitHome drops the old description');
   assert.match(chitHome, /LiveReceiptCard/, 'ChitHome renders live receipt card');
-  assert.match(liveSpecimen, /xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/, 'Live receipt specimen id locked');
+  assert.match(liveSpecimen, /chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/, 'Live receipt specimen id locked');
   assert.match(liveSpecimen, /2026-10-19T02:23:00\.000Z/, 'Live receipt time is the public issued_at');
   assert.match(liveSpecimen, /0x731e4fdc70a8dba370c579c23e8520d2edcde052f28abaf3ed26c95c8603116f/, 'Live receipt payment tx is the public shell tx');
   assert.doesNotMatch(liveSpecimen, /akash-network|Llama-3\.3|0x2536|0xf63e/, 'Live receipt specimen does not keep the previous receipt route or payer');
@@ -599,7 +607,7 @@ test('false claims called out in the site alignment stay fixed', () => {
   assert.doesNotMatch(security, /ZKVerifierSP1 \(env\)/);
   assert.match(security, /Base and Solana/);
   assert.doesNotMatch(receipt, /Publish <code>@xfuel\/verify<\/code> before/);
-  assert.match(receipt, /xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
+  assert.match(receipt, /chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
   assert.doesNotMatch(receipt, /chit-1e57cdd7/);
   assert.doesNotMatch(middleware, /or a demo key/);
 });

@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildX402Manifest, buildOpenApiSpec } from '../src/x402-discovery.js';
 import { LISTING_VARIANT_A } from '../src/listing-copy.js';
-import { buildPaymentChallenge, BAZAAR_EXTENSION_KEY } from '../src/x402-adapter.js';
+import {
+  buildPaymentChallenge,
+  BAZAAR_EXTENSION_KEY,
+  A2A_RESOURCE_DESCRIPTION,
+  RESPONSES_RESOURCE_DESCRIPTION,
+  TASK_REQUEST_RESOURCE_DESCRIPTION,
+} from '../src/x402-adapter.js';
 
 test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () => {
   const m = buildX402Manifest('https://api.xfuel.app');
@@ -236,7 +242,9 @@ test('buildOpenApiSpec: x402scan document lists chat first with x-payment-info',
   }
   assert.ok(chat.requestBody.content['application/json'].schema.required.includes('messages'));
   assert.ok(a2a.requestBody.content['application/json'].schema.required.includes('messages'));
-  assert.match(a2a.description, /hub, model, and amount/);
+  assert.equal(a2a.description, A2A_RESOURCE_DESCRIPTION);
+  assert.equal(spec.paths['/v1/responses'].post.description, RESPONSES_RESOURCE_DESCRIPTION);
+  assert.equal(task.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
   assert.ok(task.requestBody.content['application/json'].schema.required.includes('sender'));
 });
 

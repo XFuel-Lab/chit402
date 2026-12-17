@@ -13,6 +13,11 @@ import {
   runPublicSpendAudit,
   type PublicSpendAuditReport,
 } from '../lib/spendAudit';
+import {
+  receiptMatchNote,
+  receiptStatusLabel,
+  unreceiptedColumnLabel,
+} from '../lib/auditReceiptCopy.mjs';
 
 type Phase = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -292,12 +297,12 @@ function ReportView({
                   <p style={{ fontSize: '1.4rem', fontWeight: 700 }}>{formatUsdc(report.receipt_match.receipted_atomic)}</p>
                 </div>
                 <div>
-                  <p style={{ color: '#8a8a9a', fontSize: '0.85rem' }}>No public receipt (HTTP 404)</p>
+                  <p style={{ color: '#8a8a9a', fontSize: '0.85rem' }}>{unreceiptedColumnLabel(report)}</p>
                   <p style={{ fontSize: '1.4rem', fontWeight: 700 }}>{formatUsdc(report.receipt_match.unreceipted_atomic)}</p>
                 </div>
               </div>
               <p style={{ color: '#8a8a9a', marginTop: '0.85rem', fontSize: '0.9rem' }}>
-                {report.receipt_match.note}
+                {receiptMatchNote(report.receipt_match.note, report)}
                 {report.receipt_match.unavailable_count > 0 && (
                   <> {report.receipt_match.unavailable_count} lookup{report.receipt_match.unavailable_count === 1 ? '' : 's'} failed and {report.receipt_match.unavailable_count === 1 ? 'is' : 'are'} not counted as unreceipted.</>
                 )}
@@ -396,7 +401,7 @@ function ReportView({
                           {safeHref(row.verify_url) ? (
                             <a href={safeHref(row.verify_url) || undefined} target="_blank" rel="noreferrer">Receipt</a>
                           ) : (
-                            <span>{row.receipt_status}</span>
+                            <span>{receiptStatusLabel(row, report)}</span>
                           )}
                           {safeHref(row.explorer_url) && (
                             <>

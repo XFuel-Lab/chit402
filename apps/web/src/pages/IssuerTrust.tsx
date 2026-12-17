@@ -7,7 +7,7 @@ const CURRENT_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
 const JWK_X = '_H7J9niXF2tez_MnF25pnrDN7iJ_VC9gBzYYW9gzSPk';
 const JWK_Y = 'jiorfRc9wtNaRmaFHsQaXNzcWteUA0RnpvD4SWdVl34';
 
-const HOUSE_RECEIPT = 'https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const HOUSE_RECEIPT = 'https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 
 const verifyCli = `# Issuer history is checked inside the command.
 npx chit402-verify "${HOUSE_RECEIPT}"

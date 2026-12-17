@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import type { CSSProperties } from 'react';
 
 const HISTORY = 'https://api.chit402.com/.well-known/issuer-history.json';
-const RECEIPT_ID = 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const RECEIPT_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const RECEIPT = `https://api.chit402.com/receipt/${RECEIPT_ID}?format=json`;
 const KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
 

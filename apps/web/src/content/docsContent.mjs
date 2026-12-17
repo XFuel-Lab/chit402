@@ -265,7 +265,7 @@ export function whatsNew(apiHost) {
       ' — the receipt root is published daily on Base and on Solana. The current head is ',
       { link: { href: `${apiHost}/v1/receipts/tree/head`, label: 'GET /v1/receipts/tree/head' } },
       '. chit402-verify 0.4.11 checks that anchor inside ',
-      { code: 'npx chit402-verify "https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15"' },
+      { code: 'npx chit402-verify "https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15"' },
       '.',
     ],
     [
@@ -309,7 +309,7 @@ export const sdkSnippet = `npm install chit402-sdk
 
 export function probeLead() {
   return [
-    'Unauthenticated ',
+    'Call it like an OpenAI API (default): Chat completions, Responses; Other ways in: A2A agent card address, Task with status check; All four return the same signed receipt: who paid which call. Unauthenticated ',
     { code: 'POST /v1/chat/completions' },
     ' returns HTTP 402. Settle USDC, then retry with ',
     { code: 'X-PAYMENT' },
@@ -335,7 +335,13 @@ export const sdkLabel = 'SDK (x402 payer):';
 
 export function probeFoot() {
   return [
-    'Lower-level M2M path: ',
+    'Paths: ',
+    { code: 'POST /v1/chat/completions' },
+    ' (default), ',
+    { code: 'POST /v1/responses' },
+    ', ',
+    { code: 'POST /a2a-message' },
+    ', ',
     { code: 'POST /task-request' },
     '. Do not use ',
     { code: 'createMockPayer' },

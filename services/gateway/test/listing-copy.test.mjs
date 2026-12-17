@@ -33,7 +33,12 @@ const {
   LISTING_VARIANT_B,
   isChatCompletionsResource,
 } = await import('../src/listing-copy.js');
-const { buildPaymentChallenge } = await import('../src/x402-adapter.js');
+const {
+  buildPaymentChallenge,
+  RESPONSES_RESOURCE_DESCRIPTION,
+  A2A_RESOURCE_DESCRIPTION,
+  TASK_REQUEST_RESOURCE_DESCRIPTION,
+} = await import('../src/x402-adapter.js');
 const { buildX402Manifest, buildOpenApiSpec } = await import('../src/x402-discovery.js');
 const { runX402Handshake } = await import('../src/x402-server.js');
 const { createApp } = await import('../src/server.js');
@@ -45,15 +50,9 @@ const SOL_PAY_TO = 'SolanaATAaddress123456789012345678901234';
 const BASE_ASSET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const SOL_ASSET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
-const RESPONSES_BLURB = 'Signed spend receipt / x402 payment receipt on every call — hub, model, amount, verify_url — '
-  + 'same treasury desk as /v1/chat/completions. '
-  + 'Responses API shape. Accepts input (string or message array), max_output_tokens. '
-  + 'x402 USDC on Base or Solana. Stateless one-shot.';
-const A2A_BLURB = 'Signed spend receipt / x402 payment receipt on every call — hub, model, amount, verify_url. '
-  + 'A2A card URL; same receipt floor as /v1/chat/completions. x402 USDC. Collected rows land on the possession book. Unauthenticated POST {} returns HTTP 402.';
-const TASK_BLURB = 'Signed spend receipt / x402 payment receipt for an M2M paid task — public verify_url (who paid which job). '
-  + '$0.002 per signed receipt — pay USDC on Base or Solana (x402 exact scheme). '
-  + 'Returns task_id + verify_url; poll /task-status. The on-chain settlement proof add-on is coming soon.';
+const RESPONSES_BLURB = RESPONSES_RESOURCE_DESCRIPTION;
+const A2A_BLURB = A2A_RESOURCE_DESCRIPTION;
+const TASK_BLURB = TASK_REQUEST_RESOURCE_DESCRIPTION;
 const BASE_ACCEPT_DESC = '$0.002 per signed receipt. House-routed inference is quoted at provider cost + 1% when that is '
   + 'higher. Fetch a live 402 first — see `pricing` on this manifest and POST /task-quote for an exact figure.';
 const SOL_ACCEPT_DESC = 'Solana USDC payment via PayAI facilitator. Fetch a live 402 first. Same pricing as Base.';
@@ -203,6 +202,9 @@ test('manifest and OpenAPI use Variant A and B only on the named fields', () => 
   assert.equal(byPath['/v1/responses'].description, RESPONSES_BLURB);
   assert.equal(byPath['/a2a-message'].description, A2A_BLURB);
   assert.equal(byPath['/task-request'].description, TASK_BLURB);
+  assert.equal(EM.test(byPath['/a2a-message'].description), false);
+  assert.equal(EM.test(byPath['/task-request'].description), false);
+  assert.equal(EM.test(byPath['/v1/responses'].description), false);
   for (const r of m.resources) {
     assert.ok(r.iconUrl.endsWith('/chit402-icon.png'), r.resource);
     assert.equal(r.iconUrl.includes('xfuel-icon'), false, r.resource);
@@ -250,8 +252,7 @@ test('unpaid POST /v1/responses 402 describes the Responses route', async () => 
   });
   assert.equal(res.status, 402);
   const body = await res.json();
-  const description = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
-  assert.equal(body.resource.description, description);
+  assert.equal(body.resource.description, RESPONSES_RESOURCE_DESCRIPTION);
   assert.notEqual(body.resource.description, LISTING_VARIANT_B);
   assert.equal(EM.test(body.resource.description), false);
   assert.equal(body.resource.description.includes('POST /v1/chat/completions is the x402 USDC door'), false);
@@ -262,12 +263,12 @@ test('unpaid POST /v1/responses 402 describes the Responses route', async () => 
   assert.deepEqual(stableAccepts(body.accepts), [baseAccept(), solAccept()]);
 });
 
-test('other paid doors keep the default description', async () => {
+test('a2a and task-request 402 use their own descriptions', async () => {
   const posts = [
-    ['/a2a-message', 'POST'],
-    ['/task-request', 'GET'],
+    ['/a2a-message', 'POST', A2A_RESOURCE_DESCRIPTION],
+    ['/task-request', 'GET', TASK_REQUEST_RESOURCE_DESCRIPTION],
   ];
-  for (const [urlPath, method] of posts) {
+  for (const [urlPath, method, description] of posts) {
     const res = await fetch(`${base}${urlPath}`, {
       method,
       headers: { 'content-type': 'application/json' },
@@ -275,9 +276,10 @@ test('other paid doors keep the default description', async () => {
     });
     assert.equal(res.status, 402, urlPath);
     const body = await res.json();
+    assert.equal(body.resource.description, description, urlPath);
     assert.notEqual(body.resource.description, LISTING_VARIANT_B, urlPath);
-    assert.match(body.resource.description, /Treasury desk/, urlPath);
-    assert.match(body.resource.description, /\u2014/, urlPath);
+    assert.equal(EM.test(body.resource.description), false, urlPath);
+    assert.equal(/Treasury desk/.test(body.resource.description), false, urlPath);
     assert.ok(body.resource.iconUrl.endsWith('/chit402-icon.png'), urlPath);
     assert.equal(body.accepts[0].amount, '2000', urlPath);
     assert.deepEqual(stableAccepts(body.accepts), [baseAccept(), solAccept()], urlPath);
