@@ -44,13 +44,15 @@ Guide: https://github.com/XFuel-Lab/chit402/blob/main/docs/product/openrouter-br
 
 ## Start here (chat completions / responses)
 
-- POST /v1/chat/completions : Chat completions. Unauthenticated GET or
+Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); All four return the same signed receipt: who paid which call.
+
+- POST /v1/chat/completions : Chat completions (default). Unauthenticated GET or
   POST {} → 402 x402 (USDC on Base or Solana). Returns signed receipt + public verify_url.
   Requests that ask for a settlement proof (`proof_tier` settlement or inference, or Private + Attest) get `400 settlement_proof_not_offered` before any quote or payment.
-- POST /v1/responses        : Responses API (bot drop-in). Same x402 + signed receipt as
+- POST /v1/responses        : Responses API format. Send model and input, get the answer plus the same signed receipt as
   /v1/chat/completions. Accepts input (string or message array), max_output_tokens.
   Returns Responses-shaped output + receipt. Stateless one-shot. Unauth → 402.
-- POST /a2a-message         : A2A card URL. Same x402 + chat fulfillment as /v1 (hub, model, amount). Unauth POST {} → 402.
+- POST /a2a-message         : A2A agent card address. Same body as chat completions (model and messages). Unauth POST {} → 402.
 - POST /v1/agents/register  : fail-closed. A wallet with USDC on Base can omit task_id and pay the $0.002 stamp (402 with a Base accepts entry only, then PAYMENT-SIGNATURE from that wallet). Solana is not accepted on this route. Or pass task_id of a collected receipt whose payer is this wallet. Plain EOA personal_sign. Demo receipts do not qualify.
 - GET|POST /v1/agents/:agent_id/book : possession-gated last-N collected spend for that agent_id (cap, spent, remaining). Set budget Y in the POST body. Prepaid ceiling until Y is raised. Not a public index.
 - Receipt lane (unsigned, beside book_seq): settled_by is observed_transfer or receipt, or null if unknown. Ordering is seq + settled_by + (anchor_changed AND not settled). Boundary: complete over registry marks, blind to payments the registry never joined. freeze only when book_seq is set, settled_by is receipt, anchor_changed_since_binding is true, and the row is not settled. Anchor change alone does not freeze. classification unverifiable_from_registry means past expiry with settled_by, receipt_id, observed_tx_hash, and observed_transfer_id all null. That is not unpaid. local_check, when set, is a Base USDC payee and amount and does not claim payment. Payment payload_version is unchanged. Design by Turbo on 1F916 (post 6579, comments 88201, 88403, and 88596).
@@ -63,7 +65,7 @@ Guide: https://github.com/XFuel-Lab/chit402/blob/main/docs/product/openrouter-br
 
 ## Paid door (USDC / x402)
 
-- POST /task-request      : paid M2M task. 402 without X-PAYMENT. Real USDC.
+- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Real USDC.
 - Networks: Base mainnet (default, CDP facilitator) or Solana mainnet (PayAI).
   The 402 challenge lists both; your wallet picks the network.
 - POST /task-quote        : forecast only (not an invoice).
@@ -121,9 +123,10 @@ Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a ceme
 - POST /v1/agents/register : fail-closed. Pay the $0.002 register stamp from the agent wallet, or cite a collected receipt that wallet paid.
 - GET|POST /v1/agents/:agent_id/book : possession-gated last-N collected spend + budget Y / remaining. Not a public index.
 - POST /v1/agents/:agent_id/book/ingest : foreign ingest (spent elsewhere → stamp here). Possession, then a $0.002 x402 stamp. USDC or cemented Nano.
-- POST /v1/chat/completions : paid (USDC on Base or Solana). Unauth GET or POST {} → 402.
-- POST /a2a-message       : same paid door as /v1 (A2A card URL). Unauth POST {} → 402.
-- POST /task-request      : lower-level M2M paid route (not the public door).
+- POST /v1/chat/completions : paid default (USDC on Base or Solana). Unauth GET or POST {} → 402.
+- POST /v1/responses      : Responses API format. Same signed receipt. Unauth → 402.
+- POST /a2a-message       : A2A agent card address. Same body as chat completions. Unauth POST {} → 402.
+- POST /task-request      : task with status check (not the public door).
 - GET  /v1/sessions/:delegation_hash : session status (active / expired / revoked).
 - POST /v1/sessions/:delegation_hash/challenge : interactive prove-key nonce (TTL 2–5 min). Publishes SessionAct types.
 - POST /v1/sessions/:delegation_hash/act : SessionAct (handoff | read_private | redeem). Types are stable (delegationHash, nonce, action, resource, deadline, targetAgent, payloadHash — Chit402 / Base 8453). Body is { action, resource, signature, challenge_id } or 1-shot { action, resource, signature, nonce, deadline, target_agent?, payload_hash? }. Child handoff JWS embeds SessionAct + kind/action; settlement is inherited from parent_receipt_id.

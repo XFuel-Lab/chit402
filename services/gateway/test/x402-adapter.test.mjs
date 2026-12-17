@@ -14,6 +14,9 @@ import {
   BAZAAR_EXTENSION_KEY,
   isSolanaNetwork,
   isEvmNetwork,
+  RESPONSES_RESOURCE_DESCRIPTION,
+  A2A_RESOURCE_DESCRIPTION,
+  TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
 import {
   SOLANA_NETWORKS,
@@ -142,7 +145,7 @@ test('buildPaymentChallenge: /v1/chat/completions resource catalogs OpenAI bazaa
   );
 });
 
-const RESPONSES_DESCRIPTION = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
+const RESPONSES_DESCRIPTION = RESPONSES_RESOURCE_DESCRIPTION;
 
 const RESPONSES_INPUT_EXAMPLE = {
   model: 'xfuel/auto',
@@ -347,9 +350,34 @@ test('buildPaymentChallenge: chat, a2a, and task-request bazaar examples stay pu
   assert.ok(task.body.extensions.bazaar.schema.properties.input.properties.body.properties.message_type);
 
   assert.equal(chat.body.resource.description, DEFAULT_BASE_DESCRIPTION);
-  assert.equal(a2a.body.resource.description, DEFAULT_BASE_DESCRIPTION);
-  assert.equal(task.body.resource.description, DEFAULT_BASE_DESCRIPTION);
-  assert.equal(taskSol.body.resource.description, DEFAULT_SOLANA_DESCRIPTION);
+  assert.equal(a2a.body.resource.description, A2A_RESOURCE_DESCRIPTION);
+  assert.equal(/[\u2014\u2013]/.test(a2a.body.resource.description), false);
+  assert.equal(task.body.resource.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
+  assert.equal(/[\u2014\u2013]/.test(task.body.resource.description), false);
+  assert.equal(taskSol.body.resource.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
+
+  const board = await buildPaymentChallenge({
+    taskId: 'board-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/v1/board/posts',
+  });
+  const boardSol = await buildPaymentChallenge({
+    taskId: 'board-sol',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/v1/board/posts',
+    solana: { enabled: true, payTo: 'SolanaATAaddress123', network: 'solana' },
+  });
+  const register = await buildPaymentChallenge({
+    taskId: 'register-1',
+    maxAmountRequired: '2000',
+    baseUrl: 'https://api.chit402.com',
+    resource: 'https://api.chit402.com/v1/agents/register',
+  });
+  assert.equal(board.body.resource.description, DEFAULT_BASE_DESCRIPTION);
+  assert.equal(boardSol.body.resource.description, DEFAULT_SOLANA_DESCRIPTION);
+  assert.equal(register.body.resource.description, DEFAULT_BASE_DESCRIPTION);
 
   assert.deepEqual(
     decodePaymentRequired(chat.headers).extensions.bazaar.info.output.example,
@@ -412,13 +440,22 @@ test('buildPaymentChallenge: description mentions real USDC settlement', async (
     baseUrl: 'https://api.xfuel.app',
   });
 
-  const d = body.resource.description;
+  assert.equal(body.resource.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
+  assert.ok(body.resource.description.includes('receipt'), 'task description mentions receipt');
+  assert.ok(body.resource.description.includes('verify_url'), 'task description mentions verify_url');
 
-  // Description must explain the service (per spec) and mention it's real USDC
-  assert.ok(d.includes('USDC'), 'description mentions USDC');
-  assert.ok(d.includes('x402'), 'description mentions x402');
-  assert.ok(d.includes('receipt'), 'description mentions receipt');
-  assert.ok(d.includes('verify_url'), 'description mentions verify_url');
+  const { body: shared } = await buildPaymentChallenge({
+    taskId: 'register-usdc',
+    maxAmountRequired: '50000',
+    baseUrl: 'https://api.xfuel.app',
+    resource: 'https://api.xfuel.app/v1/agents/register',
+  });
+  const sharedDescription = shared.resource.description;
+  assert.equal(sharedDescription, DEFAULT_BASE_DESCRIPTION);
+  assert.ok(sharedDescription.includes('USDC'), 'shared default mentions USDC');
+  assert.ok(sharedDescription.includes('x402'), 'shared default mentions x402');
+  assert.ok(sharedDescription.includes('receipt'), 'shared default mentions receipt');
+  assert.ok(sharedDescription.includes('verify_url'), 'shared default mentions verify_url');
 });
 
 test('buildPaymentChallenge: stores bazaar fields on the bound challenge', async () => {
@@ -438,7 +475,7 @@ test('buildPaymentChallenge: stores bazaar fields on the bound challenge', async
   assert.ok(stored.extensions?.[BAZAAR_EXTENSION_KEY], 'stored challenge keeps bazaar');
   assert.equal(stored.extensions[BAZAAR_EXTENSION_KEY].info.input.bodyType, 'json');
   assert.equal(stored.outputSchema.input.bodyType, 'json');
-  assert.ok(stored.description.includes('USDC'));
+  assert.equal(stored.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
 });
 
 test('buildPaymentChallenge: can disable bazaar extension', async () => {
@@ -686,7 +723,7 @@ test('buildPaymentChallenge: single network (Base only) when Solana not configur
   assert.equal(body.accepts.length, 1, 'single accepts entry when Solana not configured');
   assert.equal(body.accepts[0].network, 'eip155:8453', 'Base CAIP-2 network');
   assert.equal(body.accepts[0].payTo, '0xBasetreasury');
-  assert.ok(body.resource.description.includes('Base'), 'description mentions Base');
+  assert.equal(body.resource.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
 });
 
 test('buildPaymentChallenge: dual-network 402 lists both Base and Solana', async () => {
@@ -721,9 +758,10 @@ test('buildPaymentChallenge: dual-network 402 lists both Base and Solana', async
   assert.equal(solAccept.extra.name, undefined, 'Solana has no EIP-712 domain (Ed25519 sig)');
   assert.equal(solAccept.extra.version, undefined, 'Solana has no EIP-712 version');
 
-  // Default door (/task-request) still names both rails. The chat door does not.
-  assert.ok(body.resource.description.includes('Base'), 'description mentions Base');
-  assert.ok(body.resource.description.includes('Solana'), 'description mentions Solana');
+  // Accepts still list both rails. The task-route description does not name them.
+  assert.equal(body.resource.description, TASK_REQUEST_RESOURCE_DESCRIPTION);
+  assert.equal(body.accepts[0].network, 'eip155:8453');
+  assert.ok(String(body.accepts[1].network).startsWith('solana'));
 });
 
 test('buildPaymentChallenge: chat Variant B omits Solana while accepts still lists it', async () => {

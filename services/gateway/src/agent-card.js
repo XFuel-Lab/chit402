@@ -17,10 +17,12 @@ export function buildAgentCard(baseUrl = '') {
   return {
     name: 'Chit402',
     description:
-      'Treasury desk for agent spend — who paid which call; export, policy, evidence. '
-      + 'Possession book for principals. POST /v1/chat/completions returns a signed receipt: '
-      + 'hub, model, amount, verify_url. Cost-plus, quoted, receipted — USDC on Base (eip155:8453) or Solana. '
-      + 'POST /a2a-message is the same paid door (A2A HTTP+JSON URL). '
+      'Treasury desk for agent spend. Signed receipt for who paid which call. '
+      + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); '
+      + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); '
+      + 'All four return the same signed receipt: who paid which call. '
+      + 'Export, policy, evidence. Possession book for principals. '
+      + 'Cost-plus, quoted, receipted. USDC on Base (eip155:8453) or Solana. '
       + 'GET|POST /v1/agents/:agent_id/book is possession-gated last-N collected spend '
       + 'with budget Y and remaining (prepaid ceiling). POST /v1/agents/register is fail-closed: '
       + 'a wallet with USDC (pay the $0.002 register stamp) or a collected receipt whose payer is that wallet. Plain EOA personal_sign, AAWP, or smart account. '
@@ -51,8 +53,8 @@ export function buildAgentCard(baseUrl = '') {
         id: 'chat-completions',
         name: 'Paid chat completions',
         description:
-          'POST /v1/chat/completions (bot drop-in). Returns a signed receipt: hub, model, '
-          + 'amount, verify_url. Cost-plus, quoted, receipted — USDC on Base or Solana. '
+          'POST /v1/chat/completions is the default. Returns a signed receipt: hub, model, '
+          + 'amount, verify_url. Cost-plus, quoted, receipted. USDC on Base or Solana. '
           + 'No account. No API key. A wallet that can pay the 402 is enough. '
           + 'Unauthenticated GET or POST {} returns HTTP 402. You hold hub, model, and amount.',
         tags: ['llm', 'openai-compatible', 'x402', 'usdc'],
@@ -62,10 +64,9 @@ export function buildAgentCard(baseUrl = '') {
         id: 'responses',
         name: 'Paid responses API',
         description:
-          'POST /v1/responses (bot drop-in). Same x402 + signed receipt as /v1/chat/completions. '
-          + 'Accepts input (string or message array), max_output_tokens. '
-          + 'Returns Responses-shaped output + Chit receipt with verify_url. '
-          + 'Stateless one-shot. Unauthenticated → HTTP 402.',
+          'POST /v1/responses. Same signed receipt as /v1/chat/completions. '
+          + 'Responses API format: send model and input, get the answer plus a public verify_url. '
+          + 'Stateless one-shot. Unauthenticated calls return HTTP 402.',
         tags: ['llm', 'responses-api', 'x402', 'usdc'],
         examples: ['POST /v1/responses with { model, input: "Hello" }'],
       },
@@ -73,13 +74,13 @@ export function buildAgentCard(baseUrl = '') {
         id: 'a2a-message',
         name: 'A2A paid door',
         description:
-          'POST /a2a-message is the A2A card URL. Same x402 floor and chat fulfillment as '
-          + '/v1/chat/completions. Returns a signed receipt: hub, model, amount, verify_url. '
+          'POST /a2a-message is the address on the A2A agent card. Send the same body as chat completions '
+          + '(model and messages). Returns a signed receipt: hub, model, amount, verify_url. '
           + 'No account. No API key. A wallet that can pay the 402 is enough. '
           + 'You hold hub, model, and amount. Unauthenticated POST {} returns HTTP 402. '
           + 'Collected rows are bookable via GET|POST /v1/agents/:agent_id/book.',
         tags: ['a2a', 'x402', 'usdc', 'llm'],
-        examples: ['POST /a2a-message with { model, messages } — same body as /v1/chat/completions'],
+        examples: ['POST /a2a-message with { model, messages }. Same body as /v1/chat/completions'],
       },
       {
         id: 'register-agent',

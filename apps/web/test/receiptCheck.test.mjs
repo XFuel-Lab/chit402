@@ -46,7 +46,7 @@ test('400 and 413 are an input error, not INVALID', () => {
   assert.equal(/INVALID/.test(large.lines.join('\n')), false);
   assert.equal(large.overall === 'INVALID', false);
   assert.deepEqual(bad.accepted, ['receipt JSON', 'a chit- id', 'a verify link']);
-  assert.equal(bad.example, 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15');
+  assert.equal(bad.example, 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15');
   assert.equal(bad.hint, 'Paste receipt JSON, a chit- or xfuel- id, or a verify link.');
   assert.equal(bad.lines.includes(bad.hint), false);
 });

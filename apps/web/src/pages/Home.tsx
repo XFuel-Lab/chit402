@@ -17,7 +17,7 @@ const FETCH = `const res = await fetch('${API_V1}/chat/completions', {
 });
 // 402 until X-PAYMENT / x402 settle — use chit402-sdk or wallet payer`;
 
-const HERO_RECEIPT_URL = 'https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15'
+const HERO_RECEIPT_URL = 'https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15'
 
 export default function Home() {
   return (

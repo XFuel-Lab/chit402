@@ -591,8 +591,9 @@ export async function runX402Handshake(req, {
     const activeStore = store || getActiveChallengeStore() || challengeStore;
     const issueBlock = await readHeadBlock(evmRpcUrlFor(cfg.network, cfg), 250);
     // Variant B is the chat door only. Exact pathname, not isV1Chat
-    // (that helper also matches /a2a-message). Other doors keep the
-    // default description inside buildPaymentChallenge.
+    // (that helper also matches /a2a-message). /v1/responses, /a2a-message,
+    // and /task-request set their own descriptions inside buildPaymentChallenge.
+    // Register and the board stamp keep the shared default.
     const challengeFields = {
       taskId,
       maxAmountRequired: charge,

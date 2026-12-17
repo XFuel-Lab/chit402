@@ -254,9 +254,36 @@ const RESPONSES_OUTPUT_EXAMPLE = {
 };
 
 /** 402 resource.description for the exact /v1/responses door. */
-const RESPONSES_RESOURCE_DESCRIPTION = 'POST /v1/responses. Pay USDC over x402 and get a Responses API result plus a signed receipt with a public verify_url. The body takes model, input, and max_output_tokens. Paying this host is real mainnet USDC.';
+export const RESPONSES_RESOURCE_DESCRIPTION = 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base or Solana.';
+
+/** 402 resource.description for the exact /a2a-message door. */
+export const A2A_RESOURCE_DESCRIPTION = 'Signed receipt for who paid which call. The address on Chit402\'s A2A agent card. Send the same body as chat completions (model and messages), get the answer plus a signed receipt with a public verify_url.';
+
+/** 402 resource.description for the exact /task-request door. */
+export const TASK_REQUEST_RESOURCE_DESCRIPTION = 'Signed receipt for who paid which call. Lower-level task route: send message_type, chain_id, amount and sender, get a task_id and verify_url, then poll /task-status for the result.';
 
 const RESPONSES_PATH = '/v1/responses';
+const A2A_PATH = '/a2a-message';
+const TASK_REQUEST_PATH = '/task-request';
+
+/**
+ * Pathname of a resource URL. Query and hash are ignored.
+ * A relative path is resolved against a dummy origin.
+ * @param {string} resourceUrl
+ * @returns {string}
+ */
+function resourcePathname(resourceUrl) {
+  if (resourceUrl == null || resourceUrl === '') return '';
+  const raw = String(resourceUrl).trim();
+  try {
+    const url = raw.includes('://')
+      ? new URL(raw)
+      : new URL(raw, 'http://listing.invalid');
+    return url.pathname;
+  } catch {
+    return '';
+  }
+}
 
 /**
  * True only when the resource URL pathname is exactly /v1/responses.
@@ -266,16 +293,7 @@ const RESPONSES_PATH = '/v1/responses';
  * @returns {boolean}
  */
 function isResponsesResource(resourceUrl) {
-  if (resourceUrl == null || resourceUrl === '') return false;
-  const raw = String(resourceUrl).trim();
-  try {
-    const url = raw.includes('://')
-      ? new URL(raw)
-      : new URL(raw, 'http://listing.invalid');
-    return url.pathname === RESPONSES_PATH;
-  } catch {
-    return false;
-  }
+  return resourcePathname(resourceUrl) === RESPONSES_PATH;
 }
 
 /**
@@ -1147,27 +1165,34 @@ export async function buildPaymentChallenge(p, opts = {}) {
   const resourceUrl = p.resource || (baseUrl ? `${baseUrl}${resourcePath}` : resourcePath);
   const isV1Chat = resourceUrl.includes('/v1/chat/completions')
     || resourceUrl.includes('/a2a-message');
+  const routePath = resourcePathname(resourceUrl);
   const responsesDoor = isResponsesResource(resourceUrl);
 
   const serviceName = 'Chit402';
   const tags = BAZAAR_DISCOVERY_TAGS;
   const iconUrl = buildIconUrl(baseUrl);
 
-  // Update description when both networks are available.
-  // /v1/responses has its own line. Chat, /a2a-message, and /task-request
-  // keep the strings below.
+  // Per-route lines for responses, A2A, and task-request.
+  // Chat completions is Variant B, set by the handshake.
+  // Register and the board stamp keep the shared default below.
   const solanaEnabled = p.solana?.enabled && p.solana?.payTo;
-  const description = p.description || (responsesDoor
+  const sharedDefault = solanaEnabled
+    ? 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+      + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
+      + 'Paying this host is real mainnet USDC.'
+    : 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
+      + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
+      + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
+      + 'Paying this host is real mainnet USDC.';
+  const routeDescription = responsesDoor
     ? RESPONSES_RESOURCE_DESCRIPTION
-    : (solanaEnabled
-      ? 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-        + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-        + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
-        + 'Paying this host is real mainnet USDC.'
-      : 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-        + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-        + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
-        + 'Paying this host is real mainnet USDC.'));
+    : routePath === A2A_PATH
+      ? A2A_RESOURCE_DESCRIPTION
+      : routePath === TASK_REQUEST_PATH
+        ? TASK_REQUEST_RESOURCE_DESCRIPTION
+        : sharedDefault;
+  const description = p.description || routeDescription;
 
   const includeBazaar = p.includeBazaar !== false;
   let bazaarOpts;
