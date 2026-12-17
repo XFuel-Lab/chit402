@@ -125,7 +125,9 @@ test('GET /openapi.json is public OpenAPI 3.1 with x-payment-info', async () => 
   const a2a = spec.paths['/a2a-message'].post;
   assert.ok(a2a.responses[402] || a2a.responses['402']);
   assert.equal(a2a['x-payment-info'].price.amount, '0.002');
-  assert.match(a2a.description, /hub, model, and amount/);
+  assert.match(a2a.description, /A2A agent card/);
+  assert.match(a2a.description, /signed receipt/);
+  assert.equal(/[\u2014\u2013]/.test(a2a.description), false);
 });
 
 test('GET /refusal varies on Accept and keeps CORS Origin', async () => {

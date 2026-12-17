@@ -39,29 +39,6 @@ function markerWindow(src, limit) {
   return at < 0 ? '' : src.slice(at, at + limit);
 }
 
-function insertionOf(oldText, newText) {
-  const oldLines = oldText.split('\n');
-  const newLines = newText.split('\n');
-  let index = 0;
-  let gaps = 0;
-  let inGap = false;
-  const extra = [];
-  for (const line of newLines) {
-    if (index < oldLines.length && line === oldLines[index]) {
-      if (inGap) {
-        gaps += 1;
-        inGap = false;
-      }
-      index += 1;
-    } else {
-      inGap = true;
-      extra.push(line);
-    }
-  }
-  if (inGap) gaps += 1;
-  return { consumed: index === oldLines.length, gaps, extra: extra.join('\n') };
-}
-
 async function servedChitBody() {
   const require = createRequire(new URL('../package.json', import.meta.url));
   const esbuild = require('esbuild');
@@ -97,15 +74,20 @@ async function servedChitBody() {
 
 const servedPromise = servedChitBody();
 
-test('pre-change llms.txt lines stay byte-identical around one inserted block', async () => {
-  const prior = readNorm(join(webRoot, 'test/fixtures/llms-expected-668.txt'));
+test('llms.txt keeps the Broadcast section and lists the four doors under Start here', async () => {
   const body = await servedPromise;
-  const inserted = insertionOf(prior, body);
-  assert.ok(inserted.consumed, 'every pre-change llms.txt line appears in order and byte-identical');
-  assert.ok(inserted.gaps === 1, 'the only change is one inserted block');
   assert.ok(
-    /## Already pay OpenRouter\? Keep your route/.test(inserted.extra),
-    'the inserted block is the OpenRouter Broadcast section',
+    /## Already pay OpenRouter\? Keep your route/.test(body),
+    'the OpenRouter Broadcast section stays',
+  );
+  const start = body.match(/## Start here \(chat completions \/ responses\)\n([\s\S]*?)\n## /)?.[1] ?? '';
+  assert.ok(/POST \/v1\/responses/.test(start), 'Start here lists POST /v1/responses');
+  assert.ok(/POST \/v1\/chat\/completions/.test(start), 'Start here lists chat completions');
+  assert.ok(/POST \/a2a-message/.test(start), 'Start here lists the A2A address');
+  assert.ok(/POST \/task-request/.test(start), 'Start here names the task route');
+  assert.ok(
+    /Call it like an OpenAI API \(default\): Chat completions \(POST \/v1\/chat\/completions\), Responses \(POST \/v1\/responses\); Other ways in: A2A agent card address \(POST \/a2a-message\), Task with status check \(POST \/task-request\); All four return the same signed receipt: who paid which call\./.test(start),
+    'Start here names the four doors',
   );
 });
 

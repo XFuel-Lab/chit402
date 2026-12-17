@@ -174,14 +174,17 @@ test('POST /task-request (no payment) → 402 with dual accepts', async () => {
   assert.equal(body.accepts[1].network, 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'Solana');
 });
 
-test('resource.description mentions USDC', async () => {
+test('resource.description is the task route line and accepts list both rails', async () => {
   const res = await realFetch(`${base}/task-request`);
   const body = await res.json();
-  assert.ok(
-    body.resource?.description?.includes('USDC') || body.resource?.description?.includes('Base'),
-    'description mentions USDC or Base'
+  assert.equal(
+    body.resource?.description,
+    'Signed receipt for who paid which call. Lower-level task route: send message_type, chain_id, amount and sender, get a task_id and verify_url, then poll /task-status for the result.',
   );
+  assert.equal(/[\u2014\u2013]/.test(body.resource.description), false);
   assert.equal(body.accepts.length, 2, 'dual accepts present');
+  assert.equal(body.accepts[0].network, 'eip155:8453');
+  assert.ok(String(body.accepts[1].network).startsWith('solana'));
 });
 
 test('PAYMENT-REQUIRED header is set on 402', async () => {

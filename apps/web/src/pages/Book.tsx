@@ -1144,7 +1144,7 @@ export default function Book() {
             <p>
               <strong>What it does not prove.</strong> The issuer signature does not by itself prove
               the USDC transfer. Check a receipt with <code>npx chit402-verify</code> and its URL, for example{' '}
-              <code>npx chit402-verify &quot;https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15&quot;</code>.
+              <code>npx chit402-verify &quot;https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15&quot;</code>.
               The on-chain check is part of that command. On this receipt it prints VERIFIED_PUBLIC
               and exits 0. The payer is not claimed. It does not prove the model computed the answer.
               Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected. A settlement proof covers settlement, not model correctness.
@@ -1159,7 +1159,7 @@ export default function Book() {
               Solana.{' '}
               <a href="https://api.chit402.com/v1/receipts/tree/head">Today&apos;s head</a> names both
               anchors. chit402-verify 0.4.11 checks that anchor inside{' '}
-              <code>npx chit402-verify &quot;https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15&quot;</code>.
+              <code>npx chit402-verify &quot;https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15&quot;</code>.
             </p>
             <p>
               <strong>Signed refusal.</strong> A blocked spend can come back as a signed refusal,
@@ -1172,8 +1172,8 @@ export default function Book() {
               <strong>Not a router.</strong> {productName} is not a router and not a model shop. The
               book is the last-N collected rows for the session that holds it. A live example that
               returns 200 is{' '}
-              <a href="https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15">
-                xfuel-3155b7d8
+              <a href="https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15">
+                chit-3155b7d8
               </a>
               .
             </p>

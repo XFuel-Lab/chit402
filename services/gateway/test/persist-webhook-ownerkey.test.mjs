@@ -1482,12 +1482,12 @@ test('16 source pins the writer, the stores, and the llms text', () => {
   const llmsBody = server.slice(server.indexOf('`', llmsStart) + 1, server.indexOf('`;', llmsStart));
   assert.equal(
     crypto.createHash('sha256').update(llmsBody).digest('hex'),
-    '5517f72c523b1110d7ae8049be1000b178ef38a89c5df61f60b9505e8f8d5ef5',
+    '37300406d5938ff5399234f1e04c4edad51dc9cbd949fb37d7de869a45a43df3',
   );
   const llmsTs = fs.readFileSync(path.join(repoRoot, 'api/llms.txt.ts'));
   const llmsLf = Buffer.from(llmsTs.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
   assert.equal(
     crypto.createHash('sha256').update(llmsLf).digest('hex'),
-    'bf1eb5f5c572bec866cc410bff15ded0a022a5da180f7ba4272f34d5a953c7c9',
+    '8ac5826e947c87acd7a4e6ec1e9b481d40c0fe4b84d5c143b9a71d45cb98b899',
   );
 });

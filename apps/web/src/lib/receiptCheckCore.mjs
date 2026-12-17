@@ -5,7 +5,7 @@ export function receiptCheckBody(input) {
 
 const INPUT_ERROR_TITLE = "Couldn't read that input.";
 const INPUT_HINT = 'Paste receipt JSON, a chit- or xfuel- id, or a verify link.';
-const EXAMPLE = 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const EXAMPLE = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const ACCEPTED = ['receipt JSON', 'a chit- id', 'a verify link'];
 const TOO_LARGE = 'Receipt input is too large.';
 const SHORTER = 'Paste a shorter receipt, or a chit- or xfuel- id, or a verify link.';

@@ -1,5 +1,5 @@
 /** Live collected receipt used in marketing specimens (Bankr-class Base agent door). */
-export const LIVE_RECEIPT_TASK_ID = 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+export const LIVE_RECEIPT_TASK_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 
 export const LIVE_RECEIPT_VERIFY_URL = `https://api.chit402.com/receipt/${LIVE_RECEIPT_TASK_ID}`;
 
