@@ -132,6 +132,7 @@ import {
   byTxLocation,
   lookupLegacyPayment,
   receiptGetAction,
+  trackOf,
 } from './legacy-for-payment.js';
 import { withRefusal, presentRefusal, renderRefusalHtml, renderRefusalNotFound } from './refusal-receipt.js';
 import {
@@ -3474,7 +3475,8 @@ export async function createApp() {
       // Redirect to canonical verify_url so the URL shape is consistent.
       // GET /receipt/:id rebuilds a foreign row from its snapshot, including the issuer JWS.
       const canonicalUrl = byTxLocation(task, ledgerRow, baseUrl, fmt);
-      if (task && task.meta && task.meta.receiptTrack === 'v13') {
+      // A v13 ledger row uses this gate even when the task map no longer has it.
+      if (trackOf(task, ledgerRow) === 'v13') {
         if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);
         const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1);
         if (!v13ByTxRedirectAllowed(pendingId)) return sendPublicMissing(res, wantsJson);
@@ -3711,19 +3713,16 @@ export async function createApp() {
         receiptId: rawTaskId,
         paymentHeader: extractPaymentHeader(req).header,
       });
-      if (housePending && wantsJson) {
-        if (housePending.retryAfter != null) res.set('Retry-After', String(housePending.retryAfter));
-        return res.status(housePending.status).json(housePending.body);
-      }
       if (housePending) {
         const claim = housePending.publicClaim;
-        const html = renderPublicAnchorPage(claim);
-        if (!html) {
-          if (!claim || claim.kind !== 'retired') return sendPublicMissing(res, false);
-          res.status(housePending.status);
-          res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
-          return res.type('html').send('<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
+        const publicKind = claim && (claim.kind === 'anchored' || claim.kind === 'pending');
+        if (!publicKind) return sendPublicMissing(res, wantsJson);
+        if (wantsJson) {
+          if (housePending.retryAfter != null) res.set('Retry-After', String(housePending.retryAfter));
+          return res.status(housePending.status).json(housePending.body);
         }
+        const html = renderPublicAnchorPage(claim);
+        if (!html) return sendPublicMissing(res, false);
         res.status(claim.status);
         if (claim.retryAfter != null) res.set('Retry-After', String(claim.retryAfter));
         res.set('Content-Security-Policy', RECEIPT_HTML_CSP);

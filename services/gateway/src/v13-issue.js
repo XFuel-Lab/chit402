@@ -1095,15 +1095,13 @@ function publicPageLines(kind, pendingId) {
 /**
  * Public anchor claim for one intake row. Anchored, or not anchored yet.
  * The JSON body and the HTML lines both come from this function.
- * Every non-released row uses the same pending body. finality on that body
- * is the word pending.
+ * A retired row and a bad pending id have no public claim.
+ * Every other non-released row uses the same pending body. finality on that
+ * body is the word pending.
  */
 export function publicAnchorClaim(row, released) {
   if (!row || typeof row.pendingId !== 'string' || !PUBLIC_PENDING_ID.test(row.pendingId)) return null;
-  if (houseRowRetired(row)) {
-    const answer = retiredAnswer(row);
-    return { kind: 'retired', status: answer.status, retryAfter: null, body: answer.body };
-  }
+  if (houseRowRetired(row)) return null;
   const finality = publicFinality(row);
   if (released) {
     return {

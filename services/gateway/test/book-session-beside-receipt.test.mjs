@@ -412,9 +412,9 @@ test('A-T10 v13 issuance files are unchanged', () => {
   // The served record updates the line, the rebook, and the signed output claim.
   // These pins are the file bytes. Flag-off response bytes stay on the main golden.
   const V13_CONTENT_PIN = {
-    'services/gateway/src/v13-issue.js': '1b49a9bfa85cbc8a61e67ad0dedc9c3b3217542d1a8e51858026825f6817d48c',
+    'services/gateway/src/v13-issue.js': '98e1577a256078fa63d9358fca190ec07d37989d5d9fab401270bc9fc8a7a6c0',
     'services/gateway/test/v13-rebook-resign.test.mjs': '862e80af0d9ca2429414748b144698bc8f9a8c14f6467c92adbd582dc274d506',
-    'services/gateway/test/v13-public-anchor.test.mjs': 'c6d844002d408257c5ede4f7218f76bd61dd754d8ddc3ffd6e20b92952e1aa56',
+    'services/gateway/test/v13-public-anchor.test.mjs': 'ccad55deecae66c2faa62a99e70514095bfe46ec6efc508d93d412bb4681fc78',
     'services/gateway/src/v13-anchor-scheduler.js': '5d7df7ecccba0f466d5677bb4b370e08c3a6ea77dd15d82f3e0f45835bf1e66e',
     'services/gateway/test/v13-anchor-scheduler.test.mjs': '7f4ef85ef32832b6795c8e34520ededfc40e0a330bf8e11e61f6170f45488429',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',

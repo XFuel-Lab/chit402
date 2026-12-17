@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { openStore } from '../../chit-store/store.js';
 import { RECEIPT_HTML_CSP } from '../src/receipt-shell.js';
-import { releasedReceipt, setV13Runtime } from '../src/v13-issue.js';
+import { publicAnchorClaim, releasedReceipt, renderPublicAnchorPage, setV13Runtime } from '../src/v13-issue.js';
 import { peekIssuerSigner, resetIssuerSigner } from '../src/issuer-signer-state.js';
 import { _setIssuerSignerForTest } from '../src/issuer-signer.js';
 import { getAIListener, initAIListener } from '../src/ai-listener.js';
@@ -37,6 +37,7 @@ const SALT = 'cd'.repeat(32);
 const CANARIES = [TX, AMOUNT, PAYER, PAY_TO, String(HOUR), String(EPOCH_MARK), String(DEADLINE), SALT, 'aaa.bbb.ccc'];
 
 let server;
+let httpApp;
 let base;
 let signs = 0;
 
@@ -54,6 +55,7 @@ before(async () => {
   });
   const { createApp } = await import('../src/server.js');
   const app = await createApp();
+  httpApp = app;
   server = await new Promise((resolve) => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
   });
@@ -634,6 +636,117 @@ test('G11 an unreadable intake is the same miss as an unknown id', async () => {
     assert.equal(garbledTx.headers.get('location'), null);
   } finally {
     getAIListener().activeTasks.delete('task-broken');
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('public claim guards return null and a retired id is a generic miss', async () => {
+  const id = 'b8'.repeat(16);
+  const retiredId = 'b9'.repeat(16);
+  assert.equal(publicAnchorClaim({ pendingId: 'AB'.repeat(16), state: 'pending_anchor' }, false), null);
+  assert.equal(publicAnchorClaim({ pendingId: 'ab'.repeat(15), state: 'pending_anchor' }, false), null);
+  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired', retiredReason: 'legacy_receipt_exists' }, false), null);
+  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired' }, true), null);
+
+  const pending = publicAnchorClaim(row({ pendingId: id, state: 'refund_owed' }), false);
+  const anchored = publicAnchorClaim(row({ pendingId: id, state: 'pending_anchor' }), true);
+  assert.equal(typeof renderPublicAnchorPage(pending), 'string');
+  assert.equal(typeof renderPublicAnchorPage(anchored), 'string');
+  assert.equal(renderPublicAnchorPage(null), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, kind: 'retired' }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, body: { ...pending.body, pending_id: 'AB'.repeat(16) } }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, body: { ...pending.body, state: 'released' } }), null);
+  assert.equal(renderPublicAnchorPage({ ...anchored, body: { ...anchored.body, state: 'pending_anchor' } }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [`NO ${id}`, ...pending.lines.slice(1)] }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [] }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: 'ID' }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [pending.lines[0], null] }), null);
+
+  const box = world();
+  try {
+    writeRows(box.dir, [row({
+      pendingId: retiredId,
+      state: 'retired',
+      retiredReason: 'legacy_receipt_exists',
+      txHash: TX,
+    })]);
+    use(box);
+    const unknown = await hit(`/receipt/${'ab'.repeat(16)}`, jsonHeaders());
+    for (const headers of [jsonHeaders(), { accept: 'text/html' }]) {
+      const retired = await hit(`/receipt/${retiredId}`, headers);
+      const miss = await hit(`/receipt/${'ab'.repeat(16)}`, headers);
+      assert.equal(retired.status, 404);
+      assert.deepEqual(shape(retired), shape(miss));
+      assert.equal(retired.text.includes('retired'), false);
+      assert.equal(retired.text.includes('legacy_receipt_exists'), false);
+      assert.equal(retired.text.includes(TX), false);
+    }
+    assert.equal(unknown.status, 404);
+  } finally {
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('by-tx follows the ledger track when the task map has no row', async () => {
+  const box = world();
+  const txHidden = createHash('sha256').update('public-anchor-evicted-hidden').digest('hex');
+  const txReleased = createHash('sha256').update('public-anchor-evicted-released').digest('hex');
+  const txPlain = createHash('sha256').update('public-anchor-evicted-plain').digest('hex');
+  const hiddenId = 'd1'.repeat(16);
+  const releasedId = 'd2'.repeat(16);
+  const planted = [];
+  const ledger = httpApp.locals.__test.usageSettled;
+  try {
+    const releasedRow = row({ pendingId: releasedId, receiptId: 'f7'.repeat(16), epoch: 1 });
+    writeRows(box.dir, [
+      row({ pendingId: hiddenId, state: 'refund_owed' }),
+      releasedRow,
+    ]);
+    box.store.epochs.set('1', {
+      epoch: 1, released: true, hourStart: 0, size: 1,
+      root: 'ab'.repeat(32), stateRoot: 'cd'.repeat(32),
+    });
+    box.store.receipts.set(releasedRow.receiptId, {
+      id: releasedRow.receiptId, bookId: BOOK.id, epoch: 1, index: 0, line: releasedRow.line,
+      proof: [], epochProof: '00'.repeat(32), paymentProof: '00'.repeat(32),
+      saltedBook: '11'.repeat(32), slotKey: '22'.repeat(32), slotValue: '33'.repeat(32),
+      slotProof: '44'.repeat(32),
+    });
+    use(box);
+    const remember = (taskId, tx) => {
+      const entry = {
+        task_id: taskId,
+        payment_ref: `base:0x${tx}`,
+        receipt_track: 'v13',
+        agent_id: 1,
+        collected: true,
+      };
+      ledger._remember(entry, { persist: false, notify: false });
+      planted.push(entry);
+    };
+    remember(hiddenId, txHidden);
+    remember(releasedId, txReleased);
+    remember('task-evicted-plain', txPlain);
+    assert.equal(getAIListener().activeTasks.get(hiddenId), undefined);
+    assert.equal(getAIListener().activeTasks.get(releasedId), undefined);
+    assert.equal(getAIListener().activeTasks.get('task-evicted-plain'), undefined);
+    const unknown = await hit(`/receipt/by-tx?tx=0x${createHash('sha256').update('public-anchor-evicted-unknown').digest('hex')}`, jsonHeaders(), { redirect: 'manual' });
+    const hidden = await hit(`/receipt/by-tx?tx=0x${txHidden}`, jsonHeaders(), { redirect: 'manual' });
+    const plain = await hit(`/receipt/by-tx?tx=0x${txPlain}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(hidden.status, 404);
+    assert.equal(plain.status, 404);
+    assert.deepEqual(shape(hidden), shape(unknown));
+    assert.deepEqual(shape(plain), shape(unknown));
+    assert.equal(hidden.headers.get('location'), null);
+    assert.equal(plain.headers.get('location'), null);
+    assert.equal(hidden.text.includes('track_orphan'), false);
+    const released = await hit(`/receipt/by-tx?tx=0x${txReleased}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(released.status, 302);
+    assert.match(released.headers.get('location') || '', new RegExp(`/receipt/${releasedId}$`));
+  } finally {
+    for (const entry of planted) ledger._forget(entry);
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
   }
