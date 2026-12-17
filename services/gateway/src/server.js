@@ -4579,11 +4579,19 @@ export async function createApp() {
     res.type('image/svg+xml; charset=utf-8').send(XFUEL_ICON_SVG);
   });
 
-  // Featured directory icon. Exact path only: no directory static, no
-  // request data in the file path. Other methods are 405. Express serves
+  // Featured directory icon. Same approved raster on each exact path so
+  // browsers and directories that fetch /favicon.ico (and apple-touch-icon)
+  // get the receipt-stub mark. No directory static, no request data in the
+  // file path, no auth, no payment. Other methods are 405. Express serves
   // HEAD from GET; the handler also ends HEAD with an empty body.
+  const CHIT402_ICON_PNG_ROUTES = new Set([
+    '/chit402-icon.png',
+    '/favicon.ico',
+    '/apple-touch-icon.png',
+  ]);
+
   function sendChit402IconPng(req, res) {
-    if (req.path !== '/chit402-icon.png') {
+    if (!CHIT402_ICON_PNG_ROUTES.has(req.path)) {
       res.set('X-Content-Type-Options', 'nosniff');
       return res.status(404).type('text/plain; charset=utf-8').send('Not Found');
     }
@@ -4600,8 +4608,10 @@ export async function createApp() {
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).end(CHIT402_ICON_PNG);
   }
-  app.get('/chit402-icon.png', sendChit402IconPng);
-  app.all('/chit402-icon.png', sendChit402IconPng);
+  for (const iconPath of CHIT402_ICON_PNG_ROUTES) {
+    app.get(iconPath, sendChit402IconPng);
+    app.all(iconPath, sendChit402IconPng);
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // GET /.well-known/x402 — x402 Bazaar discovery manifest (public, no auth)
