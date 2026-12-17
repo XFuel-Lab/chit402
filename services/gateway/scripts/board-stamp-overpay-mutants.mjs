@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const TIMEOUT_MS = 30_000;
+const TIMEOUT_MS = 45_000;
 const tests = [
   'test/board-posts.test.mjs',
   'test/board-jobs.test.mjs',
@@ -23,6 +23,8 @@ const FILES = [
   'src/board-jobs.js',
   'src/board-routes.js',
   'src/board-job-routes.js',
+  'src/x402-server.js',
+  'src/x402-settle.js',
 ];
 
 const originals = new Map(FILES.map((file) => [file, readFileSync(join(root, file))]));
@@ -102,7 +104,7 @@ function runTests() {
       clearTimeout(timer);
       if (activePid === child.pid) activePid = 0;
       const match = out.match(/^not ok \d+ - (.+)$/m);
-      resolve({ ...result, killing: match ? match[1].trim() : null });
+      resolve({ ...result, out, killing: match ? match[1].trim() : null });
     };
     const timer = setTimeout(() => {
       killGroup(child.pid);
@@ -539,6 +541,78 @@ ${MARK_CALL}
   return { ok: true };`,
     required: true,
   },
+  {
+    name: 'lookup returns the quote instead of the settled amount',
+    file: 'src/x402-settle.js',
+    from: '  return { paymentRef: decision.paymentRef, amount: String(settlement.amount), payer };',
+    to: '  return { paymentRef: decision.paymentRef, amount: String(rec.amount), payer };',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'lookup drops the settled amount',
+    file: 'src/x402-settle.js',
+    from: '  return { paymentRef: decision.paymentRef, amount: String(settlement.amount), payer };',
+    to: '  return { paymentRef: decision.paymentRef, payer };',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'stamp attempt drops the settled amount',
+    file: 'src/x402-server.js',
+    from: '      settledAmount: replay.amount,\n',
+    to: '',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'lookup ignores the settled route',
+    file: 'src/x402-settle.js',
+    from: '  if (!resourceHave || !want || resourceHave !== want) return null;\n',
+    to: '',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'a missing stamp row rejects an overpay',
+    file: 'src/board-posts.js',
+    from: "  if (!row || row.event !== 'board_stamp') return true;\n",
+    to: '',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'recovered post omits the task id',
+    file: 'src/board-jobs.js',
+    from: '      taskId: `board-job-${recoveredId}`,\n',
+    to: '',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'recovered post names an unbound job id',
+    file: 'src/board-jobs.js',
+    from: 'taskId: `board-job-${recoveredId}`',
+    to: 'taskId: `board-job-${id}`',
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'recovered post omits the board job id',
+    file: 'src/board-jobs.js',
+    from: "board: { job_id: recoveredId, type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash }",
+    to: "board: { type: 'job', phase: 'open', job_spec_hash: job.job_spec_hash }",
+    required: true,
+    strict: true,
+  },
+  {
+    name: 'recovered post names an unbound board job id',
+    file: 'src/board-jobs.js',
+    from: 'job_id: recoveredId',
+    to: 'job_id: id',
+    required: true,
+    strict: true,
+  },
 ];
 
 function catchMutant(file, route, message, suffix, holdCall = 'holdPersistFailure(res, err, req)') {
@@ -564,7 +638,7 @@ catchMutant('src/board-job-routes.js', 'bid', 'Board bid failed', '    }\n  });\
 const commentOrBlank = /^\s*$|^\s*\/\*|^\s*\*|^\s*\/\//;
 const braceOnly = /^\s*[{}]\s*$|^\s*\}\);?\s*$/;
 
-function pushLine(file, lineNo, fromLine, toLine, name) {
+function pushLine(file, lineNo, fromLine, toLine, name, extra = {}) {
   const lines = originals.get(file).toString('utf8').split('\n');
   if (lines[lineNo - 1] !== fromLine) return;
   const nextLines = lines.slice();
@@ -580,6 +654,7 @@ function pushLine(file, lineNo, fromLine, toLine, name) {
     from: fromLine,
     to: toLine,
     byLine: true,
+    ...extra,
   });
 }
 
@@ -610,6 +685,40 @@ stampLines.forEach((line, index) => {
   }
 });
 
+function coverLines(file, startText, endText) {
+  const lines = originals.get(file).toString('utf8').split('\n');
+  const start = lines.findIndex((line) => line.includes(startText));
+  const end = lines.findIndex((line, index) => index > start && line.includes(endText));
+  if (start < 0 || end < 0) throw new Error(`range ${file} ${startText}`);
+  const flips = [
+    ['!==', '==='],
+    ['===', '!=='],
+    ['&&', '||'],
+    ['||', '&&'],
+  ];
+  for (let index = start; index < end; index += 1) {
+    const line = lines[index];
+    const lineNo = index + 1;
+    if (commentOrBlank.test(line) || braceOnly.test(line)) continue;
+    pushLine(file, lineNo, line, '', `delete ${file}:${lineNo}`, { strict: true });
+    for (const [fromOp, toOp] of flips) {
+      if (!line.includes(fromOp)) continue;
+      pushLine(
+        file,
+        lineNo,
+        line,
+        line.replace(fromOp, toOp),
+        `flip ${file}:${lineNo} ${fromOp} to ${toOp}`,
+        { strict: true },
+      );
+    }
+  }
+}
+
+coverLines('src/x402-settle.js', 'export function settledReplayDecision', 'export async function sweepSolanaHolds');
+coverLines('src/x402-server.js', 'export function withStampAttempt', 'Price a task in USDC');
+coverLines('src/board-posts.js', 'export function boardStampAcceptsOverpay', 'function recordOwed');
+
 const EQUIVALENT = new Map([
   ['delete src/stamp-overpay.js:37', 'samePayment is only called with a row, and a missing ref does not equal a stored ref'],
   ['flip src/stamp-overpay.js:37 || to &&', 'a present row does not take the empty-row return'],
@@ -625,7 +734,6 @@ const EQUIVALENT = new Map([
   ['delete src/stamp-overpay.js:127', 'the stamp row already carries the payment ref, which the existing helper copies onto the state line'],
   ['flip src/stamp-overpay.js:149 && to ||', 'the state-line error carries a string payment ref on this path'],
   ['delete src/stamp-overpay.js:28', 'callers pass a stamp task id'],
-  ['flip src/stamp-overpay.js:45 && to ||', 'a string payer is unchanged, and an empty payer is dropped again before the state line'],
   ['delete src/stamp-overpay.js:53', 'a waived stamp has no digit amount, so the next check returns'],
   ['flip src/stamp-overpay.js:129 && to ||', 'the helper returns an object, so the pending entry is still dropped'],
   ['delete src/stamp-overpay.js:130', 'the owed line is already written; recordOwed and recordJobOwed use this return only to drop the in-memory first-amount key, which the ledger does not read'],
@@ -633,6 +741,11 @@ const EQUIVALENT = new Map([
   ['delete src/stamp-overpay.js:133', 'the only throw after the pending entry is stored is the state-line persist failure, which keeps it'],
   ['flip src/stamp-overpay.js:147 || to &&', 'a caught error is an object, and the hold still requires the owed-line flag'],
   ['delete src/stamp-overpay.js:159', 'the hold handle does not throw on this path, so the fallback is not used'],
+  ['delete src/x402-settle.js:522', 'an empty or non-string header has no digest, so the hash check returns null'],
+  ['flip src/x402-settle.js:522 || to &&', 'an empty or non-string header has no digest, so the hash check returns null'],
+  ['flip src/x402-settle.js:532 || to &&', 'the remaining route inequality still rejects a different path'],
+  ['delete src/x402-settle.js:534', 'a challenge amount with no issued units fails the quote comparison'],
+  ['flip src/x402-server.js:131 || to &&', 'the route comparison uses the path, so dropping the base from the resource string still matches'],
 ]);
 
 const seen = new Set();
@@ -681,12 +794,17 @@ for (const mutant of unique) {
   const result = await runTests();
   const row = { name: mutant.name, killing: result.killing || (result.timedOut ? 'timeout' : 'non-zero') };
   const equivalentReason = mutant.equivalentReason || EQUIVALENT.get(mutant.name);
+  const asserted = /code:\s*'ERR_ASSERTION'/.test(result.out || '') || /AssertionError/.test(result.out || '');
+  const threw = !asserted && /(?:TypeError|ReferenceError)/.test(result.out || '');
   if (result.code === 0 && equivalentReason) {
     equivalent.push({ ...row, reason: equivalentReason });
     console.log(`equivalent ${mutant.name}`);
   } else if (result.code === 0) {
     survived.push(row);
     console.log(`survived ${mutant.name}`);
+  } else if (threw) {
+    survived.push({ ...row, killing: `throw survivor: ${row.killing}` });
+    console.log(`survived ${mutant.name} (throw, not an assertion) :: ${row.killing}`);
   } else {
     killed.push(row);
     console.log(`killed ${mutant.name} :: ${row.killing}`);
@@ -708,7 +826,8 @@ console.log(`survived ${survived.length}`);
 for (const row of survived) console.log(`  survived: ${row.name} :: ${row.killing}`);
 console.log(`equivalent ${equivalent.length}`);
 for (const row of equivalent) console.log(`  equivalent: ${row.name} :: ${row.reason}`);
-console.log(`new/changed mutation score ${killed.length}/${scored} = ${(score * 100).toFixed(1)}%`);
+console.log(`strict mutation score ${killed.length}/${scored} = ${(score * 100).toFixed(1)}% (${survived.length} survived, ${equivalent.length} equivalent)`);
+console.log('TypeError and ReferenceError deaths are counted as survivors');
 console.log('the ingest path is tracked separately');
 if (drifted.length) {
   console.log(`hash mismatch: ${drifted.join(', ')}`);
@@ -716,4 +835,7 @@ if (drifted.length) {
 }
 console.log('hashes match');
 const requiredMiss = unique.filter((item) => item.required && !item.equivalentReason && !killed.some((row) => row.name === item.name));
+if (requiredMiss.length) {
+  for (const item of requiredMiss) console.log(`required survived: ${item.name}`);
+}
 if (requiredMiss.length || score < 0.9) process.exit(1);
