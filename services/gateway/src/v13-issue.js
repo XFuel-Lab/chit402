@@ -1064,9 +1064,40 @@ function paymentHolder(row, paymentHeader) {
   }
 }
 
+const PUBLIC_VERIFY_CMD = 'npx chit402-verify &lt;receipt-file&gt;';
+
+function idLine(pendingId) {
+  return `ID ${pendingId}`;
+}
+
+/**
+ * Fixed page lines for one public claim. The id is the 32-hex pending id
+ * from that claim. Nothing else from the row is written here.
+ */
+function publicPageLines(kind, pendingId) {
+  if (kind === 'anchored') {
+    return [
+      idLine(pendingId),
+      'Anchor: anchored',
+      'Chit402 reports this receipt is anchored on Base.',
+      `Check it yourself: ${PUBLIC_VERIFY_CMD}`,
+    ];
+  }
+  return [
+    idLine(pendingId),
+    'Anchor: not anchored yet',
+    'Chit402 reports this payment has no anchored receipt yet.',
+    'Reload this page.',
+    `${PUBLIC_VERIFY_CMD} (the payer holds the file)`,
+  ];
+}
+
 /**
  * Public anchor claim for one intake row. Anchored, or not anchored yet.
- * A non-holder JSON body and the HTML page both use this object.
+ * The JSON body and the HTML lines both come from this function.
+ * A bad pending id has no public claim. A retired row keeps the retired answer.
+ * Every other non-released row uses the same pending body. finality on that
+ * body is the word pending.
  */
 export function publicAnchorClaim(row, released) {
   if (!row || typeof row.pendingId !== 'string' || !PUBLIC_PENDING_ID.test(row.pendingId)) return null;
@@ -1081,25 +1112,33 @@ export function publicAnchorClaim(row, released) {
       status: 200,
       retryAfter: null,
       body: attachStage({ state: 'released', finality, pending_id: row.pendingId }, row),
+      lines: publicPageLines('anchored', row.pendingId),
     };
   }
   return {
     kind: 'pending',
     status: 202,
     retryAfter: 30,
-    body: { state: 'pending_anchor', pending_id: row.pendingId },
+    body: { state: 'pending_anchor', finality: 'pending', pending_id: row.pendingId },
+    lines: publicPageLines('pending', row.pendingId),
   };
 }
 
-/** Fixed sentences. The pending id is checked and is not written into the page. */
+/** Render the claim lines. The pending id is checked before it is written. */
 export function renderPublicAnchorPage(claim) {
   if (!claim || (claim.kind !== 'anchored' && claim.kind !== 'pending')) return null;
   const id = claim.body && claim.body.pending_id;
   if (typeof id !== 'string' || !PUBLIC_PENDING_ID.test(id)) return null;
-  const sentence = claim.kind === 'anchored'
-    ? 'Anchor: anchored. Chit402 reports this receipt is anchored on Base. Check it yourself: npx chit402-verify &lt;receipt-file&gt;.'
-    : 'Anchor: not anchored yet. Chit402 reports this payment has no anchored receipt yet. Reload this page.';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;
+  const expectedState = claim.kind === 'anchored' ? 'released' : 'pending_anchor';
+  if (!claim.body || claim.body.state !== expectedState) return null;
+  const lines = claim.lines;
+  if (!Array.isArray(lines) || lines.length === 0 || lines[0] !== idLine(id)) return null;
+  let inner = '';
+  for (const line of lines) {
+    if (typeof line !== 'string') return null;
+    inner += `<p>${line}</p>`;
+  }
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body>${inner}</body></html>`;
 }
 
 function gatePendingId(pendingId) {

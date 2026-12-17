@@ -84,7 +84,7 @@ Retry headers after 402: `X-PAYMENT` + nonce, or `PAYMENT-SIGNATURE` (CDP v2).
 |--------|------|-------|
 | `GET` | `/receipt/:taskId` | HTML receipt page |
 | `GET` | `/receipt/:taskId?format=json` | JSON envelope + `issuer_signature` |
-| `GET` | `/receipt/by-tx?tx=<hash>` | Same answer as an unknown transaction until the receipt is released, then it names that receipt. The public receipt is 202 and says not anchored yet (no stage, no finality) until it is anchored. |
+| `GET` | `/receipt/by-tx?tx=<hash>` | Same answer as an unknown transaction until the receipt is released, then it names that receipt. The public receipt is 202 `{state: pending_anchor, finality: pending, pending_id}` and says not anchored yet (no stage) until it is anchored. |
 | `GET` | `/.well-known/jwks.json` | ES256 issuer keys (JWKS fallback) |
 
 ## Issuer signature envelope (v3)

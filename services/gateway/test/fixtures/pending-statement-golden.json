@@ -53,11 +53,13 @@
   "no_header_get": {
     "status": 202,
     "keys": [
+      "finality",
       "pending_id",
       "state"
     ],
     "body": {
       "state": "pending_anchor",
+      "finality": "pending",
       "pending_id": "<id>"
     }
   },

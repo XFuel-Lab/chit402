@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { openStore } from '../../chit-store/store.js';
 import { RECEIPT_HTML_CSP } from '../src/receipt-shell.js';
-import { releasedReceipt, setV13Runtime } from '../src/v13-issue.js';
+import { publicAnchorClaim, releasedReceipt, renderPublicAnchorPage, setV13Runtime } from '../src/v13-issue.js';
 import { peekIssuerSigner, resetIssuerSigner } from '../src/issuer-signer-state.js';
 import { _setIssuerSignerForTest } from '../src/issuer-signer.js';
 import { getAIListener, initAIListener } from '../src/ai-listener.js';
@@ -37,6 +37,7 @@ const SALT = 'cd'.repeat(32);
 const CANARIES = [TX, AMOUNT, PAYER, PAY_TO, String(HOUR), String(EPOCH_MARK), String(DEADLINE), SALT, 'aaa.bbb.ccc'];
 
 let server;
+let httpApp;
 let base;
 let signs = 0;
 
@@ -54,6 +55,7 @@ before(async () => {
   });
   const { createApp } = await import('../src/server.js');
   const app = await createApp();
+  httpApp = app;
   server = await new Promise((resolve) => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
   });
@@ -138,7 +140,7 @@ function absent(text) {
 }
 
 function publicBody(pendingId) {
-  return { state: 'pending_anchor', pending_id: pendingId };
+  return { state: 'pending_anchor', finality: 'pending', pending_id: pendingId };
 }
 
 test('G1 public JSON is the same for every non-released row', async () => {
@@ -160,7 +162,8 @@ test('G1 public JSON is the same for every non-released row', async () => {
       const res = await hit(`/receipt/${id}`, jsonHeaders());
       assert.equal(res.status, 202);
       assert.equal(res.headers.get('retry-after'), '30');
-      assert.equal(Object.hasOwn(res.body, 'finality'), false);
+      assert.deepEqual(Object.keys(res.body), ['state', 'finality', 'pending_id']);
+      assert.equal(res.body.finality, 'pending');
       assert.equal(Object.hasOwn(res.body, 'stage'), false);
       assert.equal(res.text, JSON.stringify(publicBody(id)));
       absent(res.text);
@@ -197,6 +200,13 @@ test('G2 a holder keeps the exact state and other headers get the public view', 
     assert.equal(heldPending.body.stage, 'awaiting_finality');
     assert.equal(heldPending.body.chit402_pending.jws, 'aaa.bbb.ccc');
     assert.equal(heldPending.body.chit402_pending.anchor_deadline, DEADLINE);
+    assert.equal(Object.hasOwn(heldPending.body, 'anchor_overdue'), false);
+    const heldOverdue = await hit(`/receipt/${ids.overdue}`, jsonHeaders({ 'x-payment': HOLDER }));
+    assert.equal(heldOverdue.status, 202);
+    assert.equal(heldOverdue.body.state, 'pending_anchor');
+    assert.equal(Object.hasOwn(heldOverdue.body, 'anchor_overdue'), false);
+    assert.equal(JSON.stringify(heldOverdue.body).includes('overdue'), false);
+    assert.deepEqual(Object.keys(heldOverdue.body).sort(), Object.keys(heldPending.body).sort());
     const owed = await hit(`/receipt/${ids.owed}`, jsonHeaders({ 'x-payment': HOLDER }));
     assert.equal(owed.status, 409);
     assert.equal(owed.body.state, 'refund_owed');
@@ -285,19 +295,36 @@ test('G4 page and JSON variants agree and carry no seeded payment facts', async 
     assert.equal(accept.text, suffix.text);
     const page = await hit(`/receipt/${pendingId}`, { accept: 'text/html' });
     assert.equal(page.status, 202);
+    assert.equal(page.headers.get('retry-after'), '30');
     absent(page.text);
     absent(accept.text);
-    for (const key of ['txHash', 'amount', 'payer', 'payTo', 'hourStart', 'epoch', 'salt', 'anchor_deadline', 'chit402_pending', 'jws']) {
+    for (const key of ['txHash', 'amount', 'payTo', 'hourStart', 'epoch', 'salt', 'anchor_deadline', 'chit402_pending', 'jws']) {
       assert.equal(page.text.includes(key), false, key);
+      assert.equal(accept.text.includes(key), false, key);
     }
+    assert.equal(accept.text.includes('payer'), false);
+    assert.equal(page.text.includes(PAYER), false);
+    assert.equal(page.text.includes(`ID ${pendingId}`), true);
+    assert.equal(page.text.includes('not anchored yet'), true);
+    assert.equal(accept.body.state, 'pending_anchor');
+    assert.equal(accept.body.pending_id, pendingId);
+    assert.equal(page.text.includes(accept.body.pending_id), true);
     const releasedPage = await hit(`/receipt/${releasedId}`, { accept: 'text/html' });
     const releasedJson = await hit(`/receipt/${releasedId}`, jsonHeaders());
+    const releasedQuery = await hit(`/receipt/${releasedId}?format=json`, { accept: 'text/html' });
+    const releasedSuffix = await hit(`/receipt/${releasedId}.json`, { accept: 'text/html' });
     assert.equal(releasedPage.status, 200);
     assert.equal(releasedJson.status, 200);
+    assert.equal(releasedJson.text, releasedQuery.text);
+    assert.equal(releasedJson.text, releasedSuffix.text);
     absent(releasedPage.text);
     absent(releasedJson.text);
+    assert.equal(releasedPage.text.includes(`ID ${releasedId}`), true);
+    assert.equal(releasedPage.text.includes('Anchor: anchored'), true);
     assert.equal(releasedPage.text.includes('pending_anchor'), false);
     assert.equal(releasedJson.text.includes(String(EPOCH_MARK)), false);
+    assert.equal(releasedJson.body.pending_id, releasedId);
+    assert.equal(releasedPage.text.includes(releasedJson.body.pending_id), true);
   } finally {
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
@@ -312,6 +339,19 @@ test('G5 a receipt read does not sign and a second read matches', async () => {
     use(box);
     const before = signs;
     const signer = peekIssuerSigner();
+    const issueSrc = fs.readFileSync(new URL('../src/v13-issue.js', import.meta.url), 'utf8');
+    const serveSrc = issueSrc.slice(
+      issueSrc.indexOf('export function serveHousePending'),
+      issueSrc.indexOf('export function v13ByTxRedirectAllowed'),
+    );
+    const claimSrc = issueSrc.slice(
+      issueSrc.indexOf('export function publicAnchorClaim'),
+      issueSrc.indexOf('export function renderPublicAnchorPage'),
+    );
+    assert.equal(serveSrc.includes('signJwsAsync'), false);
+    assert.equal(serveSrc.includes('getIssuerSigner'), false);
+    assert.equal(claimSrc.includes('signJwsAsync'), false);
+    assert.equal(claimSrc.includes('getIssuerSigner'), false);
     const first = await hit(`/receipt/${pendingId}`, jsonHeaders());
     const second = await hit(`/receipt/${pendingId}`, jsonHeaders());
     assert.equal(first.status, 202);
@@ -319,7 +359,9 @@ test('G5 a receipt read does not sign and a second read matches', async () => {
     assert.equal(signs, before);
     assert.equal(peekIssuerSigner(), signer);
     const page = await hit(`/receipt/${pendingId}`, { accept: 'text/html' });
+    const pageAgain = await hit(`/receipt/${pendingId}`, { accept: 'text/html' });
     assert.equal(page.status, 202);
+    assert.equal(page.text, pageAgain.text);
     assert.equal(signs, before);
   } finally {
     setV13Runtime(null);
@@ -499,11 +541,17 @@ test('G9 the page names the server claim and does not refresh or promise a refun
     const pending = await hit(`/receipt/${pendingId}`, { accept: 'text/html' });
     assert.match(pending.text, /Reload this page/);
     assert.match(pending.text, /not anchored yet/);
+    assert.match(pending.text, new RegExp(`ID ${pendingId}`));
+    assert.match(pending.text, /npx chit402-verify &lt;receipt-file&gt; \(the payer holds the file\)/);
+    assert.equal(pending.text.includes('<receipt-file>'), false);
+    assert.equal(pending.text.includes('Check it yourself'), false);
     const released = await hit(`/receipt/${releasedId}`, { accept: 'text/html' });
+    assert.match(released.text, new RegExp(`ID ${releasedId}`));
     assert.match(released.text, /Anchor: anchored/);
     assert.match(released.text, /npx chit402-verify &lt;receipt-file&gt;/);
     assert.equal(released.text.includes('<receipt-file>'), false);
     assert.equal(released.text.includes('Reload this page'), false);
+    assert.equal(released.text.includes('the payer holds the file'), false);
   } finally {
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
@@ -588,6 +636,132 @@ test('G11 an unreadable intake is the same miss as an unknown id', async () => {
     assert.equal(garbledTx.headers.get('location'), null);
   } finally {
     getAIListener().activeTasks.delete('task-broken');
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('public claim guards return null and a retired id stays 410', async () => {
+  const id = 'b8'.repeat(16);
+  const retiredId = 'b9'.repeat(16);
+  const badId = 'AB'.repeat(16);
+  assert.equal(publicAnchorClaim({ pendingId: badId, state: 'pending_anchor' }, false), null);
+  assert.equal(publicAnchorClaim({ pendingId: 'ab'.repeat(15), state: 'pending_anchor' }, false), null);
+  const retiredRow = row({
+    pendingId: retiredId,
+    state: 'retired',
+    retiredReason: 'legacy_receipt_exists',
+    txHash: TX,
+  });
+  const retiredClaim = publicAnchorClaim(retiredRow, false);
+  assert.equal(retiredClaim.kind, 'retired');
+  assert.equal(retiredClaim.status, 410);
+  assert.equal(retiredClaim.body.state, 'retired');
+  assert.equal(Object.hasOwn(retiredClaim.body, 'receipt_url'), true);
+  assert.equal(renderPublicAnchorPage(retiredClaim), null);
+  assert.equal(publicAnchorClaim({ pendingId: id, state: 'retired' }, true).kind, 'retired');
+
+  const pending = publicAnchorClaim(row({ pendingId: id, state: 'refund_owed' }), false);
+  const anchored = publicAnchorClaim(row({ pendingId: id, state: 'pending_anchor' }), true);
+  assert.equal(typeof renderPublicAnchorPage(pending), 'string');
+  assert.equal(typeof renderPublicAnchorPage(anchored), 'string');
+  assert.equal(renderPublicAnchorPage(null), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, kind: 'retired' }), null);
+  assert.equal(renderPublicAnchorPage({
+    ...pending,
+    body: { ...pending.body, pending_id: badId },
+    lines: [`ID ${badId}`, ...pending.lines.slice(1)],
+  }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, body: { ...pending.body, state: 'released' } }), null);
+  assert.equal(renderPublicAnchorPage({ ...anchored, body: { ...anchored.body, state: 'pending_anchor' } }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [`NO ${id}`, ...pending.lines.slice(1)] }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [] }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: 'ID' }), null);
+  assert.equal(renderPublicAnchorPage({ ...pending, lines: [pending.lines[0], null] }), null);
+
+  const box = world();
+  try {
+    writeRows(box.dir, [retiredRow]);
+    use(box);
+    const json = await hit(`/receipt/${retiredId}`, jsonHeaders());
+    const held = await hit(`/receipt/${retiredId}`, jsonHeaders({ 'x-payment': HOLDER }));
+    const page = await hit(`/receipt/${retiredId}`, { accept: 'text/html' });
+    assert.equal(json.status, 410);
+    assert.equal(held.status, 410);
+    assert.equal(json.body.state, 'retired');
+    assert.equal(held.body.state, 'retired');
+    assert.equal(Object.hasOwn(json.body, 'receipt_url'), true);
+    assert.equal(Object.hasOwn(held.body, 'receipt_url'), true);
+    assert.equal(page.status, 410);
+    assert.equal(page.text, '<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
+    assert.equal(page.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+  } finally {
+    setV13Runtime(null);
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('by-tx follows the ledger track when the task map has no row', async () => {
+  const box = world();
+  const txHidden = createHash('sha256').update('public-anchor-evicted-hidden').digest('hex');
+  const txReleased = createHash('sha256').update('public-anchor-evicted-released').digest('hex');
+  const txPlain = createHash('sha256').update('public-anchor-evicted-plain').digest('hex');
+  const hiddenId = 'd1'.repeat(16);
+  const releasedId = 'd2'.repeat(16);
+  const planted = [];
+  const ledger = httpApp.locals.__test.usageSettled;
+  try {
+    const releasedRow = row({ pendingId: releasedId, receiptId: 'f7'.repeat(16), epoch: 1 });
+    writeRows(box.dir, [
+      row({ pendingId: hiddenId, state: 'refund_owed' }),
+      releasedRow,
+    ]);
+    box.store.epochs.set('1', {
+      epoch: 1, released: true, hourStart: 0, size: 1,
+      root: 'ab'.repeat(32), stateRoot: 'cd'.repeat(32),
+    });
+    box.store.receipts.set(releasedRow.receiptId, {
+      id: releasedRow.receiptId, bookId: BOOK.id, epoch: 1, index: 0, line: releasedRow.line,
+      proof: [], epochProof: '00'.repeat(32), paymentProof: '00'.repeat(32),
+      saltedBook: '11'.repeat(32), slotKey: '22'.repeat(32), slotValue: '33'.repeat(32),
+      slotProof: '44'.repeat(32),
+    });
+    use(box);
+    const remember = (taskId, tx) => {
+      const entry = {
+        task_id: taskId,
+        payment_ref: `base:0x${tx}`,
+        receipt_track: 'v13',
+        agent_id: 1,
+        collected: true,
+      };
+      ledger._remember(entry, { persist: false, notify: false });
+      planted.push(entry);
+    };
+    remember(hiddenId, txHidden);
+    remember(releasedId, txReleased);
+    remember('task-evicted-plain', txPlain);
+    assert.equal(getAIListener().activeTasks.get(hiddenId), undefined);
+    assert.equal(getAIListener().activeTasks.get(releasedId), undefined);
+    assert.equal(getAIListener().activeTasks.get('task-evicted-plain'), undefined);
+    const unknown = await hit(`/receipt/by-tx?tx=0x${createHash('sha256').update('public-anchor-evicted-unknown').digest('hex')}`, jsonHeaders(), { redirect: 'manual' });
+    const hidden = await hit(`/receipt/by-tx?tx=0x${txHidden}`, jsonHeaders(), { redirect: 'manual' });
+    const plain = await hit(`/receipt/by-tx?tx=0x${txPlain}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(hidden.status, 404);
+    assert.equal(plain.status, 404);
+    assert.deepEqual(shape(hidden), shape(unknown));
+    assert.deepEqual(shape(plain), shape(unknown));
+    assert.equal(hidden.headers.get('location'), null);
+    assert.equal(plain.headers.get('location'), null);
+    assert.equal(hidden.text.includes('track_orphan'), false);
+    const released = await hit(`/receipt/by-tx?tx=0x${txReleased}`, jsonHeaders(), { redirect: 'manual' });
+    assert.equal(released.status, 302);
+    assert.match(released.headers.get('location') || '', new RegExp(`/receipt/${releasedId}$`));
+    const releasedFmt = await hit(`/receipt/by-tx?tx=0x${txReleased}&format=json`, { accept: 'text/html' }, { redirect: 'manual' });
+    assert.equal(releasedFmt.status, 302);
+    assert.match(releasedFmt.headers.get('location') || '', new RegExp(`/receipt/${releasedId}(\\?|$)`));
+  } finally {
+    for (const entry of planted) ledger._forget(entry);
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });
   }

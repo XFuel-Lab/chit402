@@ -132,6 +132,7 @@ import {
   byTxLocation,
   lookupLegacyPayment,
   receiptGetAction,
+  trackOf,
 } from './legacy-for-payment.js';
 import { withRefusal, presentRefusal, renderRefusalHtml, renderRefusalNotFound } from './refusal-receipt.js';
 import {
@@ -3478,9 +3479,10 @@ export async function createApp() {
       // Redirect to canonical verify_url so the URL shape is consistent.
       // GET /receipt/:id rebuilds a foreign row from its snapshot, including the issuer JWS.
       const canonicalUrl = byTxLocation(task, ledgerRow, baseUrl, fmt);
-      if (task && task.meta && task.meta.receiptTrack === 'v13') {
+      // A v13 ledger row uses this gate even when the task map no longer has it.
+      if (trackOf(task, ledgerRow) === 'v13') {
         if (!canonicalUrl) return sendTrackOrphan(res, wantsJson);
-        const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1);
+        const pendingId = canonicalUrl.slice(canonicalUrl.lastIndexOf('/') + 1).split('?')[0];
         if (!v13ByTxRedirectAllowed(pendingId)) return sendPublicMissing(res, wantsJson);
         return res.redirect(302, receiptLocation(req, canonicalUrl));
       }

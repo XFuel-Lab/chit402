@@ -66,30 +66,50 @@ function runTests() {
   });
 }
 
+const PENDING_BODY = "body: { state: 'pending_anchor', finality: 'pending', pending_id: row.pendingId },";
+
 const mutants = [
   {
     name: 'show refund_owed on the public view',
     file: 'src/v13-issue.js',
-    from: "body: { state: 'pending_anchor', pending_id: row.pendingId },",
-    to: "body: { state: 'refund_owed', pending_id: row.pendingId },",
+    from: PENDING_BODY,
+    to: "body: { state: 'refund_owed', finality: 'pending', pending_id: row.pendingId },",
   },
   {
     name: 'leak the hour on the public view',
     file: 'src/v13-issue.js',
-    from: "body: { state: 'pending_anchor', pending_id: row.pendingId },",
-    to: "body: { state: 'pending_anchor', pending_id: row.pendingId, hourStart: row.hourStart },",
+    from: PENDING_BODY,
+    to: "body: { state: 'pending_anchor', finality: 'pending', pending_id: row.pendingId, hourStart: row.hourStart },",
   },
   {
     name: 'spread the row into the public JSON',
     file: 'src/v13-issue.js',
-    from: "body: { state: 'pending_anchor', pending_id: row.pendingId },",
-    to: "body: { ...row, state: 'pending_anchor', pending_id: row.pendingId },",
+    from: PENDING_BODY,
+    to: "body: { ...row, state: 'pending_anchor', finality: 'pending', pending_id: row.pendingId },",
   },
   {
-    name: 'put finality back on the public view',
+    name: 'use the row finality on the public view',
     file: 'src/v13-issue.js',
-    from: "body: { state: 'pending_anchor', pending_id: row.pendingId },",
+    from: PENDING_BODY,
     to: "body: { state: 'pending_anchor', finality, pending_id: row.pendingId },",
+  },
+  {
+    name: 'drop finality from the public view',
+    file: 'src/v13-issue.js',
+    from: PENDING_BODY,
+    to: "body: { state: 'pending_anchor', pending_id: row.pendingId },",
+  },
+  {
+    name: 'drop the ID line',
+    file: 'src/v13-issue.js',
+    from: '  return `ID ${pendingId}`;',
+    to: '  return pendingId;',
+  },
+  {
+    name: 'drop the payer file line',
+    file: 'src/v13-issue.js',
+    from: "    `${PUBLIC_VERIFY_CMD} (the payer holds the file)`,\n",
+    to: '',
   },
   {
     name: 'read the intake for a legacy id',
@@ -182,8 +202,8 @@ const mutants = [
   {
     name: 'keep the meta refresh tag',
     file: 'src/v13-issue.js',
-    from: 'return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;',
-    to: 'return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="30"><title>Chit402 receipt</title></head><body><p>${sentence}</p></body></html>`;',
+    from: 'return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chit402 receipt</title></head><body>${inner}</body></html>`;',
+    to: 'return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="30"><title>Chit402 receipt</title></head><body>${inner}</body></html>`;',
   },
   {
     name: 'drop CSP on the page',
@@ -206,8 +226,8 @@ const mutants = [
   {
     name: 'make the public page differ from the JSON',
     file: 'src/v13-issue.js',
-    from: ": 'Anchor: not anchored yet. Chit402 reports this payment has no anchored receipt yet. Reload this page.';",
-    to: ": 'Anchor: not anchored yet. refund overdue';",
+    from: "    'Chit402 reports this payment has no anchored receipt yet.',\n",
+    to: "    'Chit402 reports this payment has no anchored receipt yet. refund overdue',\n",
   },
   {
     name: 'delete the production call to the public builder',
