@@ -37,12 +37,14 @@ import BookInflowPanel from '../components/BookInflowPanel';
 import BookEvidenceChip from '../components/BookEvidenceChip';
 import BookSpecimenPanel from '../components/BookSpecimenPanel';
 import PrivateSpendCallout from '../components/PrivateSpendCallout';
+import WeeklyBook from '../components/WeeklyBook';
 import {
   clearBookCredentials,
   loadBookCredentials,
   resolveBookCredentials,
   saveBookCredentials,
 } from '../lib/bookStorage';
+import { isWeeklyBookView } from '../lib/weeklyBook.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -101,6 +103,12 @@ function CopyVerifyButton({ url }: { url: string }) {
 }
 
 export default function Book() {
+  const [searchParams] = useSearchParams();
+  if (isWeeklyBookView(searchParams.get('view'))) return <WeeklyBook />;
+  return <PrincipalBook />;
+}
+
+function PrincipalBook() {
   const config = getHostConfig();
   const productName = config.name;
   const apiHost = getApiHost();
