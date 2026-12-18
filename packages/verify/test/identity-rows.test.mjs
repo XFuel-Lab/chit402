@@ -310,9 +310,9 @@ test('T3 holder join uses the signed book row, and an edited outer row hash exit
 
   const v10 = JSON.parse(readFileSync(v10Fixture, 'utf8'));
   const v10doc = v10.receipt && v10.receipt.issuer_signature ? v10.receipt : v10;
-  const stripped = { ...v10doc, book_chain: { ...v10doc.book_chain } };
+  const stripped = { ...v10doc };
   delete stripped.issuer_signature;
-  delete stripped.book_chain.issuer_signature;
+  delete stripped.book_chain;
   const unavailable = run({ rows: [row], receipt: stripped, history, offline: true });
   assert.equal(unavailable.exit_code, 0);
   assert.equal(unavailable.result, 'not_checked');
@@ -1552,18 +1552,30 @@ test('position checks use the signed verdict, the anchor block, and a strict lag
   assert.equal(gap.result, 'unverified');
   assert.equal(gap.reason, 'payment_key_not_checkable');
 
-  const readAt = Date.parse('2024-05-01T00:00:00Z');
-  const age = (IAT * 1000 - readAt) / 1000;
-  const aged = (maxAge) => runAt(
-    { issued_at: '2024-05-01T00:00:00Z', read_position: state(14), freshness: fresh },
+  const aged = (observedAt, maxAge) => runAt(
+    {
+      issued_at: '2024-01-01T00:00:00Z',
+      read_position: { ...observedPosition(), observed_at: observedAt },
+      freshness: fresh,
+    },
     { required_sources: [{ ...source, max_lag_blocks: null, max_age_seconds: maxAge }] },
+    { ...settlement, observed_at: '2024-06-01T00:00:00Z' },
   );
-  const ageEdge = aged(age);
-  assert.equal(ageEdge.exit_code, 0, JSON.stringify(ageEdge));
-  assert.equal(ageEdge.result, 'holds');
-  const ageStale = aged(age - 1);
+  const ageEdge = aged('2024-06-01T00:00:10Z', 10);
+  assert.equal(ageEdge.exit_code, 2);
+  assert.equal(ageEdge.result, 'unverified');
+  assert.equal(ageEdge.reason, 'clock_order_disallowed');
+  const ageStale = aged('2024-06-01T00:00:11Z', 10);
   assert.equal(ageStale.exit_code, 2);
+  assert.equal(ageStale.result, 'unverified');
   assert.equal(ageStale.reason, 'stale_read');
+  const issuedIgnored = runAt(
+    { issued_at: '2024-01-01T00:00:00Z', read_position: state(14), freshness: fresh },
+    { required_sources: [{ ...source, max_lag_blocks: null, max_age_seconds: 1 }] },
+    { ...settlement, observed_at: '2024-06-01T00:00:00Z' },
+  );
+  assert.equal(issuedIgnored.exit_code, 0, JSON.stringify(issuedIgnored));
+  assert.equal(issuedIgnored.result, 'holds');
 
   const solanaAt = (slot) => ({
     form: 'solana',
@@ -1652,4 +1664,423 @@ test('subject_mismatch exits 1 and keeps Solana payer case', () => {
   assert.equal(caseFail.exit_code, 1);
   assert.equal(caseFail.result, 'fails');
   assert.equal(caseFail.reason, 'subject_mismatch');
+});
+
+function flipSignatureByte(jws) {
+  const parts = jws.split('.');
+  const raw = Buffer.from(parts[2], 'base64url');
+  raw[0] ^= 1;
+  parts[2] = raw.toString('base64url');
+  return parts.join('.');
+}
+
+function headerAlg(jws, alg) {
+  const parts = jws.split('.');
+  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+  header.alg = alg;
+  parts[0] = Buffer.from(JSON.stringify(header)).toString('base64url');
+  return parts.join('.');
+}
+
+function paymentClaims() {
+  return {
+    task_id: TASK,
+    payload_version: 7,
+    iat: IAT,
+    payment: { rail: 'usdc', ref: REF, asset: USDC, gross_amount: '2000' },
+    caller_binding: { payer_wallet: PAYER },
+  };
+}
+
+function publicClaims(leaf) {
+  return {
+    attested_at: '2024-06-01T00:01:00.000Z',
+    iss: 'chit402',
+    issued_at: '2024-06-01T00:00:00.000Z',
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: '2000',
+      payee: `0x${'22'.repeat(20)}`,
+      rail: 'usdc',
+      ref: REF,
+      settled_amount: '2000',
+    },
+    task_id: TASK,
+  };
+}
+
+test('a published_at tree head verifies, and a head with no time exits 1', () => {
+  const { key, history, leaf, row } = scene();
+  const published = signBytes(JSON.stringify({
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: leaf,
+    tree_size: 1,
+    published_at: '2024-06-01T00:00:00.000Z',
+  }), 'chit402-tree-head+jwt', key);
+  const shell = {
+    schema: 'chit402.receipt_shell.v1',
+    task_id: 'foreign-x402-example',
+    inclusion: {
+      leaf,
+      leaf_index: 0,
+      proof: [],
+      signed_head: { issuer_signature: { jws: published } },
+    },
+  };
+  const joined = run({ rows: [row], receipt: shell, history, offline: true });
+  assert.equal(joined.exit_code, 0, JSON.stringify(joined));
+  assert.equal(joined.result, 'holds');
+  assert.equal(joined.reason, null);
+  assert.equal(joined.receipt_join, 'recomputed');
+  const payload = JSON.parse(Buffer.from(published.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(payload.issued_at, undefined);
+  assert.equal(payload.iat, undefined);
+  assert.equal(typeof payload.published_at, 'string');
+
+  const untimed = signBytes(JSON.stringify({
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: leaf,
+    tree_size: 1,
+  }), 'chit402-tree-head+jwt', key);
+  const missing = {
+    inclusion: {
+      leaf,
+      leaf_index: 0,
+      proof: [],
+      signed_head: { issuer_signature: { jws: untimed } },
+    },
+  };
+  const withHistory = run({ rows: [row], receipt: missing, history, offline: true });
+  assert.equal(withHistory.exit_code, 1);
+  assert.equal(withHistory.result, 'invalid');
+  assert.equal(withHistory.reason, 'issued_at_missing');
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const pinned = sealRow(rowBody(leaf, { policy_hash: policy.policy_hash }), key);
+  const withoutHistory = run({
+    rows: [pinned],
+    policy,
+    receipt: missing,
+    history: null,
+    jwks: { keys: [key.publicJwk] },
+    offline: true,
+  });
+  assert.equal(withoutHistory.exit_code, 1);
+  assert.equal(withoutHistory.result, 'invalid');
+  assert.equal(withoutHistory.reason, 'issued_at_missing');
+});
+
+test('a row key outside its window fails while the receipt key stays valid', () => {
+  const receiptKey = syntheticIssuerKey('receipt key stays active');
+  const rowKey = syntheticIssuerKey('row key retired');
+  const history = {
+    entries: [
+      historyEntry(receiptKey),
+      historyEntry(rowKey, { status: 'retired', not_after: '2024-01-01T00:00:00Z' }),
+    ],
+  };
+  const receipt = holder({ key: receiptKey });
+  const leaf = receiptLeafHash(TASK, ROW);
+  const retired = run({ rows: [sealRow(rowBody(leaf), rowKey)], receipt, history, offline: true });
+  assert.equal(retired.exit_code, 1);
+  assert.equal(retired.result, 'invalid');
+  assert.equal(retired.reason, 'issued_after_not_after');
+  const revokedHistory = {
+    entries: [
+      historyEntry(receiptKey),
+      historyEntry(rowKey, { status: 'revoked', revoked_at: '2024-01-01T00:00:00Z' }),
+    ],
+  };
+  const revoked = run({ rows: [sealRow(rowBody(leaf), rowKey)], receipt, history: revokedHistory, offline: true });
+  assert.equal(revoked.exit_code, 1);
+  assert.equal(revoked.result, 'invalid');
+  assert.equal(revoked.reason, 'kid_revoked_before_issuance');
+});
+
+test('an unknown-schema lone surrogate exits 1 before the row is skipped', () => {
+  const { history, receipt } = scene();
+  const text = '[{"schema":"x402.not_a_row.v9","note":"\\uD800"}]';
+  const out = run({ rowsText: text, receipt, history, offline: true });
+  assert.equal(out.exit_code, 1);
+  assert.equal(out.result, 'invalid');
+  assert.equal(out.reason, 'lone_surrogate');
+});
+
+test('book signatures fail closed on the byte, the header, the kid, the window, and a missing time', () => {
+  const { key, history, receipt, row, leaf } = scene();
+  const flipped = holder({ key });
+  flipped.book_chain.issuer_signature.jws = flipSignatureByte(flipped.book_chain.issuer_signature.jws);
+  const tampered = run({ rows: [row], receipt: flipped, history, offline: true });
+  assert.equal(tampered.exit_code, 1);
+  assert.equal(tampered.result, 'invalid');
+  assert.equal(tampered.reason, 'signature_invalid');
+
+  const header = holder({ key });
+  header.book_chain.issuer_signature.jws = headerAlg(header.book_chain.issuer_signature.jws, 'RS256');
+  header.book_chain.issuer_signature.alg = 'ES256';
+  const headerOut = run({ rows: [row], receipt: header, history, offline: true });
+  assert.equal(headerOut.exit_code, 1);
+  assert.equal(headerOut.result, 'invalid');
+  assert.equal(headerOut.reason, 'signature_invalid');
+
+  const outer = holder({ key });
+  outer.book_chain.issuer_signature.alg = 'RS256';
+  const outerOut = run({ rows: [row], receipt: outer, history, offline: true });
+  assert.equal(outerOut.exit_code, 1);
+  assert.equal(outerOut.result, 'invalid');
+  assert.equal(outerOut.reason, 'signature_invalid');
+
+  const stranger = syntheticIssuerKey('book stranger');
+  const unknown = holder({ key });
+  const book = { schema: 'chit402.book_seq.v1', task_id: TASK, row_hash: ROW };
+  unknown.book_chain.issuer_signature = {
+    alg: 'ES256',
+    kid: stranger.kid,
+    jws: signBytes(JSON.stringify(book), 'chit402-book-seq+jwt', stranger),
+  };
+  const unknownOut = run({ rows: [row], receipt: unknown, history, offline: true });
+  assert.equal(unknownOut.exit_code, 1);
+  assert.equal(unknownOut.result, 'invalid');
+  assert.equal(unknownOut.reason, 'kid_not_in_history');
+
+  const expired = syntheticIssuerKey('book expired');
+  const windowed = {
+    entries: [
+      historyEntry(key),
+      historyEntry(expired, { status: 'retired', not_after: '2024-01-01T00:00:00Z' }),
+    ],
+  };
+  const late = holder({ key });
+  late.book_chain.issuer_signature = {
+    alg: 'ES256',
+    kid: expired.kid,
+    jws: signBytes(JSON.stringify(book), 'chit402-book-seq+jwt', expired),
+  };
+  const lateOut = run({ rows: [row], receipt: late, history: windowed, offline: true });
+  assert.equal(lateOut.exit_code, 1);
+  assert.equal(lateOut.result, 'invalid');
+  assert.equal(lateOut.reason, 'issued_after_not_after');
+
+  const timeless = holder({ key });
+  delete timeless.issuer_signature;
+  delete timeless.inclusion;
+  const missingTime = run({ rows: [sealRow(rowBody(leaf), key)], receipt: timeless, history, offline: true });
+  assert.equal(missingTime.exit_code, 1);
+  assert.equal(missingTime.result, 'invalid');
+  assert.equal(missingTime.reason, 'issued_at_missing');
+
+  const present = { ...receipt, book_chain: { row_hash: ROW } };
+  const bareBook = run({ rows: [row], receipt: present, history, offline: true });
+  assert.equal(bareBook.exit_code, 1);
+  assert.equal(bareBook.result, 'invalid');
+  assert.equal(bareBook.reason, 'signature_invalid');
+  const malformed = { ...receipt, book_chain: { issuer_signature: null, row_hash: ROW } };
+  const badShape = run({ rows: [row], receipt: malformed, history, offline: true });
+  assert.equal(badShape.exit_code, 1);
+  assert.equal(badShape.reason, 'signature_invalid');
+});
+
+test('inclusion and attestation failures are not treated as a missing source', () => {
+  const { key, history, leaf, row } = scene();
+  const headFor = (signer, body) => signBytes(JSON.stringify(body), 'chit402-tree-head+jwt', signer);
+  const proof = (jws, extra = {}) => ({
+    inclusion: {
+      leaf,
+      leaf_index: 0,
+      proof: [],
+      signed_head: { issuer_signature: { jws } },
+      ...extra,
+    },
+  });
+  const rs = headFor(key, { root: leaf, tree_size: 1, published_at: '2024-06-01T00:00:00.000Z' });
+  const headerOut = run({
+    rows: [row],
+    receipt: proof(headerAlg(rs, 'RS256')),
+    history,
+    offline: true,
+  });
+  assert.equal(headerOut.exit_code, 1);
+  assert.equal(headerOut.result, 'invalid');
+  assert.equal(headerOut.reason, 'signature_invalid');
+
+  const stranger = syntheticIssuerKey('head stranger');
+  const unknown = run({
+    rows: [row],
+    receipt: proof(headFor(stranger, { root: leaf, tree_size: 1, published_at: '2024-06-01T00:00:00.000Z' })),
+    history,
+    offline: true,
+  });
+  assert.equal(unknown.exit_code, 1);
+  assert.equal(unknown.result, 'invalid');
+  assert.equal(unknown.reason, 'kid_not_in_history');
+
+  const incomplete = {
+    inclusion: {
+      leaf,
+      proof: [],
+      signed_head: { issuer_signature: { jws: rs } },
+    },
+  };
+  const missingIndex = run({ rows: [row], receipt: incomplete, history, offline: true });
+  assert.equal(missingIndex.exit_code, 1);
+  assert.equal(missingIndex.result, 'invalid');
+  assert.equal(missingIndex.reason, 'identity_row_binding_mismatch');
+  const missingProof = {
+    inclusion: {
+      leaf,
+      leaf_index: 0,
+      signed_head: { issuer_signature: { jws: rs } },
+    },
+  };
+  const noProof = run({ rows: [row], receipt: missingProof, history, offline: true });
+  assert.equal(noProof.exit_code, 1);
+  assert.equal(noProof.result, 'invalid');
+  assert.equal(noProof.reason, 'identity_row_binding_mismatch');
+
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const pinned = sealRow(rowBody(leaf, { policy_hash: policy.policy_hash }), key);
+  const jws = signBytes(publicReceiptPayload(publicClaims(leaf)), 'chit402-public-receipt+jwt', key);
+  const noHistory = run({
+    rows: [pinned],
+    policy,
+    receipt: { public_attestation: { jws } },
+    history: null,
+    jwks: { keys: [key.publicJwk] },
+    offline: true,
+  });
+  assert.equal(noHistory.exit_code, 1);
+  assert.equal(noHistory.result, 'invalid');
+  assert.equal(noHistory.reason, 'kid_not_in_history');
+
+  const emptyAtt = run({ rows: [row], receipt: { public_attestation: {} }, history, offline: true });
+  assert.equal(emptyAtt.exit_code, 1);
+  assert.equal(emptyAtt.result, 'invalid');
+  assert.equal(emptyAtt.reason, 'signature_invalid');
+  const textAtt = run({ rows: [row], receipt: { public_attestation: 'pending' }, history, offline: true });
+  assert.equal(textAtt.exit_code, 1);
+  assert.equal(textAtt.reason, 'signature_invalid');
+  const absentAtt = run({ rows: [row], receipt: { public_attestation: null }, history, offline: true });
+  assert.equal(absentAtt.exit_code, 0);
+  assert.equal(absentAtt.result, 'not_checked');
+  assert.equal(absentAtt.reason, 'receipt_hash_unavailable');
+});
+
+test('payment signature trust is separate from the row key', () => {
+  const { key, history, leaf, row } = scene();
+  const stranger = syntheticIssuerKey('payment stranger');
+  const unknownReceipt = holder({ key });
+  unknownReceipt.issuer_signature = {
+    alg: 'ES256',
+    kid: stranger.kid,
+    jws: signBytes(JSON.stringify(paymentClaims()), 'chit402-receipt+jwt', stranger),
+  };
+  const unknown = run({ rows: [row], receipt: unknownReceipt, history, offline: true });
+  assert.equal(unknown.exit_code, 1);
+  assert.equal(unknown.result, 'invalid');
+  assert.equal(unknown.reason, 'kid_not_in_history');
+
+  const expired = syntheticIssuerKey('payment expired');
+  const windowed = {
+    entries: [
+      historyEntry(key),
+      historyEntry(expired, { status: 'retired', not_after: '2024-01-01T00:00:00Z' }),
+    ],
+  };
+  const lateReceipt = holder({ key });
+  lateReceipt.issuer_signature = {
+    alg: 'ES256',
+    kid: expired.kid,
+    jws: signBytes(JSON.stringify(paymentClaims()), 'chit402-receipt+jwt', expired),
+  };
+  const late = run({ rows: [sealRow(rowBody(leaf), key)], receipt: lateReceipt, history: windowed, offline: true });
+  assert.equal(late.exit_code, 1);
+  assert.equal(late.result, 'invalid');
+  assert.equal(late.reason, 'issued_after_not_after');
+});
+
+test('a payer gap and a missing settlement do not hide a signed fails row', () => {
+  const { key, history, receipt, leaf } = scene();
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const shell = {
+    schema: 'chit402.receipt_shell.v1',
+    task_id: TASK,
+    public_attestation: {
+      jws: signBytes(publicReceiptPayload(publicClaims(leaf)), 'chit402-public-receipt+jwt', key),
+    },
+  };
+  const failed = sealRow(rowBody(leaf, {
+    policy_hash: policy.policy_hash,
+    verdict: 'fails',
+    reason: 'scope_exceeded',
+  }), key);
+  const gap = run({ rows: [failed], policy, receipt: shell, history, offline: true });
+  assert.equal(gap.exit_code, 1);
+  assert.equal(gap.result, 'fails');
+  assert.equal(gap.reason, 'scope_exceeded');
+
+  const nonce = sealRow(rowBody(leaf, {
+    row_id: hexId(7),
+    policy_hash: policy.policy_hash,
+    verdict: 'fails',
+    reason: 'mandate_expired',
+    payment_key: { ...rowBody(leaf).payment_key, auth_nonce: `0x${'aa'.repeat(32)}` },
+  }), key);
+  const uncheckable = run({ rows: [nonce], policy, receipt, history, offline: true });
+  assert.equal(uncheckable.exit_code, 1);
+  assert.equal(uncheckable.result, 'fails');
+  assert.equal(uncheckable.reason, 'mandate_expired');
+
+  const holds = sealRow(rowBody(leaf, { row_id: hexId(8) }), key);
+  const retry = sealRow(rowBody(leaf, { row_id: hexId(9), supersedes_row_id: hexId(8) }), key);
+  const chain = run({ rows: [holds, retry], receipt: shell, history, offline: true });
+  assert.equal(chain.exit_code, 1);
+  assert.equal(chain.result, 'invalid');
+  assert.equal(chain.reason, 'malformed_row_chain');
+
+  const ordering = sealPolicy(policyBody({
+    trusted_row_kids: [key.kid],
+    require_chain_recompute: true,
+  }), key);
+  const observedFail = sealRow(rowBody(leaf, {
+    policy_hash: ordering.policy_hash,
+    verdict: 'fails',
+    reason: 'registration_absent',
+    read_position: observedPosition(),
+  }), key);
+  const clock = run({
+    rows: [observedFail],
+    policy: ordering,
+    receipt,
+    history,
+    offline: true,
+    settlement: {
+      block_number: 15,
+      block_hash: `0x${'11'.repeat(32)}`,
+      tx_index: 1,
+      log_index: 2,
+      observed_at: '2024-06-01T00:00:00Z',
+    },
+  });
+  assert.equal(clock.exit_code, 1);
+  assert.equal(clock.result, 'fails');
+  assert.equal(clock.reason, 'registration_absent');
+
+  const eventFail = sealRow(rowBody(leaf, {
+    policy_hash: ordering.policy_hash,
+    verdict: 'fails',
+    reason: 'invalid_provider_signature',
+    read_position: evmPosition(20, 1, 4),
+  }), key);
+  const offline = run({
+    rows: [eventFail],
+    policy: ordering,
+    receipt,
+    history,
+    offline: true,
+  });
+  assert.equal(offline.exit_code, 1);
+  assert.equal(offline.result, 'fails');
+  assert.equal(offline.reason, 'invalid_provider_signature');
 });

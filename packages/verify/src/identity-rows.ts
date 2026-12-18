@@ -111,6 +111,11 @@ export interface SettlementPosition {
   log_index: number | null;
   slot?: number | null;
   instruction_index?: number | null;
+  /**
+   * UTC time of the settlement. `max_age_seconds` compares this with
+   * `read_position.observed_at`. It is not the row `issued_at`.
+   */
+  observed_at?: string | null;
 }
 
 export type SettledPayer =
@@ -503,9 +508,9 @@ function readPaymentJws(receipt: Record<string, unknown>, trust: Trust): Join | 
 }
 
 function attestationLeaf(receipt: Record<string, unknown>, trust: Trust): { leaf: string; claims: PublicReceiptClaims } | Hard | null {
-  if (!Object.prototype.hasOwnProperty.call(receipt, 'public_attestation')) return null;
+  if (!Object.prototype.hasOwnProperty.call(receipt, 'public_attestation') || receipt.public_attestation == null) return null;
   const att = receipt.public_attestation;
-  if (!plain(att) || typeof att.jws !== 'string') return null;
+  if (!plain(att) || typeof att.jws !== 'string') return { hard: true, reason: 'signature_invalid' };
   const header = headerObject(att.jws);
   if (!header || header.alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const parsed = parsePublicAttestation(att.jws);
@@ -520,8 +525,11 @@ function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: num
   | { status: 'absent' }
   | { status: 'verified'; taskId: string; rowHash: string }
   | Hard {
-  const book = plain(receipt.book_chain) ? receipt.book_chain : null;
-  if (!book || !plain(book.issuer_signature)) return { status: 'absent' };
+  if (!Object.prototype.hasOwnProperty.call(receipt, 'book_chain') || receipt.book_chain == null) {
+    return { status: 'absent' };
+  }
+  const book = receipt.book_chain;
+  if (!plain(book) || !plain(book.issuer_signature)) return { hard: true, reason: 'signature_invalid' };
   const sig = book.issuer_signature;
   const alg = typeof sig.alg === 'string' ? sig.alg : null;
   if (alg && alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
@@ -568,10 +576,9 @@ function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust): string |
   if (!jwk) return { hard: true, reason: 'kid_not_in_history' };
   const verified = verifyIssuerJws(jws, jwk, { expectTyp: ISSUER_JWS_TYP.treeHead });
   if (!verified.valid || !verified.payload) {
-    return { hard: true, reason: verified.reason === 'typ_mismatch' ? 'typ_mismatch' : 'signature_invalid' };
+    return { hard: true, reason: verified.reason === 'typ_mismatch' ? 'typ_mismatch' : (verified.reason || 'signature_invalid') };
   }
-  const headAt = typeof verified.payload.issued_at === 'string' ? verified.payload.issued_at
-    : (typeof verified.payload.iat === 'number' ? verified.payload.iat : null);
+  const headAt = headPublishedAt(verified.payload);
   if (headAt == null) return { hard: true, reason: 'issued_at_missing' };
   if (trust.history) {
     const window = issuerKeyWindow(trust.history, kid, headAt);
@@ -588,6 +595,14 @@ function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust): string |
   const included = verifyMerkleInclusion(Buffer.from(leaf, 'hex'), index, size, root, inclusion.proof as InclusionStep[]);
   if (!included) return { hard: true, reason: 'identity_row_binding_mismatch' };
   return leaf;
+}
+
+/** Real tree heads carry `published_at`. `issued_at` and `iat` are accepted too. */
+function headPublishedAt(payload: Record<string, unknown>): string | number | null {
+  if (typeof payload.published_at === 'string' && payload.published_at.length > 0) return payload.published_at;
+  if (typeof payload.issued_at === 'string' && payload.issued_at.length > 0) return payload.issued_at;
+  if (typeof payload.iat === 'number' && Number.isFinite(payload.iat)) return payload.iat;
+  return null;
 }
 
 function presentHex(value: unknown): string | undefined {
@@ -673,16 +688,18 @@ function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null
   const unsignedLeaves: string[] = [];
   const inclusion = plain(receipt.inclusion) ? receipt.inclusion : null;
   if (inclusion) {
-    if (presentHex(inclusion.leaf) !== undefined) {
-      const leaf = hex64(inclusion.leaf);
+    const consider = (value: unknown): Hard | null => {
+      if (presentHex(value) === undefined) return null;
+      const leaf = hex64(value);
       if (!leaf) return { hard: true, reason: 'identity_row_binding_mismatch' };
+      if (typeof included === 'string' && leaf === included) return null;
       unsignedLeaves.push(leaf);
-    }
-    if (presentHex(inclusion.leaf_hash) !== undefined) {
-      const leaf = hex64(inclusion.leaf_hash);
-      if (!leaf) return { hard: true, reason: 'identity_row_binding_mismatch' };
-      unsignedLeaves.push(leaf);
-    }
+      return null;
+    };
+    const leafCopy = consider(inclusion.leaf);
+    if (leafCopy) return leafCopy;
+    const hashCopy = consider(inclusion.leaf_hash);
+    if (hashCopy) return hashCopy;
   }
   const unsignedRows: string[] = [];
   if (typeof receipt.row_hash === 'string') unsignedRows.push(receipt.row_hash);
@@ -947,13 +964,33 @@ export function evmEventOrder(
   return { verdict: 'unverified', reason: 'position_unreadable' };
 }
 
+/**
+ * `max_age_seconds` is how far `read_position.observed_at` sits after
+ * `settlement.observed_at`, in seconds. Row `issued_at` is the key window
+ * only. The cap applies when both clocks are present. A chain form with no
+ * `observed_at` does not use this cap.
+ */
+function observationAgeSeconds(row: LiveRow, settlement: SettlementPosition): number | null {
+  const observation = Date.parse(String(row.row.read_position.observed_at ?? ''));
+  const settled = Date.parse(String(settlement.observed_at ?? ''));
+  if (!Number.isFinite(observation) || !Number.isFinite(settled)) return null;
+  return (observation - settled) / 1000;
+}
+
+function ageIsStale(row: LiveRow, spec: SourceSpec | null, settlement: SettlementPosition | null): boolean {
+  if (!spec || !settlement) return false;
+  const age = tighter(row.row.freshness.max_age_seconds as number | null, spec.max_age_seconds);
+  if (age == null) return false;
+  const elapsed = observationAgeSeconds(row, settlement);
+  return elapsed != null && elapsed > age;
+}
+
 function applyPosition(
   row: LiveRow,
   policy: PolicyObject,
   spec: SourceSpec | null,
   settlement: SettlementPosition | null,
   offline: boolean,
-  issuedAtMs: number | null,
 ): void {
   const form = row.row.read_position.form;
   const chain = chainForm(form);
@@ -967,6 +1004,11 @@ function applyPosition(
   }
   if (!settlement || !policy.require_chain_recompute) return;
   if (form === 'observed_offchain') {
+    if (row.verdict !== 'fails' && ageIsStale(row, spec, settlement)) {
+      row.verdict = 'unverified';
+      row.reason = 'stale_read';
+      return;
+    }
     if (row.verdict !== 'fails') {
       row.verdict = 'unverified';
       row.reason = 'clock_order_disallowed';
@@ -1011,7 +1053,6 @@ function applyPosition(
   if (!spec || row.verdict !== 'holds') return;
   const blocks = tighter(row.row.freshness.max_lag_blocks as number | null, spec.max_lag_blocks);
   const slots = tighter(row.row.freshness.max_lag_slots as number | null, spec.max_lag_slots);
-  const age = tighter(row.row.freshness.max_age_seconds as number | null, spec.max_age_seconds);
   const readBlock = form === 'anchored_offchain'
     ? row.row.read_position.anchor_block_number as number
     : row.row.read_position.block_number as number;
@@ -1028,12 +1069,9 @@ function applyPosition(
       return;
     }
   }
-  if (age != null && issuedAtMs != null) {
-    const readAt = Date.parse(String(row.row.issued_at));
-    if (Number.isFinite(readAt) && (issuedAtMs - readAt) / 1000 > age) {
-      row.verdict = 'unverified';
-      row.reason = 'stale_read';
-    }
+  if (ageIsStale(row, spec, settlement)) {
+    row.verdict = 'unverified';
+    row.reason = 'stale_read';
   }
 }
 
@@ -1394,7 +1432,7 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
       chainRan = true;
     }
     for (const row of group) {
-      applyPosition(row, policy, spec, input.settlement ?? null, offline, join.issuedAtMs);
+      applyPosition(row, policy, spec, input.settlement ?? null, offline);
       if (row.row.policy_hash !== policy.policy_hash && row.verdict !== 'fails') {
         row.verdict = 'unverified';
         row.reason = 'policy_hash_mismatch';
