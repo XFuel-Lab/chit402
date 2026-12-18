@@ -102,7 +102,7 @@ export function bookErrorCopy(error) {
   if (error === 'forbidden') {
     return {
       title: 'Wrong possession or unknown agent',
-      body: 'The session does not match this agent_id, or the agent does not exist. There is no public index — check both values from your register response.',
+      body: 'The session does not match this agent_id, or the agent does not exist. There is no public index. Check both values from your register response.',
     };
   }
   return {
@@ -222,20 +222,17 @@ export function weeklyOwedLine(summary) {
   const blocked = readCount(summary.blocked_count);
   const blockedText = blocked == null ? 'unavailable' : String(blocked);
   if (owed == null) return `Owed back: unavailable. Blocked by cap: ${blockedText}.`;
+  const rows = owed === 1 ? '1 row' : `${owed} rows`;
   const missing = readCount(summary.owed_amount_unavailable_count);
   const money = atomicText(summary.owed_atomic);
-  const everyAmountMissing = owed > 0 && missing != null && missing >= owed;
-  const unreadable = money == null;
-  if (everyAmountMissing || (owed > 0 && unreadable)) {
-    return `Owed back: ${owed} rows, amount unavailable. Blocked by cap: ${blockedText}.`;
+  const amountUnavailable = money == null || (owed > 0 && (missing == null || missing >= owed));
+  if (amountUnavailable) {
+    return `Owed back: ${rows}, amount unavailable. Blocked by cap: ${blockedText}.`;
   }
-  if (unreadable) {
-    return `Owed back: ${owed} rows, amount unavailable. Blocked by cap: ${blockedText}.`;
+  if (owed > 0 && missing > 0) {
+    return `Owed back: ${rows}, ${money} (partial, ${missing} owed amounts unavailable). Blocked by cap: ${blockedText}.`;
   }
-  if (owed > 0 && missing != null && missing > 0 && missing < owed) {
-    return `Owed back: ${owed} rows, ${money} (partial, ${missing} owed amounts unavailable). Blocked by cap: ${blockedText}.`;
-  }
-  return `Owed back: ${owed} rows, ${money}. Blocked by cap: ${blockedText}.`;
+  return `Owed back: ${rows}, ${money}. Blocked by cap: ${blockedText}.`;
 }
 
 export function weeklyTopPayees(summary) {
@@ -263,36 +260,44 @@ export function weeklyTopPayees(summary) {
 }
 
 /**
- * Nano count is summary.top_payees[].nano_payments (the weekly summary
- * field). totals.by_rail.nano.count is used only when that sum is 0, so a
- * nano row the gateway counted outside the top five still shows. Entries
- * are not scanned.
+ * Nano count is the larger of summary.top_payees[].nano_payments and
+ * totals.by_rail.nano.count when both are valid non-negative integers.
+ * Negative and fractional nano_payments are ignored, so a Nano row outside
+ * the top five is not undercounted. Entries are not scanned. Without weekly
+ * summary fields the count is 0.
  */
+function nonNegInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
 export function weeklyNanoCount(book) {
   const summary = book?.summary;
   if (!hasWeeklySummary(summary)) return 0;
-  let fromSummary = 0;
-  let saw = false;
+  let topSum = 0;
+  let sawTop = false;
   if (Array.isArray(summary.top_payees)) {
     for (const row of summary.top_payees) {
       if (!row || typeof row !== 'object') continue;
       if (!Object.prototype.hasOwnProperty.call(row, 'nano_payments')) continue;
       const n = row.nano_payments;
-      if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) continue;
-      saw = true;
-      fromSummary += n;
+      if (!nonNegInt(n)) continue;
+      sawTop = true;
+      topSum += n;
     }
   }
-  if (saw && fromSummary > 0) return fromSummary;
   const railCount = book?.totals?.by_rail?.nano?.count;
-  if (typeof railCount === 'number' && Number.isInteger(railCount) && railCount > 0) return railCount;
-  return saw ? fromSummary : 0;
+  const pageNano = nonNegInt(railCount) ? railCount : null;
+  if (sawTop && pageNano != null) return Math.max(topSum, pageNano);
+  if (sawTop) return topSum;
+  if (pageNano != null && pageNano > 0) return pageNano;
+  return 0;
 }
 
 export function weeklyNanoCaption(book) {
   const n = weeklyNanoCount(book);
   if (n <= 0) return null;
-  return `Includes ${n} Nano payments, not in USDC spend.`;
+  const label = n === 1 ? 'Nano payment' : 'Nano payments';
+  return `Includes ${n} ${label}, not in USDC spend.`;
 }
 
 export function weeklyCoverageCopy(coverage, shownCount) {

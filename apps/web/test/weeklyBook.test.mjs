@@ -17,13 +17,23 @@ const {
   fetchWeeklyExport,
   isWeeklyBookView,
   pinWeeklyWindow,
+  weeklyAmountLabel,
   weeklyBookExportRequest,
   weeklyBookReadRequest,
+  weeklyBoundsLabel,
+  weeklyCallLabel,
   weeklyCoverageCopy,
   weeklyNanoCaption,
   weeklyOwedLine,
+  weeklyPayeesTile,
+  weeklyReceiptsLabel,
   weeklyScreenModel,
   weeklyPayeeCell,
+  weeklyTimeLabel,
+  weeklyTopPayees,
+  hasWeeklySummary,
+  weeklyPaidCallsLabel,
+  weeklySpendLabel,
 } = await import('../src/lib/weeklyBook.mjs');
 
 const XSS = '<img src=x onerror=alert(1)>';
@@ -172,6 +182,8 @@ test('T15 pinned from and to are shared by the book read and the export', async 
   });
   const readUrl = new URL(bookRead.url);
   const exportUrl = new URL(exported.url);
+  assert.equal(bookRead.method, 'POST');
+  assert.equal(bookRead.body.session, SESSION);
   assert.equal(readUrl.searchParams.get('view'), 'weekly');
   assert.equal(bookRead.body.view, 'weekly');
   assert.equal(bookRead.body.limit, 200);
@@ -180,9 +192,11 @@ test('T15 pinned from and to are shared by the book read and the export', async 
   assert.equal(readUrl.searchParams.get('to'), pin.to);
   assert.equal(bookRead.body.from, pin.from);
   assert.equal(bookRead.body.to, pin.to);
+  assert.equal(exportUrl.pathname, '/v1/agents/7/book/export');
   assert.equal(exportUrl.searchParams.get('from'), bookRead.body.from);
   assert.equal(exportUrl.searchParams.get('to'), bookRead.body.to);
   assert.equal(exportUrl.searchParams.get('limit'), '200');
+  assert.equal(exportUrl.searchParams.get('format'), 'csv');
   assert.equal(bookRead.headers['X-XFuel-Session'], SESSION);
   assert.equal(exported.headers['X-XFuel-Session'], SESSION);
   assert.equal(exported.method, 'GET');
@@ -212,7 +226,19 @@ test('T15 pinned from and to are shared by the book read and the export', async 
     };
   });
   assert.equal(loaded.ok, true);
-  const sent = JSON.parse(seen.init.body);
+  assert.equal(typeof seen, 'object');
+  assert.equal(typeof seen.init, 'object');
+  assert.equal(seen.init.method, 'POST');
+  assert.equal(typeof seen.init.body, 'string');
+  let sent;
+  let parseThrew = false;
+  try {
+    sent = JSON.parse(seen.init.body);
+  } catch {
+    parseThrew = true;
+  }
+  assert.equal(parseThrew, false);
+  assert.equal(sent.session, SESSION);
   assert.equal(sent.from, pin.from);
   assert.equal(sent.to, pin.to);
   assert.equal(new URL(seen.url).searchParams.get('from'), pin.from);
@@ -290,9 +316,9 @@ test('T14 a Nano summary count shows the Nano caption and rows are not counted i
     totals: { by_rail: { nano: { count: 1, amount: '5000' } } },
   };
   const caption = weeklyNanoCaption(present);
-  assert.equal(caption, 'Includes 1 Nano payments, not in USDC spend.');
+  assert.equal(caption, 'Includes 1 Nano payment, not in USDC spend.');
   const html = renderScreen({ model: weeklyScreenModel(present) });
-  assert.match(visibleText(elementByTestId(html, 'weekly-nano')), /Includes 1 Nano payments, not in USDC spend\./);
+  assert.match(visibleText(elementByTestId(html, 'weekly-nano')), /Includes 1 Nano payment, not in USDC spend\./);
 
   const ignored = {
     entries: [row({
@@ -504,7 +530,7 @@ test('a non-200 error is not an empty week, and HTTP 200 with no rows is', async
   const unauthHtml = renderScreen({ loadState: 'error', error: 'unauth', model: null });
   assert.match(visibleText(unauthHtml), /Possession required/);
   assert.equal(visibleText(unauthHtml).includes(WEEKLY_EMPTY_COPY), false);
-  assert.equal(bookErrorCopy('forbidden').body, 'The session does not match this agent_id, or the agent does not exist. There is no public index — check both values from your register response.');
+  assert.equal(bookErrorCopy('forbidden').body, 'The session does not match this agent_id, or the agent does not exist. There is no public index. Check both values from your register response.');
   assert.match(read('../src/pages/Book.tsx'), /There is no public index — check both values from your register response\./);
 });
 
@@ -527,28 +553,41 @@ test('the default /book page stays the principal dashboard', () => {
   assert.match(strip, /Receipts verified/);
 });
 
-test('/book sends Referrer-Policy no-referrer and keeps the existing vercel config', () => {
-  const vercel = JSON.parse(read('../vercel.json'));
-  const book = vercel.headers.find((item) => item.source === '/book');
-  assert.ok(book);
-  assert.ok(book.headers.some((item) => item.key === 'Referrer-Policy' && item.value === 'no-referrer'));
-  assert.ok(vercel.headers.some((item) => item.source === '/audit'));
-  assert.ok(vercel.rewrites.some((item) => item.source === '/book' && item.destination === '/book/index.html'));
-  assert.equal(vercel.rewrites.filter((item) => item.destination === '/index.html').length, 1);
+test('/book and /book/ send Referrer-Policy no-referrer in both vercel configs', () => {
+  const web = JSON.parse(read('../vercel.json'));
+  const rootConfig = JSON.parse(read('../../../vercel.json'));
+  for (const [label, vercel] of [['apps/web', web], ['root', rootConfig]]) {
+    for (const source of ['/book', '/book/']) {
+      const block = vercel.headers.find((item) => item.source === source);
+      assert.ok(block, `${label} ${source}`);
+      assert.equal(
+        block.headers.some((item) => item.key === 'Referrer-Policy' && item.value === 'no-referrer'),
+        true,
+        `${label} ${source}`,
+      );
+    }
+    assert.equal(vercel.headers.some((item) => item.source === '/audit'), true, label);
+    assert.equal(
+      vercel.rewrites.some((item) => item.source === '/book' && item.destination === '/book/index.html'),
+      true,
+      label,
+    );
+    assert.equal(vercel.rewrites.filter((item) => item.destination === '/index.html').length, 1, label);
+  }
+  assert.equal(rootConfig.headers.some((item) => item.source === '/api/solana-audit/(.*)'), true);
+  assert.equal(web.headers.some((item) => item.source === '/llms.txt'), true);
 });
 
-test('weekly copy has no em dash except the existing 403 sentence', () => {
+test('weekly copy has no em dash', () => {
   const forbidden = bookErrorCopy('forbidden').body;
-  assert.ok(forbidden.includes(EM));
+  assert.equal(forbidden.includes(EM), false);
   const files = [
     '../src/lib/weeklyBook.mjs',
     '../src/lib/weeklyBook.d.mts',
     '../src/components/WeeklyBook.tsx',
   ];
   for (const rel of files) {
-    const src = read(rel);
-    const stripped = rel.endsWith('weeklyBook.mjs') ? src.split(forbidden).join('') : src;
-    assert.equal(stripped.includes(EM), false, rel);
+    assert.equal(read(rel).includes(EM), false, rel);
   }
   const addedCss = read('../src/index.css').slice(read('../src/index.css').indexOf('Weekly book:'));
   assert.equal(addedCss.slice(0, addedCss.indexOf('.receipt-check')).includes(EM), false);
@@ -604,6 +643,314 @@ test('more payees uses the gateway distinct count, and a blank payee is unlabele
   assert.notEqual(broken.spend, '$0.00');
   assert.equal(broken.paidCalls, 'unavailable');
   assert.equal(broken.receipts, 'unavailable');
+});
+
+test('pinWeeklyWindow accepts an ISO string and does not coerce it with Number', () => {
+  const iso = '2026-12-18T15:37:08.123Z';
+  let pin;
+  let threw = false;
+  try {
+    pin = pinWeeklyWindow(iso);
+  } catch {
+    threw = true;
+  }
+  assert.equal(threw, false);
+  assert.equal(typeof pin, 'object');
+  assert.equal(pin.to, iso);
+  assert.equal(pin.from, '2026-12-11T15:37:08.123Z');
+  assert.equal(pin.from.endsWith('Z'), true);
+  assert.equal(pin.to.endsWith('Z'), true);
+  assert.equal(Number.isNaN(Number(iso)), true);
+});
+
+test('weekly export defaults to csv and uses the export pathname', () => {
+  const req = weeklyBookExportRequest('https://api.example.test/v1', {
+    agentId: 7,
+    session: SESSION,
+    from: '2026-12-11T15:37:08.123Z',
+    to: '2026-12-18T15:37:08.123Z',
+  });
+  const url = new URL(req.url);
+  assert.equal(req.method, 'GET');
+  assert.equal(url.pathname, '/v1/agents/7/book/export');
+  assert.equal(url.searchParams.get('format'), 'csv');
+  assert.equal(url.searchParams.get('limit'), '200');
+  assert.equal(url.search.includes(SESSION), false);
+  assert.equal(req.headers['X-XFuel-Session'], SESSION);
+});
+
+test('counts stay 0 when the integer is 0 and reject negatives and fractions', () => {
+  assert.equal(weeklyPaidCallsLabel({ payments: 0 }), '0');
+  assert.notEqual(weeklyPaidCallsLabel({ payments: 0 }), 'unavailable');
+  assert.equal(weeklyPaidCallsLabel({ payments: -1 }), 'unavailable');
+  assert.equal(weeklyPaidCallsLabel({ payments: 1.5 }), 'unavailable');
+  assert.equal(weeklySpendLabel({ spend_atomic: '' }), 'unavailable');
+  assert.equal(weeklySpendLabel({ spend_atomic: '-5' }), 'unavailable');
+  assert.notEqual(weeklySpendLabel({ spend_atomic: '' }), '$0.00');
+  assert.notEqual(weeklySpendLabel({ spend_atomic: '-5' }), '$0.00');
+});
+
+test('weekly summary detection rejects arrays and accepts a partial object', () => {
+  const tagged = Object.assign([], { owed_count: 1 });
+  assert.equal(hasWeeklySummary(tagged), false);
+  assert.equal(hasWeeklySummary({ owed_count: 1 }), true);
+  assert.equal(hasWeeklySummary(null), false);
+  let model;
+  let threw = false;
+  try {
+    model = weeklyScreenModel({});
+  } catch {
+    threw = true;
+  }
+  assert.equal(threw, false);
+  assert.equal(typeof model, 'object');
+  assert.equal(model.empty, false);
+  assert.equal(model.weekly, false);
+});
+
+test('call, amount, and time labels use the gateway fields without inventing text', () => {
+  assert.equal(weeklyCallLabel({ route: { model: 'qwen' }, task_id: 'task-1' }), 'qwen');
+  assert.notEqual(weeklyCallLabel({ route: { model: 'qwen' }, task_id: 'task-1' }), 'unlabeled');
+  assert.equal(weeklyCallLabel({ route: { model: '  ' }, task_id: 'task-9' }), 'task-9');
+  assert.equal(weeklyAmountLabel({ payment: { rail: 'usdc', amount: 'abc' } }), 'unavailable');
+  assert.equal(weeklyAmountLabel({ payment: { rail: 'nano', amount: '7' } }), '7 nano');
+  assert.notEqual(weeklyAmountLabel({ payment: { rail: 'nano', amount: '7' } }), '$0.000007');
+  assert.equal(weeklyTimeLabel('nope'), 'nope');
+  assert.notEqual(weeklyTimeLabel('nope'), 'unavailable');
+  assert.equal(weeklyTimeLabel('2026-12-17T12:00:00.000Z'), '2026-12-17 12:00 UTC');
+});
+
+test('payee and receipt tiles ignore vendors_paid and keep receipt order', () => {
+  const distinct = weeklyPayeesTile({
+    owed_count: 1,
+    payees_distinct: 'x',
+    vendors_paid: 9,
+    payees_new: 1,
+    payees_repeat: 1,
+  });
+  assert.equal(distinct.value, 'unavailable');
+  assert.notEqual(distinct.value, '0');
+  assert.notEqual(distinct.value, '9');
+  const oneSide = weeklyPayeesTile({
+    owed_count: 1,
+    payees_distinct: 2,
+    payees_new: 1,
+    payees_repeat: null,
+  });
+  assert.equal(oneSide.detail, '');
+  assert.equal(oneSide.detail.includes('null'), false);
+  const labeled = weeklyPayeesTile({
+    owed_count: 1,
+    payees_distinct: 2,
+    payees_new: 1,
+    payees_repeat: 1,
+    payees_unlabeled: 0,
+  });
+  assert.equal(labeled.detail.includes('includes unlabeled'), false);
+  assert.equal(labeled.detail, '(1 new, 1 repeat)');
+  assert.equal(weeklyReceiptsLabel({ receipts_verified: 3, receipts: '5' }), 'unavailable');
+  assert.equal(weeklyReceiptsLabel({ receipts_verified: '3', receipts: 5 }), 'unavailable');
+  assert.equal(weeklyReceiptsLabel({ receipts_verified: 3, receipts: 5 }), '3 of 5 receipts');
+  assert.notEqual(weeklyReceiptsLabel({ receipts_verified: 3, receipts: 5 }), '5 of 3 receipts');
+});
+
+test('owed line uses amount unavailable for a missing count and singular row copy', () => {
+  const zeroBad = weeklySummary({
+    owed_count: 0,
+    owed_atomic: 'bad',
+    blocked_count: 0,
+  });
+  assert.equal(weeklyOwedLine(zeroBad), 'Owed back: 0 rows, amount unavailable. Blocked by cap: 0.');
+  assert.equal(weeklyOwedLine(zeroBad).includes('null'), false);
+
+  const missingCount = weeklySummary({
+    owed_count: 2,
+    owed_atomic: '0',
+    blocked_count: 0,
+  });
+  delete missingCount.owed_amount_unavailable_count;
+  const missingLine = weeklyOwedLine(missingCount);
+  assert.equal(missingLine, 'Owed back: 2 rows, amount unavailable. Blocked by cap: 0.');
+  assert.equal(missingLine.includes('$'), false);
+  assert.equal(missingLine.includes('$0.00'), false);
+
+  const malformed = weeklySummary({
+    owed_count: 2,
+    owed_atomic: '16500',
+    owed_amount_unavailable_count: null,
+    blocked_count: 0,
+  });
+  assert.equal(weeklyOwedLine(malformed).includes('amount unavailable'), true);
+  assert.equal(weeklyOwedLine(malformed).includes('$'), false);
+
+  const noneMissing = weeklySummary({
+    owed_count: 2,
+    owed_atomic: '16500',
+    owed_amount_unavailable_count: 0,
+    blocked_count: 4,
+  });
+  const noneMissingLine = weeklyOwedLine(noneMissing);
+  assert.equal(noneMissingLine.includes('(partial'), false);
+  assert.equal(noneMissingLine, 'Owed back: 2 rows, $0.0165. Blocked by cap: 4.');
+
+  const blocked = weeklySummary({
+    owed_count: 2,
+    owed_atomic: '16500',
+    owed_amount_unavailable_count: 0,
+    blocked_count: null,
+  });
+  assert.equal(weeklyOwedLine(blocked).includes('Blocked by cap: unavailable.'), true);
+
+  const one = weeklySummary({
+    owed_count: 1,
+    owed_atomic: '16500',
+    owed_amount_unavailable_count: 0,
+    blocked_count: 0,
+  });
+  assert.equal(weeklyOwedLine(one), 'Owed back: 1 row, $0.0165. Blocked by cap: 0.');
+  assert.equal(weeklyOwedLine(noneMissing).includes('2 rows'), true);
+  assert.equal(weeklyOwedLine(one).includes('1 rows'), false);
+});
+
+test('top payees renders five rows, hides a zero extra, and does not invent spend', () => {
+  assert.equal(weeklyTopPayees({ owed_count: 1, top_payees: 'x' }).unavailable, true);
+  const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((payee, index) => ({
+    payee,
+    spend_atomic: String(index + 1),
+    payments: 1,
+  }));
+  const sliced = weeklyTopPayees({ owed_count: 1, top_payees: six, payees_distinct: 6 });
+  assert.equal(sliced.unavailable, false);
+  assert.equal(sliced.rows.length, 5);
+  assert.equal(sliced.rows.some((row) => row.display === 'f'), false);
+  const exact = weeklyTopPayees({
+    owed_count: 1,
+    top_payees: six.slice(0, 5),
+    payees_distinct: 5,
+  });
+  assert.equal(exact.more, null);
+  assert.equal(exact.rows.length, 5);
+  const unreadable = weeklyTopPayees({
+    owed_count: 1,
+    payees_distinct: 1,
+    top_payees: [{ payee: 'a', spend_atomic: 'nope', payments: 1 }],
+  });
+  assert.equal(unreadable.rows[0].spend, 'unavailable');
+  assert.notEqual(unreadable.rows[0].spend, '$0.00');
+});
+
+test('nano caption takes the larger valid count and stays quiet without a weekly summary', () => {
+  const bookFor = (nanoPayments, railCount) => ({
+    summary: weeklySummary({
+      top_payees: nanoPayments.map((nano, index) => ({
+        payee: `p${index}`,
+        spend_atomic: '0',
+        payments: 1,
+        nano_payments: nano,
+      })),
+    }),
+    totals: railCount == null ? undefined : { by_rail: { nano: { count: railCount } } },
+  });
+  assert.equal(weeklyNanoCaption(bookFor([-2, 3], null)), 'Includes 3 Nano payments, not in USDC spend.');
+  assert.equal(weeklyNanoCaption(bookFor([1.5], null)), null);
+  assert.equal(weeklyNanoCaption(bookFor([0], 7)), 'Includes 7 Nano payments, not in USDC spend.');
+  assert.equal(weeklyNanoCaption(bookFor([1, 2], 7)), 'Includes 7 Nano payments, not in USDC spend.');
+  assert.equal(weeklyNanoCaption(bookFor([4, 1], 2)), 'Includes 5 Nano payments, not in USDC spend.');
+  assert.equal(weeklyNanoCaption(bookFor([1], null)), 'Includes 1 Nano payment, not in USDC spend.');
+  assert.equal(weeklyNanoCaption(bookFor([3], null)), 'Includes 3 Nano payments, not in USDC spend.');
+  const bare = {
+    summary: { spend_atomic: '1', payments: 1 },
+    totals: { by_rail: { nano: { count: 2 } } },
+  };
+  assert.equal(hasWeeklySummary(bare.summary), false);
+  assert.equal(weeklyNanoCaption(bare), null);
+});
+
+test('coverage copy never treats a string complete flag as complete', () => {
+  const stringComplete = weeklyCoverageCopy({ complete: 'true', universe_count: 4, truncated: false }, 4);
+  assert.equal(stringComplete.includes('Coverage: complete'), false);
+  assert.equal(stringComplete, 'Showing 4 of 4 rows');
+  const missingComplete = weeklyCoverageCopy({ universe_count: 4, truncated: false }, 4);
+  assert.equal(missingComplete.includes('Coverage: complete'), false);
+  const atLimit = weeklyCoverageCopy({ universe_count: 200, truncated: false, complete: false }, 12);
+  assert.equal(atLimit, 'Showing 12 of 200 rows');
+  assert.equal(atLimit.includes(WEEKLY_EXPORT_LIMIT_COPY), false);
+  const over = weeklyCoverageCopy({ universe_count: 250, truncated: false, complete: false }, 12);
+  assert.equal(over, `Showing 200 of 250 rows. ${WEEKLY_EXPORT_LIMIT_COPY}`);
+  assert.equal(/\ball\b/i.test(over), false);
+  const unknown = weeklyCoverageCopy({ universe_count: null, truncated: true, complete: false }, 3);
+  assert.equal(unknown, `count unavailable. ${WEEKLY_EXPORT_LIMIT_COPY}`);
+  assert.equal(unknown.includes('Coverage: complete'), false);
+  const shownMissing = weeklyCoverageCopy({ universe_count: 0, truncated: false, complete: false }, undefined);
+  assert.equal(shownMissing, 'Showing 0 of 0 rows');
+  const done = weeklyCoverageCopy({ universe_count: 4, truncated: false, complete: true }, 4);
+  assert.equal(done, 'Showing 4 of 4 rows. Coverage: complete');
+  assert.equal(done.includes('rows'), true);
+  assert.equal(/paid calls/i.test(done), false);
+});
+
+test('bounds and an empty entries field stay unavailable or not empty', () => {
+  assert.equal(weeklyBoundsLabel({ from: 5, to: '2026-12-18T00:00:00.000Z' }).from, 'unavailable');
+  assert.equal(weeklyBoundsLabel({ to: '2026-12-18T00:00:00.000Z' }).from, 'unavailable');
+  assert.equal(weeklyBoundsLabel({ from: 5, to: '2026-12-18T00:00:00.000Z' }).to, '2026-12-18T00:00:00.000Z');
+  const missingEntries = weeklyScreenModel({ summary: weeklySummary() });
+  assert.equal(missingEntries.empty, false);
+  assert.equal(missingEntries.rows.length, 0);
+});
+
+test('book and export fetches map parse, network, and forbidden without throwing', async () => {
+  const params = {
+    agentId: 7,
+    session: SESSION,
+    from: '2026-12-11T00:00:00.000Z',
+    to: '2026-12-18T00:00:00.000Z',
+  };
+  const parsed = await fetchWeeklyBook('https://api.example.test/v1', params, async () => ({
+    status: 200,
+    ok: true,
+    async json() {
+      return null;
+    },
+  }));
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.error, 'parse');
+
+  let network;
+  let networkThrew = false;
+  try {
+    network = await fetchWeeklyBook('https://api.example.test/v1', params, async () => {
+      throw new Error('offline');
+    });
+  } catch {
+    networkThrew = true;
+  }
+  assert.equal(networkThrew, false);
+  assert.equal(network.ok, false);
+  assert.equal(network.error, 'network');
+
+  let exportNetwork;
+  let exportThrew = false;
+  try {
+    exportNetwork = await fetchWeeklyExport('https://api.example.test/v1', params, async () => {
+      throw new Error('offline');
+    });
+  } catch {
+    exportThrew = true;
+  }
+  assert.equal(exportThrew, false);
+  assert.equal(exportNetwork.ok, false);
+  assert.equal(exportNetwork.error, 'network');
+
+  const denied = await fetchWeeklyExport('https://api.example.test/v1', params, async () => ({
+    status: 403,
+    ok: false,
+    headers: { get() { return ''; } },
+    async blob() {
+      return new Blob(['nope']);
+    },
+  }));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error, 'forbidden');
 });
 
 test.after(() => {
