@@ -56,6 +56,7 @@ const EXEMPT = [
   ['src/issuer-history.ts', 'const doc = JSON.parse(bytes)', 'live history body; this build does not change that GET'],
   ['src/issuer-pin.ts', 'raw = JSON.parse(bytes)', 'issuer pin document, not a receipt'],
   ['src/legacy-defects.ts', 'JSON.parse(text)', 'parse probe after scanJson already ran on this text'],
+  ['src/identity-rows.ts', 'const parsed = JSON.parse(Buffer.from(part', 'identity JWS header decode after the row text was scanned'],
   ['src/jws.ts', 'return JSON.parse(Buffer.from(headerB64', 'header decode; checkReceiptInput refuses a duplicate segment first'],
   ['src/jws.ts', 'header = JSON.parse(Buffer.from(headerB64', 'header decode during signature check after the receipt scan'],
   ['src/jws.ts', 'payload = JSON.parse(Buffer.from(payloadB64', 'payload decode during signature check after the receipt scan'],

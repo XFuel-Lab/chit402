@@ -166,7 +166,7 @@ for (const schema of ['chit402.tree_head.v2', 'chit402.tree_epoch.v1', 'chit402.
   });
 }
 
-for (const typ of ['chit402-tree-head+jwt', 'chit402-tree-epoch+jwt', 'chit402-issuer-history+jwt', 'chit402-refusal+jwt', 'chit402-anchor-wallets+jwt', 'chit402-freeze+jwt', 'chit402-x402-offer+jwt', 'chit402-x402-receipt+jwt', 'something-else']) {
+for (const typ of ['chit402-tree-head+jwt', 'chit402-tree-epoch+jwt', 'chit402-issuer-history+jwt', 'chit402-refusal+jwt', 'chit402-anchor-wallets+jwt', 'chit402-freeze+jwt', 'chit402-x402-offer+jwt', 'chit402-x402-receipt+jwt', 'chit402-book-seq+jwt', 'chit402-identity-row+jwt', 'chit402-identity-policy+jwt', 'something-else']) {
   test(`receipt slot refuses typ ${typ}`, async () => {
     const res = await verifyReceipt(receiptWith(goodClaims, typ), { jwks: localJwks, trustedKids: [kid], fetchImpl: offline });
     assert.equal(res.overall, 'failed');
@@ -196,6 +196,9 @@ test('each non-receipt slot accepts only its own typ', () => {
     anchorWallets: 'chit402-anchor-wallets+jwt',
     x402Offer: 'chit402-x402-offer+jwt',
     x402Receipt: 'chit402-x402-receipt+jwt',
+    bookSeq: 'chit402-book-seq+jwt',
+    identityRow: 'chit402-identity-row+jwt',
+    identityPolicy: 'chit402-identity-policy+jwt',
   };
   for (const [slot, own] of Object.entries(slots)) {
     assert.equal(verifyIssuerJws(signCompact({ a: 1 }, own), key, { expectTyp: ISSUER_JWS_TYP[slot] }).valid, true, slot);
