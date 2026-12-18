@@ -19,7 +19,7 @@ process.env.NODE_ENV = 'test';
 
 const { createApp } = await import('../src/server.js');
 const { LOG_REDACT } = await import('../src/logger.js');
-const { readAgentBook, bindBookVerifier, payeeOfEntry } = await import('../src/agent-book.js');
+const { readAgentBook, bindBookVerifier, payeeOfEntry, gateBookRead, summarizeBookWindow } = await import('../src/agent-book.js');
 const { AgentRegistry } = await import('../src/agent-registry.js');
 const {
   UsageSettledLedger,
@@ -733,18 +733,27 @@ test('payees_new and payees_repeat follow earlier rows of the same agent', async
 
   const from = '2026-06-01T00:00:00.000Z';
   const to = '2026-06-30T00:00:00.000Z';
+  // First time this payee appears is exactly `from`. That row is inside the
+  // window and is not strictly before it, so the payee is new.
+  pushRow(agent.agent_id, {
+    task_id: `now-delta-${agent.agent_id}`,
+    payee: 'delta',
+    collected_at: from,
+    amount: '2',
+  });
   const res = await callBook(agent.agent_id, {
     agent,
     query: `?view=weekly&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
   });
   assert.equal(res.status, 200, res.text);
   const summary = res.json.summary;
-  assert.equal(summary.payees_new, 1);
+  assert.equal(summary.payees_new, 2);
   assert.equal(summary.payees_repeat, 1);
-  assert.equal(summary.payees_distinct, 3);
+  assert.notEqual(summary.payees_new, summary.payees_repeat);
+  assert.equal(summary.payees_distinct, 4);
   assert.equal(summary.payees_unlabeled, 1);
   assert.equal(summary.payees_new + summary.payees_repeat, summary.payees_distinct - 1);
-  assert.equal(summary.spend_atomic, '18');
+  assert.equal(summary.spend_atomic, '20');
   const blank = res.json.entries.find((row) => row.task_id === `now-blank-${agent.agent_id}`);
   assert.equal(blank.payee, null);
   assert.ok(res.json.entries.every((row) => row.task_id.startsWith('now-')));
@@ -753,7 +762,84 @@ test('payees_new and payees_repeat follow earlier rows of the same agent', async
   assert.equal(open.status, 200, open.text);
   assert.equal(open.json.summary.payees_new, null);
   assert.equal(open.json.summary.payees_repeat, null);
-  assert.equal(open.json.summary.payees_distinct, 4);
+  assert.equal(open.json.summary.payees_distinct, 5);
+});
+
+test('weekly owed skips paid, non-overpaid, uncollected, equal settle, and negative amounts', () => {
+  const control = {
+    task_id: 'owed-control',
+    payment_ref: 'base:owed-control',
+    evidence: 'refund_owed',
+    refund_status: 'owed',
+    collected: false,
+    amount: '9999',
+    rail: 'usdc',
+    refund: { refund_status: 'owed', amount: '500' },
+  };
+  const paid = {
+    task_id: 'owed-paid',
+    payment_ref: 'base:owed-paid',
+    evidence: 'collected',
+    collected: true,
+    amount: '2000',
+    rail: 'usdc',
+    hub: 'mock',
+    refund: { reason: 'overpaid', refund_status: 'paid', amount: '500' },
+  };
+  const otherReason = {
+    task_id: 'owed-other',
+    payment_ref: 'base:owed-other',
+    evidence: 'collected',
+    collected: true,
+    amount: '2000',
+    rail: 'usdc',
+    hub: 'mock',
+    refund: { reason: 'other', refund_status: 'owed', amount: '500' },
+  };
+  const uncollected = {
+    task_id: 'owed-uncollected',
+    payment_ref: 'base:owed-uncollected',
+    evidence: 'collected',
+    collected: undefined,
+    amount: '2000',
+    rail: 'usdc',
+    hub: 'mock',
+    refund: { reason: 'overpaid', refund_status: 'owed', amount: '500' },
+  };
+  const equalSettle = {
+    task_id: 'owed-equal',
+    payment_ref: 'base:owed-equal',
+    evidence: 'collected',
+    collected: true,
+    amount: '2000',
+    settled_amount: '2000',
+    rail: 'usdc',
+    hub: 'mock',
+    refund: { reason: 'overpaid', refund_status: 'owed', amount: null },
+  };
+  const negative = {
+    task_id: 'owed-negative',
+    payment_ref: 'base:owed-negative',
+    evidence: 'collected',
+    collected: true,
+    amount: '2000',
+    rail: 'usdc',
+    hub: 'mock',
+    refund: { reason: 'overpaid', refund_status: 'owed', amount: '-500' },
+  };
+  const summary = summarizeBookWindow(
+    [control, paid, otherReason, uncollected, equalSettle, negative],
+    { weekly: true },
+  );
+  assert.equal(summary.owed_count, 3);
+  assert.equal(summary.owed_atomic, '500');
+  assert.equal(summary.owed_amount_unavailable_count, 2);
+});
+
+test('gateBookRead with no session and no proof is 401', () => {
+  const verify = () => ({ checked: true, valid: true });
+  const ledger = {};
+  assert.deepEqual(gateBookRead(1, {}, { verify, ledger }), { status: 401, body: null });
 });
 
 test('LOG_REDACT redacts the book session and book proof headers', () => {
