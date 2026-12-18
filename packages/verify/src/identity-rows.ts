@@ -559,7 +559,7 @@ function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: num
   return { status: 'verified', taskId, rowHash };
 }
 
-function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust): string | null | Hard {
+function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust, attestedIndex: number | null): string | null | Hard {
   const inclusion = plain(receipt.inclusion) ? receipt.inclusion : null;
   if (!inclusion) return null;
   const head = inclusion.signed_head;
@@ -587,11 +587,24 @@ function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust): string |
   const root = hex64(verified.payload.root);
   const size = safeInt(verified.payload.tree_size) ? verified.payload.tree_size as number
     : (safeInt(verified.payload.size) ? verified.payload.size as number : null);
-  const index = safeInt(inclusion.leaf_index) ? inclusion.leaf_index as number : null;
-  const leaf = hex64(inclusion.leaf) || hex64(inclusion.leaf_hash);
-  if (!root || size == null || index == null || !leaf || !Array.isArray(inclusion.proof)) {
+  // A public shell omits `inclusion.leaf_index`. The signed index is
+  // `public_attestation` `log.leaf_index`. A listed index that is not an
+  // integer, or that disagrees with the attestation, is a binding failure.
+  // A verified head with no index from either place is not a leaf source.
+  let listed: number | null = null;
+  if (Object.prototype.hasOwnProperty.call(inclusion, 'leaf_index') && inclusion.leaf_index != null) {
+    if (!safeInt(inclusion.leaf_index)) return { hard: true, reason: 'identity_row_binding_mismatch' };
+    listed = inclusion.leaf_index;
+  }
+  if (listed != null && attestedIndex != null && listed !== attestedIndex) {
     return { hard: true, reason: 'identity_row_binding_mismatch' };
   }
+  const index = listed ?? attestedIndex;
+  const leaf = hex64(inclusion.leaf) || hex64(inclusion.leaf_hash);
+  if (!root || size == null || !leaf || !Array.isArray(inclusion.proof)) {
+    return { hard: true, reason: 'identity_row_binding_mismatch' };
+  }
+  if (index == null) return null;
   const included = verifyMerkleInclusion(Buffer.from(leaf, 'hex'), index, size, root, inclusion.proof as InclusionStep[]);
   if (!included) return { hard: true, reason: 'identity_row_binding_mismatch' };
   return leaf;
@@ -668,7 +681,10 @@ function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null
 
   const book = bookChain(receipt, trust, issuedAtMs);
   if ('hard' in book) return book;
-  const included = inclusionLeaf(receipt, trust);
+  const attestedIndex = attested && !('hard' in attested) && safeInt(attested.claims.log.leaf_index)
+    ? attested.claims.log.leaf_index
+    : null;
+  const included = inclusionLeaf(receipt, trust, attestedIndex);
   if (included && typeof included === 'object' && 'hard' in included) return included;
 
   const leaves: string[] = [];
@@ -967,8 +983,9 @@ export function evmEventOrder(
 /**
  * `max_age_seconds` is how far `read_position.observed_at` sits after
  * `settlement.observed_at`, in seconds. Row `issued_at` is the key window
- * only. The cap applies when both clocks are present. A chain form with no
- * `observed_at` does not use this cap.
+ * only. The cap applies when the row or its source spec sets it. Both
+ * clocks must parse. A missing or unreadable clock is `position_unreadable`
+ * for a `holds` row. A `fails` row keeps its signed reason.
  */
 function observationAgeSeconds(row: LiveRow, settlement: SettlementPosition): number | null {
   const observation = Date.parse(String(row.row.read_position.observed_at ?? ''));
@@ -977,12 +994,13 @@ function observationAgeSeconds(row: LiveRow, settlement: SettlementPosition): nu
   return (observation - settled) / 1000;
 }
 
-function ageIsStale(row: LiveRow, spec: SourceSpec | null, settlement: SettlementPosition | null): boolean {
-  if (!spec || !settlement) return false;
-  const age = tighter(row.row.freshness.max_age_seconds as number | null, spec.max_age_seconds);
-  if (age == null) return false;
+function ageProblem(row: LiveRow, spec: SourceSpec | null, settlement: SettlementPosition | null): 'stale_read' | 'position_unreadable' | null {
+  const age = tighter(row.row.freshness.max_age_seconds as number | null, spec?.max_age_seconds ?? null);
+  if (age == null) return null;
+  if (!settlement) return 'position_unreadable';
   const elapsed = observationAgeSeconds(row, settlement);
-  return elapsed != null && elapsed > age;
+  if (elapsed == null) return 'position_unreadable';
+  return elapsed > age ? 'stale_read' : null;
 }
 
 function applyPosition(
@@ -1004,9 +1022,10 @@ function applyPosition(
   }
   if (!settlement || !policy.require_chain_recompute) return;
   if (form === 'observed_offchain') {
-    if (row.verdict !== 'fails' && ageIsStale(row, spec, settlement)) {
+    const clock = row.verdict === 'holds' ? ageProblem(row, spec, settlement) : null;
+    if (clock) {
       row.verdict = 'unverified';
-      row.reason = 'stale_read';
+      row.reason = clock;
       return;
     }
     if (row.verdict !== 'fails') {
@@ -1069,9 +1088,10 @@ function applyPosition(
       return;
     }
   }
-  if (ageIsStale(row, spec, settlement)) {
+  const clock = ageProblem(row, spec, settlement);
+  if (clock && row.verdict === 'holds') {
     row.verdict = 'unverified';
-    row.reason = 'stale_read';
+    row.reason = clock;
   }
 }
 
