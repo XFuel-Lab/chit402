@@ -35,10 +35,18 @@ function sha256(text) {
 }
 
 function signBytes(bytes, typ, key) {
-  const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ, kid: key.kid }));
-  const input = `${header.toString('base64url')}.${Buffer.from(bytes).toString('base64url')}`;
+  return signHeader({ alg: 'ES256', typ, kid: key.kid }, bytes, key);
+}
+
+function signHeader(header, bytes, key) {
+  const encoded = Buffer.from(JSON.stringify(header)).toString('base64url');
+  const input = `${encoded}.${Buffer.from(bytes).toString('base64url')}`;
   const sig = sign('sha256', Buffer.from(input), { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
   return `${input}.${sig.toString('base64url')}`;
+}
+
+function hexId(n) {
+  return n.toString(16).padStart(32, '0');
 }
 
 function historyEntry(key, patch = {}) {
@@ -355,7 +363,7 @@ test('T4 a public shell joins through an attestation or a verified inclusion pro
   assert.equal(disagree.exit_code, 1);
   assert.equal(disagree.reason, 'identity_row_binding_mismatch');
 
-  const head = signBytes(JSON.stringify({ root: leaf, tree_size: 1 }), 'chit402-tree-head+jwt', key);
+  const head = signBytes(JSON.stringify({ root: leaf, tree_size: 1, iat: IAT }), 'chit402-tree-head+jwt', key);
   const proofOnly = {
     schema: 'chit402.receipt_shell.v1',
     task_id: 'foreign-x402-example',
@@ -791,7 +799,7 @@ test('T17 a public-shell payer lookup failure is unverified, and a disagreed sen
   assert.equal(disagreed.reason, 'identity_row_binding_mismatch');
 });
 
-test('a stripped book signature exits 1 and an unknown book algorithm does not', () => {
+test('a present book signature that is stripped or not ES256 exits 1', () => {
   const { key, history, receipt, row } = scene();
   const stripped = { ...receipt, book_chain: { ...receipt.book_chain, issuer_signature: { alg: 'ES256', kid: key.kid } } };
   delete stripped.inclusion;
@@ -803,15 +811,845 @@ test('a stripped book signature exits 1 and an unknown book algorithm does not',
   };
   delete unknown.inclusion;
   const skipped = run({ rows: [row], receipt: unknown, history, offline: true });
-  assert.equal(skipped.exit_code, 0);
-  assert.equal(skipped.reason, 'receipt_hash_unavailable');
+  assert.equal(skipped.exit_code, 1);
+  assert.equal(skipped.reason, 'signature_invalid');
+  assert.equal(skipped.result, 'invalid');
   const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid] }), key);
   const enforced = run({ rows: [row], policy, receipt: unknown, history, offline: true });
-  assert.equal(enforced.exit_code, 2);
+  assert.equal(enforced.exit_code, 1);
+  assert.equal(enforced.reason, 'signature_invalid');
 });
 
 test('identity files that cannot be read exit 1', () => {
   const missing = runCli([holderFixture, '--offline', '--identity-rows', path.join(tmpdir(), 'no-such-identity-rows.json')]);
   assert.equal(missing.status, 1);
   assert.match(missing.stdout + missing.stderr, /identity file|unreadable/i);
+});
+
+function paymentVerdict(exitCode, result) {
+  return {
+    exit_code: exitCode,
+    result,
+    reason: result === 'invalid' ? 'signature_invalid' : (result === 'could_not_check' ? 'log_unreachable' : null),
+    message: 'payment',
+    next_step: null,
+  };
+}
+
+function identityVerdict(exitCode, result, reason) {
+  return {
+    mode: exitCode === 0 ? 'informational' : 'enforced',
+    assurance: 'issuer_observed',
+    not_checked_rows: 0,
+    receipt_join: 'recomputed',
+    result,
+    reason,
+    exit_code: exitCode,
+  };
+}
+
+test('attachIdentityVerdict keeps exit 1 and takes exit 2 from either side', () => {
+  const pay2id0 = attachIdentityVerdict(paymentVerdict(2, 'could_not_check'), identityVerdict(0, 'holds', null));
+  assert.equal(pay2id0.exit_code, 2);
+  assert.equal(pay2id0.result, 'could_not_check');
+
+  const pay0id2 = attachIdentityVerdict(paymentVerdict(0, 'verified'), identityVerdict(2, 'unverified', 'source_timeout'));
+  assert.equal(pay0id2.exit_code, 2);
+  assert.equal(pay0id2.result, 'could_not_check');
+  assert.equal(pay0id2.reason, 'source_timeout');
+
+  const pay1id0 = attachIdentityVerdict(paymentVerdict(1, 'invalid'), identityVerdict(0, 'holds', null));
+  assert.equal(pay1id0.exit_code, 1);
+  assert.equal(pay1id0.result, 'invalid');
+
+  const pay0id1 = attachIdentityVerdict(paymentVerdict(0, 'verified'), identityVerdict(1, 'invalid', 'signature_invalid'));
+  assert.equal(pay0id1.exit_code, 1);
+  assert.equal(pay0id1.result, 'invalid');
+  assert.equal(pay0id1.reason, 'signature_invalid');
+  assert.equal(pay0id1.message, 'The identity row does not verify.');
+
+  const pay1id2 = attachIdentityVerdict(paymentVerdict(1, 'invalid'), identityVerdict(2, 'unverified', 'source_timeout'));
+  assert.equal(pay1id2.exit_code, 1);
+  assert.equal(pay1id2.result, 'invalid');
+  assert.equal(pay1id2.reason, 'signature_invalid');
+
+  const pay2id1 = attachIdentityVerdict(paymentVerdict(2, 'could_not_check'), identityVerdict(1, 'invalid', 'row_hash_mismatch'));
+  assert.equal(pay2id1.exit_code, 1);
+  assert.equal(pay2id1.result, 'invalid');
+  assert.equal(pay2id1.reason, 'row_hash_mismatch');
+});
+
+test('identity file flags reject a missing path and a file past the cap', () => {
+  const missingRows = runCli([holderFixture, '--offline', '--identity-rows']);
+  assert.equal(missingRows.status, 1);
+  assert.equal(missingRows.stdout, '');
+  assert.match(missingRows.stderr, /--identity-rows needs a file/);
+  const missingPolicy = runCli([holderFixture, '--offline', '--identity-policy']);
+  assert.equal(missingPolicy.status, 1);
+  assert.equal(missingPolicy.stdout, '');
+  assert.match(missingPolicy.stderr, /--identity-policy needs a file/);
+  const missingJson = runCli([holderFixture, '--offline', '--json', '--identity-rows']);
+  assert.equal(missingJson.status, 1);
+  const missingBody = JSON.parse(missingJson.stdout);
+  assert.equal(missingBody.exit_code, 1);
+  assert.equal(missingBody.reason, 'unreadable');
+  assert.match(missingBody.message, /--identity-rows needs a file/);
+
+  const rowsOver = writeTemp('rows-over.json', 'x'.repeat(2 * 1024 * 1024 + 1));
+  const rowsExact = writeTemp('rows-exact.json', 'x'.repeat(2 * 1024 * 1024));
+  const overRows = runCli([holderFixture, '--offline', '--identity-rows', rowsOver]);
+  assert.equal(overRows.status, 1);
+  assert.match(overRows.stderr, /too large/);
+  const exactRows = runCli([holderFixture, '--offline', '--identity-rows', rowsExact]);
+  assert.equal(exactRows.status, 1);
+  assert.doesNotMatch(exactRows.stderr, /too large/);
+
+  const policyOver = writeTemp('policy-over.json', 'y'.repeat(128 * 1024 + 1));
+  const policyExact = writeTemp('policy-exact.json', 'y'.repeat(128 * 1024));
+  const overPolicy = runCli([holderFixture, '--offline', '--identity-policy', policyOver]);
+  assert.equal(overPolicy.status, 1);
+  assert.match(overPolicy.stderr, /too large/);
+  const exactPolicy = runCli([holderFixture, '--offline', '--identity-policy', policyExact]);
+  assert.equal(exactPolicy.status, 1);
+  assert.doesNotMatch(exactPolicy.stderr, /too large/);
+});
+
+test('an unverified issuer history file does not become an identity trust anchor', () => {
+  const doc = JSON.parse(readFileSync(holderFixture, 'utf8'));
+  const leaf = receiptLeafHash(doc.task_id, doc.book_chain.row_hash);
+  const key = syntheticIssuerKey('identity-rows unverified history');
+  const tx = doc.payment.ref.slice(doc.payment.ref.indexOf('0x')).toLowerCase();
+  const row = sealRow(rowBody(leaf, {
+    payment_key: {
+      chain_id: 'eip155:8453',
+      tx_ref: tx,
+      asset: doc.payment.asset.toLowerCase(),
+      payer: doc.caller_binding.payer_wallet.toLowerCase(),
+      auth_nonce: null,
+    },
+  }), key);
+  const historyFile = writeTemp('junk-history.json', { entries: [historyEntry(key)] });
+  const rowsFile = writeTemp('rows.json', [row]);
+  const out = runCli([holderFixture, '--offline', '--json', '--issuer-history', historyFile, '--identity-rows', rowsFile]);
+  assert.equal(out.status, 1, out.stdout + out.stderr);
+  const body = JSON.parse(out.stdout);
+  assert.equal(body.exit_code, 1);
+  assert.equal(body.identity.exit_code, 1);
+  assert.equal(body.identity.result, 'invalid');
+  assert.equal(body.identity.reason, 'kid_not_in_history');
+});
+
+test('identity headers refuse jku and jwk, and the row hash and outer signature must match', () => {
+  const { key, history, receipt, leaf } = scene();
+  const body = rowBody(leaf);
+  const canonical = jcsCanonicalize(body);
+  const withHint = (extra) => {
+    const jws = signHeader({ alg: 'ES256', typ: 'chit402-identity-row+jwt', kid: key.kid, ...extra }, canonical, key);
+    return { ...body, row_hash: sha256(canonical), signature: { alg: 'ES256', kid: key.kid, jws } };
+  };
+  const jku = run({ rows: [withHint({ jku: 'https://evil.example/jwks.json' })], receipt, history, offline: true });
+  assert.equal(jku.exit_code, 1);
+  assert.equal(jku.result, 'invalid');
+  assert.equal(jku.reason, 'unsupported_header');
+  const jwk = run({ rows: [withHint({ jwk: { kty: 'EC', crv: 'P-256' } })], receipt, history, offline: true });
+  assert.equal(jwk.exit_code, 1);
+  assert.equal(jwk.result, 'invalid');
+  assert.equal(jwk.reason, 'unsupported_header');
+
+  const hashed = sealRow(body, key);
+  hashed.row_hash = '11'.repeat(32);
+  const mismatch = run({ rows: [hashed], receipt, history, offline: true });
+  assert.equal(mismatch.exit_code, 1);
+  assert.equal(mismatch.result, 'invalid');
+  assert.equal(mismatch.reason, 'row_hash_mismatch');
+
+  const otherKid = syntheticIssuerKey('identity-rows header kid').kid;
+  const kidJws = signHeader({ alg: 'ES256', typ: 'chit402-identity-row+jwt', kid: otherKid }, canonical, key);
+  const kidRow = { ...body, row_hash: sha256(canonical), signature: { alg: 'ES256', kid: key.kid, jws: kidJws } };
+  const kidOut = run({ rows: [kidRow], receipt, history, offline: true });
+  assert.equal(kidOut.exit_code, 1);
+  assert.equal(kidOut.result, 'invalid');
+  assert.equal(kidOut.reason, 'signature_invalid');
+
+  const algJws = signHeader({ alg: 'RS256', typ: 'chit402-identity-row+jwt', kid: key.kid }, canonical, key);
+  const algRow = { ...body, row_hash: sha256(canonical), signature: { alg: 'ES256', kid: key.kid, jws: algJws } };
+  const algOut = run({ rows: [algRow], receipt, history, offline: true });
+  assert.equal(algOut.exit_code, 1);
+  assert.equal(algOut.result, 'invalid');
+  assert.equal(algOut.reason, 'signature_invalid');
+});
+
+test('row, policy, and chain caps exit 1 at the limit and not one step inside it', () => {
+  const { key, history, receipt, leaf } = scene();
+  const one = sealRow(rowBody(leaf), key);
+  const sixtyFour = Array.from({ length: 64 }, () => one);
+  const atRows = run({ rows: sixtyFour, receipt, history, offline: true });
+  assert.equal(atRows.exit_code, 0, JSON.stringify(atRows));
+  assert.equal(atRows.result, 'holds');
+  const overRows = run({ rows: sixtyFour.concat([one]), receipt, history, offline: true });
+  assert.equal(overRows.exit_code, 1);
+  assert.equal(overRows.result, 'invalid');
+  assert.equal(overRows.reason, 'identity_input_limit_exceeded');
+
+  const huge = { ...one, evidence: { ...one.evidence, digest: 'f'.repeat(40 * 1024) } };
+  const overByte = run({ rows: [huge], receipt, history, offline: true });
+  assert.equal(overByte.exit_code, 1);
+  assert.equal(overByte.reason, 'identity_input_limit_exceeded');
+  const sized = (n) => sealRow(rowBody(leaf, {
+    evidence: { class: 'issuer_observed', digest: 'f'.repeat(n), raw_ref: null },
+  }), key);
+  let lo = 1;
+  let hi = 40000;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const size = Buffer.byteLength(JSON.stringify(sized(mid)));
+    if (size < 32 * 1024) lo = mid + 1;
+    else hi = mid;
+  }
+  const under = sized(lo - 1);
+  const justOver = sized(lo);
+  const underSize = Buffer.byteLength(JSON.stringify(under));
+  const overSize = Buffer.byteLength(JSON.stringify(justOver));
+  assert.ok(underSize < 32 * 1024 && underSize >= 32 * 1024 - 4, String(underSize));
+  assert.ok(overSize > 32 * 1024, String(overSize));
+  const atByte = run({ rows: [under], receipt, history, offline: true });
+  assert.equal(atByte.exit_code, 0, JSON.stringify(atByte));
+  assert.notEqual(atByte.reason, 'identity_input_limit_exceeded');
+  const exact = { ...under, issued_at: `${under.issued_at}${'x'.repeat(32 * 1024 - underSize)}` };
+  assert.equal(Buffer.byteLength(JSON.stringify(exact)), 32 * 1024);
+  const atExact = run({ rows: [exact], receipt, history, offline: true });
+  assert.equal(atExact.exit_code, 1);
+  assert.equal(atExact.reason, 'invalid_row_schema');
+  const pastByte = run({ rows: [justOver], receipt, history, offline: true });
+  assert.equal(pastByte.exit_code, 1);
+  assert.equal(pastByte.reason, 'identity_input_limit_exceeded');
+
+  const policyExact = `{${' '.repeat(128 * 1024 - 2)}}`;
+  const policyOver = `{${' '.repeat(128 * 1024 - 1)}}`;
+  assert.equal(Buffer.byteLength(policyExact), 128 * 1024);
+  assert.equal(Buffer.byteLength(policyOver), 128 * 1024 + 1);
+  const atPolicy = run({ policyText: policyExact, rows: [one], receipt, history, offline: true });
+  assert.equal(atPolicy.exit_code, 1);
+  assert.equal(atPolicy.reason, 'invalid_policy');
+  const pastPolicy = run({ policyText: policyOver, rows: [one], receipt, history, offline: true });
+  assert.equal(pastPolicy.exit_code, 1);
+  assert.equal(pastPolicy.result, 'invalid');
+  assert.equal(pastPolicy.reason, 'identity_input_limit_exceeded');
+
+  const rowsExact = `[${' '.repeat(2 * 1024 * 1024 - 2)}]`;
+  const rowsOver = `[${' '.repeat(2 * 1024 * 1024 - 1)}]`;
+  assert.equal(Buffer.byteLength(rowsExact), 2 * 1024 * 1024);
+  const atFile = run({ rowsText: rowsExact, receipt, history, offline: true });
+  assert.notEqual(atFile.reason, 'identity_input_limit_exceeded');
+  const pastFile = run({ rowsText: rowsOver, receipt, history, offline: true });
+  assert.equal(pastFile.exit_code, 1);
+  assert.equal(pastFile.reason, 'identity_input_limit_exceeded');
+});
+
+test('a lone surrogate in the rows file exits 1', () => {
+  const { history, receipt } = scene();
+  const surrogate = '[{"schema":"x402.identity_row.v1","note":"\\uD800"}]';
+  const out = run({ rowsText: surrogate, receipt, history, offline: true });
+  assert.equal(out.exit_code, 1);
+  assert.equal(out.result, 'invalid');
+  assert.equal(out.reason, 'lone_surrogate');
+});
+
+test('present book, inclusion, and attestation failures exit 1', () => {
+  const { key, history, receipt, leaf, row } = scene();
+  const badBook = holder({ key });
+  const parts = badBook.book_chain.issuer_signature.jws.split('.');
+  badBook.book_chain.issuer_signature.jws = `${parts[0]}.${parts[1]}.${Buffer.alloc(64, 7).toString('base64url')}`;
+  const bookSig = run({ rows: [row], receipt: badBook, history, offline: true });
+  assert.equal(bookSig.exit_code, 1);
+  assert.equal(bookSig.result, 'invalid');
+  assert.equal(bookSig.reason, 'signature_invalid');
+
+  const outerHash = holder({ key });
+  outerHash.book_chain.row_hash = '00'.repeat(32);
+  const bookHash = run({ rows: [row], receipt: outerHash, history, offline: true });
+  assert.equal(bookHash.exit_code, 1);
+  assert.equal(bookHash.result, 'invalid');
+  assert.equal(bookHash.reason, 'identity_row_binding_mismatch');
+
+  const taskBook = holder({ key });
+  const otherTask = 'xfuel-00000000-0000-4000-8000-0000000000bb';
+  const otherBook = { schema: 'chit402.book_seq.v1', task_id: otherTask, row_hash: ROW };
+  taskBook.book_chain.issuer_signature.jws = signBytes(JSON.stringify(otherBook), 'chit402-book-seq+jwt', key);
+  const bookTask = run({ rows: [row], receipt: taskBook, history, offline: true });
+  assert.equal(bookTask.exit_code, 1);
+  assert.equal(bookTask.result, 'invalid');
+  assert.equal(bookTask.reason, 'identity_row_binding_mismatch');
+
+  const outerTask = holder({ key });
+  outerTask.task_id = otherTask;
+  const taskOuter = run({ rows: [row], receipt: outerTask, history, offline: true });
+  assert.equal(taskOuter.exit_code, 1);
+  assert.equal(taskOuter.result, 'invalid');
+  assert.equal(taskOuter.reason, 'identity_row_binding_mismatch');
+
+  const bare = holder({ key });
+  delete bare.issuer_signature;
+  delete bare.inclusion;
+  bare.task_id = otherTask;
+  const barePolicy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const bareRow = sealRow(rowBody(leaf, { policy_hash: barePolicy.policy_hash }), key);
+  const adopted = run({
+    rows: [bareRow],
+    policy: barePolicy,
+    receipt: bare,
+    history: null,
+    jwks: { keys: [key.publicJwk] },
+    offline: true,
+  });
+  assert.equal(adopted.exit_code, 1);
+  assert.equal(adopted.result, 'invalid');
+  assert.equal(adopted.reason, 'identity_row_binding_mismatch');
+
+  const otherLeaf = receiptLeafHash(TASK, 'cd'.repeat(32));
+  const head = signBytes(JSON.stringify({ root: otherLeaf, tree_size: 1, iat: IAT }), 'chit402-tree-head+jwt', key);
+  const split = holder({ key });
+  split.inclusion = {
+    leaf: otherLeaf,
+    leaf_hash: otherLeaf,
+    leaf_index: 0,
+    proof: [],
+    signed_head: { issuer_signature: { jws: head } },
+  };
+  const disagree = run({ rows: [row], receipt: split, history, offline: true });
+  assert.equal(disagree.exit_code, 1);
+  assert.equal(disagree.result, 'invalid');
+  assert.equal(disagree.reason, 'identity_row_binding_mismatch');
+
+  const wrongRoot = 'ee'.repeat(32);
+  const badHead = signBytes(JSON.stringify({ root: wrongRoot, tree_size: 1, iat: IAT }), 'chit402-tree-head+jwt', key);
+  const proof = {
+    inclusion: {
+      leaf,
+      leaf_hash: leaf,
+      leaf_index: 0,
+      proof: [],
+      signed_head: { issuer_signature: { jws: badHead } },
+    },
+  };
+  const merkle = run({ rows: [row], receipt: proof, history, offline: true });
+  assert.equal(merkle.exit_code, 1);
+  assert.equal(merkle.result, 'invalid');
+  assert.equal(merkle.reason, 'identity_row_binding_mismatch');
+
+  const untimed = signBytes(JSON.stringify({ root: leaf, tree_size: 1 }), 'chit402-tree-head+jwt', key);
+  const missingTime = run({
+    rows: [row],
+    receipt: { inclusion: { leaf, leaf_index: 0, proof: [], signed_head: { issuer_signature: { jws: untimed } } } },
+    history,
+    offline: true,
+  });
+  assert.equal(missingTime.exit_code, 1);
+  assert.equal(missingTime.reason, 'issued_at_missing');
+
+  const later = Math.floor(Date.parse('2024-07-01T00:00:00Z') / 1000);
+  const lateHead = signBytes(JSON.stringify({ root: leaf, tree_size: 1, iat: later }), 'chit402-tree-head+jwt', key);
+  const retired = { entries: [historyEntry(key, { status: 'retired', not_after: '2024-06-01T00:00:00Z' })] };
+  const windowed = holder({ key });
+  windowed.inclusion = {
+    leaf,
+    leaf_index: 0,
+    proof: [],
+    signed_head: { issuer_signature: { jws: lateHead } },
+  };
+  const headWindow = run({ rows: [row], receipt: windowed, history: retired, offline: true });
+  assert.equal(headWindow.exit_code, 1);
+  assert.equal(headWindow.result, 'invalid');
+  assert.equal(headWindow.reason, 'issued_after_not_after');
+
+  const claims = {
+    attested_at: '2024-06-01T00:01:00.000Z',
+    iss: 'chit402',
+    issued_at: '2024-06-01T00:00:00.000Z',
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: '2000',
+      payee: `0x${'22'.repeat(20)}`,
+      rail: 'usdc',
+      ref: REF,
+      settled_amount: '2000',
+    },
+    task_id: TASK,
+  };
+  const attestation = signBytes(publicReceiptPayload(claims), 'chit402-public-receipt+jwt', key);
+  const attParts = attestation.split('.');
+  const forged = `${attParts[0]}.${attParts[1]}.${Buffer.alloc(64, 9).toString('base64url')}`;
+  const att = run({
+    rows: [row],
+    receipt: { schema: 'chit402.receipt_shell.v1', public_attestation: { jws: forged } },
+    history,
+    offline: true,
+  });
+  assert.equal(att.exit_code, 1);
+  assert.equal(att.result, 'invalid');
+  assert.equal(att.reason, 'signature_invalid');
+  const attHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'chit402-public-receipt+jwt', kid: key.kid })).toString('base64url');
+  const attAlg = run({
+    rows: [row],
+    receipt: { public_attestation: { jws: `${attHeader}.${attParts[1]}.${attParts[2]}` } },
+    history,
+    offline: true,
+  });
+  assert.equal(attAlg.exit_code, 1);
+  assert.equal(attAlg.result, 'invalid');
+  assert.equal(attAlg.reason, 'signature_invalid');
+
+  const payParts = receipt.issuer_signature.jws.split('.');
+  const payHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'chit402-receipt+jwt', kid: key.kid })).toString('base64url');
+  const payAlg = run({
+    rows: [row],
+    receipt: { issuer_signature: { alg: 'HS256', kid: key.kid, jws: `${payHeader}.${payParts[1]}.${payParts[2]}` } },
+    history,
+    offline: true,
+  });
+  assert.equal(payAlg.exit_code, 1);
+  assert.equal(payAlg.result, 'invalid');
+  assert.equal(payAlg.reason, 'signature_invalid');
+
+  const unsigned = run({
+    rows: [row],
+    receipt: { inclusion: { leaf: 'aa'.repeat(32), leaf_hash: 'bb'.repeat(32) } },
+    history,
+    offline: true,
+  });
+  assert.equal(unsigned.exit_code, 1);
+  assert.equal(unsigned.result, 'invalid');
+  assert.equal(unsigned.reason, 'identity_row_binding_mismatch');
+  const quiet = run({
+    rows: [row],
+    receipt: { inclusion: { leaf: 'aa'.repeat(32), leaf_hash: 'aa'.repeat(32) } },
+    history,
+    offline: true,
+  });
+  assert.equal(quiet.exit_code, 0);
+  assert.equal(quiet.reason, 'receipt_hash_unavailable');
+});
+
+test('Solana payment fields stay case sensitive and EVM fields fold', () => {
+  const payer = '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM';
+  const mint = 'So11111111111111111111111111111111111111112';
+  const sig = `${'1'.repeat(63)}A`;
+  const key = syntheticIssuerKey('identity-rows solana tx case');
+  const history = { entries: [historyEntry(key)] };
+  const receipt = holder({ key, ref: `solana:${sig}`, asset: mint, payer });
+  const leaf = receiptLeafHash(TASK, ROW);
+  const flipped = sealRow(rowBody(leaf, {
+    payment_key: {
+      chain_id: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      tx_ref: `${'1'.repeat(63)}a`,
+      asset: mint,
+      payer,
+      auth_nonce: null,
+    },
+  }), key);
+  const txCase = run({ rows: [flipped], receipt, history, offline: true });
+  assert.equal(txCase.exit_code, 1);
+  assert.equal(txCase.result, 'invalid');
+  assert.equal(txCase.reason, 'identity_row_binding_mismatch');
+
+  const { key: evmKey, history: evmHistory, leaf: evmLeaf } = scene();
+  const upper = holder({ key: evmKey, ref: `base:0x${'AB'.repeat(32)}`, asset: USDC, payer: PAYER });
+  const folded = sealRow(rowBody(evmLeaf), evmKey);
+  const evm = run({ rows: [folded], receipt: upper, history: evmHistory, offline: true });
+  assert.equal(evm.exit_code, 0, JSON.stringify(evm));
+  assert.equal(evm.result, 'holds');
+});
+
+test('parseRow rejects an unknown field, a holds reason, an unknown fail, a foreign canon, and a bad nonce', () => {
+  const { key, history, receipt, leaf } = scene();
+  const sealed = sealRow(rowBody(leaf), key);
+  const cases = [
+    { ...sealed, extra: 1 },
+    { ...sealed, reason: 'scope_exceeded' },
+    { ...sealed, verdict: 'fails', reason: 'not_a_real_fail' },
+    { ...sealed, canon: 'rfc8785' },
+    { ...sealed, payment_key: { ...sealed.payment_key, auth_nonce: '' } },
+    { ...sealed, payment_key: { ...sealed.payment_key, auth_nonce: 'hello' } },
+    { ...sealed, payment_key: { ...sealed.payment_key, auth_nonce: `0x${'AA'.repeat(32)}` } },
+    { ...sealed, payment_key: { ...sealed.payment_key, auth_nonce: `0x${'a'.repeat(63)}` } },
+  ];
+  for (const item of cases) {
+    const out = run({ rows: [item], receipt, history, offline: true });
+    assert.equal(out.exit_code, 1, JSON.stringify(item.payment_key || item));
+    assert.equal(out.result, 'invalid');
+    assert.equal(out.reason, 'invalid_row_schema');
+  }
+});
+
+test('a policy signature must be ES256, match its hash and header, and not use the row allowlist', () => {
+  const { key, history, receipt, leaf, row } = scene();
+  for (const alg of ['none', 'HS256', 'RS256', 'EIP191']) {
+    const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid] }), key, { signIt: true, alg });
+    const out = run({ rows: [row], policy, receipt, history, offline: true });
+    assert.equal(out.exit_code, 1, alg);
+    assert.equal(out.result, 'invalid');
+    assert.equal(out.reason, 'signature_invalid');
+    assert.notEqual(out.policy_signed, true);
+  }
+
+  const signed = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key, { signIt: true });
+  const hashed = { ...signed, policy_hash: '11'.repeat(32) };
+  const hashOut = run({ rows: [row], policy: hashed, receipt, history, offline: true });
+  assert.equal(hashOut.exit_code, 1);
+  assert.equal(hashOut.result, 'invalid');
+  assert.equal(hashOut.reason, 'invalid_policy');
+
+  const body = policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false });
+  const canonical = jcsCanonicalize(body);
+  const otherKid = syntheticIssuerKey('policy header kid').kid;
+  const kidJws = signHeader({ alg: 'ES256', typ: 'chit402-identity-policy+jwt', kid: otherKid }, canonical, key);
+  const kidPolicy = { ...body, policy_hash: sha256(canonical), principal_signature: { alg: 'ES256', kid: key.kid, jws: kidJws } };
+  const kidOut = run({ rows: [row], policy: kidPolicy, receipt, history, offline: true });
+  assert.equal(kidOut.exit_code, 1);
+  assert.equal(kidOut.result, 'invalid');
+  assert.equal(kidOut.reason, 'signature_invalid');
+  const algJws = signHeader({ alg: 'RS256', typ: 'chit402-identity-policy+jwt', kid: key.kid }, canonical, key);
+  const algPolicy = { ...body, policy_hash: sha256(canonical), principal_signature: { alg: 'ES256', kid: key.kid, jws: algJws } };
+  const algOut = run({ rows: [row], policy: algPolicy, receipt, history, offline: true });
+  assert.equal(algOut.exit_code, 1);
+  assert.equal(algOut.reason, 'signature_invalid');
+
+  const principal = syntheticIssuerKey('policy principal');
+  const rowKey = syntheticIssuerKey('policy row signer');
+  const both = { entries: [historyEntry(principal), historyEntry(rowKey)] };
+  const allowed = sealPolicy(policyBody({
+    trusted_row_kids: [rowKey.kid],
+    require_chain_recompute: false,
+  }), principal, { signIt: true });
+  const signedRow = sealRow(rowBody(leaf, { policy_hash: allowed.policy_hash }), rowKey);
+  const principalReceipt = holder({ key: principal });
+  const separated = run({ rows: [signedRow], policy: allowed, receipt: principalReceipt, history: both, offline: true });
+  assert.equal(separated.exit_code, 0, JSON.stringify(separated));
+  assert.equal(separated.result, 'holds');
+  assert.equal(separated.policy_signed, true);
+
+  const empty = sealPolicy(policyBody({ trusted_row_kids: [], require_chain_recompute: false }), key, { signIt: true });
+  const closed = sealRow(rowBody(leaf, { policy_hash: empty.policy_hash }), key);
+  const closedOut = run({ rows: [closed], policy: empty, receipt, history, offline: true });
+  assert.equal(closedOut.exit_code, 1);
+  assert.equal(closedOut.result, 'invalid');
+  assert.equal(closedOut.reason, 'kid_not_in_history');
+  assert.equal(closedOut.policy_signed, true);
+
+  const outsider = syntheticIssuerKey('not on the allowlist');
+  const listed = sealPolicy(policyBody({
+    trusted_row_kids: [outsider.kid],
+    require_chain_recompute: false,
+  }), key, { signIt: true });
+  const denied = run({
+    rows: [sealRow(rowBody(leaf, { policy_hash: listed.policy_hash }), key)],
+    policy: listed,
+    receipt,
+    history,
+    offline: true,
+  });
+  assert.equal(denied.exit_code, 1);
+  assert.equal(denied.reason, 'kid_not_in_history');
+  assert.equal(denied.policy_signed, true);
+
+  const open = { entries: [historyEntry(key, { status: 'retired', not_after: null })] };
+  const retired = run({ rows: [sealRow(rowBody(leaf), key)], receipt, history: open, offline: true });
+  assert.equal(retired.exit_code, 1);
+  assert.equal(retired.result, 'invalid');
+  assert.equal(retired.reason, 'issued_after_not_after');
+  const active = run({ rows: [sealRow(rowBody(leaf), key)], receipt, history, offline: true });
+  assert.equal(active.exit_code, 0, JSON.stringify(active));
+});
+
+test('supersede stays inside one signer, one source, and an unverified target', () => {
+  const sourceA = `eip155:8453:0x${'11'.repeat(20)}`;
+  const sourceB = `eip155:8453:0x${'22'.repeat(20)}`;
+  const { key, history, receipt, leaf } = scene();
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const unverified = (id, patch) => sealRow(rowBody(leaf, {
+    row_id: hexId(id),
+    policy_hash: policy.policy_hash,
+    verdict: 'unverified',
+    reason: 'source_down',
+    ...patch,
+  }), key);
+  const crossSource = run({
+    rows: [
+      unverified(1, { source: { kind: 'erc8004_registry', id: sourceA, impl: null } }),
+      unverified(2, {
+        source: { kind: 'erc8004_registry', id: sourceB, impl: null },
+        supersedes_row_id: hexId(1),
+      }),
+    ],
+    policy,
+    receipt,
+    history,
+    offline: true,
+  });
+  assert.equal(crossSource.exit_code, 1);
+  assert.equal(crossSource.result, 'invalid');
+  assert.equal(crossSource.reason, 'malformed_row_chain');
+
+  const other = syntheticIssuerKey('supersede other signer');
+  const shared = { entries: [historyEntry(key), historyEntry(other)] };
+  const allow = sealPolicy(policyBody({
+    trusted_row_kids: [key.kid, other.kid],
+    require_chain_recompute: false,
+  }), key);
+  const target = unverified(1, { policy_hash: allow.policy_hash });
+  const child = sealRow(rowBody(leaf, {
+    row_id: hexId(2),
+    policy_hash: allow.policy_hash,
+    verdict: 'unverified',
+    reason: 'source_down',
+    supersedes_row_id: hexId(1),
+  }), other);
+  const crossSigner = run({ rows: [target, child], policy: allow, receipt, history: shared, offline: true });
+  assert.equal(crossSigner.exit_code, 1);
+  assert.equal(crossSigner.reason, 'malformed_row_chain');
+
+  const holdsTarget = sealRow(rowBody(leaf, { row_id: hexId(3), policy_hash: policy.policy_hash }), key);
+  const holdsChild = sealRow(rowBody(leaf, {
+    row_id: hexId(4),
+    policy_hash: policy.policy_hash,
+    supersedes_row_id: hexId(3),
+  }), key);
+  const holdsChain = run({ rows: [holdsTarget, holdsChild], receipt, history, offline: true });
+  assert.equal(holdsChain.exit_code, 1);
+  assert.equal(holdsChain.result, 'invalid');
+  assert.equal(holdsChain.reason, 'malformed_row_chain');
+
+  const nonce = `0x${'ab'.repeat(32)}`;
+  const pay = { ...rowBody(leaf).payment_key, auth_nonce: nonce };
+  const failed = sealRow(rowBody(leaf, {
+    row_id: hexId(5),
+    policy_hash: policy.policy_hash,
+    verdict: 'fails',
+    reason: 'registration_absent',
+    payment_key: pay,
+  }), key);
+  const hides = sealRow(rowBody(leaf, {
+    row_id: hexId(6),
+    policy_hash: policy.policy_hash,
+    supersedes_row_id: hexId(5),
+    payment_key: pay,
+  }), key);
+  const hidden = run({ rows: [failed, hides], policy, receipt, history, offline: true });
+  assert.equal(hidden.exit_code, 1);
+  assert.equal(hidden.result, 'invalid');
+  assert.equal(hidden.reason, 'malformed_row_chain');
+
+  const chain = (length) => {
+    const rows = [];
+    for (let i = 0; i < length; i += 1) {
+      rows.push(unverified(100 + i, { supersedes_row_id: i === 0 ? null : hexId(100 + i - 1) }));
+    }
+    return rows;
+  };
+  const atDepth = run({ rows: chain(17), policy, receipt, history, offline: true });
+  assert.equal(atDepth.exit_code, 2, JSON.stringify(atDepth));
+  assert.equal(atDepth.result, 'unverified');
+  assert.equal(atDepth.reason, 'source_down');
+  const pastDepth = run({ rows: chain(18), policy, receipt, history, offline: true });
+  assert.equal(pastDepth.exit_code, 1);
+  assert.equal(pastDepth.result, 'invalid');
+  assert.equal(pastDepth.reason, 'identity_input_limit_exceeded');
+});
+
+test('conflicting heads are rpc_disagreement', () => {
+  const { key, history, receipt, leaf } = scene();
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const holds = sealRow(rowBody(leaf, { row_id: hexId(1), policy_hash: policy.policy_hash }), key);
+  const gap = sealRow(rowBody(leaf, {
+    row_id: hexId(2),
+    policy_hash: policy.policy_hash,
+    verdict: 'unverified',
+    reason: 'source_down',
+  }), key);
+  const out = run({ rows: [holds, gap], policy, receipt, history, offline: true });
+  assert.equal(out.exit_code, 2);
+  assert.equal(out.result, 'unverified');
+  assert.equal(out.reason, 'rpc_disagreement');
+});
+
+test('position checks use the signed verdict, the anchor block, and a strict lag', () => {
+  const source = { kind: 'erc8004_registry', id: `eip155:8453:0x${'11'.repeat(20)}` };
+  const { key, history, receipt, leaf } = scene();
+  const settlement = {
+    block_number: 15,
+    block_hash: `0x${'11'.repeat(32)}`,
+    tx_index: 1,
+    log_index: 2,
+    slot: 20,
+  };
+  const runAt = (patch, policyPatch = {}, settle = settlement) => {
+    const policy = sealPolicy(policyBody({
+      trusted_row_kids: [key.kid],
+      require_chain_recompute: true,
+      required_sources: [{ ...source, max_lag_blocks: 5 }],
+      ...policyPatch,
+    }), key);
+    const row = sealRow(rowBody(leaf, { policy_hash: policy.policy_hash, ...patch }), key);
+    return run({ rows: [row], policy, receipt, history, offline: true, settlement: settle });
+  };
+
+  const clock = runAt({ read_position: observedPosition() });
+  assert.equal(clock.exit_code, 2);
+  assert.equal(clock.result, 'unverified');
+  assert.equal(clock.reason, 'clock_order_disallowed');
+
+  const anchored = (block) => ({
+    form: 'anchored_offchain',
+    anchor_chain_id: 'eip155:8453',
+    anchor_block_number: block,
+    anchor_block_hash: `0x${'55'.repeat(32)}`,
+    anchor_tx_hash: `0x${'66'.repeat(32)}`,
+    log_root: 'aa'.repeat(32),
+    leaf_hash: 'bb'.repeat(32),
+    statement_hash: 'cc'.repeat(32),
+  });
+  const state = (block, hash = `0x${'11'.repeat(32)}`) => ({
+    form: 'evm_state',
+    chain_id: 'eip155:8453',
+    block_number: block,
+    block_hash: hash,
+  });
+  const fresh = { reference: 'settlement_position', max_lag_blocks: null, max_lag_slots: null, max_age_seconds: null };
+  const stateEdge = runAt({ read_position: state(10), freshness: fresh });
+  assert.equal(stateEdge.exit_code, 0, JSON.stringify(stateEdge));
+  assert.equal(stateEdge.result, 'holds');
+  const stateStale = runAt({ read_position: state(9), freshness: fresh });
+  assert.equal(stateStale.exit_code, 2);
+  assert.equal(stateStale.result, 'unverified');
+  assert.equal(stateStale.reason, 'stale_read');
+  const anchorEdge = runAt({ read_position: anchored(10), freshness: fresh });
+  assert.equal(anchorEdge.exit_code, 0, JSON.stringify(anchorEdge));
+  assert.equal(anchorEdge.result, 'holds');
+  const anchorStale = runAt({ read_position: anchored(9), freshness: fresh });
+  assert.equal(anchorStale.exit_code, 2);
+  assert.equal(anchorStale.reason, 'stale_read');
+
+  const reorg = runAt({ read_position: state(15, `0x${'22'.repeat(32)}`), freshness: fresh });
+  assert.equal(reorg.exit_code, 2);
+  assert.equal(reorg.result, 'unverified');
+  assert.equal(reorg.reason, 'rpc_disagreement');
+
+  const scope = runAt({
+    verdict: 'fails',
+    reason: 'scope_exceeded',
+    read_position: evmPosition(20, 1, 4),
+  });
+  assert.equal(scope.exit_code, 1);
+  assert.equal(scope.result, 'fails');
+  assert.equal(scope.reason, 'scope_exceeded');
+  const gap = runAt({
+    verdict: 'unverified',
+    reason: 'payment_key_not_checkable',
+    read_position: evmPosition(20, 1, 4),
+  });
+  assert.equal(gap.exit_code, 2);
+  assert.equal(gap.result, 'unverified');
+  assert.equal(gap.reason, 'payment_key_not_checkable');
+
+  const readAt = Date.parse('2024-05-01T00:00:00Z');
+  const age = (IAT * 1000 - readAt) / 1000;
+  const aged = (maxAge) => runAt(
+    { issued_at: '2024-05-01T00:00:00Z', read_position: state(14), freshness: fresh },
+    { required_sources: [{ ...source, max_lag_blocks: null, max_age_seconds: maxAge }] },
+  );
+  const ageEdge = aged(age);
+  assert.equal(ageEdge.exit_code, 0, JSON.stringify(ageEdge));
+  assert.equal(ageEdge.result, 'holds');
+  const ageStale = aged(age - 1);
+  assert.equal(ageStale.exit_code, 2);
+  assert.equal(ageStale.reason, 'stale_read');
+
+  const solanaAt = (slot) => ({
+    form: 'solana',
+    cluster: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+    slot,
+    signature: '1'.repeat(64),
+    block_hash: '1'.repeat(32),
+    tx_index: 1,
+    instruction_index: 0,
+  });
+  const slotted = (slot) => runAt(
+    { read_position: solanaAt(slot), freshness: fresh },
+    { required_sources: [{ ...source, max_lag_blocks: null, max_lag_slots: 5 }] },
+    { ...settlement, slot: 20 },
+  );
+  const slotEdge = slotted(15);
+  assert.equal(slotEdge.exit_code, 0, JSON.stringify(slotEdge));
+  assert.equal(slotEdge.result, 'holds');
+  const slotStale = slotted(14);
+  assert.equal(slotStale.exit_code, 2);
+  assert.equal(slotStale.reason, 'stale_read');
+});
+
+test('subject_mismatch exits 1 and keeps Solana payer case', () => {
+  const { key, history, receipt, leaf } = scene();
+  const policy = sealPolicy(policyBody({ trusted_row_kids: [key.kid], require_chain_recompute: false }), key);
+  const other = `0x${'99'.repeat(20)}`;
+  const mismatched = sealRow(rowBody(leaf, {
+    policy_hash: policy.policy_hash,
+    subject: {
+      kind: 'wallet',
+      id: other,
+      payer_link: { method: 'erc8004:getAgentWallet', resolved_payer: other },
+    },
+  }), key);
+  const out = run({ rows: [mismatched], policy, receipt, history, offline: true });
+  assert.equal(out.exit_code, 1);
+  assert.equal(out.result, 'fails');
+  assert.equal(out.reason, 'subject_mismatch');
+
+  const checksummed = sealRow(rowBody(leaf, {
+    policy_hash: policy.policy_hash,
+    subject: {
+      kind: 'wallet',
+      id: PAYER,
+      payer_link: { method: 'erc8004:getAgentWallet', resolved_payer: PAYER },
+    },
+  }), key);
+  const folded = run({ rows: [checksummed], policy, receipt, history, offline: true });
+  assert.equal(folded.exit_code, 0, JSON.stringify(folded));
+  assert.equal(folded.result, 'holds');
+
+  const payer = '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM';
+  const mint = 'So11111111111111111111111111111111111111112';
+  const sig = '1'.repeat(64);
+  const solanaKey = syntheticIssuerKey('identity-rows subject case');
+  const solanaHistory = { entries: [historyEntry(solanaKey)] };
+  const solanaReceipt = holder({ key: solanaKey, ref: `solana:${sig}`, asset: mint, payer });
+  const solanaLeaf = receiptLeafHash(TASK, ROW);
+  const solanaPolicy = sealPolicy(policyBody({
+    trusted_row_kids: [solanaKey.kid],
+    require_chain_recompute: false,
+  }), solanaKey);
+  const lowered = sealRow(rowBody(solanaLeaf, {
+    policy_hash: solanaPolicy.policy_hash,
+    payment_key: {
+      chain_id: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      tx_ref: sig,
+      asset: mint,
+      payer,
+      auth_nonce: null,
+    },
+    subject: {
+      kind: 'wallet',
+      id: payer.toLowerCase(),
+      payer_link: { method: 'erc8004:getAgentWallet', resolved_payer: payer.toLowerCase() },
+    },
+  }), solanaKey);
+  const caseFail = run({
+    rows: [lowered],
+    policy: solanaPolicy,
+    receipt: solanaReceipt,
+    history: solanaHistory,
+    offline: true,
+  });
+  assert.equal(caseFail.exit_code, 1);
+  assert.equal(caseFail.result, 'fails');
+  assert.equal(caseFail.reason, 'subject_mismatch');
 });

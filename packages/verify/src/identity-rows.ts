@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { verifyMerkleInclusion, type InclusionStep } from './anchor-witness.js';
 import { receiptLeafHash } from './eip712.js';
-import { issuerKeyWindow, type IssuerHistoryDocument } from './issuer-history.js';
+import { historyRowMatchesKid, issuerKeyWindow, type IssuerHistoryDocument } from './issuer-history.js';
 import { jcsCanonicalize } from './jcs.js';
 import {
   ISSUER_JWS_TYP,
@@ -380,12 +380,20 @@ function trustKid(
     if (window.reason !== 'kid_not_in_history') {
       if (!window.ok) return { ok: false, reason: window.reason || 'kid_not_in_history' };
       if (!jwk) return { ok: false, reason: 'kid_not_in_history' };
-      if (allow && allow.length > 0 && !allow.includes(kid)) return { ok: false, reason: 'kid_not_in_history' };
+      if (retiredOpenEnded(trust.history, kid)) return { ok: false, reason: 'issued_after_not_after' };
+      if (allow && !allow.includes(kid)) return { ok: false, reason: 'kid_not_in_history' };
       return { ok: true, jwk };
     }
   }
   if (allow && allow.includes(kid) && jwk) return { ok: true, jwk };
   return { ok: false, reason: 'kid_not_in_history' };
+}
+
+/** A retired key with no not_after is not trusted. An active key may leave not_after open. */
+function retiredOpenEnded(history: IssuerHistoryDocument, kid: string): boolean {
+  const matches = (history.entries || []).filter((row) => historyRowMatchesKid(row, kid));
+  if (!matches.some((row) => row.status === 'retired')) return false;
+  return !matches.some((row) => row.not_after != null && row.not_after !== '');
 }
 
 function verifyEs256(
@@ -474,10 +482,10 @@ function readPaymentJws(receipt: Record<string, unknown>, trust: Trust): Join | 
   if (!jws) return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
   const header = headerObject(jws);
   if (!header) return { hard: true, reason: 'signature_invalid' };
-  if (header.alg !== 'ES256') return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
+  if (header.alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const kid = typeof header.kid === 'string' ? header.kid : '';
   const jwk = findJwk(kid, trust);
-  if (!jwk) return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
+  if (!jwk) return { hard: true, reason: 'kid_not_in_history' };
   const verified = verifyIssuerJws(jws, jwk, { expectTyp: ISSUER_JWS_TYP.receipt });
   if (!verified.valid || !verified.payload) {
     if (verified.reason === 'typ_mismatch') return { hard: true, reason: 'typ_mismatch' };
@@ -487,12 +495,7 @@ function readPaymentJws(receipt: Record<string, unknown>, trust: Trust): Join | 
   const iat = typeof claims.iat === 'number' && Number.isFinite(claims.iat) ? claims.iat : null;
   const issuedAt = typeof claims.issued_at === 'string' ? claims.issued_at : iat;
   const window = trustKid(kid, issuedAt, trust, null);
-  if (!window.ok) {
-    if (window.reason === 'kid_not_in_history') {
-      return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
-    }
-    return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
-  }
+  if (!window.ok) return { hard: true, reason: window.reason || 'signature_invalid' };
   if (typeof claims.task_id !== 'string' || claims.task_id === '') {
     return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
   }
@@ -504,46 +507,39 @@ function attestationLeaf(receipt: Record<string, unknown>, trust: Trust): { leaf
   const att = receipt.public_attestation;
   if (!plain(att) || typeof att.jws !== 'string') return null;
   const header = headerObject(att.jws);
-  if (header && header.alg !== 'ES256') return null;
+  if (!header || header.alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const parsed = parsePublicAttestation(att.jws);
   if (!parsed.ok || !parsed.claims) return { hard: true, reason: parsed.reason || 'invalid_jws' };
-  if (!trust.history) return null;
+  if (!trust.history) return { hard: true, reason: 'kid_not_in_history' };
   const trustResult = verifyPublicAttestationTrust(parsed, trust.history);
-  if (!trustResult.ok) {
-    if (trustResult.reason === 'signature_invalid') return { hard: true, reason: 'signature_invalid' };
-    return null;
-  }
+  if (!trustResult.ok) return { hard: true, reason: trustResult.reason || 'signature_invalid' };
   return { leaf: parsed.claims.log.leaf_hash.toLowerCase(), claims: parsed.claims };
 }
 
-function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: number | null): 
+function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: number | null):
   | { status: 'absent' }
-  | { status: 'unchecked' }
   | { status: 'verified'; taskId: string; rowHash: string }
   | Hard {
   const book = plain(receipt.book_chain) ? receipt.book_chain : null;
   if (!book || !plain(book.issuer_signature)) return { status: 'absent' };
   const sig = book.issuer_signature;
   const alg = typeof sig.alg === 'string' ? sig.alg : null;
-  if (alg && alg !== 'ES256') return { status: 'unchecked' };
+  if (alg && alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const jws = typeof sig.jws === 'string' ? sig.jws : '';
   if (!jws) return { hard: true, reason: 'signature_invalid' };
   const header = headerObject(jws);
-  if (!header) return { hard: true, reason: 'signature_invalid' };
-  if (header.alg !== 'ES256') return { status: 'unchecked' };
+  if (!header || header.alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const kid = typeof header.kid === 'string' ? header.kid : '';
   const jwk = findJwk(kid, trust);
-  if (!jwk) return { status: 'unchecked' };
+  if (!jwk) return { hard: true, reason: 'kid_not_in_history' };
   const verified = verifyIssuerJws(jws, jwk, { expectTyp: ISSUER_JWS_TYP.bookSeq });
   if (!verified.valid || !verified.payload) {
     return { hard: true, reason: verified.reason === 'typ_mismatch' ? 'typ_mismatch' : (verified.reason || 'signature_invalid') };
   }
-  const windowAt = issuedAt == null ? null : (issuedAt > 1e12 ? issuedAt : issuedAt);
-  if (trust.history && windowAt != null) {
-    const window = issuerKeyWindow(trust.history, kid, windowAt > 1e12 ? windowAt : windowAt);
-    if (!window.ok) return { status: 'unchecked' };
-  } else if (trust.history) {
-    return { status: 'unchecked' };
+  if (trust.history) {
+    if (issuedAt == null) return { hard: true, reason: 'issued_at_missing' };
+    const window = issuerKeyWindow(trust.history, kid, issuedAt);
+    if (!window.ok) return { hard: true, reason: window.reason || 'signature_invalid' };
   }
   const taskId = verified.payload.task_id;
   const rowHash = verified.payload.row_hash;
@@ -555,7 +551,7 @@ function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: num
   return { status: 'verified', taskId, rowHash };
 }
 
-function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust, issuedAt: number | null): string | null | Hard {
+function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust): string | null | Hard {
   const inclusion = plain(receipt.inclusion) ? receipt.inclusion : null;
   if (!inclusion) return null;
   const head = inclusion.signed_head;
@@ -566,25 +562,29 @@ function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust, issuedAt:
     : (typeof head.signature === 'string' ? head.signature : null);
   if (!jws) return { hard: true, reason: 'signature_invalid' };
   const header = headerObject(jws);
-  if (!header) return { hard: true, reason: 'signature_invalid' };
-  if (header.alg !== 'ES256') return null;
+  if (!header || header.alg !== 'ES256') return { hard: true, reason: 'signature_invalid' };
   const kid = typeof header.kid === 'string' ? header.kid : '';
   const jwk = findJwk(kid, trust);
-  if (!jwk) return null;
+  if (!jwk) return { hard: true, reason: 'kid_not_in_history' };
   const verified = verifyIssuerJws(jws, jwk, { expectTyp: ISSUER_JWS_TYP.treeHead });
   if (!verified.valid || !verified.payload) {
     return { hard: true, reason: verified.reason === 'typ_mismatch' ? 'typ_mismatch' : 'signature_invalid' };
   }
+  const headAt = typeof verified.payload.issued_at === 'string' ? verified.payload.issued_at
+    : (typeof verified.payload.iat === 'number' ? verified.payload.iat : null);
+  if (headAt == null) return { hard: true, reason: 'issued_at_missing' };
   if (trust.history) {
-    const window = issuerKeyWindow(trust.history, kid, issuedAt ?? Date.now());
-    if (!window.ok) return null;
+    const window = issuerKeyWindow(trust.history, kid, headAt);
+    if (!window.ok) return { hard: true, reason: window.reason || 'signature_invalid' };
   }
   const root = hex64(verified.payload.root);
   const size = safeInt(verified.payload.tree_size) ? verified.payload.tree_size as number
     : (safeInt(verified.payload.size) ? verified.payload.size as number : null);
   const index = safeInt(inclusion.leaf_index) ? inclusion.leaf_index as number : null;
   const leaf = hex64(inclusion.leaf) || hex64(inclusion.leaf_hash);
-  if (!root || size == null || index == null || !leaf || !Array.isArray(inclusion.proof)) return null;
+  if (!root || size == null || index == null || !leaf || !Array.isArray(inclusion.proof)) {
+    return { hard: true, reason: 'identity_row_binding_mismatch' };
+  }
   const included = verifyMerkleInclusion(Buffer.from(leaf, 'hex'), index, size, root, inclusion.proof as InclusionStep[]);
   if (!included) return { hard: true, reason: 'identity_row_binding_mismatch' };
   return leaf;
@@ -653,13 +653,17 @@ function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null
 
   const book = bookChain(receipt, trust, issuedAtMs);
   if ('hard' in book) return book;
-  const included = inclusionLeaf(receipt, trust, issuedAtMs);
+  const included = inclusionLeaf(receipt, trust);
   if (included && typeof included === 'object' && 'hard' in included) return included;
 
   const leaves: string[] = [];
   let bookRow: string | null = null;
-  if (book.status === 'verified' && taskId) {
-    if (book.taskId !== taskId) return { hard: true, reason: 'identity_row_binding_mismatch' };
+  if (book.status === 'verified') {
+    if (taskId && book.taskId !== taskId) return { hard: true, reason: 'identity_row_binding_mismatch' };
+    if (!taskId && typeof receipt.task_id === 'string' && receipt.task_id !== book.taskId) {
+      return { hard: true, reason: 'identity_row_binding_mismatch' };
+    }
+    taskId = taskId || book.taskId;
     bookRow = book.rowHash;
     leaves.push(receiptLeafHash(taskId, book.rowHash));
   }
@@ -687,6 +691,9 @@ function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null
   }
 
   if (leaves.length === 0) {
+    if (unsignedLeaves.length > 1 && unsignedLeaves.some((leaf) => leaf !== unsignedLeaves[0])) {
+      return { hard: true, reason: 'identity_row_binding_mismatch' };
+    }
     if (taskId) {
       const rowLeaves = unsignedRows.map((row) => receiptLeafHash(taskId, row));
       const all = [...unsignedLeaves, ...rowLeaves];
@@ -765,7 +772,7 @@ function parseRow(value: unknown): { ok: true; row: RowObject } | { ok: false; r
       return { ok: false, reason: 'invalid_row_schema' };
     }
   }
-  if (value.payment_key.auth_nonce !== null && typeof value.payment_key.auth_nonce !== 'string') {
+  if (value.payment_key.auth_nonce !== null && (typeof value.payment_key.auth_nonce !== 'string' || !/^0x[0-9a-f]{64}$/.test(value.payment_key.auth_nonce))) {
     return { ok: false, reason: 'invalid_row_schema' };
   }
   if (!plain(value.source) || !sameKeys(value.source, ['kind', 'id', 'impl'])) return { ok: false, reason: 'invalid_row_schema' };
@@ -883,29 +890,14 @@ function parsePolicy(value: unknown, trust: Trust): { ok: true; policy: PolicyOb
     };
   }
   if (!plain(sig) || !subsetKeys(sig, ['alg', 'kid', 'jws'], [])) return { ok: false, reason: 'invalid_policy', exit: 1 };
-  if (sig.alg !== 'ES256') {
-    // Optional signature algorithm this verifier does not check. The policy stays caller-supplied.
-    return {
-      ok: true,
-      signed: false,
-      policy: {
-        combination_rule: value.combination_rule,
-        reject_unknown_rows: value.reject_unknown_rows,
-        require_chain_recompute: value.require_chain_recompute,
-        trusted_row_kids: value.trusted_row_kids as string[],
-        required_sources: required as SourceSpec[],
-        optional_sources: optional as SourceSpec[],
-        policy_hash: value.policy_hash,
-        issued_at: value.issued_at as string,
-      },
-    };
-  }
+  if (sig.alg !== 'ES256') return { ok: false, reason: 'signature_invalid', exit: 1 };
   if (typeof sig.jws !== 'string' || sig.jws.length === 0 || typeof sig.kid !== 'string') {
     return { ok: false, reason: 'signature_invalid', exit: 1 };
   }
   const header = headerObject(sig.jws);
   if (!header || header.alg !== sig.alg || header.kid !== sig.kid) return { ok: false, reason: 'signature_invalid', exit: 1 };
-  const trusted = trustKid(sig.kid, value.issued_at, trust, value.trusted_row_kids as string[]);
+  // trusted_row_kids allowlists identity-row signers. It does not allowlist the principal key.
+  const trusted = trustKid(sig.kid, value.issued_at, trust, null);
   if (!trusted.ok) return { ok: false, reason: trusted.reason, exit: 1 };
   const verified = verifyEs256(sig.jws, trusted.jwk, ISSUER_JWS_TYP.identityPolicy, canonical);
   if (!verified.ok) return { ok: false, reason: verified.reason === 'unsupported_alg' ? 'signature_invalid' : verified.reason, exit: 1 };
@@ -961,11 +953,13 @@ function applyPosition(
   spec: SourceSpec | null,
   settlement: SettlementPosition | null,
   offline: boolean,
+  issuedAtMs: number | null,
 ): void {
   const form = row.row.read_position.form;
   const chain = chainForm(form);
+  const ordering = row.verdict === 'holds' || row.reason === 'revoked_before_settlement';
   if (policy.require_chain_recompute && chain && !settlement) {
-    if (row.verdict === 'holds' || row.reason === 'revoked_before_settlement') {
+    if (ordering) {
       row.verdict = 'unverified';
       row.reason = offline ? 'offline_not_checked' : 'position_unreadable';
     }
@@ -973,48 +967,77 @@ function applyPosition(
   }
   if (!settlement || !policy.require_chain_recompute) return;
   if (form === 'observed_offchain') {
-    row.verdict = 'unverified';
-    row.reason = 'clock_order_disallowed';
+    if (row.verdict !== 'fails') {
+      row.verdict = 'unverified';
+      row.reason = 'clock_order_disallowed';
+    }
     return;
   }
   if (form === 'evm_event') {
-    const pos = row.row.read_position;
-    const order = evmEventOrder(
-      {
-        block_number: pos.block_number as number,
-        block_hash: pos.block_hash as string,
-        tx_index: pos.tx_index as number,
-        log_index: pos.log_index as number,
-      },
-      settlement,
-    );
-    row.verdict = order.verdict;
-    row.reason = order.reason;
+    if (ordering) {
+      const pos = row.row.read_position;
+      const order = evmEventOrder(
+        {
+          block_number: pos.block_number as number,
+          block_hash: pos.block_hash as string,
+          tx_index: pos.tx_index as number,
+          log_index: pos.log_index as number,
+        },
+        settlement,
+      );
+      row.verdict = order.verdict;
+      row.reason = order.reason;
+    }
   } else if (form === 'evm_state') {
-    const block = row.row.read_position.block_number as number;
-    if (block >= settlement.block_number) {
+    const pos = row.row.read_position;
+    const block = pos.block_number as number;
+    const hash = String(pos.block_hash);
+    if (block === settlement.block_number && hash !== settlement.block_hash) {
+      if (row.verdict !== 'fails') {
+        row.verdict = 'unverified';
+        row.reason = 'rpc_disagreement';
+      }
+    } else if (block >= settlement.block_number && ordering) {
       row.verdict = 'unverified';
       row.reason = 'position_unreadable';
     }
   } else if (form === 'solana') {
     const pos = row.row.read_position;
-    if (settlement.slot == null || pos.tx_index == null || pos.instruction_index == null || settlement.tx_index == null) {
+    if (ordering && (settlement.slot == null || pos.tx_index == null || pos.instruction_index == null || settlement.tx_index == null)) {
       row.verdict = 'unverified';
       row.reason = 'position_unreadable';
     }
   }
   if (!spec || row.verdict !== 'holds') return;
-  const blocks = tighter(
-    row.row.freshness.max_lag_blocks as number | null,
-    spec.max_lag_blocks,
-  );
-  if (blocks != null && form !== 'solana' && settlement.block_number - (row.row.read_position.block_number as number) > blocks) {
+  const blocks = tighter(row.row.freshness.max_lag_blocks as number | null, spec.max_lag_blocks);
+  const slots = tighter(row.row.freshness.max_lag_slots as number | null, spec.max_lag_slots);
+  const age = tighter(row.row.freshness.max_age_seconds as number | null, spec.max_age_seconds);
+  const readBlock = form === 'anchored_offchain'
+    ? row.row.read_position.anchor_block_number as number
+    : row.row.read_position.block_number as number;
+  if (blocks != null && form !== 'solana' && typeof readBlock === 'number' && settlement.block_number - readBlock > blocks) {
     row.verdict = 'unverified';
     row.reason = 'stale_read';
+    return;
+  }
+  if (slots != null && form === 'solana' && settlement.slot != null) {
+    const slot = row.row.read_position.slot as number;
+    if (typeof slot === 'number' && settlement.slot - slot > slots) {
+      row.verdict = 'unverified';
+      row.reason = 'stale_read';
+      return;
+    }
+  }
+  if (age != null && issuedAtMs != null) {
+    const readAt = Date.parse(String(row.row.issued_at));
+    if (Number.isFinite(readAt) && (issuedAtMs - readAt) / 1000 > age) {
+      row.verdict = 'unverified';
+      row.reason = 'stale_read';
+    }
   }
 }
 
-function paymentAgrees(row: RowObject, derived: DerivedPayment, authNonce: string | null, offline: boolean): { ok: true; gap: string | null } | Hard {
+function paymentAgrees(row: RowObject, derived: DerivedPayment, authNonce: string | null): { ok: true; gap: string | null } | Hard {
   const key = row.payment_key;
   const solana = derived.solana;
   const cmp = (got: string, want: string | null, fold: boolean): 'match' | 'miss' | 'gap' => {
@@ -1039,7 +1062,7 @@ function paymentAgrees(row: RowObject, derived: DerivedPayment, authNonce: strin
     }
   }
   if (chain === 'gap' || tx === 'gap' || asset === 'gap' || payer === 'gap') {
-    return { ok: true, gap: derived.payerGap || (offline ? 'payment_key_not_checkable' : 'payment_key_not_checkable') };
+    return { ok: true, gap: derived.payerGap || 'payment_key_not_checkable' };
   }
   return { ok: true, gap: null };
 }
@@ -1077,7 +1100,7 @@ function resolveChains(rows: LiveRow[]): { ok: true; groups: Map<string, LiveRow
       return { hard: true, reason: 'malformed_row_chain' };
     }
     if (target.kid !== row.kid) return { hard: true, reason: 'malformed_row_chain' };
-    if (target.verdict !== 'unverified') return { hard: true, reason: 'malformed_row_chain' };
+    if (target.row.verdict !== 'unverified') return { hard: true, reason: 'malformed_row_chain' };
     let depth = 0;
     const seen = new Set<string>();
     let cursor: LiveRow | undefined = row;
@@ -1088,10 +1111,6 @@ function resolveChains(rows: LiveRow[]): { ok: true; groups: Map<string, LiveRow
       if (depth > MAX_CHAIN) return { hard: true, reason: 'identity_input_limit_exceeded' };
       cursor = byRow.get(cursor.row.supersedes_row_id);
     }
-  }
-  const targeted = new Set<string>();
-  for (const row of unique) {
-    if (row.row.supersedes_row_id) targeted.add(row.row.supersedes_row_id);
   }
   const groups = new Map<string, LiveRow[]>();
   for (const row of unique) {
@@ -1263,7 +1282,7 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
     });
   }
 
-  const allow = policy && policy.trusted_row_kids.length > 0 ? policy.trusted_row_kids : null;
+  const allow = policy ? policy.trusted_row_kids : null;
   const live: LiveRow[] = [];
   for (const item of known) {
     const parsed = parseRow(item);
@@ -1323,7 +1342,7 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
       });
     }
     if (join.payment) {
-      const agreed = paymentAgrees(row.row, join.payment, input.authNonce ?? null, offline);
+      const agreed = paymentAgrees(row.row, join.payment, input.authNonce ?? null);
       if ('hard' in agreed) {
         return report(mode, 'invalid', agreed.reason, {
           not_checked_rows: notChecked,
@@ -1331,7 +1350,7 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
           policy_signed: mode === 'enforced' ? policySigned : undefined,
         });
       }
-      if (agreed.gap) {
+      if (agreed.gap && row.verdict !== 'fails') {
         row.verdict = 'unverified';
         row.reason = agreed.gap;
       }
@@ -1375,7 +1394,7 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
       chainRan = true;
     }
     for (const row of group) {
-      applyPosition(row, policy, spec, input.settlement ?? null, offline);
+      applyPosition(row, policy, spec, input.settlement ?? null, offline, join.issuedAtMs);
       if (row.row.policy_hash !== policy.policy_hash && row.verdict !== 'fails') {
         row.verdict = 'unverified';
         row.reason = 'policy_hash_mismatch';
@@ -1390,7 +1409,6 @@ export function evaluateIdentity(input: IdentityEvaluationInput): IdentityReport
   const sources: IdentitySourceReport[] = [];
   const consumed = new Set<string>();
   const pushSpec = (spec: SourceSpec) => {
-    const key = [...chains.groups.keys()].find((candidate) => candidate.endsWith(`\n${spec.kind}\n${spec.id}`) || candidate.includes(`\n${spec.kind}\n${spec.id}`));
     const match = [...chains.groups.entries()].find(([, group]) => group[0].row.source.kind === spec.kind && group[0].row.source.id === spec.id);
     if (!match) {
       sources.push({ kind: spec.kind, id: spec.id, effective: 'unverified', reason: 'missing_required_source' });

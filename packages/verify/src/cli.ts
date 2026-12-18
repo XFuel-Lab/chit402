@@ -356,15 +356,20 @@ export async function runCli(): Promise<number> {
   }
   if (rowsText == null && policyText == null) return printLocked(outcome.verdict, args.json);
 
+  // This command does not pass settlement or settledPayer. Online wiring of those
+  // two inputs is PR 3. evaluateIdentity already accepts both when a library caller supplies them.
+  // An --issuer-history file is added to identity trust only after checkReceiptInput
+  // accepted that file (source file and a passing key window). An unverified file adds no keys.
   let suppliedHistory: IssuerHistoryDocument | null = null;
-  if (issuerHistoryBytes) {
+  const historyFileAccepted = outcome.verdict.history.source === 'file' && outcome.verdict.checks.key_window === 'pass';
+  if (issuerHistoryBytes && historyFileAccepted) {
     const preparedHistory = prepareExternalText(issuerHistoryBytes);
     if (!preparedHistory.scan.duplicate && !preparedHistory.scan.loneSurrogate && !preparedHistory.scan.unscannable) {
       try {
         const parsed = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
         if (parsed && Array.isArray(parsed.entries)) suppliedHistory = parsed;
       } catch {
-        // The receipt check already reported an unreadable history file.
+        suppliedHistory = null;
       }
     }
   }
