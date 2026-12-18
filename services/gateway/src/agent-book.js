@@ -91,7 +91,7 @@ function addAmount(acc, v) {
   }
 }
 
-async function rowOf(entry) {
+async function rowOf(entry, { weekly = false } = {}) {
   const evidence = deriveEvidence(entry);
   const isBlocked = evidence === BOOK_EVIDENCE.POLICY_BLOCKED;
   const isA2aEscrow = evidence === BOOK_EVIDENCE.A2A_ESCROW;
@@ -227,6 +227,7 @@ async function rowOf(entry) {
     row.refund_status = 'owed';
   }
   row.receipt_lane = await receiptLaneForEntry(entry, { tree: getReceiptMerkleTree() });
+  if (weekly) row.payee = weeklyPayeeOf(entry);
   return row;
 }
 
@@ -273,6 +274,183 @@ export function payeeOfEntry(entry) {
   return null;
 }
 
+const WEEKLY_OWED_DIGITS = /^[0-9]+$/;
+const WEEKLY_EVM_ADDRESS = /^0x[0-9a-fA-F]+$/;
+
+/**
+ * Trim. Lowercase only a `0x` hex address so Solana and Nano keep case.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function normalizeWeeklyPayee(value) {
+  if (value == null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (WEEKLY_EVM_ADDRESS.test(trimmed)) return trimmed.toLowerCase();
+  return trimmed;
+}
+
+function firstPayeeText(entry) {
+  for (const value of [entry?.payee, entry?.pay_to, entry?.endpoint, entry?.hub]) {
+    if (value == null) continue;
+    const text = String(value);
+    if (text.trim()) return text;
+  }
+  return null;
+}
+
+/**
+ * Weekly counterparty. Foreign ingest prefers the receipt payee.
+ * Anything else uses the payee / pay_to / endpoint / hub rule, without
+ * lowercasing Solana or Nano.
+ * @param {object} entry
+ * @returns {string|null}
+ */
+export function weeklyPayeeOf(entry) {
+  if (deriveEvidence(entry) === BOOK_EVIDENCE.FOREIGN_INGEST) {
+    const snap = entry?.receipt_snapshot?.payment?.payee;
+    if (typeof snap === 'string' && snap.trim()) return normalizeWeeklyPayee(snap);
+  }
+  return normalizeWeeklyPayee(firstPayeeText(entry));
+}
+
+function weeklyDigit(value) {
+  if (typeof value !== 'string' || !WEEKLY_OWED_DIGITS.test(value)) return null;
+  try {
+    return BigInt(value);
+  } catch {
+    return null;
+  }
+}
+
+/** Overpaid settle: the row stays collected and the excess lives on refund. */
+function isOverpaidOwed(entry) {
+  return entry?.collected === true
+    && entry?.refund?.reason === 'overpaid'
+    && entry?.refund?.refund_status === 'owed';
+}
+
+function isWeeklyOwed(entry) {
+  return deriveEvidence(entry) === BOOK_EVIDENCE.REFUND_OWED || isOverpaidOwed(entry);
+}
+
+/**
+ * Atomic USDC owed for one row, or null when the amount cannot be read.
+ * Overpaid never falls back to `entry.amount` (that is the fee, not the excess).
+ * @returns {bigint|null}
+ */
+function weeklyOwedAtomic(entry) {
+  const named = weeklyDigit(entry?.refund?.amount);
+  if (named != null) return named;
+  if (isOverpaidOwed(entry)) {
+    const settled = weeklyDigit(entry?.settled_amount);
+    const fee = weeklyDigit(entry?.amount);
+    if (settled != null && fee != null && settled > fee) return settled - fee;
+    return null;
+  }
+  if (deriveEvidence(entry) === BOOK_EVIDENCE.REFUND_OWED) {
+    return weeklyDigit(entry?.amount);
+  }
+  return null;
+}
+
+function rowTimeMs(entry) {
+  const raw = entry?.collected_at || entry?.recorded_at || '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Additive weekly fields over the full scoped set.
+ * @param {object[]} rows
+ * @param {{ from?: string|null, history?: object[]|null }} [opts]
+ */
+function weeklySummaryFields(rows, { from = null, history = null } = {}) {
+  /** @type {Map<string, { payee: string, spend: bigint, payments: number, nano_payments: number }>} */
+  const groups = new Map();
+  let unlabeled = 0;
+  for (const entry of rows) {
+    if (!entryQualifiesForTotals(entry)) continue;
+    const payee = weeklyPayeeOf(entry);
+    if (!payee) {
+      unlabeled += 1;
+      continue;
+    }
+    let group = groups.get(payee);
+    if (!group) {
+      group = { payee, spend: 0n, payments: 0, nano_payments: 0 };
+      groups.set(payee, group);
+    }
+    group.payments += 1;
+    const rail = String(entry.rail || 'usdc').toLowerCase();
+    if (rail === 'nano') group.nano_payments += 1;
+    else group.spend = addAmount(group.spend, entry.amount);
+  }
+  const ranked = [...groups.values()].sort((a, b) => {
+    if (a.spend === b.spend) {
+      if (a.payee < b.payee) return -1;
+      if (a.payee > b.payee) return 1;
+      return 0;
+    }
+    return a.spend > b.spend ? -1 : 1;
+  });
+  const top_payees = ranked.slice(0, 5).map((group) => ({
+    payee: group.payee,
+    spend_atomic: group.spend.toString(),
+    payments: group.payments,
+    nano_payments: group.nano_payments,
+  }));
+
+  let payees_new = null;
+  let payees_repeat = null;
+  if (from) {
+    const fromMs = Date.parse(from);
+    const seenBefore = new Set();
+    if (Number.isFinite(fromMs)) {
+      for (const entry of Array.isArray(history) ? history : []) {
+        if (!entryQualifiesForTotals(entry)) continue;
+        const ms = rowTimeMs(entry);
+        if (ms == null || ms >= fromMs) continue;
+        const payee = weeklyPayeeOf(entry);
+        if (payee) seenBefore.add(payee);
+      }
+    }
+    let nNew = 0;
+    let nRepeat = 0;
+    for (const payee of groups.keys()) {
+      if (seenBefore.has(payee)) nRepeat += 1;
+      else nNew += 1;
+    }
+    payees_new = nNew;
+    payees_repeat = nRepeat;
+  }
+
+  let owedCount = 0;
+  let owed = 0n;
+  let owedUnavailable = 0;
+  let blocked = 0;
+  for (const entry of rows) {
+    if (deriveEvidence(entry) === BOOK_EVIDENCE.POLICY_BLOCKED) blocked += 1;
+    if (!isWeeklyOwed(entry)) continue;
+    owedCount += 1;
+    const part = weeklyOwedAtomic(entry);
+    if (part == null) owedUnavailable += 1;
+    else owed += part;
+  }
+
+  return {
+    top_payees,
+    payees_distinct: groups.size + (unlabeled > 0 ? 1 : 0),
+    payees_unlabeled: unlabeled,
+    payees_new,
+    payees_repeat,
+    owed_count: owedCount,
+    owed_atomic: owed.toString(),
+    owed_amount_unavailable_count: owedUnavailable,
+    blocked_count: blocked,
+  };
+}
+
 /**
  * Window aggregate for the principal dashboard. Counts the full scoped
  * set (not the last-N page). Spend matches totalsOf: proven collected
@@ -280,9 +458,11 @@ export function payeeOfEntry(entry) {
  * is collected or foreign_ingest.
  *
  * @param {object[]} entries — raw ledger rows already inside the window
- * @param {{ from?: string|null, to?: string|null }} [meta]
+ * @param {{ from?: string|null, to?: string|null, weekly?: boolean, history?: object[]|null }} [meta]
+ *        `weekly` adds payee totals over this same set. Omit it and the
+ *        object stays the fields below, in this order.
  */
-export function summarizeBookWindow(entries, { from = null, to = null } = {}) {
+export function summarizeBookWindow(entries, { from = null, to = null, weekly = false, history = null } = {}) {
   const rows = Array.isArray(entries) ? entries : [];
   let spend = 0n;
   let payments = 0;
@@ -304,7 +484,7 @@ export function summarizeBookWindow(entries, { from = null, to = null } = {}) {
   const verified_percent = receipts === 0
     ? 0
     : Math.round((verified * 1000) / receipts) / 10;
-  return {
+  const summary = {
     from: from || null,
     to: to || null,
     spend_atomic: spend.toString(),
@@ -314,6 +494,8 @@ export function summarizeBookWindow(entries, { from = null, to = null } = {}) {
     receipts_verified: verified,
     verified_percent,
   };
+  if (weekly !== true) return summary;
+  return Object.assign(summary, weeklySummaryFields(rows, { from: summary.from, history }));
 }
 
 /**
@@ -454,7 +636,7 @@ export async function packBook(entries, agentId, limit, extra = {}) {
   const body = {
     agent_id: Number(agentId),
     limit,
-    entries: await Promise.all(entries.map(rowOf)),
+    entries: await Promise.all(entries.map((entry) => rowOf(entry, { weekly: extra.weekly === true }))),
     totals: totalsOf(entries),
     intents: Object.keys(intents).length > 0 ? intents : undefined,
     window: caps.window,
@@ -551,6 +733,25 @@ export function remainingBlocksDoor(remaining) {
 }
 
 /**
+ * Same possession gate readAgentBook uses, before a weekly 400 is sent.
+ * Does not read the book and does not set a budget.
+ */
+export function gateBookRead(agentId, claim = {}, { verify, ledger } = {}) {
+  const window = clampBookLimit(claim.limit);
+  const session = claim.session ? String(claim.session) : null;
+  const proof = claim.proof ? String(claim.proof) : null;
+  if (!session && !proof) return { status: 401, body: null };
+  const id = Number(agentId);
+  if (!Number.isInteger(id) || id < 1) return { status: 403, body: null };
+  if (typeof verify !== 'function' || !ledger) return { status: 403, body: null };
+  const checked = verify({ agentId: id, window, session, proof });
+  if (!checked || checked.checked !== true || checked.valid !== true) {
+    return { status: 403, body: null };
+  }
+  return { status: 200 };
+}
+
+/**
  * Read the house book for one agent_id.
  *
  * Unauth (no proof) → 401 empty. Wrong proof / unknown agent → 403 empty.
@@ -559,13 +760,14 @@ export function remainingBlocksDoor(remaining) {
  * @param {number|string} agentId
  * @param {{ session?: string|null, proof?: string|null, limit?: number }} claim
  * @param {{
- *   ledger: { listByAgent: Function, sumCollectedByAgent?: Function },
+ *   ledger: { listByAgent: Function, sumCollectedByAgent?: Function, collectVisible?: Function },
  *   verify: (claim: object) => { checked: boolean, valid: boolean|null },
  *   registry?: { get: Function },
+ *   weekly?: boolean,
  * }} deps
  */
 export async function readAgentBook(agentId, claim = {}, {
-  ledger, verify, registry, heldAtomic = null,
+  ledger, verify, registry, heldAtomic = null, weekly = false,
 } = {}) {
   const window = clampBookLimit(claim.limit);
   const session = claim.session ? String(claim.session) : null;
@@ -611,10 +813,18 @@ export async function readAgentBook(agentId, claim = {}, {
     session: sessionKey,
     coverage: selected.coverage,
     sequence: typeof ledger.seqReport === 'function' ? ledger.seqReport(id) : null,
+    weekly: weekly === true,
   });
+  let history = null;
+  if (weekly === true && typeof ledger.collectVisible === 'function') {
+    const scan = ledger.collectVisible(id);
+    history = Array.isArray(scan?.rows) ? scan.rows : [];
+  }
   body.summary = summarizeBookWindow(selected.universe || entries, {
     from: claim.from || null,
     to: claim.to || null,
+    weekly: weekly === true,
+    history,
   });
   return {
     status: 200,

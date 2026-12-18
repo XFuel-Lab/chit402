@@ -125,7 +125,10 @@ test('GET and POST /book with no credentials return the possession hint', async 
   assertHint(postRes, 'POST book');
   const vary = String(getRes.headers.vary || '').toLowerCase();
   assert.ok(vary.includes('x-xfuel-session'), 'GET book keeps possession Vary');
-  assert.equal(postRes.headers.vary, undefined, 'POST book 401 does not add Vary');
+  const postVary = String(postRes.headers.vary || '').toLowerCase();
+  assert.ok(postVary.includes('x-xfuel-session'), 'POST book 401 names the session in Vary');
+  assert.ok(postVary.includes('x-xfuel-book-proof'), 'POST book 401 names the book proof in Vary');
+  assert.equal(postRes.headers.etag, undefined, 'POST book 401 has no ETag');
 });
 
 test('POST /book with a budget and no session is the same hint', async () => {
@@ -220,7 +223,11 @@ test('403 on book and export stays empty for a bad session', async () => {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ session }),
   }));
-  assert.equal(postBook.headers['cache-control'], undefined, 'POST book 403 cache');
+  assert.equal(postBook.headers['cache-control'], 'private, no-store', 'POST book 403 cache');
+  const postVary = String(postBook.headers.vary || '').toLowerCase();
+  assert.ok(postVary.includes('x-xfuel-session'), 'POST book 403 Vary session');
+  assert.ok(postVary.includes('x-xfuel-book-proof'), 'POST book 403 Vary proof');
+  assert.equal(postBook.headers.etag, undefined, 'POST book 403 has no ETag');
   const getBook = await read(await fetch(`${base}/v1/agents/1/book`, {
     headers: { 'x-xfuel-session': session },
   }));

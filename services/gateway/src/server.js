@@ -159,7 +159,7 @@ import { assertReceiptPolicyBoot, writeReceiptPolicyHistory } from './receipt-po
 import { VERIFIER_MIN, VERIFIER_MIN_HEADER, receiptPolicyAdvisory, withVerifierAdvisory } from './verifier-min.js';
 import { writeAnchorWallets } from './anchor-wallets.js';
 import { receiptLaneForEntry } from './receipt-lane.js';
-import { readAgentBook, claimFromRequest, bindBookVerifier, setAgentBudget, queryLineage, packBook, exportAgentBook, BOOK_POSSESSION_REQUIRED_BODY } from './agent-book.js';
+import { readAgentBook, claimFromRequest, bindBookVerifier, setAgentBudget, queryLineage, packBook, exportAgentBook, BOOK_POSSESSION_REQUIRED_BODY, gateBookRead, clampBookLimit } from './agent-book.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
 import {
@@ -1024,6 +1024,170 @@ function rawQueryValue(req, name) {
     found = decodedVal;
   }
   return found;
+}
+
+/**
+ * One named query parameter, using the rawQueryValue rules for that key
+ * only. Duplicate keys and a broken escape of this key are rejected.
+ * A broken escape on a different key does not reject this one, so a book
+ * read that never sent `view` stays on the non-weekly path.
+ * @returns {undefined|null|string} undefined when absent, null when rejected
+ */
+/** `from[]` and `from[a]` are array/object notation for `from`, not a different key. */
+function bracketQueryName(decodedKey) {
+  const open = decodedKey.indexOf('[');
+  if (open <= 0 || !decodedKey.endsWith(']')) return { name: decodedKey, composite: false };
+  return { name: decodedKey.slice(0, open), composite: true };
+}
+
+function rawQueryField(req, name) {
+  const url = String(req.originalUrl || req.url || '');
+  const mark = url.indexOf('?');
+  if (mark < 0) return undefined;
+  let found;
+  for (const part of url.slice(mark + 1).split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const key = eq < 0 ? part : part.slice(0, eq);
+    const val = eq < 0 ? '' : part.slice(eq + 1);
+    let decodedKey;
+    try {
+      decodedKey = decodeURIComponent(key);
+    } catch {
+      continue;
+    }
+    const named = bracketQueryName(decodedKey);
+    if (named.name !== name) continue;
+    if (named.composite) return null;
+    let decodedVal;
+    try {
+      decodedVal = decodeURIComponent(val);
+    } catch {
+      return null;
+    }
+    if (found !== undefined) return null;
+    found = decodedVal;
+  }
+  return found;
+}
+
+/** Express bracket notation (`view[]`, `from[a]`) is an array or object. */
+function queryComposite(value) {
+  return Array.isArray(value) || (value != null && typeof value === 'object');
+}
+
+function requestBodyObject(req) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) return null;
+  return req.body;
+}
+
+/**
+ * `view` from the raw query. Absent stays on today's book.
+ * Repeated, array, object, empty, or any value other than `weekly` is invalid.
+ * A POST body `view` must equal the query value. Body-only `view` is invalid
+ * and does not turn weekly mode on.
+ * @returns {{ mode: 'absent'|'weekly'|'invalid' }}
+ */
+function bookViewDecision(req) {
+  const raw = rawQueryField(req, 'view');
+  const parsed = req.query ? req.query.view : undefined;
+  const body = requestBodyObject(req);
+  const hasBody = !!body && Object.prototype.hasOwnProperty.call(body, 'view');
+  if (raw === null || queryComposite(parsed)) return { mode: 'invalid' };
+  if (raw === undefined) {
+    if (hasBody) return { mode: 'invalid' };
+    return { mode: 'absent' };
+  }
+  if (raw !== 'weekly') return { mode: 'invalid' };
+  if (hasBody && body.view !== 'weekly') return { mode: 'invalid' };
+  return { mode: 'weekly' };
+}
+
+/** Strict RFC 3339 UTC instant ending in `Z`, optional 1–3 digit milliseconds. */
+const WEEKLY_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+const WEEKLY_MAX_RANGE_MS = 90 * 24 * 60 * 60 * 1000;
+
+function parseWeeklyInstant(value) {
+  if (typeof value !== 'string') return null;
+  const m = WEEKLY_INSTANT.exec(value);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const frac = m[7] || '';
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  const ms = frac === '' ? 0 : Number(frac.padEnd(3, '0'));
+  if (!Number.isInteger(ms) || ms > 999) return null;
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (!Number.isFinite(utc)) return null;
+  const d = new Date(utc);
+  if (
+    d.getUTCFullYear() !== year
+    || d.getUTCMonth() !== month - 1
+    || d.getUTCDate() !== day
+    || d.getUTCHours() !== hour
+    || d.getUTCMinutes() !== minute
+    || d.getUTCSeconds() !== second
+    || d.getUTCMilliseconds() !== ms
+  ) return null;
+  return utc;
+}
+
+/**
+ * Weekly `from` / `to`. Query text is the raw parameter. A body value is
+ * allowed; both must be the same string. Absent is an open bound.
+ * @returns {{ ok: true, value: string|null, ms: number|null }|{ ok: false }}
+ */
+function readWeeklyBound(req, name) {
+  const raw = rawQueryField(req, name);
+  const parsed = req.query ? req.query[name] : undefined;
+  if (raw === null || queryComposite(parsed)) return { ok: false };
+  const body = requestBodyObject(req);
+  const hasBody = !!body && Object.prototype.hasOwnProperty.call(body, name);
+  if (hasBody) {
+    const presented = body[name];
+    if (typeof presented !== 'string') return { ok: false };
+    if (raw !== undefined && presented !== raw) return { ok: false };
+  }
+  const value = raw !== undefined ? raw : (hasBody ? body[name] : undefined);
+  if (value === undefined) return { ok: true, value: null, ms: null };
+  if (typeof value !== 'string' || value === '') return { ok: false };
+  const ms = parseWeeklyInstant(value);
+  if (ms == null) return { ok: false };
+  return { ok: true, value, ms };
+}
+
+/** Repeated or array `limit` is rejected. Query and body must clamp equal. */
+function weeklyLimitOk(req) {
+  const raw = rawQueryField(req, 'limit');
+  const parsed = req.query ? req.query.limit : undefined;
+  if (raw === null || queryComposite(parsed)) return false;
+  const body = requestBodyObject(req);
+  const hasBody = !!body && Object.prototype.hasOwnProperty.call(body, 'limit');
+  if (raw !== undefined && hasBody) {
+    if (clampBookLimit(raw) !== clampBookLimit(body.limit)) return false;
+  }
+  return true;
+}
+
+/**
+ * Weekly window after possession. `bad_window` before `bad_limit`.
+ * @returns {{ ok: true, from: string|null, to: string|null }|{ ok: false, error: string }}
+ */
+function weeklyBoundsDecision(req) {
+  const from = readWeeklyBound(req, 'from');
+  if (!from.ok) return { ok: false, error: 'bad_window' };
+  const to = readWeeklyBound(req, 'to');
+  if (!to.ok) return { ok: false, error: 'bad_window' };
+  if (from.ms != null && to.ms != null) {
+    if (from.ms > to.ms) return { ok: false, error: 'bad_window' };
+    if (to.ms - from.ms > WEEKLY_MAX_RANGE_MS) return { ok: false, error: 'bad_window' };
+  }
+  if (!weeklyLimitOk(req)) return { ok: false, error: 'bad_limit' };
+  return { ok: true, from: from.value, to: to.value };
 }
 
 /** Absent or empty `tx` does not constrain the lookup. A non-string does. */
@@ -5245,10 +5409,46 @@ export async function createApp() {
     return res.end(payload);
   }
 
+  function bookReadDeps(weekly = false) {
+    return {
+      ledger: usageSettled,
+      verify: verifyBook,
+      registry: agentRegistry,
+      heldAtomic: spendHolds
+        ? (agentId) => spendHolds.openReserved('agent', agentId)
+        : null,
+      ...(weekly ? { weekly: true } : {}),
+    };
+  }
+
   async function sendAgentBook(req, res) {
     try {
       const claim = claimFromRequest(req);
-      if (req.method === 'POST' && claim.budget !== undefined) {
+      const view = bookViewDecision(req);
+      let weeklyRead = false;
+      // Possession before any weekly 400. A caller with no session, the wrong
+      // session, or a bad agent id falls through to the same 401/403 the book
+      // already sends, and must not learn that `view` was rejected.
+      if (view.mode !== 'absent') {
+        const gate = gateBookRead(req.params.agent_id, claim, {
+          ledger: usageSettled,
+          verify: verifyBook,
+        });
+        if (gate.status === 200) {
+          if (view.mode !== 'weekly') return res.status(400).json({ error: 'bad_view' });
+          // Weekly is a read. budget / cap / Y must not reach setAgentBudget,
+          // including when the window or limit would also be rejected.
+          if (req.method === 'POST' && claim.budget !== undefined) {
+            return res.status(400).json({ error: 'weekly_read_only' });
+          }
+          const bounds = weeklyBoundsDecision(req);
+          if (!bounds.ok) return res.status(400).json({ error: bounds.error });
+          claim.from = bounds.from;
+          claim.to = bounds.to;
+          weeklyRead = true;
+        }
+      }
+      if (!weeklyRead && req.method === 'POST' && claim.budget !== undefined) {
         const set = setAgentBudget(req.params.agent_id, claim, {
           registry: agentRegistry,
           verify: verifyBook,
@@ -5258,14 +5458,7 @@ export async function createApp() {
           return res.status(set.status).end();
         }
       }
-      const result = await readAgentBook(req.params.agent_id, claim, {
-        ledger: usageSettled,
-        verify: verifyBook,
-        registry: agentRegistry,
-        heldAtomic: spendHolds
-          ? (agentId) => spendHolds.openReserved('agent', agentId)
-          : null,
-      });
+      const result = await readAgentBook(req.params.agent_id, claim, bookReadDeps(weeklyRead));
       if (result.body == null) {
         if (result.status === 401) return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
         return res.status(result.status).end();
@@ -5278,7 +5471,7 @@ export async function createApp() {
   }
 
   app.get('/v1/agents/:agent_id/book', privateNoStore(), sendAgentBook);
-  app.post('/v1/agents/:agent_id/book', sendAgentBook);
+  app.post('/v1/agents/:agent_id/book', privateNoStore(), sendAgentBook);
 
   // POST /v1/agents/:agent_id/book/inflow — Unaffiliated inflow (no payment.ref)
   app.post('/v1/agents/:agent_id/book/inflow', async (req, res) => {
