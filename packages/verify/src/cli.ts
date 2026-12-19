@@ -14,10 +14,11 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
+import { evaluateLineage } from './lineage-rows.js';
 import { loadBundledIssuerHistory, type IssuerHistoryDocument } from './issuer-history.js';
 import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
-import { attachIdentityVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
+import { attachIdentityVerdict, attachLineageVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
 
 const HELP = `
@@ -50,6 +51,8 @@ Flags:
   --served-salt <hex>       64 hex characters from the served salt header
   --identity-rows <file>    Identity rows (JSON array or x402.identity_bundle.v1). Checked only when this flag or a bundle is passed.
   --identity-policy <file>  chit402.identity_policy.v1. Without it, rows are informational. With it, the policy is enforced.
+  --lineage <file>          x402.lineage_bundle.v1. Checked only when this flag is passed. The receipt file must appear in the bundle.
+  --signed-head <file>      Signed tree head used with --lineage when a receipt has no embedded head.
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
@@ -115,6 +118,18 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--lineage') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--lineage needs a file';
+      i += 1;
+      continue;
+    }
+    if (arg === '--signed-head') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--signed-head needs a file';
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -133,6 +148,8 @@ function parseLocked(argv: string[]): {
   servedSalt: string | null;
   identityRowsFile: string | null;
   identityPolicyFile: string | null;
+  lineageFile: string | null;
+  signedHeadFile: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -146,6 +163,8 @@ function parseLocked(argv: string[]): {
     servedSalt: null as string | null,
     identityRowsFile: null as string | null,
     identityPolicyFile: null as string | null,
+    lineageFile: null as string | null,
+    signedHeadFile: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -166,6 +185,10 @@ function parseLocked(argv: string[]): {
       parsed.identityRowsFile = argv[++i];
     } else if (arg === '--identity-policy' && argv[i + 1]) {
       parsed.identityPolicyFile = argv[++i];
+    } else if (arg === '--lineage' && argv[i + 1]) {
+      parsed.lineageFile = argv[++i];
+    } else if (arg === '--signed-head' && argv[i + 1]) {
+      parsed.signedHeadFile = argv[++i];
     } else if (arg === '--offline') {
       parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
@@ -270,7 +293,8 @@ export async function runCli(): Promise<number> {
   if (removed === '--released needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-response needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
-  if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file') {
+  if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file'
+    || removed === '--lineage needs a file' || removed === '--signed-head needs a file') {
     return lockedError(jsonEarly, 1, removed, 'unreadable');
   }
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
@@ -335,6 +359,18 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     policyText = read.text;
   }
+  let lineageText: string | null = null;
+  let signedHeadText: string | null = null;
+  if (args.lineageFile) {
+    const read = readCapped(args.lineageFile, 2 * 1024 * 1024, 'lineage');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    lineageText = read.text;
+  }
+  if (args.signedHeadFile) {
+    const read = readCapped(args.signedHeadFile, 128 * 1024, 'signed-head');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    signedHeadText = read.text;
+  }
   const local = localReceipt(args.positionals[0]);
   if (!rowsText && local.bundleRows) rowsText = local.bundleRows;
 
@@ -354,7 +390,7 @@ export async function runCli(): Promise<number> {
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
-  if (rowsText == null && policyText == null) return printLocked(outcome.verdict, args.json);
+  if (rowsText == null && policyText == null && lineageText == null) return printLocked(outcome.verdict, args.json);
 
   // This command does not pass settlement or settledPayer. Online wiring of those
   // two inputs is PR 3. evaluateIdentity already accepts both when a library caller supplies them.
@@ -373,29 +409,49 @@ export async function runCli(): Promise<number> {
       }
     }
   }
-  const identity = evaluateIdentity({
-    rowsText,
-    policyText,
-    receipt: local.receipt,
-    history: identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory),
-    offline: args.offline,
-  });
-  return printLocked(attachIdentityVerdict(outcome.verdict, identity), args.json);
+  const history = identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory);
+  let verdict = outcome.verdict;
+  if (rowsText != null || policyText != null) {
+    const identity = evaluateIdentity({
+      rowsText,
+      policyText,
+      receipt: local.receipt,
+      history,
+      offline: args.offline,
+    });
+    verdict = attachIdentityVerdict(verdict, identity);
+  }
+  if (lineageText != null) {
+    const lineage = await evaluateLineage({
+      bundleText: lineageText,
+      signedHeadText,
+      receipt: local.receipt,
+      history,
+      offline: args.offline,
+    });
+    verdict = attachLineageVerdict(verdict, lineage);
+  }
+  return printLocked(verdict, args.json);
 }
 
-function readCapped(path: string, max: number): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: 'unreadable', message: `Error reading identity file: ${message}` };
+    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : 'signed head file';
+    return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    return { ok: false, reason: 'identity_input_limit_exceeded', message: 'The identity input is too large.' };
+    const reason = kind === 'lineage' ? 'lineage_input_limit_exceeded' : 'identity_input_limit_exceeded';
+    const message = kind === 'lineage' ? 'The lineage input is too large.' : 'The identity input is too large.';
+    return { ok: false, reason, message };
   }
   if (utf8WasReplaced(bytes)) {
-    return { ok: false, reason: 'invalid_row_schema', message: 'The identity file is invalid.' };
+    const reason = kind === 'lineage' ? 'invalid_lineage_bundle_schema' : 'invalid_row_schema';
+    const message = kind === 'lineage' ? 'The lineage file is invalid.' : 'The identity file is invalid.';
+    return { ok: false, reason, message };
   }
   return { ok: true, text: prepareExternalText(bytes).text };
 }

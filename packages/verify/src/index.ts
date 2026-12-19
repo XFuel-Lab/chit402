@@ -2804,6 +2804,16 @@ export type {
 } from './identity-rows.js';
 
 export {
+  evaluateLineage,
+  lineageExitCode,
+} from './lineage-rows.js';
+export type {
+  LineageReport,
+  LineageEvaluationInput,
+  LineagePaymentKey,
+} from './lineage-rows.js';
+
+export {
   buildReceiptLane,
   receiptLaneFromVerification,
   receiptLaneDecision,

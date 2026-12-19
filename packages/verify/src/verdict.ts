@@ -6,6 +6,7 @@
  */
 
 import type { IdentityReport } from './identity-rows.js';
+import type { LineageReport } from './lineage-rows.js';
 import { payerCheckOutcome } from './payer.js';
 import { sessionAdvisoryLine, type NotCoveredBySignature } from './session-coverage.js';
 
@@ -117,6 +118,11 @@ export interface VerifyVerdict {
    * Absent on a receipt checked the same way as chit402-verify 0.5.1.
    */
   identity?: IdentityReport;
+  /**
+   * Set only when the caller passed a lineage bundle.
+   * Absent on a receipt checked the same way as chit402-verify 0.5.1.
+   */
+  lineage?: LineageReport;
   verifier: {
     name: 'chit402-verify';
     version: string;
@@ -839,11 +845,56 @@ export function attachIdentityVerdict(verdict: VerifyVerdict, identity: Identity
   };
 }
 
+function lineageExit(lineage: LineageReport): 0 | 1 | 2 {
+  if (lineage.result === 'invalid') return 1;
+  if (lineage.result === 'incomplete') return 2;
+  return 0;
+}
+
+/** Keep the payment verdict, then apply a lineage result without turning exit 1 into exit 2. */
+export function attachLineageVerdict(verdict: VerifyVerdict, lineage: LineageReport): VerifyVerdict {
+  const paymentExit = verdict.exit_code;
+  const lineageCode = lineageExit(lineage);
+  const exit_code: 0 | 1 | 2 = paymentExit === 1 || lineageCode === 1
+    ? 1
+    : paymentExit === 2 || lineageCode === 2
+      ? 2
+      : 0;
+  let result = verdict.result;
+  let reason = verdict.reason;
+  let message = verdict.message;
+  let next_step = verdict.next_step;
+  if (lineageCode === 1 && paymentExit !== 1) {
+    result = 'invalid';
+    reason = lineage.reason;
+    message = 'The lineage bundle does not verify.';
+    next_step = null;
+  } else if (exit_code === 2 && paymentExit === 0) {
+    result = 'could_not_check';
+    reason = lineage.reason;
+    message = 'A lineage check could not be completed.';
+    next_step = null;
+  }
+  return {
+    ...verdict,
+    result,
+    exit_code,
+    reason,
+    message,
+    next_step,
+    lineage,
+  };
+}
+
 export function humanVerdictLines(verdict: VerifyVerdict): string[] {
   const headline = overallLine(verdict);
   const couldNotCheck = headline === 'COULD_NOT_CHECK';
   const lines = [headline];
   lines.push(...identityLines(verdict));
+  if (verdict.lineage) {
+    const lineage = verdict.lineage;
+    lines.push(`Lineage: ${lineage.result}${lineage.reason ? ` (${lineage.reason})` : ''}`);
+  }
   if (verdict.message && verdict.message !== headline) lines.push(verdict.message);
   if (verdict.not_covered_by_signature && verdict.not_covered_by_signature.length > 0) {
     lines.push(sessionAdvisoryLine());

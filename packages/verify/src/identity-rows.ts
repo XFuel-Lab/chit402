@@ -559,7 +559,7 @@ function bookChain(receipt: Record<string, unknown>, trust: Trust, issuedAt: num
   return { status: 'verified', taskId, rowHash };
 }
 
-function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust, attestedIndex: number | null): string | null | Hard {
+export function inclusionLeaf(receipt: Record<string, unknown>, trust: Trust, attestedIndex: number | null): string | null | Hard {
   const inclusion = plain(receipt.inclusion) ? receipt.inclusion : null;
   if (!inclusion) return null;
   const head = inclusion.signed_head;
@@ -623,7 +623,7 @@ function presentHex(value: unknown): string | undefined {
   return value;
 }
 
-function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null, offline: boolean): Join {
+export function deriveJoin(receipt: unknown, trust: Trust, settled: SettledPayer | null, offline: boolean): Join {
   if (!plain(receipt)) return { hard: false, leaf: null, taskId: null, payment: null, issuedAtMs: null };
   const payment = readPaymentJws(receipt, trust);
   if ('hard' in payment && payment.hard) return payment;
