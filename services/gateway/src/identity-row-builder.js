@@ -137,34 +137,42 @@ function payloadObject(jws) {
   }
 }
 
+function signedJwsClaims(jws) {
+  if (typeof jws !== 'string') return null;
+  const header = headerObject(jws);
+  const claims = payloadObject(jws);
+  if (!header || header.alg !== 'ES256' || !claims) return null;
+  return claims;
+}
+
 /**
- * Signed receipt claims. Prefer the issuer JWS payload. Unsigned copies on
- * the receipt object are ignored when a JWS is present.
+ * Signed receipt claims from the issuer JWS. Unsigned copies on the receipt
+ * object are ignored. A missing JWS or a non-ES256 alg returns null.
  */
 export function signedReceiptClaims(receipt) {
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
   const jws = receipt.issuer_signature && typeof receipt.issuer_signature.jws === 'string'
     ? receipt.issuer_signature.jws
     : null;
-  if (jws) {
-    const header = headerObject(jws);
-    const claims = payloadObject(jws);
-    if (!header || header.alg !== 'ES256' || !claims) return null;
-    return claims;
-  }
-  return null;
+  return signedJwsClaims(jws);
 }
 
-export function receiptJoinHash(receipt, entry = null) {
+export function signedBookClaims(receipt) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
+  const book = receipt.book_chain && typeof receipt.book_chain === 'object' ? receipt.book_chain : null;
+  const jws = book && book.issuer_signature && typeof book.issuer_signature.jws === 'string'
+    ? book.issuer_signature.jws
+    : null;
+  return signedJwsClaims(jws);
+}
+
+export function receiptJoinHash(receipt) {
   const claims = signedReceiptClaims(receipt);
-  const taskId = (claims && typeof claims.task_id === 'string' && claims.task_id)
-    || (typeof receipt?.task_id === 'string' ? receipt.task_id : null)
-    || (typeof entry?.task_id === 'string' ? entry.task_id : null);
-  const book = receipt?.book_chain && typeof receipt.book_chain === 'object' ? receipt.book_chain : null;
-  const rowHash = hex64(book?.row_hash)
-    || hex64(book?.issuer_signature?.payload?.row_hash)
-    || hex64(receipt?.row_hash)
-    || hex64(entry?.row_hash);
+  const book = signedBookClaims(receipt);
+  if (!claims || !book) return null;
+  const taskId = typeof claims.task_id === 'string' && claims.task_id ? claims.task_id : null;
+  if (typeof book.task_id === 'string' && book.task_id && taskId && book.task_id !== taskId) return null;
+  const rowHash = hex64(typeof book.row_hash === 'string' ? book.row_hash : '');
   if (!taskId || !rowHash) return null;
   return leafHashOf(taskId, rowHash);
 }
@@ -184,7 +192,7 @@ export function paymentKeyFromReceipt(receipt) {
   const payer = evmAddr(typeof caller?.payer_wallet === 'string' ? caller.payer_wallet : '');
   if (!txRef || !asset || !payer) return null;
   let authNonce = null;
-  const rawNonce = claims.auth_nonce ?? payment?.auth_nonce ?? receipt?.auth_nonce ?? null;
+  const rawNonce = claims.auth_nonce ?? payment?.auth_nonce ?? null;
   if (typeof rawNonce === 'string' && EVM_HASH.test(rawNonce)) authNonce = rawNonce.toLowerCase();
   return {
     chain_id: split.chainId,
@@ -195,29 +203,18 @@ export function paymentKeyFromReceipt(receipt) {
   };
 }
 
-export function settlementFromReceipt(receipt, entry = null) {
-  const claims = signedReceiptClaims(receipt) || {};
-  const payment = (claims.payment && typeof claims.payment === 'object' ? claims.payment : null)
-    || (receipt?.payment && typeof receipt.payment === 'object' ? receipt.payment : null)
-    || {};
-  const settlement = (claims.settlement && typeof claims.settlement === 'object' ? claims.settlement : null)
-    || (receipt?.settlement && typeof receipt.settlement === 'object' ? receipt.settlement : null)
-    || {};
-  const blockNumber = asBlockNumber(
-    settlement.block_number ?? settlement.blockNumber ?? payment.block_number ?? payment.blockNumber
-      ?? entry?.block_number ?? null,
-  );
-  const blockHash = evmHash(
-    settlement.block_hash ?? settlement.blockHash ?? payment.block_hash ?? payment.blockHash
-      ?? entry?.block_hash ?? '',
-  );
-  const txIndex = asIndex(settlement.tx_index ?? settlement.txIndex ?? payment.tx_index ?? null);
-  const logIndex = asIndex(settlement.log_index ?? settlement.logIndex ?? payment.log_index ?? null);
+export function settlementFromReceipt(receipt) {
+  const claims = signedReceiptClaims(receipt);
+  if (!claims) {
+    return { block_number: null, block_hash: null, tx_index: null, log_index: null };
+  }
+  const payment = claims.payment && typeof claims.payment === 'object' ? claims.payment : {};
+  const settlement = claims.settlement && typeof claims.settlement === 'object' ? claims.settlement : {};
   return {
-    block_number: blockNumber,
-    block_hash: blockHash,
-    tx_index: txIndex,
-    log_index: logIndex,
+    block_number: asBlockNumber(settlement.block_number ?? settlement.blockNumber ?? payment.block_number ?? null),
+    block_hash: evmHash(settlement.block_hash ?? settlement.blockHash ?? payment.block_hash ?? ''),
+    tx_index: asIndex(settlement.tx_index ?? settlement.txIndex ?? payment.tx_index ?? null),
+    log_index: asIndex(settlement.log_index ?? settlement.logIndex ?? payment.log_index ?? null),
   };
 }
 
@@ -234,6 +231,10 @@ function asIndex(value) {
   if (value == null) return null;
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
   return null;
+}
+
+function lagBlocksOk(value) {
+  return value == null || (Number.isSafeInteger(value) && value >= 0);
 }
 
 export function evmStatePosition(blockNumber, blockHash) {
@@ -340,11 +341,16 @@ export function buildIdentityRowBody(input) {
   if (!subjectOk(input.subject)) return null;
   if (!readPositionOk(input.read_position)) return null;
   if (input.verdict !== 'holds' && input.verdict !== 'fails' && input.verdict !== 'unverified') return null;
+  if (input.verdict === 'holds' && input.reason != null) return null;
   if (!reasonOk(input.verdict, input.reason ?? null)) return null;
   const freshness = input.freshness && typeof input.freshness === 'object'
     ? input.freshness
     : defaultFreshness();
   if (freshness.reference !== 'settlement_position') return null;
+  if (!lagBlocksOk(freshness.max_lag_blocks)) return null;
+  const authNonce = input.payment_key.auth_nonce == null
+    ? null
+    : String(input.payment_key.auth_nonce).toLowerCase();
   const evidence = input.evidence;
   if (!evidence || typeof evidence !== 'object') return null;
   if (!['onchain_event', 'onchain_state', 'issuer_observed'].includes(evidence.class)) return null;
@@ -364,7 +370,7 @@ export function buildIdentityRowBody(input) {
       tx_ref: input.payment_key.tx_ref,
       asset: input.payment_key.asset,
       payer: input.payment_key.payer,
-      auth_nonce: input.payment_key.auth_nonce,
+      auth_nonce: authNonce,
     },
     source: {
       kind: input.source.kind,

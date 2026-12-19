@@ -1,11 +1,12 @@
 /**
  * Base EVM mandate contract reader. Off the money path.
  *
- * Reads getMandate(mandateId) at a pinned block and checks the block hash.
- * Revoked, inactive, expired, over-spend, or payer mismatch yields fails.
- * RPC timeout, abort, HTTP error, malformed payload, missing block, hash
- * mismatch, or multi-RPC disagreement yields unverified. Never throws to
- * the caller and never reuses a previous read.
+ * Resolves the settlement block from the payment transaction, verifies the
+ * block hash, and pins eth_call to that hash. Revoked, inactive, expired,
+ * over-spend, or payer mismatch yields fails. RPC timeout, abort, HTTP error,
+ * malformed payload, missing receipt, hash mismatch, missing timestamp, or
+ * multi-RPC disagreement yields unverified. Never throws to the caller and
+ * never reuses a previous read.
  */
 import { Interface } from 'ethers';
 import {
@@ -14,36 +15,27 @@ import {
   buildAndSealIdentityRow,
   defaultFreshness,
   evmAddr,
+  evmHash,
   evmStatePosition,
   evidenceDigest,
   paymentKeyFromReceipt,
   receiptJoinHash,
-  settlementFromReceipt,
   sourceIdFor,
 } from './identity-row-builder.js';
 import {
   decodeBoolWord,
   decodeUintWord,
-  hexBlockTag,
-  identityRpcCallAll,
-  parseBlock,
-  parseRpcUrls,
+  ethCallAtHash,
+  resolveSettlementBlock,
 } from './identity-rpc.js';
 
 export const MANDATE_SOURCE_KIND = 'mandate_contract';
 export const MANDATE_PAYER_METHOD = 'mandate:getMandate';
+const UINT64_MAX = 0xffffffffffffffffn;
 
 const MANDATE_IFACE = new Interface([
   'function getMandate(bytes32 mandateId) view returns (address payer, address agent, uint64 expiresAt, uint256 spendCap, uint256 spent, bool active, bool revoked)',
 ]);
-
-function rpcOpts(opts) {
-  return {
-    timeoutMs: opts.timeoutMs,
-    rpcCall: opts.rpcCall || null,
-    fetchImpl: opts.fetch || opts.fetchImpl || null,
-  };
-}
 
 function observation(partial) {
   return {
@@ -55,30 +47,6 @@ function observation(partial) {
   };
 }
 
-async function pinBlock(opts, settlement) {
-  const urls = parseRpcUrls(opts.rpcUrls);
-  const transport = rpcOpts(opts);
-  let blockNumber = settlement?.block_number;
-  let wantHash = settlement?.block_hash || null;
-  if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) {
-    const tip = await identityRpcCallAll(urls, 'eth_getBlockByNumber', ['finalized', false], transport);
-    if (!tip.ok) return { ok: false, reason: tip.reason, block: null };
-    const parsed = parseBlock(tip.result);
-    if (!parsed) return { ok: false, reason: 'position_unreadable', block: null };
-    blockNumber = parsed.number;
-    wantHash = parsed.hash;
-  }
-  const tag = hexBlockTag(blockNumber);
-  if (!tag) return { ok: false, reason: 'position_unreadable', block: null };
-  const got = await identityRpcCallAll(urls, 'eth_getBlockByNumber', [tag, false], transport);
-  if (!got.ok) return { ok: false, reason: got.reason, block: null };
-  const block = parseBlock(got.result);
-  if (!block) return { ok: false, reason: 'position_unreadable', block: null };
-  if (block.number !== blockNumber) return { ok: false, reason: 'position_unreadable', block };
-  if (wantHash && block.hash !== wantHash) return { ok: false, reason: 'rpc_disagreement', block };
-  return { ok: true, block };
-}
-
 function mandateIdOf(value) {
   if (typeof value !== 'string') return null;
   const hex = value.toLowerCase();
@@ -87,21 +55,26 @@ function mandateIdOf(value) {
   return null;
 }
 
-function decodeMandate(data) {
-  if (typeof data !== 'string') return null;
-  const hex = data.toLowerCase().replace(/^0x/, '');
-  if (!/^[0-9a-f]*$/.test(hex) || hex.length < 64 * 7) return null;
-  const word = (i) => hex.slice(i * 64, i * 64 + 64);
+function txRefOf(input) {
+  return evmHash(input?.tx_ref || input?.payment_key?.tx_ref || '');
+}
+
+export function decodeMandate(data) {
+  if (typeof data !== 'string' || !/^0x[0-9a-fA-F]{448}$/.test(data)) return null;
+  const hex = data.toLowerCase();
+  const word = (i) => hex.slice(2 + i * 64, 2 + i * 64 + 64);
+  if (!/^0{24}[0-9a-f]{40}$/.test(word(0)) || !/^0{24}[0-9a-f]{40}$/.test(word(1))) return null;
   const payer = evmAddr(`0x${word(0).slice(-40)}`);
   const agent = evmAddr(`0x${word(1).slice(-40)}`);
-  const expiresAt = decodeUintWord(`0x${hex}`, 2);
-  const spendCap = decodeUintWord(`0x${hex}`, 3);
-  const spent = decodeUintWord(`0x${hex}`, 4);
-  const active = decodeBoolWord(`0x${hex}`, 5);
-  const revoked = decodeBoolWord(`0x${hex}`, 6);
+  const expiresAt = decodeUintWord(hex, 2);
+  const spendCap = decodeUintWord(hex, 3);
+  const spent = decodeUintWord(hex, 4);
+  const active = decodeBoolWord(hex, 5);
+  const revoked = decodeBoolWord(hex, 6);
   if (!payer || !agent || expiresAt == null || spendCap == null || spent == null || active == null || revoked == null) {
     return null;
   }
+  if (expiresAt > UINT64_MAX) return null;
   return { payer, agent, expiresAt, spendCap, spent, active, revoked };
 }
 
@@ -109,8 +82,8 @@ export async function observeMandate(input, opts = {}) {
   const settledPayer = evmAddr(input?.settled_payer || input?.payment_key?.payer || '');
   const contract = evmAddr(input?.contract || opts.contract || '');
   const mandateId = mandateIdOf(input?.mandate_id ?? input?.subject_id);
-  const settlement = input?.settlement || {};
-  const fallbackPosition = evmStatePosition(settlement.block_number, settlement.block_hash);
+  const txRef = txRefOf(input);
+  const fallbackPosition = evmStatePosition(null, null);
   const fallbackEvidence = {
     class: 'onchain_state',
     digest: evidenceDigest({ kind: MANDATE_SOURCE_KIND, status: 'unread' }),
@@ -134,8 +107,17 @@ export async function observeMandate(input, opts = {}) {
       evidence: fallbackEvidence,
     });
   }
+  if (!txRef) {
+    return observation({
+      verdict: 'unverified',
+      reason: 'position_unreadable',
+      resolved_payer: settledPayer,
+      read_position: fallbackPosition,
+      evidence: fallbackEvidence,
+    });
+  }
 
-  const pinned = await pinBlock(opts, settlement);
+  const pinned = await resolveSettlementBlock(opts, txRef);
   if (!pinned.ok) {
     return observation({
       verdict: 'unverified',
@@ -165,12 +147,7 @@ export async function observeMandate(input, opts = {}) {
       evidence: fallbackEvidence,
     });
   }
-  const call = await identityRpcCallAll(
-    parseRpcUrls(opts.rpcUrls),
-    'eth_call',
-    [{ to: contract, data }, hexBlockTag(pinned.block.number)],
-    rpcOpts(opts),
-  );
+  const call = await ethCallAtHash(opts, contract, data, pinned.block.hash);
   if (!call.ok) {
     if (call.reverted) {
       return observation({
@@ -242,7 +219,16 @@ export async function observeMandate(input, opts = {}) {
     });
   }
   const blockTime = pinned.block.timestamp;
-  if (decoded.expiresAt !== 0n && Number.isSafeInteger(blockTime) && BigInt(blockTime) > decoded.expiresAt) {
+  if (decoded.expiresAt !== 0n && !Number.isSafeInteger(blockTime)) {
+    return observation({
+      verdict: 'unverified',
+      reason: 'position_unreadable',
+      resolved_payer: settledPayer,
+      read_position: position,
+      evidence,
+    });
+  }
+  if (decoded.expiresAt !== 0n && BigInt(blockTime) > decoded.expiresAt) {
     return observation({
       verdict: 'fails',
       reason: 'mandate_expired',
@@ -282,8 +268,7 @@ export async function readMandateIdentity(input, opts = {}) {
   try {
     const receipt = input?.receipt || null;
     const paymentKey = input?.payment_key || paymentKeyFromReceipt(receipt);
-    const receiptHash = input?.receipt_hash || receiptJoinHash(receipt, input?.entry || null);
-    const settlement = input?.settlement || settlementFromReceipt(receipt, input?.entry || null);
+    const receiptHash = input?.receipt_hash || receiptJoinHash(receipt);
     const contract = evmAddr(input?.contract || opts.contract || '');
     const impl = input?.impl === undefined ? (opts.impl ?? null) : input.impl;
     const sourceId = input?.source_id || sourceIdFor(BASE_CHAIN_ID, contract);
@@ -292,9 +277,9 @@ export async function readMandateIdentity(input, opts = {}) {
       ...input,
       payment_key: paymentKey,
       settled_payer: paymentKey?.payer || input?.settled_payer,
+      tx_ref: paymentKey?.tx_ref || input?.tx_ref,
       contract,
       mandate_id: mandateId,
-      settlement,
       chain_id: paymentKey?.chain_id || BASE_CHAIN_ID,
     }, opts);
     if (!paymentKey || !receiptHash || !sourceId || !mandateId || typeof input?.policy_hash !== 'string') {

@@ -5,6 +5,9 @@
  * queue. The flag CHIT_IDENTITY_ROWS_ENABLED must be exactly "true" or "1",
  * and at least one Base EVM source must be configured. Reader or sidecar
  * errors are caught here. Logs carry a code and a task id only.
+ *
+ * ERC-8004 and mandate subjects come only from signed receipt claims.
+ * Process env vars never override the receipt subject.
  */
 import logger from './logger.js';
 import { identityRowsEnabled, appendIdentityRow, canonicalAgentId } from './identity-sidecar.js';
@@ -15,7 +18,6 @@ import {
   hex64,
   paymentKeyFromReceipt,
   receiptJoinHash,
-  settlementFromReceipt,
   signedReceiptClaims,
 } from './identity-row-builder.js';
 import { identityRpcTimeoutMs, parseRpcUrls } from './identity-rpc.js';
@@ -43,6 +45,20 @@ function logSafe(code, taskId) {
   }
 }
 
+function safeTaskId(receipt, entry) {
+  try {
+    if (entry && typeof entry.task_id === 'string' && entry.task_id) return entry.task_id;
+  } catch {
+    /* throwing getter */
+  }
+  try {
+    if (receipt && typeof receipt.task_id === 'string' && receipt.task_id) return receipt.task_id;
+  } catch {
+    /* throwing getter */
+  }
+  return null;
+}
+
 export function identitySourcesConfigured(env = process.env) {
   const registry = evmAddr(String(env.CHIT_IDENTITY_ERC8004_REGISTRY || '').trim());
   const mandate = evmAddr(String(env.CHIT_IDENTITY_MANDATE_CONTRACT || '').trim());
@@ -53,20 +69,20 @@ export function identityRunnerArmed(env = process.env) {
   return identityRowsEnabled(env) && identitySourcesConfigured(env);
 }
 
-function rpcUrlsOf(env) {
+export function rpcUrlsOf(env) {
   const listed = parseRpcUrls(env.CHIT_IDENTITY_RPC_URLS);
   if (listed.length > 0) return listed;
   const one = String(env.CHIT_IDENTITY_RPC_URL || env.BASE_RPC_URL || env.SETTLEMENT_RPC_URL || '').trim();
   return one ? [one] : [];
 }
 
-function concurrencyOf(env) {
+export function concurrencyOf(env) {
   const n = Number(env.CHIT_IDENTITY_CONCURRENCY);
   if (!Number.isSafeInteger(n) || n < 1) return DEFAULT_IDENTITY_CONCURRENCY;
   return Math.min(n, 8);
 }
 
-function queueCapOf(env) {
+export function queueCapOf(env) {
   const n = Number(env.CHIT_IDENTITY_QUEUE_CAP);
   if (!Number.isSafeInteger(n) || n < 1) return DEFAULT_IDENTITY_QUEUE_CAP;
   return Math.min(n, 256);
@@ -76,27 +92,32 @@ function policyHashOf(env) {
   return hex64(String(env.CHIT_IDENTITY_POLICY_HASH || '').trim());
 }
 
-function agentIdOf(receipt, entry) {
-  const raw = entry?.agent_id ?? receipt?.agent_id ?? receipt?.claim_id ?? null;
-  if (raw == null) return null;
-  return canonicalAgentId(String(raw));
+function bookAgentId(receipt, entry) {
+  try {
+    const raw = entry?.agent_id ?? receipt?.agent_id ?? receipt?.claim_id ?? null;
+    if (raw == null) return null;
+    return canonicalAgentId(String(raw));
+  } catch {
+    return null;
+  }
 }
 
-function subjectAgentId(env, receipt) {
-  const fromEnv = String(env.CHIT_IDENTITY_ERC8004_AGENT_ID || '').trim();
-  if (/^(0|[1-9][0-9]*)$/.test(fromEnv)) return fromEnv;
-  const claims = signedReceiptClaims(receipt) || {};
-  const candidate = claims.erc8004_agent_id ?? receipt?.erc8004_agent_id ?? null;
-  if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0) return String(candidate);
-  if (typeof candidate === 'string' && /^(0|[1-9][0-9]*)$/.test(candidate)) return candidate;
+function tokenIdOf(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) return value;
   return null;
 }
 
-function mandateIdOf(env, receipt) {
-  const fromEnv = String(env.CHIT_IDENTITY_MANDATE_ID || '').trim().toLowerCase();
-  if (/^0x[0-9a-f]{64}$/.test(fromEnv)) return fromEnv;
-  const claims = signedReceiptClaims(receipt) || {};
-  const candidate = claims.mandate_id ?? receipt?.mandate_id ?? null;
+export function signedErc8004AgentId(receipt) {
+  const claims = signedReceiptClaims(receipt);
+  if (!claims) return null;
+  return tokenIdOf(claims.erc8004_agent_id ?? claims.agent_id);
+}
+
+export function signedMandateId(receipt) {
+  const claims = signedReceiptClaims(receipt);
+  if (!claims) return null;
+  const candidate = claims.mandate_id;
   if (typeof candidate === 'string' && /^0x[0-9a-fA-F]{64}$/.test(candidate)) return candidate.toLowerCase();
   return null;
 }
@@ -115,9 +136,9 @@ async function runJob(job) {
   if (!identityRunnerArmed(env)) return { ok: true, skipped: true, rows: [] };
   const receipt = job.receipt;
   const entry = job.entry;
-  const agentId = agentIdOf(receipt, entry);
+  const agentId = bookAgentId(receipt, entry);
   const paymentKey = paymentKeyFromReceipt(receipt);
-  const receiptHash = receiptJoinHash(receipt, entry);
+  const receiptHash = receiptJoinHash(receipt);
   const policyHash = job.opts.policyHash || policyHashOf(env);
   if (!agentId || !paymentKey || !receiptHash || !policyHash) {
     return { ok: true, skipped: true, rows: [] };
@@ -125,7 +146,6 @@ async function runJob(job) {
   if (paymentKey.chain_id !== 'eip155:8453') {
     return { ok: true, skipped: true, rows: [] };
   }
-  const settlement = settlementFromReceipt(receipt, entry);
   const timeoutMs = identityRpcTimeoutMs(job.opts.timeoutMs ?? env.CHIT_IDENTITY_RPC_TIMEOUT_MS);
   const rpcUrls = job.opts.rpcUrls || rpcUrlsOf(env);
   const countedFetch = typeof job.opts.fetch === 'function'
@@ -151,14 +171,12 @@ async function runJob(job) {
   }
   const rows = [];
   const registry = evmAddr(String(env.CHIT_IDENTITY_ERC8004_REGISTRY || job.opts.registry || '').trim());
-  const agentSubject = job.opts.erc8004AgentId || subjectAgentId(env, receipt);
+  const agentSubject = signedErc8004AgentId(receipt);
   if (registry && agentSubject) {
     const row = await readErc8004Identity({
       receipt,
-      entry,
       payment_key: paymentKey,
       receipt_hash: receiptHash,
-      settlement,
       registry,
       agent_id: agentSubject,
       policy_hash: policyHash,
@@ -167,14 +185,12 @@ async function runJob(job) {
     if (row) rows.push(row);
   }
   const mandate = evmAddr(String(env.CHIT_IDENTITY_MANDATE_CONTRACT || job.opts.mandate || '').trim());
-  const mandateSubject = job.opts.mandateId || mandateIdOf(env, receipt);
+  const mandateSubject = signedMandateId(receipt);
   if (mandate && mandateSubject) {
     const row = await readMandateIdentity({
       receipt,
-      entry,
       payment_key: paymentKey,
       receipt_hash: receiptHash,
-      settlement,
       contract: mandate,
       mandate_id: mandateSubject,
       policy_hash: policyHash,
@@ -192,7 +208,7 @@ async function runJob(job) {
       });
       written.push({ row, stored });
     } catch {
-      logSafe('identity_sidecar_append_failed', entry?.task_id || receipt?.task_id);
+      logSafe('identity_sidecar_append_failed', safeTaskId(receipt, entry));
     }
   }
   return { ok: true, skipped: false, rows, written };
@@ -207,7 +223,7 @@ function pump(opts) {
     Promise.resolve()
       .then(() => runJob(job))
       .catch(() => {
-        logSafe('identity_reader_failed', job.entry?.task_id || job.receipt?.task_id);
+        logSafe('identity_reader_failed', safeTaskId(job.receipt, job.entry));
       })
       .finally(() => {
         state.active -= 1;
@@ -230,7 +246,7 @@ export function scheduleIdentityReads(receipt, entry = null, opts = {}) {
     const cap = queueCapOf(env);
     if (state.queued.length + state.active >= cap) {
       state.dropped += 1;
-      logSafe('identity_queue_dropped', entry?.task_id || receipt?.task_id);
+      logSafe('identity_queue_dropped', safeTaskId(receipt, entry));
       return { scheduled: false, reason: 'queue_full' };
     }
     const job = { receipt, entry, opts };
@@ -240,12 +256,12 @@ export function scheduleIdentityReads(receipt, entry = null, opts = {}) {
       try {
         pump(opts);
       } catch {
-        logSafe('identity_pump_failed', entry?.task_id || receipt?.task_id);
+        logSafe('identity_pump_failed', safeTaskId(receipt, entry));
       }
     });
     return { scheduled: true };
   } catch {
-    logSafe('identity_schedule_failed', entry?.task_id || receipt?.task_id);
+    logSafe('identity_schedule_failed', safeTaskId(receipt, entry));
     return { scheduled: false, reason: 'schedule_failed' };
   }
 }
@@ -255,7 +271,7 @@ export async function runIdentityReads(receipt, entry = null, opts = {}) {
   try {
     return await runJob({ receipt, entry, opts });
   } catch {
-    logSafe('identity_reader_failed', entry?.task_id || receipt?.task_id);
+    logSafe('identity_reader_failed', safeTaskId(receipt, entry));
     return { ok: false, skipped: false, rows: [] };
   }
 }

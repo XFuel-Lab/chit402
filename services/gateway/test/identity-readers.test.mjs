@@ -39,13 +39,19 @@ const {
   receiptJoinHash,
   signedReceiptClaims,
   utcSecond,
+  sealIdentityRow,
 } = await import('../src/identity-row-builder.js');
 const { readErc8004Identity, observeErc8004 } = await import('../src/erc8004-reader.js');
-const { readMandateIdentity, observeMandate } = await import('../src/mandate-reader.js');
+const { readMandateIdentity, observeMandate, decodeMandate } = await import('../src/mandate-reader.js');
 const {
   identityRpcTimeoutMs,
   identityRpcCall,
+  identityRpcCallAll,
   parseRpcUrls,
+  parseBlock,
+  decodeAddressWord,
+  decodeBoolWord,
+  MAX_IDENTITY_RPC_BODY_BYTES,
 } = await import('../src/identity-rpc.js');
 const {
   identityRunnerArmed,
@@ -53,6 +59,11 @@ const {
   identitySourcesConfigured,
   runIdentityReads,
   scheduleIdentityReads,
+  signedErc8004AgentId,
+  signedMandateId,
+  rpcUrlsOf,
+  concurrencyOf,
+  queueCapOf,
   _drainIdentityRunnerForTest,
   _resetIdentityRunnerForTest,
 } = await import('../src/identity-runner.js');
@@ -114,13 +125,17 @@ function history() {
   };
 }
 
-function holderReceipt() {
+function holderReceipt(claimPatch = {}) {
   const claims = {
     task_id: TASK,
     payload_version: 7,
     iat: Math.floor(Date.parse(ISSUED) / 1000),
     payment: { rail: 'usdc', ref: `base:${TX}`, asset: USDC, gross_amount: '2000' },
     caller_binding: { payer_wallet: PAYER },
+    agent_id: AGENT_8004,
+    erc8004_agent_id: AGENT_8004,
+    mandate_id: MANDATE_ID,
+    ...claimPatch,
   };
   const book = { schema: 'chit402.book_seq.v1', task_id: TASK, row_hash: BOOK_ROW };
   return {
@@ -167,6 +182,15 @@ function encodeMandate({
   ]);
 }
 
+function txReceipt(state = {}) {
+  if (state.missingReceipt) return null;
+  return {
+    blockNumber: `0x${(state.blockNumber ?? BLOCK).toString(16)}`,
+    blockHash: state.receiptHash ?? state.blockHash ?? BLOCK_HASH,
+    status: state.receiptStatus ?? '0x1',
+  };
+}
+
 function mockRpc(state) {
   const calls = [];
   async function rpcCall(method, params) {
@@ -175,26 +199,35 @@ function mockRpc(state) {
       const hooked = await state.hook(method, params, calls);
       if (hooked !== undefined) return hooked;
     }
-    if (method === 'eth_getBlockByNumber') {
+    if (method === 'eth_chainId') return state.chainId ?? '0x2105';
+    if (method === 'eth_getTransactionReceipt') return txReceipt(state);
+    if (method === 'eth_getBlockByHash') {
       if (state.blockError) throw state.blockError;
       if (state.missingBlock) return null;
-      const tag = params[0];
-      if (tag === 'finalized') return blockResult(state.blockNumber ?? BLOCK, state.blockHash ?? BLOCK_HASH, state.timestamp);
-      return blockResult(state.blockNumber ?? BLOCK, state.blockHash ?? BLOCK_HASH, state.timestamp);
+      const block = blockResult(state.blockNumber ?? BLOCK, state.blockHash ?? BLOCK_HASH, state.timestamp);
+      if (state.omitTimestamp) delete block.timestamp;
+      if (state.badBlockHash) block.hash = '0x1234';
+      return block;
+    }
+    if (method === 'eth_getBlockByNumber') {
+      throw new Error('finalized tip reads are forbidden');
     }
     if (method === 'eth_call') {
+      const pin = params[1];
+      if (!pin || typeof pin !== 'object' || pin.blockHash !== (state.blockHash ?? BLOCK_HASH)) {
+        throw new Error('eth_call must pin blockHash');
+      }
       const data = String(params[0]?.data || '');
       if (data.startsWith(registryIface.getFunction('ownerOf').selector)) {
-        if (state.ownerRevert) {
-          const err = { message: 'execution reverted' };
-          throw Object.assign(new Error('rpc'), { reverted: true, error: err });
-        }
+        if (state.ownerRaw !== undefined) return state.ownerRaw;
         return addrWord(state.owner ?? PAYER);
       }
       if (data.startsWith(registryIface.getFunction('getAgentWallet').selector)) {
+        if (state.walletRaw !== undefined) return state.walletRaw;
         return addrWord(state.wallet ?? PAYER);
       }
       if (data.startsWith(mandateIface.getFunction('getMandate').selector)) {
+        if (state.mandateRaw !== undefined) return state.mandateRaw;
         return encodeMandate(state.mandate || {});
       }
       return '0x';
@@ -203,6 +236,24 @@ function mockRpc(state) {
   }
   rpcCall.calls = calls;
   return rpcCall;
+}
+
+function observeBase(extra = {}) {
+  return {
+    settled_payer: PAYER,
+    tx_ref: TX,
+    ...extra,
+  };
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+}
+
+function rpcOk(id, result) {
+  return JSON.stringify({ jsonrpc: '2.0', id, result });
 }
 
 function readerOpts(rpcCall, extra = {}) {
@@ -221,7 +272,7 @@ function baseInput(receipt = holderReceipt()) {
     receipt,
     payment_key: paymentKeyFromReceipt(receipt),
     receipt_hash: receiptJoinHash(receipt),
-    settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+    tx_ref: TX,
     policy_hash: POLICY,
     issued_at: ISSUED,
   };
@@ -362,7 +413,7 @@ describe('erc8004 reader', () => {
 
     const missing = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ owner: `0x${'00'.repeat(20)}` })));
     assert.equal(missing.verdict, 'fails');
     assert.equal(missing.reason, 'registration_absent');
@@ -376,7 +427,7 @@ describe('erc8004 reader', () => {
     };
     const timed = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(timeoutRpc, { timeoutMs: 50 }));
     assert.equal(timed.verdict, 'unverified');
     assert.equal(timed.reason, 'source_timeout');
@@ -388,7 +439,7 @@ describe('erc8004 reader', () => {
     try {
       const httpFail = await observeErc8004({
         settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-        settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+        tx_ref: TX,
       }, { rpcUrls: [down.url], timeoutMs: 300 });
       assert.equal(httpFail.verdict, 'unverified');
       assert.equal(httpFail.reason, 'source_down');
@@ -403,7 +454,7 @@ describe('erc8004 reader', () => {
     try {
       const bad = await observeErc8004({
         settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-        settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+        tx_ref: TX,
       }, { rpcUrls: [malformed.url], timeoutMs: 300 });
       assert.equal(bad.verdict, 'unverified');
       assert.equal(bad.reason, 'source_down');
@@ -413,22 +464,24 @@ describe('erc8004 reader', () => {
 
     const mismatch = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
-    }, readerOpts(mockRpc({ blockHash: OTHER_HASH })));
+      tx_ref: TX,
+    }, readerOpts(mockRpc({ receiptHash: BLOCK_HASH, blockHash: OTHER_HASH })));
     assert.equal(mismatch.verdict, 'unverified');
     assert.equal(mismatch.reason, 'rpc_disagreement');
 
     let n = 0;
-    const disagree = async (method, params) => {
-      n += 1;
-      if (method === 'eth_getBlockByNumber') {
+    const disagree = async (method) => {
+      if (method === 'eth_chainId') return '0x2105';
+      if (method === 'eth_getTransactionReceipt') return txReceipt();
+      if (method === 'eth_getBlockByHash') {
+        n += 1;
         return n === 1 ? blockResult() : blockResult(BLOCK, OTHER_HASH);
       }
       return addrWord(PAYER);
     };
     const split = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(disagree, { rpcUrls: ['http://127.0.0.1:1', 'http://127.0.0.1:2'] }));
     assert.equal(split.verdict, 'unverified');
     assert.equal(split.reason, 'rpc_disagreement');
@@ -436,37 +489,43 @@ describe('erc8004 reader', () => {
 
   test('unverified when subject or payer is missing, and fails when ownerOf reverts', async () => {
     const unbound = await observeErc8004({
-      settled_payer: PAYER, registry: REGISTRY, settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      settled_payer: PAYER, registry: REGISTRY, tx_ref: TX,
     }, readerOpts(mockRpc({})));
     assert.equal(unbound.verdict, 'unverified');
     assert.equal(unbound.reason, 'unbound_subject');
 
     const noPayer = await observeErc8004({
-      registry: REGISTRY, agent_id: AGENT_8004, settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      registry: REGISTRY, agent_id: AGENT_8004, tx_ref: TX,
     }, readerOpts(mockRpc({})));
     assert.equal(noPayer.reason, 'payment_key_not_checkable');
 
     const missingBlock = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ missingBlock: true })));
     assert.equal(missingBlock.reason, 'position_unreadable');
 
     const reverted = await localServer(async (req, res) => {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const body = await readJson(req);
       res.setHeader('content-type', 'application/json');
-      if (body.method === 'eth_getBlockByNumber') {
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: blockResult() }));
+      if (body.method === 'eth_chainId') {
+        res.end(rpcOk(body.id, '0x2105'));
         return;
       }
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: 3, message: 'execution reverted' } }));
+      if (body.method === 'eth_getTransactionReceipt') {
+        res.end(rpcOk(body.id, txReceipt()));
+        return;
+      }
+      if (body.method === 'eth_getBlockByHash') {
+        res.end(rpcOk(body.id, blockResult()));
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: 3, message: 'execution reverted' } }));
     });
     try {
       const gone = await observeErc8004({
         settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-        settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+        tx_ref: TX,
       }, { rpcUrls: [reverted.url], timeoutMs: 400 });
       assert.equal(gone.verdict, 'fails');
       assert.equal(gone.reason, 'registration_absent');
@@ -482,13 +541,13 @@ describe('erc8004 reader', () => {
     const rpc = mockRpc(state);
     const first = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(rpc));
     assert.equal(first.verdict, 'holds');
     state.wallet = OTHER;
     const second = await observeErc8004({
       settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(rpc));
     assert.equal(second.verdict, 'fails');
     assert.equal(second.reason, 'subject_mismatch');
@@ -511,32 +570,32 @@ describe('mandate reader', () => {
   test('fails revoked, inactive, expired, over-spend, and payer mismatch', async () => {
     const revoked = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ mandate: { revoked: true, active: true } })));
     assert.equal(revoked.verdict, 'fails');
     assert.equal(revoked.reason, 'revoked_before_settlement');
 
     const inactive = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ mandate: { active: false, revoked: false } })));
     assert.equal(inactive.reason, 'revoked_before_settlement');
 
     const expired = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ timestamp: 200, mandate: { expiresAt: 100 } })));
     assert.equal(expired.reason, 'mandate_expired');
 
     const scope = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ mandate: { spendCap: 10, spent: 11 } })));
     assert.equal(scope.reason, 'scope_exceeded');
 
     const mismatch = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ mandate: { payer: OTHER } })));
     assert.equal(mismatch.reason, 'subject_mismatch');
   });
@@ -553,7 +612,7 @@ describe('mandate reader', () => {
     };
     const timed = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(hang, { timeoutMs: 40 }));
     assert.equal(timed.verdict, 'unverified');
     assert.equal(timed.reason, 'source_timeout');
@@ -565,7 +624,7 @@ describe('mandate reader', () => {
     try {
       const httpFail = await observeMandate({
         settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-        settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+        tx_ref: TX,
       }, { rpcUrls: [down.url], timeoutMs: 300 });
       assert.equal(httpFail.reason, 'source_down');
     } finally {
@@ -574,38 +633,47 @@ describe('mandate reader', () => {
 
     const malformed = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
-    }, readerOpts(async (method) => (method === 'eth_getBlockByNumber' ? blockResult() : '0x1234')));
+      tx_ref: TX,
+    }, readerOpts(async (method) => {
+      if (method === 'eth_chainId') return '0x2105';
+      if (method === 'eth_getTransactionReceipt') return txReceipt();
+      if (method === 'eth_getBlockByHash') return blockResult();
+      return '0x1234';
+    }));
     assert.equal(malformed.verdict, 'unverified');
     assert.equal(malformed.reason, 'source_down');
 
     const hashMiss = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
-    }, readerOpts(mockRpc({ blockHash: OTHER_HASH })));
+      tx_ref: TX,
+    }, readerOpts(mockRpc({ receiptHash: BLOCK_HASH, blockHash: OTHER_HASH })));
     assert.equal(hashMiss.reason, 'rpc_disagreement');
 
     let n = 0;
     const disagree = async (method) => {
-      n += 1;
-      if (method === 'eth_getBlockByNumber') return n === 1 ? blockResult() : blockResult(BLOCK, OTHER_HASH);
+      if (method === 'eth_chainId') return '0x2105';
+      if (method === 'eth_getTransactionReceipt') return txReceipt();
+      if (method === 'eth_getBlockByHash') {
+        n += 1;
+        return n === 1 ? blockResult() : blockResult(BLOCK, OTHER_HASH);
+      }
       return encodeMandate();
     };
     const split = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(disagree, { rpcUrls: ['http://a', 'http://b'] }));
     assert.equal(split.reason, 'rpc_disagreement');
   });
 
   test('unverified when mandate id is missing and fails when the mandate payer is zero', async () => {
     const unbound = await observeMandate({
-      settled_payer: PAYER, contract: MANDATE, settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      settled_payer: PAYER, contract: MANDATE, tx_ref: TX,
     }, readerOpts(mockRpc({})));
     assert.equal(unbound.reason, 'unbound_subject');
     const zero = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(mockRpc({ mandate: { payer: `0x${'00'.repeat(20)}` } })));
     assert.equal(zero.verdict, 'fails');
     assert.equal(zero.reason, 'registration_absent');
@@ -617,13 +685,13 @@ describe('mandate reader', () => {
     const rpc = mockRpc(state);
     const first = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(rpc));
     assert.equal(first.verdict, 'holds');
     state.mandate = { payer: PAYER, active: true, revoked: true };
     const second = await observeMandate({
       settled_payer: PAYER, contract: MANDATE, mandate_id: MANDATE_ID,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
     }, readerOpts(rpc));
     assert.equal(second.verdict, 'fails');
     assert.equal(second.reason, 'revoked_before_settlement');
@@ -642,7 +710,7 @@ describe('verifier interop', () => {
     }, readerOpts(mockRpc({ wallet: OTHER }))));
     cases.push(await readErc8004Identity({
       ...baseInput(receipt), registry: REGISTRY, agent_id: AGENT_8004,
-    }, readerOpts(mockRpc({ blockHash: OTHER_HASH }))));
+    }, readerOpts(mockRpc({ receiptHash: BLOCK_HASH, blockHash: OTHER_HASH }))));
     cases.push(await readMandateIdentity({
       ...baseInput(receipt), contract: MANDATE, mandate_id: MANDATE_ID,
     }, readerOpts(mockRpc({ mandate: { payer: PAYER } }))));
@@ -773,7 +841,7 @@ describe('verifier interop', () => {
       receipt: fixture,
       payment_key: fixtureKey,
       receipt_hash: fixtureHash,
-      settlement: { block_number: BLOCK, block_hash: BLOCK_HASH },
+      tx_ref: TX,
       policy_hash: POLICY,
       issued_at: ISSUED,
       registry: REGISTRY,
@@ -798,6 +866,9 @@ describe('rpc helper', () => {
     assert.equal(identityRpcTimeoutMs(undefined), 3000);
     assert.equal(identityRpcTimeoutMs('2500'), 2500);
     assert.equal(identityRpcTimeoutMs(0), 1);
+    assert.equal(identityRpcTimeoutMs(-4), 1);
+    assert.equal(identityRpcTimeoutMs(99999), 8000);
+    assert.equal(identityRpcTimeoutMs('nope'), 3000);
     assert.deepEqual(parseRpcUrls('http://a, http://b'), ['http://a', 'http://b']);
     const hung = await localServer(() => {});
     try {
@@ -814,6 +885,103 @@ describe('rpc helper', () => {
     } finally {
       await hung.close();
     }
+  });
+
+  test('rejects HTTP 503 JSON, oversized bodies, redirects, and bad envelopes', async () => {
+    const json503 = await localServer(async (req, res) => {
+      const body = await readJson(req);
+      res.statusCode = 503;
+      res.setHeader('content-type', 'application/json');
+      res.end(rpcOk(body.id, '0x1'));
+    });
+    try {
+      const out = await identityRpcCall({ url: json503.url, method: 'eth_chainId', timeoutMs: 300 });
+      assert.equal(out.ok, false);
+      assert.equal(out.reason, 'source_down');
+    } finally {
+      await json503.close();
+    }
+
+    const huge = await localServer((_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(`{"jsonrpc":"2.0","id":1,"result":"${'a'.repeat(MAX_IDENTITY_RPC_BODY_BYTES)}"}`);
+    });
+    try {
+      const out = await identityRpcCall({ url: huge.url, method: 'eth_chainId', timeoutMs: 400 });
+      assert.equal(out.ok, false);
+      assert.equal(out.reason, 'source_down');
+    } finally {
+      await huge.close();
+    }
+
+    const redirect = await localServer((_req, res) => {
+      res.statusCode = 302;
+      res.setHeader('location', 'http://127.0.0.1:9/');
+      res.end();
+    });
+    try {
+      const out = await identityRpcCall({ url: redirect.url, method: 'eth_chainId', timeoutMs: 300 });
+      assert.equal(out.ok, false);
+      assert.equal(out.reason, 'source_down');
+    } finally {
+      await redirect.close();
+    }
+
+    const badVer = await localServer(async (req, res) => {
+      const body = await readJson(req);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '1.0', id: body.id, result: '0x2105' }));
+    });
+    try {
+      const out = await identityRpcCall({ url: badVer.url, method: 'eth_chainId', timeoutMs: 300 });
+      assert.equal(out.reason, 'source_down');
+    } finally {
+      await badVer.close();
+    }
+
+    const badId = await localServer(async (req, res) => {
+      await readJson(req);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 999, result: '0x2105' }));
+    });
+    try {
+      const out = await identityRpcCall({ url: badId.url, method: 'eth_chainId', timeoutMs: 300 });
+      assert.equal(out.reason, 'source_down');
+    } finally {
+      await badId.close();
+    }
+  });
+
+  test('chain id, parseBlock, ABI words, and reordered RPC agreement', async () => {
+    const wrongChain = await observeErc8004(observeBase({
+      registry: REGISTRY, agent_id: AGENT_8004,
+    }), readerOpts(mockRpc({ chainId: '0x1' })));
+    assert.equal(wrongChain.verdict, 'unverified');
+    assert.equal(wrongChain.reason, 'source_down');
+
+    assert.equal(parseBlock({ hash: '0x1234', number: '0x14', timestamp: '0x1' }), null);
+    assert.equal(parseBlock({ hash: BLOCK_HASH, number: '0x14' }), null);
+    assert.equal(parseBlock({ hash: BLOCK_HASH, number: '0x14', timestamp: 'zz' }), null);
+    assert.equal(parseBlock(blockResult()).hash, BLOCK_HASH);
+
+    assert.equal(decodeAddressWord(`0x${'00'.repeat(12)}${PAYER.slice(2)}`), PAYER);
+    assert.equal(decodeAddressWord(`0x${'11'.repeat(12)}${PAYER.slice(2)}`), null);
+    assert.equal(decodeAddressWord('0x1234'), null);
+    assert.equal(decodeBoolWord(`0x${'00'.repeat(32)}`), false);
+    assert.equal(decodeBoolWord(`0x${'00'.repeat(31)}01`), true);
+    assert.equal(decodeBoolWord(`0x${'00'.repeat(31)}02`), null);
+
+    const left = { hash: BLOCK_HASH, number: '0x14', timestamp: '0x1' };
+    const right = { timestamp: '0x1', number: '0x14', hash: BLOCK_HASH };
+    let n = 0;
+    const agreed = await identityRpcCallAll(['http://a', 'http://b'], 'eth_getBlockByHash', [BLOCK_HASH, false], {
+      rpcCall: async () => {
+        n += 1;
+        return n === 1 ? left : right;
+      },
+    });
+    assert.equal(agreed.ok, true);
+    assert.equal(n, 2);
   });
 });
 
@@ -1037,5 +1205,222 @@ describe('off money path runner', () => {
     assert.equal(serverSrc.includes('scheduleIdentityReads(receipt, entry)'), true);
     void logs;
     void orig;
+  });
+});
+
+describe('review hardening', () => {
+  test('row builder rejects unsigned joins and invalid freshness or reasons', async () => {
+    const receipt = holderReceipt();
+    assert.equal(paymentKeyFromReceipt({ task_id: TASK, payment: receipt.payment }), null);
+    assert.equal(receiptJoinHash({ task_id: TASK, row_hash: BOOK_ROW, book_chain: { row_hash: BOOK_ROW } }), null);
+    const hs = signBytes(JSON.stringify({ task_id: TASK }), 'chit402-receipt+jwt');
+    const badAlg = `${Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'chit402-receipt+jwt', kid: KEY.kid })).toString('base64url')}.${hs.split('.')[1]}.${hs.split('.')[2]}`;
+    assert.equal(signedReceiptClaims({ issuer_signature: { jws: badAlg } }), null);
+
+    const shaped = {
+      ...baseInput(receipt),
+      source: { kind: 'erc8004_registry', id: `${BASE_CHAIN_ID}:${REGISTRY}`, impl: null },
+      subject: {
+        kind: 'agent_id',
+        id: AGENT_8004,
+        payer_link: { method: 'erc8004:getAgentWallet', resolved_payer: PAYER },
+      },
+      read_position: {
+        form: 'evm_state',
+        chain_id: BASE_CHAIN_ID,
+        block_number: BLOCK,
+        block_hash: BLOCK_HASH,
+      },
+      evidence: { class: 'onchain_state', digest: 'ff'.repeat(32), raw_ref: null },
+    };
+    assert.equal(buildIdentityRowBody({ ...shaped, verdict: 'holds', reason: 'subject_mismatch' }), null);
+    assert.equal(buildIdentityRowBody({ ...shaped, verdict: 'fails', reason: 'source_down' }), null);
+    assert.equal(buildIdentityRowBody({ ...shaped, verdict: 'fails', reason: 'not_a_reason' }), null);
+    assert.equal(buildIdentityRowBody({
+      ...shaped, verdict: 'holds', reason: null, freshness: { reference: 'settlement_position', max_lag_blocks: -1 },
+    }), null);
+    const nonce = `0x${'AB'.repeat(32)}`;
+    const lowered = buildIdentityRowBody({
+      ...shaped,
+      verdict: 'holds',
+      reason: null,
+      payment_key: { ...shaped.payment_key, auth_nonce: nonce },
+    });
+    assert.equal(lowered.payment_key.auth_nonce, nonce.toLowerCase());
+
+    const sealed = await sealIdentityRow(lowered);
+    assert.equal(typeof sealed.signature.jws, 'string');
+    const header = JSON.parse(Buffer.from(sealed.signature.jws.split('.')[0], 'base64url').toString('utf8'));
+    assert.equal(header.typ, 'chit402-identity-row+jwt');
+    assert.equal(header.alg, 'ES256');
+  });
+
+  test('settlement comes from the payment receipt and eth_call pins blockHash', async () => {
+    const rpc = mockRpc({ wallet: PAYER, owner: PAYER });
+    const held = await observeErc8004(observeBase({
+      registry: REGISTRY, agent_id: AGENT_8004,
+    }), readerOpts(rpc));
+    assert.equal(held.verdict, 'holds');
+    assert.equal(rpc.calls.some((call) => call.method === 'eth_getBlockByNumber'), false);
+    assert.equal(rpc.calls.some((call) => call.method === 'eth_getTransactionReceipt'), true);
+    const pinned = rpc.calls.find((call) => call.method === 'eth_call');
+    assert.deepEqual(pinned.params[1], { blockHash: BLOCK_HASH });
+
+    const missing = await observeErc8004(observeBase({
+      registry: REGISTRY, agent_id: AGENT_8004,
+    }), readerOpts(mockRpc({ missingReceipt: true })));
+    assert.equal(missing.verdict, 'unverified');
+    assert.equal(missing.reason, 'position_unreadable');
+
+    const noTx = await observeErc8004({
+      settled_payer: PAYER, registry: REGISTRY, agent_id: AGENT_8004,
+    }, readerOpts(mockRpc({})));
+    assert.equal(noTx.reason, 'position_unreadable');
+  });
+
+  test('malformed registry words stay unverified and zero words fail', async () => {
+    for (const raw of ['0x', '0x1234', 'not-hex', null]) {
+      const owner = await observeErc8004(observeBase({
+        registry: REGISTRY, agent_id: AGENT_8004,
+      }), readerOpts(mockRpc({ ownerRaw: raw })));
+      assert.equal(owner.verdict, 'unverified', String(raw));
+      assert.equal(owner.reason, 'source_down');
+      const wallet = await observeErc8004(observeBase({
+        registry: REGISTRY, agent_id: AGENT_8004,
+      }), readerOpts(mockRpc({ walletRaw: raw })));
+      assert.equal(wallet.verdict, 'unverified', String(raw));
+      assert.equal(wallet.reason, 'source_down');
+    }
+    const zero = await observeErc8004(observeBase({
+      registry: REGISTRY, agent_id: AGENT_8004,
+    }), readerOpts(mockRpc({ wallet: `0x${'00'.repeat(20)}` })));
+    assert.equal(zero.verdict, 'fails');
+    assert.equal(zero.reason, 'registration_absent');
+  });
+
+  test('out of gas and invalid opcode stay unverified', async () => {
+    for (const message of ['out of gas', 'invalid opcode']) {
+      const server = await localServer(async (req, res) => {
+        const body = await readJson(req);
+        res.setHeader('content-type', 'application/json');
+        if (body.method === 'eth_chainId') return res.end(rpcOk(body.id, '0x2105'));
+        if (body.method === 'eth_getTransactionReceipt') return res.end(rpcOk(body.id, txReceipt()));
+        if (body.method === 'eth_getBlockByHash') return res.end(rpcOk(body.id, blockResult()));
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: 3, message } }));
+      });
+      try {
+        const out = await observeErc8004(observeBase({
+          registry: REGISTRY, agent_id: AGENT_8004,
+        }), { rpcUrls: [server.url], timeoutMs: 400 });
+        assert.equal(out.verdict, 'unverified', message);
+        assert.equal(out.reason, 'source_down', message);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  test('mandate decoder and missing timestamp fail closed', async () => {
+    const good = encodeMandate({ expiresAt: 1 });
+    assert.equal(decodeMandate(good).expiresAt, 1n);
+    assert.equal(decodeMandate('0x1234'), null);
+    const dirty = `0x${'11'.repeat(12)}${good.slice(26)}`;
+    assert.equal(decodeMandate(dirty), null);
+    const tooBig = `${good.slice(0, 2 + 128)}${'ff'.repeat(32)}${good.slice(2 + 192)}`;
+    assert.equal(decodeMandate(tooBig), null);
+
+    const missingTs = await observeMandate(observeBase({
+      contract: MANDATE, mandate_id: MANDATE_ID,
+    }), readerOpts(mockRpc({ omitTimestamp: true, mandate: { expiresAt: 1 } })));
+    assert.equal(missingTs.verdict, 'unverified');
+    assert.equal(missingTs.reason, 'position_unreadable');
+  });
+
+  test('runner binds subjects from signed claims and skips other chains', async () => {
+    _resetIdentityRunnerForTest();
+    const env = {
+      CHIT_IDENTITY_ROWS_ENABLED: 'true',
+      CHIT_IDENTITY_ROWS_DIR: sidecarDir,
+      CHIT_IDENTITY_ERC8004_REGISTRY: REGISTRY,
+      CHIT_IDENTITY_ERC8004_AGENT_ID: '99',
+      CHIT_IDENTITY_MANDATE_CONTRACT: MANDATE,
+      CHIT_IDENTITY_MANDATE_ID: `0x${'44'.repeat(32)}`,
+      CHIT_IDENTITY_POLICY_HASH: POLICY,
+      CHIT_IDENTITY_RPC_URLS: 'http://a, http://b',
+      CHIT_IDENTITY_CONCURRENCY: '3',
+      CHIT_IDENTITY_QUEUE_CAP: '9',
+    };
+    assert.deepEqual(rpcUrlsOf(env), ['http://a', 'http://b']);
+    assert.equal(concurrencyOf(env), 3);
+    assert.equal(queueCapOf(env), 9);
+    assert.equal(concurrencyOf({}), 2);
+    assert.equal(queueCapOf({ CHIT_IDENTITY_QUEUE_CAP: '0' }), 32);
+
+    const receipt = holderReceipt();
+    assert.equal(signedErc8004AgentId(receipt), AGENT_8004);
+    assert.equal(signedMandateId(receipt), MANDATE_ID);
+    const ran = await runIdentityReads(receipt, { agent_id: '8', task_id: TASK, row_hash: BOOK_ROW }, {
+      env,
+      rpcCall: mockRpc({ wallet: PAYER, mandate: { payer: PAYER } }),
+      sign: testSign,
+      dir: sidecarDir,
+    });
+    assert.equal(ran.skipped, false);
+    assert.equal(ran.rows.length, 2);
+    assert.equal(ran.rows[0].subject.id, AGENT_8004);
+    assert.equal(ran.rows[1].subject.id, MANDATE_ID);
+
+    const unsignedSubject = holderReceipt({
+      agent_id: undefined,
+      erc8004_agent_id: undefined,
+      mandate_id: undefined,
+    });
+    let calls = 0;
+    const skipped = await runIdentityReads(unsignedSubject, { agent_id: '8', task_id: TASK }, {
+      env,
+      rpcCall: async () => {
+        calls += 1;
+        return '0x2105';
+      },
+      sign: testSign,
+      dir: sidecarDir,
+    });
+    assert.equal(skipped.rows.length, 0);
+    assert.equal(calls, 0);
+
+    for (const ref of [`base-sepolia:${TX}`, `arc:${TX}`, `solana:${TX}`]) {
+      const other = holderReceipt({ payment: { rail: 'usdc', ref, asset: USDC, gross_amount: '2000' } });
+      let otherCalls = 0;
+      const out = await runIdentityReads(other, { agent_id: '8', task_id: TASK }, {
+        env,
+        rpcCall: async () => {
+          otherCalls += 1;
+          return '0x2105';
+        },
+        sign: testSign,
+      });
+      assert.equal(out.skipped, true, ref);
+      assert.equal(otherCalls, 0, ref);
+    }
+
+    const throwing = holderReceipt();
+    Object.defineProperty(throwing, 'task_id', {
+      get() { throw new Error('task_id'); },
+    });
+    const trapped = await runIdentityReads(throwing, { agent_id: '8' }, {
+      env,
+      rpcCall: mockRpc({ wallet: PAYER, mandate: { payer: PAYER } }),
+      sign: testSign,
+      dir: sidecarDir,
+    });
+    assert.equal(trapped.ok, true);
+    const scheduled = scheduleIdentityReads(throwing, { agent_id: '8' }, {
+      env,
+      rpcCall: mockRpc({ wallet: PAYER, mandate: { payer: PAYER } }),
+      sign: testSign,
+      dir: sidecarDir,
+    });
+    assert.equal(scheduled.scheduled, true);
+    await _drainIdentityRunnerForTest(2000);
   });
 });

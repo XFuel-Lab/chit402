@@ -1,11 +1,11 @@
 /**
  * Base EVM ERC-8004 registry reader. Off the money path.
  *
- * Reads getAgentWallet(agentId) and ownerOf(agentId) at a pinned block and
- * checks the block hash. Any RPC timeout, abort, HTTP error, malformed
- * payload, missing block, hash mismatch, or multi-RPC disagreement yields a
- * signed unverified row. This module never throws to the caller and never
- * reuses a previous read.
+ * Resolves the settlement block from the payment transaction, verifies the
+ * block hash, and pins eth_call to that hash. Any RPC timeout, abort, HTTP
+ * error, malformed payload, missing receipt, hash mismatch, or multi-RPC
+ * disagreement yields a signed unverified row. This module never throws to
+ * the caller and never reuses a previous read.
  */
 import { Interface } from 'ethers';
 import {
@@ -14,19 +14,17 @@ import {
   buildAndSealIdentityRow,
   defaultFreshness,
   evmAddr,
+  evmHash,
   evmStatePosition,
   evidenceDigest,
   paymentKeyFromReceipt,
   receiptJoinHash,
-  settlementFromReceipt,
   sourceIdFor,
 } from './identity-row-builder.js';
 import {
   decodeAddressWord,
-  hexBlockTag,
-  identityRpcCallAll,
-  parseBlock,
-  parseRpcUrls,
+  ethCallAtHash,
+  resolveSettlementBlock,
 } from './identity-rpc.js';
 
 export const ERC8004_SOURCE_KIND = 'erc8004_registry';
@@ -36,14 +34,6 @@ const REGISTRY_IFACE = new Interface([
   'function getAgentWallet(uint256 agentId) view returns (address)',
   'function ownerOf(uint256 tokenId) view returns (address)',
 ]);
-
-function rpcOpts(opts) {
-  return {
-    timeoutMs: opts.timeoutMs,
-    rpcCall: opts.rpcCall || null,
-    fetchImpl: opts.fetch || opts.fetchImpl || null,
-  };
-}
 
 function observation(partial) {
   return {
@@ -55,53 +45,33 @@ function observation(partial) {
   };
 }
 
-async function pinBlock(opts, settlement) {
-  const urls = parseRpcUrls(opts.rpcUrls);
-  const transport = rpcOpts(opts);
-  let blockNumber = settlement?.block_number;
-  let wantHash = settlement?.block_hash || null;
-  if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) {
-    const tip = await identityRpcCallAll(urls, 'eth_getBlockByNumber', ['finalized', false], transport);
-    if (!tip.ok) {
-      return { ok: false, reason: tip.reason, block: null };
-    }
-    const parsed = parseBlock(tip.result);
-    if (!parsed) return { ok: false, reason: 'position_unreadable', block: null };
-    blockNumber = parsed.number;
-    wantHash = parsed.hash;
-  }
-  const tag = hexBlockTag(blockNumber);
-  if (!tag) return { ok: false, reason: 'position_unreadable', block: null };
-  const got = await identityRpcCallAll(urls, 'eth_getBlockByNumber', [tag, false], transport);
-  if (!got.ok) return { ok: false, reason: got.reason, block: null };
-  const block = parseBlock(got.result);
-  if (!block) return { ok: false, reason: 'position_unreadable', block: null };
-  if (block.number !== blockNumber) return { ok: false, reason: 'position_unreadable', block };
-  if (wantHash && block.hash !== wantHash) return { ok: false, reason: 'rpc_disagreement', block };
-  return { ok: true, block };
-}
-
-async function ethCall(opts, to, data, blockNumber) {
-  const tag = hexBlockTag(blockNumber);
-  return identityRpcCallAll(parseRpcUrls(opts.rpcUrls), 'eth_call', [{ to, data }, tag], rpcOpts(opts));
-}
-
 function agentIdOf(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
   if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) return value;
   return null;
 }
 
+function txRefOf(input) {
+  return evmHash(input?.tx_ref || input?.payment_key?.tx_ref || '');
+}
+
+function addressOutcome(raw) {
+  const decoded = decodeAddressWord(raw);
+  if (!decoded) return { kind: 'malformed' };
+  if (decoded === ZERO_EVM_ADDRESS) return { kind: 'zero' };
+  return { kind: 'ok', address: decoded };
+}
+
 /**
- * Observe one ERC-8004 registration at a pinned Base block.
+ * Observe one ERC-8004 registration at the settlement block of the payment tx.
  * Returns a verdict object. Does not sign.
  */
 export async function observeErc8004(input, opts = {}) {
   const settledPayer = evmAddr(input?.settled_payer || input?.payment_key?.payer || '');
   const registry = evmAddr(input?.registry || opts.registry || '');
   const agentId = agentIdOf(input?.agent_id ?? input?.subject_id);
-  const settlement = input?.settlement || {};
-  const fallbackPosition = evmStatePosition(settlement.block_number, settlement.block_hash);
+  const txRef = txRefOf(input);
+  const fallbackPosition = evmStatePosition(null, null);
   const fallbackEvidence = {
     class: 'onchain_state',
     digest: evidenceDigest({ kind: ERC8004_SOURCE_KIND, status: 'unread' }),
@@ -125,8 +95,17 @@ export async function observeErc8004(input, opts = {}) {
       evidence: fallbackEvidence,
     });
   }
+  if (!txRef) {
+    return observation({
+      verdict: 'unverified',
+      reason: 'position_unreadable',
+      resolved_payer: settledPayer,
+      read_position: fallbackPosition,
+      evidence: fallbackEvidence,
+    });
+  }
 
-  const pinned = await pinBlock(opts, settlement);
+  const pinned = await resolveSettlementBlock(opts, txRef);
   if (!pinned.ok) {
     return observation({
       verdict: 'unverified',
@@ -156,7 +135,7 @@ export async function observeErc8004(input, opts = {}) {
       evidence: fallbackEvidence,
     });
   }
-  const ownerCall = await ethCall(opts, registry, ownerData, pinned.block.number);
+  const ownerCall = await ethCallAtHash(opts, registry, ownerData, pinned.block.hash);
   if (!ownerCall.ok) {
     if (ownerCall.reverted) {
       return observation({
@@ -183,8 +162,21 @@ export async function observeErc8004(input, opts = {}) {
       },
     });
   }
-  const owner = evmAddr(decodeAddressWord(ownerCall.result) || '');
-  if (!owner || owner === ZERO_EVM_ADDRESS) {
+  const owner = addressOutcome(ownerCall.result);
+  if (owner.kind === 'malformed') {
+    return observation({
+      verdict: 'unverified',
+      reason: 'source_down',
+      resolved_payer: settledPayer,
+      read_position: position,
+      evidence: {
+        class: 'onchain_state',
+        digest: evidenceDigest({ kind: ERC8004_SOURCE_KIND, call: 'ownerOf', malformed: true }),
+        raw_ref: null,
+      },
+    });
+  }
+  if (owner.kind === 'zero') {
     return observation({
       verdict: 'fails',
       reason: 'registration_absent',
@@ -192,7 +184,7 @@ export async function observeErc8004(input, opts = {}) {
       read_position: position,
       evidence: {
         class: 'onchain_state',
-        digest: evidenceDigest({ kind: ERC8004_SOURCE_KIND, owner: owner || null }),
+        digest: evidenceDigest({ kind: ERC8004_SOURCE_KIND, owner: ZERO_EVM_ADDRESS }),
         raw_ref: null,
       },
     });
@@ -210,7 +202,7 @@ export async function observeErc8004(input, opts = {}) {
       evidence: fallbackEvidence,
     });
   }
-  const walletCall = await ethCall(opts, registry, walletData, pinned.block.number);
+  const walletCall = await ethCallAtHash(opts, registry, walletData, pinned.block.hash);
   if (!walletCall.ok) {
     if (walletCall.reverted) {
       return observation({
@@ -237,15 +229,24 @@ export async function observeErc8004(input, opts = {}) {
       },
     });
   }
-  const wallet = evmAddr(decodeAddressWord(walletCall.result) || '');
+  const wallet = addressOutcome(walletCall.result);
   const digest = evidenceDigest({
     kind: ERC8004_SOURCE_KIND,
     block_number: pinned.block.number,
     block_hash: pinned.block.hash,
-    owner,
-    wallet: wallet || null,
+    owner: owner.address,
+    wallet: wallet.kind === 'ok' ? wallet.address : null,
   });
-  if (!wallet || wallet === ZERO_EVM_ADDRESS) {
+  if (wallet.kind === 'malformed') {
+    return observation({
+      verdict: 'unverified',
+      reason: 'source_down',
+      resolved_payer: settledPayer,
+      read_position: position,
+      evidence: { class: 'onchain_state', digest, raw_ref: null },
+    });
+  }
+  if (wallet.kind === 'zero') {
     return observation({
       verdict: 'fails',
       reason: 'registration_absent',
@@ -254,11 +255,11 @@ export async function observeErc8004(input, opts = {}) {
       evidence: { class: 'onchain_state', digest, raw_ref: null },
     });
   }
-  if (wallet !== settledPayer) {
+  if (wallet.address !== settledPayer) {
     return observation({
       verdict: 'fails',
       reason: 'subject_mismatch',
-      resolved_payer: wallet,
+      resolved_payer: wallet.address,
       read_position: position,
       evidence: { class: 'onchain_state', digest, raw_ref: null },
     });
@@ -266,7 +267,7 @@ export async function observeErc8004(input, opts = {}) {
   return observation({
     verdict: 'holds',
     reason: null,
-    resolved_payer: wallet,
+    resolved_payer: wallet.address,
     read_position: position,
     evidence: { class: 'onchain_state', digest, raw_ref: null },
   });
@@ -276,8 +277,7 @@ export async function readErc8004Identity(input, opts = {}) {
   try {
     const receipt = input?.receipt || null;
     const paymentKey = input?.payment_key || paymentKeyFromReceipt(receipt);
-    const receiptHash = input?.receipt_hash || receiptJoinHash(receipt, input?.entry || null);
-    const settlement = input?.settlement || settlementFromReceipt(receipt, input?.entry || null);
+    const receiptHash = input?.receipt_hash || receiptJoinHash(receipt);
     const registry = evmAddr(input?.registry || opts.registry || '');
     const impl = input?.impl === undefined ? (opts.impl ?? null) : input.impl;
     const sourceId = input?.source_id || sourceIdFor(BASE_CHAIN_ID, registry);
@@ -286,9 +286,9 @@ export async function readErc8004Identity(input, opts = {}) {
       ...input,
       payment_key: paymentKey,
       settled_payer: paymentKey?.payer || input?.settled_payer,
+      tx_ref: paymentKey?.tx_ref || input?.tx_ref,
       registry,
       agent_id: agentId,
-      settlement,
       chain_id: paymentKey?.chain_id || BASE_CHAIN_ID,
     }, opts);
     if (!paymentKey || !receiptHash || !sourceId || !agentId || typeof input?.policy_hash !== 'string') return null;
