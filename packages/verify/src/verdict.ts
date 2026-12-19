@@ -894,6 +894,10 @@ export function humanVerdictLines(verdict: VerifyVerdict): string[] {
   if (verdict.lineage) {
     const lineage = verdict.lineage;
     lines.push(`Lineage: ${lineage.result}${lineage.reason ? ` (${lineage.reason})` : ''}`);
+    lines.push(`completeness: ${lineage.completeness}`);
+    if (lineage.bound_later_edge_count !== 0) {
+      lines.push('Some lineage edges were bound after settlement.');
+    }
   }
   if (verdict.message && verdict.message !== headline) lines.push(verdict.message);
   if (verdict.not_covered_by_signature && verdict.not_covered_by_signature.length > 0) {

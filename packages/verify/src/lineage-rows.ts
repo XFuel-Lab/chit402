@@ -620,6 +620,7 @@ function headPublishedAt(payload: Record<string, unknown>): string | number | nu
 function verifySignedHead(head: unknown, trust: Trust, allow: readonly string[] | null): { ok: true; head: VerifiedHead } | Fail {
   const jws = headJws(head);
   if (!jws) return { exit: 1, reason: 'signature_invalid' };
+  if (!isCanonicalCompactEs256(jws)) return { exit: 1, reason: 'signature_invalid' };
   const header = headerObject(jws);
   if (!header || header.alg !== 'ES256') return { exit: 1, reason: 'signature_invalid' };
   if (forbiddenHeader(header)) return { exit: 1, reason: 'unsupported_header' };
@@ -645,6 +646,7 @@ function verifySignedHead(head: unknown, trust: Trust, allow: readonly string[] 
   if (trust.history) {
     const window = issuerKeyWindow(trust.history, kid, headAt);
     if (!window.ok) return { exit: 1, reason: window.reason || 'signature_invalid' };
+    if (retiredOpenEnded(trust.history, kid)) return { exit: 1, reason: 'issued_after_not_after' };
   }
   const root = hex64(verified.payload.root);
   const size = safeInt(verified.payload.tree_size) ? verified.payload.tree_size as number
@@ -715,11 +717,6 @@ function grossAmount(value: unknown): string | null {
   return null;
 }
 
-function paymentFromReceipt(receipt: Record<string, unknown>, joinPayment: NodeView['payment']): NodeView['payment'] {
-  if (joinPayment) return joinPayment;
-  return null;
-}
-
 function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): NodeView['payment'] {
   const sig = plain(receipt.issuer_signature) ? receipt.issuer_signature : null;
   const jws = typeof sig?.jws === 'string' ? sig.jws : null;
@@ -766,7 +763,7 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
       const split = splitRef(ref);
       return {
         chainId: split?.chainId ?? null,
-        txRef: split && !split.solana ? evmHash(split.tx.startsWith('0x') ? split.tx : `0x${split.tx}`) : (split?.tx ?? null),
+        txRef: split && !split.solana ? evmHash(split.tx.startsWith('0x') || split.tx.startsWith('0X') ? split.tx : `0x${split.tx}`) : (split?.tx ?? null),
         asset: split && !split.solana ? evmAddr(parsed.claims.payment.asset) : parsed.claims.payment.asset,
         payer: null,
         gross: grossAmount(parsed.claims.payment.gross_amount),
@@ -853,17 +850,20 @@ async function verifyCarriedReceipt(
   offline: boolean,
 ): Promise<{ exit: 0 | 1 | 2 }> {
   const issuer = plain(receipt.issuer_signature) ? receipt.issuer_signature : null;
-  if (isReceiptShell(receipt) || typeof issuer?.jws !== 'string') {
+  if (isReceiptShell(receipt)) {
     if (!plain(receipt.public_attestation) || typeof receipt.public_attestation.jws !== 'string') {
       return { exit: 2 };
     }
     const parsed = parsePublicAttestation(receipt.public_attestation.jws);
     if (!parsed.ok || !parsed.claims) return { exit: 1 };
     if (!trust.history) return { exit: 2 };
+    const kid = typeof parsed.header?.kid === 'string' ? parsed.header.kid : '';
+    if (allow && (!kid || !allow.includes(kid))) return { exit: 1 };
     const trusted = verifyPublicAttestationTrust(parsed, trust.history);
-    if (!trusted.ok) return { exit: trusted.check === 'key_window' || trusted.reason === 'signature_invalid' || trusted.reason === 'key untrusted' ? 1 : 1 };
+    if (!trusted.ok) return { exit: 1 };
     return { exit: 0 };
   }
+  if (typeof issuer?.jws !== 'string') return { exit: 2 };
   const { verifyReceipt } = await import('./index.js');
   const historyKeys = (trust.history?.entries || []).map((entry) => entry.jwk).filter((jwk): jwk is Es256Jwk => isEs256PublicJwk(jwk));
   const jwkKeys = [...(trust.jwks?.keys || []), ...historyKeys];
@@ -875,14 +875,15 @@ async function verifyCarriedReceipt(
     trustedKids,
     fetchJwks: false,
   });
+  if (result.verdict?.exit_code === 1 || result.overall === 'failed') return { exit: 1 };
   const checks = result.verdict?.checks;
-  if (checks && (checks.signature === 'fail' || checks.payment_binding === 'fail' || checks.shape === 'fail')) {
+  if (checks && (checks.signature === 'fail' || checks.payment_binding === 'fail' || checks.shape === 'fail' || checks.key_window === 'fail')) {
     return { exit: 1 };
   }
   if (result.issuer_signature?.valid === false) return { exit: 1 };
   const kid = typeof result.issuer_signature?.kid === 'string'
     ? result.issuer_signature.kid
-    : (typeof issuer.kid === 'string' ? issuer.kid : '');
+    : (typeof issuer?.kid === 'string' ? issuer.kid : '');
   const payload = result.issuer_signature?.payload;
   const issuedAt = payload && typeof payload === 'object' && 'iat' in payload
     ? (payload as { iat?: unknown }).iat
@@ -890,10 +891,10 @@ async function verifyCarriedReceipt(
   if (trust.history && kid) {
     const window = issuerKeyWindow(trust.history, kid, issuedAt);
     if (!window.ok) return { exit: 1 };
+    if (retiredOpenEnded(trust.history, kid)) return { exit: 1 };
   }
   if (result.issuer_signature?.valid === true && result.issuer_signature.key_trusted !== false) return { exit: 0 };
   if (checks?.signature === 'pass' && checks.key_window !== 'fail') return { exit: 0 };
-  if (result.verdict?.exit_code === 1) return { exit: 1 };
   return { exit: 2 };
 }
 
@@ -935,17 +936,28 @@ function cycleOrDepth(
       }
     }
   }
+  const indegree = new Map<string, number>();
+  for (const node of nodes) indegree.set(node, 0);
+  for (const edge of edges) {
+    indegree.set(edge.child.receipt_hash, (indegree.get(edge.child.receipt_hash) || 0) + 1);
+  }
+  const starts = new Set<string>([root]);
+  for (const node of nodes) {
+    if ((indegree.get(node) || 0) === 0) starts.add(node);
+  }
   let maxDepth = 0;
-  const depthStack: Array<{ node: string; depth: number }> = [{ node: root, depth: 0 }];
-  const walked = new Set<string>();
-  while (depthStack.length) {
-    const frame = depthStack.pop()!;
-    if (frame.depth > maxDepth) maxDepth = frame.depth;
-    if (frame.depth > MAX_DEPTH) return { exit: 1, reason: 'lineage_depth_exceeded' };
-    if (walked.has(`${frame.node}:${frame.depth}`)) continue;
-    walked.add(`${frame.node}:${frame.depth}`);
-    for (const child of children.get(frame.node) || []) {
-      depthStack.push({ node: child, depth: frame.depth + 1 });
+  for (const start of starts) {
+    const depthStack: Array<{ node: string; depth: number }> = [{ node: start, depth: 0 }];
+    const walked = new Set<string>();
+    while (depthStack.length) {
+      const frame = depthStack.pop()!;
+      if (start === root && frame.depth > maxDepth) maxDepth = frame.depth;
+      if (frame.depth > MAX_DEPTH) return { exit: 1, reason: 'lineage_depth_exceeded' };
+      if (walked.has(`${frame.node}:${frame.depth}`)) continue;
+      walked.add(`${frame.node}:${frame.depth}`);
+      for (const child of children.get(frame.node) || []) {
+        depthStack.push({ node: child, depth: frame.depth + 1 });
+      }
     }
   }
   return { maxDepth };
@@ -1051,11 +1063,15 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   const parsedRows: LineageRow[] = [];
   const originalRows: Record<string, unknown>[] = [];
   for (const item of bundleValue.edges) {
-    if (Buffer.byteLength(JSON.stringify(item)) > MAX_EDGE_BYTES) {
-      return emptyReport('invalid', 'lineage_input_limit_exceeded', { root_receipt_hash: root });
-    }
     const parsed = parseRow(item);
     if (!('ok' in parsed)) return emptyReport('invalid', parsed.reason, { root_receipt_hash: root });
+    try {
+      if (Buffer.byteLength(jcsCanonicalize(item)) > MAX_EDGE_BYTES) {
+        return emptyReport('invalid', 'lineage_input_limit_exceeded', { root_receipt_hash: root });
+      }
+    } catch {
+      return emptyReport('invalid', 'invalid_lineage_schema', { root_receipt_hash: root });
+    }
     parsedRows.push(parsed.row);
     originalRows.push(item as Record<string, unknown>);
   }
@@ -1092,6 +1108,9 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     headValue = parsed.value;
   }
   if (headValue != null) {
+    if (hasSurrogate(headValue) || nestDepth(headValue) > MAX_DEPTH) {
+      return emptyReport('invalid', nestDepth(headValue) > MAX_DEPTH ? 'lineage_input_limit_exceeded' : 'signature_invalid', { root_receipt_hash: root });
+    }
     const checked = verifySignedHead(headValue, trust, allow);
     if (!('ok' in checked)) return emptyReport('invalid', checked.reason, { root_receipt_hash: root });
     fileHead = checked.head;
@@ -1137,7 +1156,24 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (input.receipt != null) {
     const join = deriveJoin(input.receipt, trust, null, offline);
     if (join.hard) return emptyReport('invalid', 'lineage_receipt_binding_mismatch', { root_receipt_hash: root });
-    const leaf = join.leaf;
+    let leaf = join.leaf;
+    if (fileHead && plain(input.receipt)) {
+      const embedded = plain(input.receipt.inclusion) ? input.receipt.inclusion.signed_head : null;
+      if (embedded == null) {
+        const attested = attestedIndex(input.receipt, trust);
+        const index = listedIndex(input.receipt, attested);
+        if (index && typeof index === 'object' && 'exit' in index) {
+          return emptyReport('invalid', index.reason, { root_receipt_hash: root });
+        }
+        if (!leaf) {
+          const derived = leafAgainstHead(input.receipt, fileHead, index as number | null);
+          if (derived && typeof derived === 'object' && 'exit' in derived) {
+            return emptyReport('invalid', derived.reason, { root_receipt_hash: root });
+          }
+          if (typeof derived === 'string') leaf = derived;
+        }
+      }
+    }
     let matched = leaf ? receipts.get(leaf) : undefined;
     if (!matched && plain(input.receipt)) {
       const canon = jcsCanonicalize(input.receipt);
@@ -1171,7 +1207,7 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
       opaque: opac,
       present: !!wrap,
       verified: false,
-      exit: wrap ? 2 : 2,
+      exit: 2,
       leaf: null,
       taskId: null,
       payment: null,
@@ -1208,12 +1244,12 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
       view.taskId = join.taskId;
     }
 
-    if (!view.leaf && fileHead && embedded == null) {
+    if (fileHead && embedded == null) {
       const attested = attestedIndex(receipt, trust);
       const index = listedIndex(receipt, attested);
       if (index && typeof index === 'object' && 'exit' in index) {
         if (!fail) fail = index;
-      } else {
+      } else if (!view.leaf) {
         const leaf = leafAgainstHead(receipt, fileHead, index as number | null);
         if (leaf && typeof leaf === 'object' && 'exit' in leaf) {
           if (!fail) fail = leaf;
@@ -1228,11 +1264,11 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     }
     if (!view.leaf && wrap) {
       if (!gap) gap = { exit: 2, reason: 'receipt_hash_unavailable' };
-    } else if (view.leaf && checked.exit !== 1) {
+    } else if (view.leaf && checked.exit === 0 && !fail) {
       view.verified = true;
     }
 
-    view.payment = paymentFromReceipt(receipt, readSignedPayment(receipt, trust));
+    view.payment = readSignedPayment(receipt, trust);
     view.holder = typeof (receipt.issuer_signature as { jws?: unknown } | undefined)?.jws === 'string';
     view.shell = plain(receipt.public_attestation);
     view.holderTime = view.holder ? holderIssuedAt(receipt, trust) : null;
@@ -1274,7 +1310,6 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     if (hash !== root && !reach.has(hash) && !gap) gap = { exit: 2, reason: 'lineage_disconnected_subgraph' };
   }
 
-  const rootNode = nodes.get(root);
   const rootPresent = receipts.has(root);
   if (!rootPresent && !gap) gap = { exit: 2, reason: 'lineage_incomplete' };
 
@@ -1293,6 +1328,7 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   const unconfirmedIds: string[] = [];
   let boundLater = 0;
   let crossBook = 0;
+  const anomalies: LineageReport['order_anomalies'] = [];
   for (const edge of edges) {
     if (edge.timing === 'bound_later') boundLater += 1;
     if (edge.cross_book) crossBook += 1;
@@ -1306,26 +1342,6 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
       if (!gap) gap = { exit: 2, reason: 'lineage_incomplete' };
       continue;
     }
-    const parentHolder = parent.holder && parent.holderTime;
-    const childHolder = child.holder && child.holderTime;
-    const parentShell = !parent.holder && parent.shellTime;
-    const childShell = !child.holder && child.shellTime;
-    if (parentHolder && childHolder) {
-      if (parent.holderTime! > child.holderTime!) {
-        // recorded below
-      }
-    } else if (parentShell && childShell) {
-      // shell basis
-    } else if (!warnings.includes('lineage_order_not_checkable')) {
-      warnings.push('lineage_order_not_checkable');
-    }
-  }
-
-  const anomalies: LineageReport['order_anomalies'] = [];
-  for (const edge of edges) {
-    const parent = nodes.get(edge.parent.receipt_hash);
-    const child = nodes.get(edge.child.receipt_hash);
-    if (!parent?.present || !child?.present) continue;
     let parentTime: string | null = null;
     let childTime: string | null = null;
     if (parent.holder && child.holder && parent.holderTime && child.holderTime) {
@@ -1334,8 +1350,10 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     } else if (!parent.holder && !child.holder && parent.shellTime && child.shellTime) {
       parentTime = parent.shellTime;
       childTime = child.shellTime;
+    } else if (!warnings.includes('lineage_order_not_checkable')) {
+      warnings.push('lineage_order_not_checkable');
     }
-    if (parentTime && childTime && parentTime > childTime) {
+    if (parentTime && childTime && Date.parse(parentTime) > Date.parse(childTime)) {
       anomalies.push({ edge_id: edge.edge_id, parent_time: parentTime, child_time: childTime });
     }
   }
@@ -1381,6 +1399,5 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (fail) return emptyReport('invalid', fail.reason, extra);
   if (!rootPresent) return emptyReport('incomplete', 'lineage_incomplete', extra);
   if (gap) return emptyReport('incomplete', gap.reason, extra);
-  if (rootNode && !rootNode.verified && rootNode.exit === 1) return emptyReport('invalid', 'signature_invalid', extra);
   return emptyReport('verified', null, extra);
 }

@@ -16,7 +16,10 @@ import { ISSUER_JWS_TYP } from '../dist/index.js';
 import { evaluateLineage, lineageExitCode } from '../dist/lineage-rows.js';
 import { jcsCanonicalize } from '../dist/jcs.js';
 import { publicReceiptPayload } from '../dist/public-attestation.js';
+import { attachLineageVerdict, buildVerifyVerdict, humanVerdictLines } from '../dist/verdict.js';
 import { syntheticIssuerKey } from './fixtures/slot-typing/synthetic-key.mjs';
+import { buildLineageCorpusInputs } from './lineage-corpus-cases.mjs';
+import { buildLineageMutationInputs } from './lineage-mutation-cases.mjs';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const harness = fileURLToPath(new URL('./offline-net-harness.mjs', import.meta.url));
@@ -204,7 +207,12 @@ function scene() {
 }
 
 async function run(input) {
-  const report = await evaluateLineage({ offline: true, ...input });
+  let report;
+  try {
+    report = await evaluateLineage({ offline: true, ...input });
+  } catch (err) {
+    assert.fail(err instanceof Error ? err.stack || err.message : String(err));
+  }
   return { ...report, exit_code: lineageExitCode(report) };
 }
 
@@ -1160,6 +1168,8 @@ test('T11 bound_later, order anomalies, mixed bases, and text defects', async ()
   const parentFile = writeTemp('parent-utf8.json', s.parent);
   const badUtfCli = runCli([parentFile, '--offline', '--json', '--lineage', badUtfFile]);
   assert.equal(badUtfCli.status, 1, badUtfCli.stdout + badUtfCli.stderr);
+  assert.equal(JSON.parse(badUtfCli.stdout).reason, 'invalid_lineage_bundle_schema');
+  assert.match(JSON.parse(badUtfCli.stdout).message, /lineage file is invalid/);
 
   const lone = `{"schema":"x402.lineage_bundle.v1","bundle_version":1,"root_receipt_hash":"${s.parentHash}","exported_at":"2024-06-02T00:00:00Z","receipts":[],"edges":[],"opaque_nodes":[],"x":"\uD800"}`;
   const loneGot = await run({ bundleText: lone, history: s.history });
@@ -1305,4 +1315,1047 @@ test('T12 receipts without --lineage stay unchanged; version 2 is refused', asyn
   const bundleGot = await run({ bundle: bundleV2, history: s.history });
   assert.equal(bundleGot.exit_code, 1);
   assert.equal(ISSUER_JWS_TYP.lineageRow[0], 'chit402-lineage-row+jwt');
+});
+
+function lineageReport(result, extra = {}) {
+  return {
+    mode: 'enforced',
+    result,
+    reason: result === 'verified' ? null : (extra.reason ?? (result === 'invalid' ? 'signature_invalid' : 'lineage_incomplete')),
+    root_receipt_hash: 'aa'.repeat(32),
+    completeness: 'holder_assembled_partial',
+    time_basis: 'issuer_issued_at_unanchored',
+    node_count: 1,
+    verified_receipt_count: result === 'verified' ? 1 : 0,
+    opaque_node_count: 0,
+    missing_receipt_count: 0,
+    edge_count: 0,
+    bound_later_edge_count: extra.bound_later_edge_count ?? 0,
+    cross_book_edge_count: 0,
+    unconfirmed_parent_edge_count: 0,
+    unconfirmed_edge_ids: [],
+    order_anomaly_count: extra.order_anomaly_count ?? 0,
+    order_anomalies: extra.order_anomalies ?? [],
+    warnings: extra.warnings ?? [],
+    max_depth: 0,
+    spend_rollup_label: 'sum of included verified receipt gross amounts',
+    spend_by_asset: [],
+    ...extra,
+  };
+}
+
+function paymentVerdict(exit) {
+  const base = buildVerifyVerdict({
+    version: '0.5.1',
+    signatureChecked: true,
+    signatureValid: exit !== 1,
+    logInclusion: exit === 0 ? 'pass' : 'could_not_check',
+    anchor: exit === 0 ? 'pass' : 'could_not_check',
+    payerChecked: exit === 0,
+    payerMatch: exit === 0,
+  });
+  return {
+    ...base,
+    exit_code: exit,
+    result: exit === 0 ? 'verified' : exit === 1 ? 'invalid' : 'could_not_check',
+    reason: exit === 1 ? 'invalid' : exit === 2 ? 'could_not_check' : null,
+  };
+}
+
+test('review regressions: receipt exit, verified count, depth, and pairing', async () => {
+  const s = scene();
+  const v10 = holder({
+    key: s.key,
+    taskId: s.parentTask,
+    rowHash: '11'.repeat(32),
+    ref: `base:0x${'aa'.repeat(32)}`,
+  });
+  const v10Claims = {
+    task_id: s.parentTask,
+    payload_version: 10,
+    iat: IAT,
+    payment: v10.payment,
+    caller_binding: v10.caller_binding,
+  };
+  v10.issuer_signature = {
+    alg: 'ES256',
+    kid: s.key.kid,
+    jws: signBytes(JSON.stringify(v10Claims), 'chit402-receipt+jwt', s.key),
+  };
+  const v10Got = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(v10, s.parentHash)], edges: [] }),
+    history: s.history,
+  });
+  assert.equal(v10Got.exit_code, 1, JSON.stringify(v10Got));
+
+  const shell = corpusShell();
+  const bare = structuredClone(shell);
+  delete bare.public_attestation;
+  const history = (await import('../dist/issuer-history.js')).loadBundledIssuerHistory().document;
+  const unattested = await run({
+    bundle: bundle({
+      root: shell.inclusion.leaf_hash,
+      receipts: [wrap(bare, shell.inclusion.leaf_hash)],
+      edges: [],
+    }),
+    history,
+  });
+  assert.equal(unattested.verified_receipt_count, 0, JSON.stringify(unattested));
+  assert.equal(unattested.spend_by_asset.length, 0, JSON.stringify(unattested));
+  assert.notEqual(unattested.exit_code, 0, JSON.stringify(unattested));
+
+  const key = syntheticIssuerKey('lineage-rows disconnected depth');
+  const discHistory = { entries: [historyEntry(key)] };
+  const make = (n) => {
+    const taskId = `xfuel-00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
+    const rowHash = n.toString(16).padStart(64, '0');
+    const receipt = holder({ key, taskId, rowHash, ref: `base:0x${'aa'.repeat(32)}` });
+    return { taskId, receipt, hash: receiptLeafHash(taskId, rowHash) };
+  };
+  const root = make(1);
+  const chain = [];
+  for (let i = 0; i < 66; i += 1) chain.push(make(200 + i));
+  const discEdges = [];
+  for (let i = 0; i < 65; i += 1) {
+    discEdges.push(sealEdge(edgeBody({
+      edgeId: (i + 1).toString(16).padStart(32, '0'),
+      parentHash: chain[i].hash,
+      childHash: chain[i + 1].hash,
+      parentTask: chain[i].taskId,
+      childTask: chain[i + 1].taskId,
+    }), key));
+  }
+  const disconnected = await run({
+    bundle: bundle({
+      root: root.hash,
+      receipts: [wrap(root.receipt, root.hash), ...chain.map((node) => wrap(node.receipt, node.hash))],
+      edges: discEdges,
+    }),
+    history: discHistory,
+  });
+  assert.equal(disconnected.exit_code, 1, JSON.stringify(disconnected));
+  assert.equal(disconnected.reason, 'lineage_depth_exceeded');
+
+  const headPayload = {
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: s.parentHash,
+    tree_size: 1,
+    published_at: '2024-06-01T00:00:00.000Z',
+  };
+  const headDoc = {
+    root: s.parentHash,
+    tree_size: 1,
+    signature: signBytes(JSON.stringify(headPayload), 'chit402-tree-head+jwt', s.key),
+  };
+  const holderNoBook = {
+    ...withoutBook(s.parent),
+    parent_ref: s.childHash,
+    inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] },
+  };
+  const stripped = { ...holderNoBook };
+  delete stripped.parent_ref;
+  const paired = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [
+        wrap(stripped, s.parentHash),
+        wrap(s.child, s.childHash),
+      ],
+      edges: [s.edge],
+    }),
+    history: s.history,
+    signedHead: headDoc,
+    receipt: holderNoBook,
+  });
+  assert.equal(paired.exit_code, 0, JSON.stringify(paired));
+
+  const absent = await run({
+    bundle: s.doc,
+    history: s.history,
+    receipt: holder({
+      key: s.key,
+      taskId: 'xfuel-00000000-0000-4000-8000-0000000000ff',
+      rowHash: 'ff'.repeat(32),
+      ref: `base:0x${'aa'.repeat(32)}`,
+    }),
+  });
+  assert.equal(absent.exit_code, 1, JSON.stringify(absent));
+  assert.equal(absent.reason, 'lineage_receipt_binding_mismatch');
+});
+
+test('named mutation survivors and remaining review branches', async () => {
+  const s = scene();
+  const shell = corpusShell();
+  const bundled = (await import('../dist/issuer-history.js')).loadBundledIssuerHistory().document;
+  const merged = { entries: [...bundled.entries, historyEntry(s.key)] };
+
+  const gapPay = payKey({
+    tx: shell.payment_tx?.startsWith('0x') ? shell.payment_tx : `0x${'aa'.repeat(32)}`,
+    payer: PAYER,
+  });
+  const gapEdge = sealEdge(edgeBody({
+    edgeId: 'aa'.repeat(16),
+    parentHash: shell.inclusion.leaf_hash,
+    childHash: s.childHash,
+    parentTask: shell.task_id,
+    childTask: s.childTask,
+    parentPay: {
+      chain_id: 'eip155:8453',
+      tx_ref: typeof shell.payment_tx === 'string' ? shell.payment_tx : `0x${'11'.repeat(32)}`,
+      asset: USDC,
+      payer: PAYER,
+      auth_nonce: null,
+    },
+    childPay: s.childPay,
+  }), s.key);
+  const gapGot = await run({
+    bundle: bundle({
+      root: shell.inclusion.leaf_hash,
+      receipts: [wrap(shell, shell.inclusion.leaf_hash), wrap(s.child, s.childHash)],
+      edges: [gapEdge],
+    }),
+    history: merged,
+  });
+  assert.equal(gapGot.exit_code, 2, JSON.stringify(gapGot));
+  assert.equal(gapGot.reason, 'lineage_payment_key_not_checkable');
+  void gapPay;
+
+  const payerMismatch = sealEdge(edgeBody({
+    edgeId: s.edge.edge_id,
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: { ...s.parentPay, payer: `0x${'11'.repeat(20)}` },
+    childPay: s.childPay,
+  }), s.key);
+  const payerGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [payerMismatch] }),
+    history: s.history,
+  });
+  assert.equal(payerGot.exit_code, 1, JSON.stringify(payerGot));
+  assert.equal(payerGot.reason, 'lineage_payment_key_mismatch');
+
+  const keyB = syntheticIssuerKey('lineage-rows second trusted');
+  const body = edgeBody({
+    edgeId: s.edge.edge_id,
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: s.parentPay,
+    childPay: s.childPay,
+  });
+  const canonical = jcsCanonicalize(body);
+  const crossed = {
+    ...body,
+    row_hash: sha256(canonical),
+    signature: {
+      alg: 'ES256',
+      kid: keyB.kid,
+      jws: signHeader({ alg: 'ES256', typ: 'chit402-lineage-row+jwt', kid: s.key.kid }, canonical, s.key),
+    },
+  };
+  const crossedGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [crossed] }),
+    history: { entries: [historyEntry(s.key), historyEntry(keyB)] },
+  });
+  assert.equal(crossedGot.exit_code, 1, JSON.stringify(crossedGot));
+
+  for (const typ of ['chit402-receipt+jwt', 'chit402-book-seq+jwt', 'chit402-identity-row+jwt']) {
+    const wrong = {
+      ...body,
+      row_hash: sha256(canonical),
+      signature: { alg: 'ES256', kid: s.key.kid, jws: signBytes(canonical, typ, s.key) },
+    };
+    const typGot = await run({
+      bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [wrong] }),
+      history: s.history,
+    });
+    assert.equal(typGot.exit_code, 1, JSON.stringify({ typ, typGot }));
+  }
+
+  const conflictReceipt = { ...s.parent, task_id: s.parent.task_id, note: 'other-bytes' };
+  const conflict = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(s.parent, s.parentHash), wrap(conflictReceipt, s.parentHash), wrap(s.child, s.childHash)],
+      edges: [s.edge],
+    }),
+    history: s.history,
+  });
+  assert.equal(conflict.exit_code, 1, JSON.stringify(conflict));
+  assert.equal(conflict.reason, 'lineage_conflicting_receipt');
+
+  const retiredOpen = await run({
+    bundle: s.doc,
+    history: { entries: [historyEntry(s.key, { status: 'retired', not_after: null })] },
+  });
+  assert.equal(retiredOpen.exit_code, 1, JSON.stringify(retiredOpen));
+
+  const mixedParent = holder({
+    key: s.key,
+    taskId: s.parentTask,
+    rowHash: '11'.repeat(32),
+    ref: `base:0x${'aa'.repeat(32)}`,
+    iat: IAT + 3600,
+  });
+  function shellClaims(taskId, leaf, issued) {
+    return {
+      attested_at: '2024-06-01T00:03:00.000Z',
+      iss: 'chit402',
+      issued_at: issued,
+      log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+      payment: {
+        asset: USDC.toLowerCase(),
+        gross_amount: '3000',
+        payee: `0x${'22'.repeat(20)}`,
+        rail: 'usdc',
+        ref: `base:0x${'bb'.repeat(32)}`,
+        settled_amount: '3000',
+      },
+      task_id: taskId,
+    };
+  }
+  const childShell = {
+    schema: 'chit402.receipt_shell.v1',
+    task_id: s.childTask,
+    issued_at: '2024-06-01T00:00:00.000Z',
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(s.childTask, s.childHash, '2024-06-01T00:00:00.000Z')), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: s.childHash },
+  };
+  const mixed = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(mixedParent, s.parentHash), wrap(childShell, s.childHash)],
+      edges: [sealEdge(edgeBody({
+        edgeId: 'bb'.repeat(16),
+        parentHash: s.parentHash,
+        childHash: s.childHash,
+        parentTask: s.parentTask,
+        childTask: s.childTask,
+      }), s.key)],
+    }),
+    history: s.history,
+  });
+  assert.equal(mixed.order_anomaly_count, 0, JSON.stringify(mixed));
+  assert.ok(mixed.warnings.includes('lineage_order_not_checkable'), JSON.stringify(mixed));
+
+  const headPayload = {
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: shell.inclusion.leaf_hash,
+    tree_size: shell.inclusion.signed_head.tree_size,
+    published_at: '2024-06-01T00:00:00.000Z',
+  };
+  const fallbackHead = {
+    root: shell.inclusion.signed_head.root,
+    tree_size: shell.inclusion.signed_head.tree_size,
+    signature: shell.inclusion.signed_head.signature,
+  };
+  const mismatched = structuredClone(shell);
+  delete mismatched.inclusion.signed_head;
+  mismatched.inclusion.leaf_index = 0;
+  const indexGot = await run({
+    bundle: bundle({
+      root: shell.inclusion.leaf_hash,
+      receipts: [wrap(mismatched, shell.inclusion.leaf_hash)],
+      edges: [],
+    }),
+    history: bundled,
+    signedHead: fallbackHead,
+  });
+  assert.equal(indexGot.exit_code, 1, JSON.stringify(indexGot));
+  assert.equal(indexGot.reason, 'lineage_receipt_binding_mismatch');
+  void headPayload;
+
+  const upper = sealEdge(edgeBody({
+    edgeId: s.edge.edge_id,
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: { ...s.parentPay, tx_ref: `0X${'aa'.repeat(32)}` },
+    childPay: s.childPay,
+  }), s.key);
+  const upperGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [upper] }),
+    history: s.history,
+  });
+  assert.equal(upperGot.exit_code, 0, JSON.stringify(upperGot));
+
+  const padded = signBytes(JSON.stringify({
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: s.parentHash,
+    tree_size: 1,
+    published_at: '2024-06-01T00:00:00.000Z',
+  }), 'chit402-tree-head+jwt', s.key);
+  const nonCanon = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [] }),
+    history: s.history,
+    signedHead: { root: s.parentHash, tree_size: 1, signature: `${padded}=` },
+  });
+  assert.equal(nonCanon.exit_code, 1, JSON.stringify(nonCanon));
+
+  const surrogateHead = {
+    root: s.parentHash,
+    tree_size: 1,
+    signature: padded,
+    note: '\uD800',
+  };
+  const surrogateGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [] }),
+    history: s.history,
+    signedHead: surrogateHead,
+  });
+  assert.equal(surrogateGot.exit_code, 1, JSON.stringify(surrogateGot));
+
+  const oversizedEdge = sealEdge(edgeBody({
+    edgeId: s.edge.edge_id,
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: `${'t'.repeat(40_000)}`,
+    parentPay: s.parentPay,
+    childPay: s.childPay,
+  }), s.key);
+  const oversized = await run({
+    bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [oversizedEdge] }),
+    history: s.history,
+  });
+  assert.equal(oversized.exit_code, 1, JSON.stringify(oversized));
+  assert.equal(oversized.reason, 'lineage_input_limit_exceeded');
+
+  const pinOnly = await run({
+    bundle: s.doc,
+    history: s.history,
+    trustedKids: ['not-the-kid'],
+  });
+  assert.equal(pinOnly.exit_code, 1, JSON.stringify(pinOnly));
+
+  const shellPin = await run({
+    bundle: bundle({
+      root: shell.inclusion.leaf_hash,
+      receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+      edges: [],
+    }),
+    history: bundled,
+    trustedKids: ['not-the-kid'],
+  });
+  assert.equal(shellPin.exit_code, 1, JSON.stringify(shellPin));
+
+  const unsignedHolder = { task_id: s.parentTask, inclusion: { leaf: s.parentHash } };
+  const unsignedGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(unsignedHolder, s.parentHash)], edges: [] }),
+    history: s.history,
+  });
+  assert.equal(unsignedGot.exit_code, 2, JSON.stringify(unsignedGot));
+
+  const retiredHead = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap({ ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } }, s.parentHash)],
+      edges: [],
+    }),
+    history: { entries: [historyEntry(s.key, { status: 'retired', not_after: null })] },
+    signedHead: {
+      root: s.parentHash,
+      tree_size: 1,
+      signature: padded,
+    },
+  });
+  assert.equal(retiredHead.exit_code, 1, JSON.stringify(retiredHead));
+});
+
+test('verdict lineage exit precedence and human lines', () => {
+  const results = {
+    0: lineageReport('verified'),
+    1: lineageReport('invalid'),
+    2: lineageReport('incomplete'),
+  };
+  for (const payment of [0, 1, 2]) {
+    for (const lineage of [0, 1, 2]) {
+      const attached = attachLineageVerdict(paymentVerdict(payment), results[lineage]);
+      const want = payment === 1 || lineage === 1 ? 1 : payment === 2 || lineage === 2 ? 2 : 0;
+      assert.equal(attached.exit_code, want, `${payment},${lineage}`);
+      assert.equal(attached.lineage.result, results[lineage].result);
+    }
+  }
+  const mixed12 = attachLineageVerdict(paymentVerdict(1), results[2]);
+  const mixed21 = attachLineageVerdict(paymentVerdict(2), results[1]);
+  assert.equal(mixed12.exit_code, 1);
+  assert.equal(mixed21.exit_code, 1);
+
+  for (const code of [0, 1, 2]) {
+    const lines = humanVerdictLines(attachLineageVerdict(paymentVerdict(0), results[code])).join('\n');
+    assert.match(lines, /Lineage:/);
+    assert.match(lines, /completeness: holder_assembled_partial/);
+    assert.doesNotMatch(lines, /bound after settlement/);
+  }
+  const paymentInvalid = attachLineageVerdict(paymentVerdict(1), results[1]);
+  assert.equal(paymentInvalid.exit_code, 1);
+  assert.notEqual(paymentInvalid.message, 'The lineage bundle does not verify.');
+  const lineageInvalid = attachLineageVerdict(paymentVerdict(0), results[1]);
+  assert.equal(lineageInvalid.message, 'The lineage bundle does not verify.');
+  assert.equal(lineageInvalid.result, 'invalid');
+  const lineageGap = attachLineageVerdict(paymentVerdict(0), results[2]);
+  assert.equal(lineageGap.exit_code, 2);
+  assert.equal(lineageGap.result, 'could_not_check');
+  assert.equal(lineageGap.message, 'A lineage check could not be completed.');
+  const paymentGap = attachLineageVerdict(paymentVerdict(2), results[0]);
+  assert.equal(paymentGap.exit_code, 2);
+  assert.notEqual(paymentGap.message, 'A lineage check could not be completed.');
+  const later = humanVerdictLines(attachLineageVerdict(paymentVerdict(0), lineageReport('verified', { bound_later_edge_count: 1 }))).join('\n');
+  assert.match(later, /bound after settlement/);
+  const anomalyLines = humanVerdictLines(attachLineageVerdict(paymentVerdict(0), lineageReport('incomplete', {
+    reason: 'lineage_order_anomaly',
+    order_anomaly_count: 1,
+    order_anomalies: [{ edge_id: 'aa'.repeat(16), parent_time: '2024-06-01T00:00:02Z', child_time: '2024-06-01T00:00:01Z' }],
+  }))).join('\n');
+  assert.match(anomalyLines, /lineage_order_anomaly/);
+});
+
+test('standalone and paired CLI lineage modes', async () => {
+  const shell = corpusShell();
+  const bundledPath = fileURLToPath(new URL('../issuer-history.snapshot.json', import.meta.url));
+  const okDoc = bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+    edges: [],
+  });
+  const okFile = writeTemp('standalone-ok.json', okDoc);
+  const okJson = runCli(['--lineage', okFile, '--offline', '--json'], { traceNet: true });
+  assert.equal(okJson.status, 0, okJson.stdout + okJson.stderr);
+  assert.equal(okJson.calls.length, 0, okJson.calls.join('\n'));
+  const okBody = JSON.parse(okJson.stdout);
+  assert.equal(okBody.exit_code, 0);
+  assert.equal(okBody.lineage.result, 'verified');
+
+  const okHuman = runCli(['--lineage', okFile, '--offline']);
+  assert.equal(okHuman.status, 0, okHuman.stdout + okHuman.stderr);
+  assert.match(okHuman.stdout, /VERIFIED/);
+  assert.match(okHuman.stdout, /completeness: holder_assembled_partial/);
+  assert.doesNotMatch(okHuman.stdout, /bound after settlement/);
+
+  const none = runCli([]);
+  assert.equal(none.status, 1);
+  assert.match(none.stdout, /Usage:/);
+  const lineageNeeds = runCli(['--lineage', '--offline', '--json']);
+  assert.equal(lineageNeeds.status, 1, lineageNeeds.stdout + lineageNeeds.stderr);
+  assert.equal(JSON.parse(lineageNeeds.stdout).reason, 'unreadable');
+  assert.match(JSON.parse(lineageNeeds.stdout).message, /--lineage needs a file/);
+  const headNeeds = runCli(['--lineage', okFile, '--signed-head', '--offline', '--json']);
+  assert.equal(headNeeds.status, 1, headNeeds.stdout + headNeeds.stderr);
+  assert.equal(JSON.parse(headNeeds.stdout).reason, 'unreadable');
+  assert.match(JSON.parse(headNeeds.stdout).message, /--signed-head needs a file/);
+  const rowsNeed = runCli([holderFixture, '--offline', '--json', '--identity-rows']);
+  assert.equal(JSON.parse(rowsNeed.stdout).reason, 'unreadable');
+  const policyNeed = runCli([holderFixture, '--offline', '--json', '--identity-policy']);
+  assert.equal(JSON.parse(policyNeed.stdout).reason, 'unreadable');
+  const rowsOnly = writeTemp('rows-only.json', []);
+  const rowsCli = runCli([holderFixture, '--offline', '--json', '--identity-rows', rowsOnly]);
+  assert.equal(typeof JSON.parse(rowsCli.stdout).identity, 'object', rowsCli.stdout + rowsCli.stderr);
+  const policyOnly = writeTemp('policy-only.json', {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+    canon: 'chit402-jcs-v1',
+    required_sources: [],
+  });
+  const policyCli = runCli([holderFixture, '--offline', '--json', '--identity-policy', policyOnly]);
+  assert.equal(typeof JSON.parse(policyCli.stdout).identity, 'object', policyCli.stdout + policyCli.stderr);
+  const rowsAndLineage = runCli([holderFixture, '--offline', '--json', '--identity-rows', rowsOnly, '--lineage', okFile]);
+  const rowsAndLineageBody = JSON.parse(rowsAndLineage.stdout);
+  assert.equal(typeof rowsAndLineageBody.identity, 'object', rowsAndLineage.stdout + rowsAndLineage.stderr);
+  assert.equal(typeof rowsAndLineageBody.lineage, 'object', rowsAndLineage.stdout + rowsAndLineage.stderr);
+  const twoReceipts = runCli([holderFixture, holderFixture, '--lineage', okFile, '--offline', '--json']);
+  assert.equal(twoReceipts.status, 1, twoReceipts.stdout + twoReceipts.stderr);
+  const offlineUrl = runCli(['https://example.test/receipt.json', '--offline', '--json']);
+  assert.equal(offlineUrl.status, 2, offlineUrl.stdout + offlineUrl.stderr);
+  assert.equal(JSON.parse(offlineUrl.stdout).reason, 'offline_url_input');
+  const served = writeTemp('served.json', { ok: true });
+  const servedCli = runCli([holderFixture, '--served-response', served, '--offline']);
+  assert.doesNotMatch(servedCli.stdout + servedCli.stderr, /served: not_checked/);
+
+  const bad = structuredClone(shell);
+  bad.inclusion.leaf_hash = `${bad.inclusion.leaf_hash.slice(0, 63)}${bad.inclusion.leaf_hash.endsWith('0') ? '1' : '0'}`;
+  const badFile = writeTemp('standalone-bad.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bad, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const badCli = runCli(['--lineage', badFile, '--offline', '--json']);
+  assert.equal(badCli.status, 1, badCli.stdout + badCli.stderr);
+  assert.equal(JSON.parse(badCli.stdout).result, 'invalid');
+  const badHuman = runCli(['--lineage', badFile, '--offline']);
+  assert.equal(badHuman.status, 1, badHuman.stdout + badHuman.stderr);
+  assert.match(badHuman.stdout, /INVALID/);
+
+  const bare = structuredClone(shell);
+  delete bare.public_attestation;
+  const gapFile = writeTemp('standalone-gap.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bare, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const gapCli = runCli(['--lineage', gapFile, '--offline', '--json']);
+  assert.equal(gapCli.status, 2, gapCli.stdout + gapCli.stderr);
+  assert.equal(JSON.parse(gapCli.stdout).result, 'could_not_check');
+  const gapHuman = runCli(['--lineage', gapFile, '--offline']);
+  assert.equal(gapHuman.status, 2, gapHuman.stdout + gapHuman.stderr);
+  assert.match(gapHuman.stdout, /COULD_NOT_CHECK/);
+
+  const stripped = structuredClone(shell);
+  const head = stripped.inclusion.signed_head;
+  delete stripped.inclusion.signed_head;
+  const headFile = writeTemp('head.json', head);
+  const strippedFile = writeTemp('standalone-head.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(stripped, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const headCli = runCli(['--lineage', strippedFile, '--signed-head', headFile, '--offline', '--json']);
+  assert.equal(headCli.status, 0, headCli.stdout + headCli.stderr);
+
+  const historyCli = runCli(['--lineage', okFile, '--issuer-history', bundledPath, '--offline', '--json']);
+  assert.equal(historyCli.status, 0, historyCli.stdout + historyCli.stderr);
+
+  const junkHistory = writeTemp('junk-history.json', { schema: 'nope' });
+  const junkCli = runCli(['--lineage', okFile, '--issuer-history', junkHistory, '--offline', '--json']);
+  assert.equal(junkCli.status, 1, junkCli.stdout + junkCli.stderr);
+  const dupHistory = writeTemp('dup-history.json', '{"schema":"a","schema":"b"}');
+  const dupCli = runCli(['--lineage', okFile, '--issuer-history', dupHistory, '--offline', '--json']);
+  assert.equal(dupCli.status, 1, dupCli.stdout + dupCli.stderr);
+  const badHistoryJson = writeTemp('bad-history.json', '{');
+  const badHistoryCli = runCli(['--lineage', okFile, '--issuer-history', badHistoryJson, '--offline', '--json']);
+  assert.equal(badHistoryCli.status, 1, badHistoryCli.stdout + badHistoryCli.stderr);
+  const surrogateHistory = writeTemp('sur-history.json', '{"schema":"\uD800"}');
+  const surrogateCli = runCli(['--lineage', okFile, '--issuer-history', surrogateHistory, '--offline', '--json']);
+  assert.equal(surrogateCli.status, 1, surrogateCli.stdout + surrogateCli.stderr);
+  const bundledDoc = JSON.parse(readFileSync(bundledPath, 'utf8'));
+  const brokenSig = structuredClone(bundledDoc);
+  brokenSig.issuer_signature.jws = `${brokenSig.issuer_signature.jws.slice(0, -2)}aa`;
+  const brokenSigFile = writeTemp('broken-history.json', brokenSig);
+  const brokenSigCli = runCli(['--lineage', okFile, '--issuer-history', brokenSigFile, '--offline', '--json']);
+  assert.equal(brokenSigCli.status, 1, brokenSigCli.stdout + brokenSigCli.stderr);
+  const bundledText = readFileSync(bundledPath, 'utf8');
+  const dupBundled = writeTemp('dup-bundled-history.json', bundledText.replace('{', '{"schema":"dup",'));
+  const dupBundledCli = runCli(['--lineage', okFile, '--issuer-history', dupBundled, '--offline', '--json']);
+  assert.equal(dupBundledCli.status, 1, dupBundledCli.stdout + dupBundledCli.stderr);
+  const surBundled = structuredClone(bundledDoc);
+  surBundled.note = '\uD800';
+  const surBundledFile = writeTemp('sur-bundled-history.json', surBundled);
+  const surBundledCli = runCli(['--lineage', okFile, '--issuer-history', surBundledFile, '--offline', '--json']);
+  assert.equal(surBundledCli.status, 1, surBundledCli.stdout + surBundledCli.stderr);
+
+  const signedOnly = runCli([holderFixture, '--signed-head', headFile, '--offline', '--json']);
+  assert.equal(signedOnly.status, 1, signedOnly.stdout + signedOnly.stderr);
+  const signedBody = JSON.parse(signedOnly.stdout);
+  assert.match(String(signedBody.message || signedBody.reason), /signed-head requires --lineage|signature_invalid/);
+
+  const huge = writeTemp('huge-lineage.json', 'x'.repeat(2 * 1024 * 1024 + 8));
+  const hugeCli = runCli(['--lineage', huge, '--offline', '--json']);
+  assert.equal(hugeCli.status, 1, hugeCli.stdout + hugeCli.stderr);
+  const hugeBody = JSON.parse(hugeCli.stdout);
+  assert.equal(hugeBody.reason, 'lineage_input_limit_exceeded');
+  assert.match(hugeBody.message, /lineage input is too large/);
+
+  const exactDoc = structuredClone(okDoc);
+  exactDoc.receipts[0].receipt.pad = '';
+  const exactBase = JSON.stringify(exactDoc);
+  exactDoc.receipts[0].receipt.pad = 'p'.repeat(2 * 1024 * 1024 - Buffer.byteLength(exactBase));
+  const exactText = JSON.stringify(exactDoc);
+  assert.equal(Buffer.byteLength(exactText), 2 * 1024 * 1024);
+  const exact = writeTemp('exact-lineage.json', exactText);
+  const exactCli = runCli(['--lineage', exact, '--offline', '--json']);
+  assert.notEqual(JSON.parse(exactCli.stdout).reason, 'lineage_input_limit_exceeded');
+
+  const hugeHead = writeTemp('huge-head.json', 'x'.repeat(128 * 1024 + 8));
+  const hugeHeadCli = runCli(['--lineage', okFile, '--signed-head', hugeHead, '--offline', '--json']);
+  assert.equal(hugeHeadCli.status, 1, hugeHeadCli.stdout + hugeHeadCli.stderr);
+  assert.equal(JSON.parse(hugeHeadCli.stdout).reason, 'lineage_input_limit_exceeded');
+  assert.match(JSON.parse(hugeHeadCli.stdout).message, /signed head file is too large/);
+
+  const badHeadUtf = writeTemp('bad-head.json', 'placeholder');
+  writeFileSync(badHeadUtf, Buffer.from([0xff, 0xfe, 0xfd]));
+  const badHeadCli = runCli(['--lineage', okFile, '--signed-head', badHeadUtf, '--offline', '--json']);
+  assert.equal(badHeadCli.status, 1, badHeadCli.stdout + badHeadCli.stderr);
+  assert.equal(JSON.parse(badHeadCli.stdout).reason, 'signature_invalid');
+  assert.match(JSON.parse(badHeadCli.stdout).message, /signed head file is invalid/);
+  const badLineageUtf = writeTemp('bad-lineage-utf8.json', 'placeholder');
+  writeFileSync(badLineageUtf, Buffer.from([0xff, 0xfe, 0xfd]));
+  const badLineageUtfCli = runCli(['--lineage', badLineageUtf, '--offline', '--json']);
+  assert.equal(badLineageUtfCli.status, 1, badLineageUtfCli.stdout + badLineageUtfCli.stderr);
+  assert.equal(JSON.parse(badLineageUtfCli.stdout).reason, 'invalid_lineage_bundle_schema');
+  assert.match(JSON.parse(badLineageUtfCli.stdout).message, /lineage file is invalid/);
+
+  const missingHead = runCli(['--lineage', okFile, '--signed-head', path.join(tmpdir(), 'chit402-missing-head.json'), '--offline', '--json']);
+  assert.equal(missingHead.status, 1, missingHead.stdout + missingHead.stderr);
+
+  const missingLineage = runCli(['--lineage', path.join(tmpdir(), 'chit402-missing-lineage.json'), '--offline', '--json']);
+  assert.equal(missingLineage.status, 1, missingLineage.stdout + missingLineage.stderr);
+
+  const s = scene();
+  const receiptFile = writeTemp('paired-parent.json', s.parent);
+  const bundleFile = writeTemp('paired-bundle.json', s.doc);
+  const shellFile = writeTemp('shell.json', shell);
+  const pairedShell = runCli([shellFile, '--lineage', okFile, '--offline', '--json']);
+  const pairedShellBody = JSON.parse(pairedShell.stdout);
+  assert.equal(pairedShellBody.lineage?.result, 'verified', pairedShell.stdout + pairedShell.stderr);
+  assert.equal(typeof pairedShellBody.checks, 'object');
+  assert.equal(pairedShell.status, 0, pairedShell.stdout + pairedShell.stderr);
+
+  const paired = runCli([receiptFile, '--lineage', bundleFile, '--offline', '--json']);
+  assert.equal(paired.status, 1, paired.stdout + paired.stderr);
+  const pairedBody = JSON.parse(paired.stdout);
+  assert.equal(pairedBody.lineage != null || pairedBody.reason != null, true);
+  const pairedHuman = runCli([receiptFile, '--lineage', bundleFile, '--offline']);
+  assert.match(pairedHuman.stdout + pairedHuman.stderr, /Lineage:|INVALID|COULD_NOT_CHECK|VERIFIED/);
+
+  const missingLineageRead = runCli(['--lineage', path.join(tmpdir(), 'no-such-lineage-dir', 'missing.json'), '--offline', '--json']);
+  assert.equal(missingLineageRead.status, 1);
+  assert.match(JSON.parse(missingLineageRead.stdout).message, /lineage file/);
+  const missingHeadRead = runCli(['--lineage', okFile, '--signed-head', path.join(tmpdir(), 'no-such-head-dir', 'missing.json'), '--offline', '--json']);
+  assert.equal(missingHeadRead.status, 1);
+  assert.match(JSON.parse(missingHeadRead.stdout).message, /signed head file/);
+});
+
+test('lineage branch matrix for schema, trust, payment, and head shapes', async () => {
+  const s = scene();
+  const bad = async (bundleValue, extra = {}) => run({ bundle: bundleValue, history: s.history, ...extra });
+
+  assert.equal((await run({ bundleText: '{', history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: [], history: s.history })).reason, 'invalid_lineage_bundle_schema');
+  assert.equal((await run({ bundle: { ...s.doc, schema: 'nope' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, bundle_version: 0 }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, root_receipt_hash: 'zz' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, exported_at: 'yesterday' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, receipts: 'nope' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, edges: 'nope' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, opaque_nodes: 'nope' }, history: s.history })).exit_code, 1);
+  assert.equal((await run({ bundle: { ...s.doc, extra: true }, history: s.history })).exit_code, 1);
+
+  const many = Array.from({ length: 257 }, (_, i) => wrap(s.parent, s.parentHash));
+  assert.equal((await bad(bundle({ root: s.parentHash, receipts: many, edges: [] }))).reason, 'lineage_input_limit_exceeded');
+
+  assert.equal((await bad(bundle({ root: s.parentHash, receipts: [{ receipt_hash: s.parentHash }], edges: [] }))).exit_code, 1);
+  assert.equal((await bad(bundle({ root: s.parentHash, receipts: [wrap(s.parent, 'nope')], edges: [] }))).exit_code, 1);
+  assert.equal((await bad(bundle({
+    root: s.parentHash,
+    receipts: [wrap(s.parent, s.parentHash), wrap(s.parent, s.parentHash)],
+    edges: [],
+  }))).exit_code, 0);
+
+  assert.equal((await bad(bundle({
+    root: s.parentHash,
+    receipts: [wrap(s.parent, s.parentHash)],
+    edges: [],
+    opaque: [{ receipt_hash: 'nope', book_ref: null, node_status: 'cross_book_opaque' }],
+  }))).exit_code, 1);
+  assert.equal((await bad(bundle({
+    root: s.parentHash,
+    receipts: [wrap(s.parent, s.parentHash)],
+    edges: [],
+    opaque: [{ receipt_hash: 'ee'.repeat(32), book_ref: null, node_status: 'other' }],
+  }))).exit_code, 1);
+  assert.equal((await bad(bundle({
+    root: s.parentHash,
+    receipts: [wrap(s.parent, s.parentHash)],
+    edges: [],
+    opaque: [
+      { receipt_hash: 'ee'.repeat(32), book_ref: BOOK, node_status: 'cross_book_opaque' },
+      { receipt_hash: 'ee'.repeat(32), book_ref: BOOK, node_status: 'cross_book_opaque' },
+    ],
+  }))).reason, 'lineage_disconnected_subgraph');
+
+  const rowCases = [
+    null,
+    { ...s.edge, schema: 'nope' },
+    { ...s.edge, canon: 'nope' },
+    { ...s.edge, row_version: 2 },
+    { ...s.edge, edge_id: 'nope' },
+    { ...s.edge, issued_at: '2024-06-01' },
+    { ...s.edge, relation: 'nope' },
+    { ...s.edge, timing: 'nope' },
+    { ...s.edge, cross_book: 'yes' },
+    { ...s.edge, parent_consent: 'nope' },
+    { ...s.edge, anchor_ref: '0xabc' },
+    { ...s.edge, row_hash: 'nope' },
+    { ...s.edge, parent: { ...s.edge.parent, receipt_hash: 1 } },
+    { ...s.edge, parent: { ...s.edge.parent, receipt_hash: 'AA'.repeat(32) } },
+    { ...s.edge, child: { ...s.edge.child, task_id: '' } },
+    { ...s.edge, child: { ...s.edge.child, book_ref: 'nope' } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { chain_id: 'eip155:8453' } } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { ...s.parentPay, chain_id: '' } } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { ...s.parentPay, tx_ref: '' } } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { ...s.parentPay, asset: '' } } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { ...s.parentPay, payer: '' } } },
+    { ...s.edge, parent: { ...s.edge.parent, payment_key: { ...s.parentPay, auth_nonce: '' } } },
+    { ...s.edge, signature: { ...s.edge.signature, alg: 'ES384' } },
+    { ...s.edge, signature: { ...s.edge.signature, kid: '' } },
+    { ...s.edge, signature: { ...s.edge.signature, jws: '' } },
+    { ...s.edge, signature: 'nope' },
+  ];
+  for (const edge of rowCases) {
+    const got = await bad(bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [edge] }));
+    assert.equal(got.exit_code, 1, JSON.stringify({ edge, got }));
+  }
+
+  const sameParent = sealEdge(edgeBody({
+    edgeId: '11'.repeat(16),
+    parentHash: s.parentHash,
+    childHash: s.parentHash,
+    parentTask: s.parentTask,
+    childTask: s.parentTask,
+    parentPay: s.parentPay,
+    childPay: s.parentPay,
+  }), s.key);
+  assert.equal((await bad(bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [sameParent] }))).reason, 'lineage_cycle_detected');
+
+  const headPayload = {
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: s.parentHash,
+    tree_size: 1,
+    published_at: '2024-06-01T00:00:00.000Z',
+  };
+  const headJws = signBytes(JSON.stringify(headPayload), 'chit402-tree-head+jwt', s.key);
+  const shapes = [
+    { issuer_signature: { jws: headJws } },
+    { jws: headJws },
+    { signature: headJws },
+  ];
+  for (const signedHead of shapes) {
+    const got = await run({
+      bundle: bundle({
+        root: s.parentHash,
+        receipts: [wrap({ ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } }, s.parentHash)],
+        edges: [],
+      }),
+      history: s.history,
+      signedHead,
+    });
+    assert.equal(got.exit_code, 0, JSON.stringify({ signedHead: Object.keys(signedHead), got }));
+  }
+  assert.equal((await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [] }),
+    history: s.history,
+    signedHead: { signature: 1 },
+  })).exit_code, 1);
+  assert.equal((await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [] }),
+    history: s.history,
+    signedHeadText: '{',
+  })).exit_code, 1);
+
+  const issuedHead = {
+    signature: signBytes(JSON.stringify({ ...headPayload, published_at: undefined, issued_at: '2024-06-01T00:00:00.000Z' }), 'chit402-tree-head+jwt', s.key),
+  };
+  const issuedGot = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap({ ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } }, s.parentHash)],
+      edges: [],
+    }),
+    history: s.history,
+    signedHead: issuedHead,
+  });
+  assert.equal(issuedGot.exit_code, 0, JSON.stringify(issuedGot));
+
+  const iatHead = {
+    signature: signBytes(JSON.stringify({ root: s.parentHash, tree_size: 1, iat: IAT }), 'chit402-tree-head+jwt', s.key),
+  };
+  const iatGot = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap({ ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } }, s.parentHash)],
+      edges: [],
+    }),
+    history: s.history,
+    signedHead: iatHead,
+  });
+  assert.equal(iatGot.exit_code, 0, JSON.stringify(iatGot));
+
+  const untrusted = holder({
+    key: syntheticIssuerKey('lineage-rows untrusted receipt'),
+    taskId: s.parentTask,
+    rowHash: '11'.repeat(32),
+    ref: `base:0x${'aa'.repeat(32)}`,
+  });
+  const untrustedGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(untrusted, s.parentHash)], edges: [] }),
+    history: s.history,
+  });
+  assert.equal(untrustedGot.exit_code, 1, JSON.stringify(untrustedGot));
+
+  const jwksOnly = await run({
+    bundle: s.doc,
+    history: { entries: [] },
+    jwks: { keys: [s.key.publicJwk] },
+    trustedKids: [s.key.kid],
+  });
+  assert.notEqual(jwksOnly.reason, 'kid_not_in_history', JSON.stringify(jwksOnly));
+
+  const parentObj = { ...s.parent, parent_ref: { receipt_hash: s.childHash } };
+  const objWarn = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(parentObj, s.parentHash), wrap(s.child, s.childHash)], edges: [s.edge] }),
+    history: s.history,
+  });
+  assert.ok(objWarn.warnings.includes('lineage_unsigned_parent_ignored'), JSON.stringify(objWarn));
+
+  const parentLineage = { ...s.parent, lineage: { parent_receipt_hash: s.childHash } };
+  const linWarn = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(parentLineage, s.parentHash), wrap(s.child, s.childHash)], edges: [s.edge] }),
+    history: s.history,
+  });
+  assert.ok(linWarn.warnings.includes('lineage_unsigned_parent_ignored'), JSON.stringify(linWarn));
+
+  const parentArr = { ...s.parent, lineage: [{ parent_receipt_hash: s.childHash }] };
+  const arrWarn = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(parentArr, s.parentHash), wrap(s.child, s.childHash)], edges: [s.edge] }),
+    history: s.history,
+  });
+  assert.ok(arrWarn.warnings.includes('lineage_unsigned_parent_ignored'), JSON.stringify(arrWarn));
+
+  const numericGross = holder({
+    key: s.key,
+    taskId: s.parentTask,
+    rowHash: '11'.repeat(32),
+    ref: `base:0x${'aa'.repeat(32)}`,
+    gross: '2000',
+  });
+  numericGross.payment = { ...numericGross.payment, gross_amount: 2000 };
+  numericGross.issuer_signature.jws = signBytes(JSON.stringify({
+    task_id: s.parentTask,
+    payload_version: 7,
+    iat: IAT,
+    payment: { rail: 'usdc', ref: `base:0x${'aa'.repeat(32)}`, asset: USDC, gross_amount: 2000 },
+    caller_binding: { payer_wallet: PAYER },
+  }), 'chit402-receipt+jwt', s.key);
+  const numericGot = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(numericGross, s.parentHash)],
+      edges: [],
+    }),
+    history: s.history,
+  });
+  assert.equal(numericGot.exit_code, 0, JSON.stringify(numericGot));
+  assert.equal(numericGot.spend_by_asset[0].total_gross_atomic, '2000');
+
+  const bareTx = sealEdge(edgeBody({
+    edgeId: s.edge.edge_id,
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: { ...s.parentPay, tx_ref: 'aa'.repeat(32) },
+    childPay: s.childPay,
+  }), s.key);
+  assert.equal((await run({
+    bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [bareTx] }),
+    history: s.history,
+  })).exit_code, 0);
+
+  const canonMatch = structuredClone(s.parent);
+  const noLeaf = { ...withoutBook(s.parent), inclusion: {} };
+  const canonGot = await run({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(noLeaf, s.parentHash)], edges: [] }),
+    history: s.history,
+    receipt: noLeaf,
+  });
+  assert.equal(canonGot.exit_code, 2, JSON.stringify(canonGot));
+  void canonMatch;
+
+  const online = await evaluateLineage({ bundle: s.doc, history: s.history, offline: false });
+  assert.equal(lineageExitCode(online), 0, JSON.stringify(online));
+
+  const textBundle = await run({ bundleText: JSON.stringify(s.doc), history: s.history });
+  assert.equal(textBundle.exit_code, 0, JSON.stringify(textBundle));
+  const textHead = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap({ ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } }, s.parentHash)],
+      edges: [],
+    }),
+    history: s.history,
+    signedHeadText: JSON.stringify({ signature: headJws }),
+  });
+  assert.equal(textHead.exit_code, 0, JSON.stringify(textHead));
+});
+
+test('lineage corpus outputs stay stable', async () => {
+  const s = scene();
+  const shell = corpusShell();
+  const bundled = (await import('../dist/issuer-history.js')).loadBundledIssuerHistory().document;
+  const headPayload = {
+    schema: 'chit402.tree_head.v1',
+    payload_version: 1,
+    root: s.parentHash,
+    tree_size: 1,
+    published_at: '2024-06-01T00:00:00.000Z',
+  };
+  const headJws = signBytes(JSON.stringify(headPayload), 'chit402-tree-head+jwt', s.key);
+  const noBook = { ...withoutBook(s.parent), inclusion: { leaf: s.parentHash, leaf_index: 0, proof: [] } };
+  const bare = structuredClone(shell);
+  delete bare.public_attestation;
+  const cases = [
+    ['ok', { bundle: s.doc, history: s.history }, 0, null, 2],
+    ['bad-schema', { bundle: { ...s.doc, schema: 'nope' }, history: s.history }, 1, 'invalid_lineage_bundle_schema', 0],
+    ['missing-root', { bundle: bundle({ root: s.parentHash, receipts: [wrap(s.child, s.childHash)], edges: [s.edge] }), history: s.history }, 2, 'lineage_incomplete', 1],
+    ['text', { bundleText: JSON.stringify(s.doc), history: s.history }, 0, null, 2],
+    ['bad-json', { bundleText: '{', history: s.history }, 1, 'lineage_input_limit_exceeded', 0],
+    ['bad-json-closed', { bundleText: '{"nope":true}', history: s.history }, 1, 'invalid_lineage_bundle_schema', 0],
+    ['shell', { bundle: bundle({ root: shell.inclusion.leaf_hash, receipts: [wrap(shell, shell.inclusion.leaf_hash)], edges: [] }), history: bundled }, 0, null, 1],
+    ['bare-shell', { bundle: bundle({ root: shell.inclusion.leaf_hash, receipts: [wrap(bare, shell.inclusion.leaf_hash)], edges: [] }), history: bundled }, 2, 'receipt_hash_unavailable', 0],
+    ['untrusted', { bundle: s.doc, history: { entries: [] } }, 1, 'kid_not_in_history', 0],
+    ['retired-open', { bundle: s.doc, history: { entries: [historyEntry(s.key, { status: 'retired', not_after: null })] } }, 1, 'issued_after_not_after', 0],
+    ['signed-head', { bundle: bundle({ root: s.parentHash, receipts: [wrap(noBook, s.parentHash), wrap(s.child, s.childHash)], edges: [s.edge] }), history: s.history, signedHead: { signature: headJws } }, 0, null, 2],
+    ['head-jws', { bundle: bundle({ root: s.parentHash, receipts: [wrap(noBook, s.parentHash)], edges: [] }), history: s.history, signedHead: { jws: headJws } }, 0, null, 1],
+    ['head-issuer', { bundle: bundle({ root: s.parentHash, receipts: [wrap(noBook, s.parentHash)], edges: [] }), history: s.history, signedHead: { issuer_signature: { jws: headJws } } }, 0, null, 1],
+    ['paired', { bundle: s.doc, history: s.history, receipt: s.parent }, 0, null, 2],
+    ['pin-miss', { bundle: s.doc, history: s.history, trustedKids: ['nope'] }, 1, 'kid_not_in_history', 0],
+    ['parent-ref', { bundle: bundle({ root: s.parentHash, receipts: [wrap({ ...s.parent, parent_ref: s.childHash }, s.parentHash), wrap(s.child, s.childHash)], edges: [s.edge] }), history: s.history }, 0, null, 2],
+  ];
+  for (const [name, input, exit, reason, verified] of cases) {
+    const got = await run(input);
+    assert.equal(got.exit_code, exit, `${name} ${JSON.stringify(got)}`);
+    assert.equal(got.reason, reason, `${name} ${JSON.stringify(got)}`);
+    assert.equal(got.verified_receipt_count, verified, `${name} ${JSON.stringify(got)}`);
+  }
+  const warned = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap({ ...s.parent, parent_ref: s.childHash }, s.parentHash), wrap(s.child, s.childHash)],
+      edges: [s.edge],
+    }),
+    history: s.history,
+  });
+  assert.ok(warned.warnings.includes('lineage_unsigned_parent_ignored'), JSON.stringify(warned));
+  assert.equal(warned.spend_by_asset.length, 2);
+  assert.equal(warned.max_depth, 1);
+
+  const expected = JSON.parse(readFileSync(fileURLToPath(new URL('./lineage-corpus-expected.json', import.meta.url)), 'utf8'));
+  const inputs = buildLineageCorpusInputs();
+  assert.deepEqual(Object.keys(inputs).sort(), Object.keys(expected).sort());
+  for (const [name, input] of Object.entries(inputs)) {
+    const got = await run(input);
+    const { exit_code: _exit, ...report } = got;
+    assert.deepEqual(report, expected[name], name);
+  }
+});
+
+test('lineage mutation matrix reports stay stable', async () => {
+  const expected = JSON.parse(readFileSync(fileURLToPath(new URL('./lineage-mutation-expected.json', import.meta.url)), 'utf8'));
+  const inputs = buildLineageMutationInputs();
+  assert.equal(lineageExitCode({ result: 'verified' }), expected.__exit.verified);
+  assert.equal(lineageExitCode({ result: 'invalid' }), expected.__exit.invalid);
+  assert.equal(lineageExitCode({ result: 'incomplete' }), expected.__exit.incomplete);
+  assert.equal(lineageExitCode({ result: 'other' }), expected.__exit.other);
+  assert.deepEqual(Object.keys(inputs).sort(), Object.keys(expected).filter((name) => name !== '__exit').sort());
+  for (const [name, input] of Object.entries(inputs)) {
+    const got = await run(input);
+    assert.deepEqual(got, expected[name], name);
+  }
 });
