@@ -165,6 +165,7 @@ import {
   IDENTITY_EXPORT_POST_REFUSED,
   bodyIncludesIdentity,
   canonicalAgentId,
+  identityRowsEnabled,
   loadIdentityExport,
   queryIncludesIdentity,
 } from './identity-sidecar.js';
@@ -5422,6 +5423,8 @@ export async function createApp() {
     res.status(status);
     res.set('Content-Type', 'application/json; charset=utf-8');
     res.set('Cache-Control', 'private, no-store');
+    res.vary('X-XFuel-Session');
+    res.vary('X-XFuel-Book-Proof');
     res.set('Content-Length', String(Buffer.byteLength(payload)));
     return res.end(payload);
   }
@@ -5753,7 +5756,7 @@ export async function createApp() {
   // GET|POST /v1/agents/:agent_id/book/export — possession-gated accounting export
   app.get('/v1/agents/:agent_id/book/export', privateNoStore(), async (req, res) => {
     try {
-      const identityOptIn = queryIncludesIdentity(req);
+      const identityOptIn = identityRowsEnabled(process.env) && queryIncludesIdentity(req);
       if (identityOptIn && canonicalAgentId(req.params.agent_id) == null) {
         return sendIdentityFixed(res, 400, INVALID_AGENT_ID_BODY);
       }
@@ -5824,7 +5827,7 @@ export async function createApp() {
 
   app.post('/v1/agents/:agent_id/book/export', async (req, res) => {
     try {
-      if (queryIncludesIdentity(req) || bodyIncludesIdentity(req)) {
+      if (identityRowsEnabled(process.env) && (queryIncludesIdentity(req) || bodyIncludesIdentity(req))) {
         return sendIdentityFixed(res, 400, IDENTITY_EXPORT_POST_REFUSED);
       }
       const body = req.body || {};

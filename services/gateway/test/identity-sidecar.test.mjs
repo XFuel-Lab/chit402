@@ -44,6 +44,7 @@ const {
   identityRowsEnabled,
   identitySidecarRetention,
   parseIdentitySidecar,
+  loadIdentityExport,
   queryIncludesIdentity,
   readIdentitySidecar,
   _resetIdentitySidecarQueuesForTest,
@@ -106,6 +107,37 @@ function wrapFs(overrides) {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
+}
+
+function shiftStat(st, kind) {
+  return new Proxy(st, {
+    get(target, prop) {
+      if (prop === 'dev' && (kind === 'dev' || kind === 'both')) return target.dev + 1;
+      if (prop === 'ino' && (kind === 'ino' || kind === 'both')) return target.ino + 1;
+      if (prop === 'isFile' && kind === 'not-file') return () => false;
+      if (prop === 'mode' && kind === 'mode') return (target.mode & ~0o777) | 0o755;
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function flockStub(dir, probeStatus = 75) {
+  const log = path.join(dir, 'flock-args.log');
+  const script = path.join(dir, 'flock-stub.mjs');
+  fs.writeFileSync(script, `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');
+if (args.includes('--nonblock')) process.exit(${Number(probeStatus)});
+process.exit(0);
+`);
+  fs.chmodSync(script, 0o755);
+  return { script, log };
+}
+
+function storedLine(n, patch) {
+  return `${JSON.stringify(row(n, patch))}\n`;
 }
 
 function proofFor(agentId, session) {
@@ -471,6 +503,428 @@ describe('identity sidecar storage', { concurrency: false }, () => {
       assert.match(text, /Redacted/);
     }
   });
+
+  test('T16 a newline agent id and a padded id are rejected before any file is opened', async () => {
+    assert.equal(canonicalAgentId('1\n'), null);
+    const missing = absentDir();
+    const appended = await appendIdentityRow('1\n', row(1), { dir: missing, env: ENABLED });
+    assert.equal(appended.status, 400);
+    assert.equal(appended.error, 'invalid_agent_id');
+    assert.equal(fs.existsSync(missing), false);
+
+    const read = readIdentitySidecar('01', { dir: missing, env: ENABLED });
+    assert.equal(read.status, 400);
+    assert.equal(read.error, 'invalid_agent_id');
+    assert.equal(read.rows, null);
+    assert.equal(fs.existsSync(missing), false);
+
+    const loaded = loadIdentityExport('01', { dir: missing, env: ENABLED });
+    assert.equal(loaded.status, 400);
+    assert.deepEqual(loaded.body, INVALID_AGENT_ID_BODY);
+    assert.equal(loaded.serve, false);
+    assert.equal(fs.existsSync(missing), false);
+  });
+
+  test('T16 hashes, rewritten JSON, empty files, duplicate lines, duplicate keys, and bad UTF-8', async () => {
+    const dir = scratch();
+    fs.chmodSync(dir, 0o700);
+    const shortHash = { ...row(2), row_hash: 'abcd' };
+    const upperHash = { ...row(3), row_hash: sha('upper').toUpperCase() };
+    const shortReceipt = { ...row(4), receipt_hash: 'abcd' };
+    const upperReceipt = { ...row(5), receipt_hash: sha('receipt-upper').toUpperCase() };
+    for (const bad of [shortHash, upperHash, shortReceipt, upperReceipt]) {
+      const refused = await appendIdentityRow('1', bad, { dir: absentDir(), env: ENABLED });
+      assert.equal(refused.status, 400);
+      assert.equal(refused.error, 'invalid_identity_row');
+      const text = `${JSON.stringify(bad)}\n`;
+      const parsed = parseIdentitySidecar(text);
+      assert.equal(parsed.corrupt, true);
+      assert.equal(parsed.reason, 'sidecar_corrupt');
+      assert.equal(parsed.rows, null);
+    }
+
+    const base = row(6);
+    const rewriteId = {
+      row_id: base.row_id,
+      row_hash: base.row_hash,
+      receipt_hash: base.receipt_hash,
+      toJSON() {
+        return { row_id: hexId(99), row_hash: base.row_hash, receipt_hash: base.receipt_hash };
+      },
+    };
+    const rewriteHash = {
+      row_id: base.row_id,
+      row_hash: base.row_hash,
+      receipt_hash: base.receipt_hash,
+      toJSON() {
+        return { row_id: base.row_id, row_hash: sha('rewritten'), receipt_hash: base.receipt_hash };
+      },
+    };
+    for (const bad of [rewriteId, rewriteHash]) {
+      const refused = await appendIdentityRow('1', bad, { dir: absentDir(), env: ENABLED });
+      assert.equal(refused.status, 400);
+      assert.equal(refused.error, 'invalid_identity_row');
+    }
+
+    const empty = fileOf(dir, '7');
+    fs.writeFileSync(empty, Buffer.alloc(0), { mode: 0o600 });
+    const emptyRead = readIdentitySidecar('7', { dir, env: ENABLED });
+    assert.equal(emptyRead.corrupt, false);
+    assert.deepEqual(emptyRead.rows, []);
+    assert.equal(parseIdentitySidecar('').corrupt, false);
+    assert.deepEqual(parseIdentitySidecar('').rows, []);
+
+    const twin = storedLine(8);
+    const twins = parseIdentitySidecar(twin + twin);
+    assert.equal(twins.corrupt, false);
+    assert.equal(twins.rows.length, 2);
+    assert.equal(twins.rows[0].row_hash, twins.rows[1].row_hash);
+
+    const good = row(9);
+    const dupLiteral = `{"row_id":"${good.row_id}","row_hash":"${good.row_hash}","receipt_hash":"${good.receipt_hash}","verdict":"fails","verdict":"holds"}\n`;
+    const dupNested = `{"row_id":"${good.row_id}","row_hash":"${good.row_hash}","receipt_hash":"${good.receipt_hash}","meta":{"verdict":"fails","verdict":"holds"}}\n`;
+    const dupEscaped = `{"row_id":"${good.row_id}","row_hash":"${good.row_hash}","receipt_hash":"${good.receipt_hash}","verdict":"fails","\\u0076erdict":"holds"}\n`;
+    for (const line of [dupLiteral, dupNested, dupEscaped]) {
+      const parsed = parseIdentitySidecar(line);
+      assert.equal(parsed.corrupt, true, line);
+      assert.equal(parsed.reason, 'sidecar_corrupt');
+      assert.equal(parsed.rows, null);
+      assert.equal(JSON.stringify(parsed).includes('holds'), false);
+    }
+    assert.equal(parseIdentitySidecar(storedLine(9)).corrupt, false);
+
+    const utf = Buffer.from(storedLine(10));
+    const noteAt = utf.indexOf(Buffer.from(SENTINEL));
+    assert.ok(noteAt > 0);
+    utf[noteAt] = 0xff;
+    const replaced = utf.toString('utf8');
+    assert.equal(parseIdentitySidecar(replaced).corrupt, false);
+    const utfFile = fileOf(dir, '11');
+    fs.writeFileSync(utfFile, utf, { mode: 0o600 });
+    const utfRead = readIdentitySidecar('11', { dir, env: ENABLED });
+    assert.equal(utfRead.corrupt, true);
+    assert.equal(utfRead.reason, 'sidecar_corrupt');
+    assert.equal(utfRead.rows, null);
+    assert.equal(JSON.stringify(utfRead).includes(SENTINEL), false);
+  });
+
+  test('T16 symlink reads, inode swaps, short reads, and a missing directory stay closed', () => {
+    const real = scratch();
+    fs.chmodSync(real, 0o700);
+    fs.writeFileSync(fileOf(real, '1'), storedLine(12), { mode: 0o600 });
+    const linkParent = scratch();
+    const symlinkDir = path.join(linkParent, 'via');
+    fs.symlinkSync(real, symlinkDir);
+    const viaDir = readIdentitySidecar('1', { dir: symlinkDir, env: ENABLED });
+    assert.equal(viaDir.corrupt, true);
+    assert.equal(viaDir.reason, 'sidecar_corrupt');
+    assert.equal(viaDir.rows, null);
+    assert.equal(JSON.stringify(viaDir).includes(hexId(12)), false);
+    assert.equal(fs.readFileSync(fileOf(real, '1')).equals(Buffer.from(storedLine(12))), true);
+
+    const dir = scratch();
+    fs.chmodSync(dir, 0o700);
+    const outsideDir = scratch();
+    const outside = path.join(outsideDir, 'outside.jsonl');
+    fs.writeFileSync(outside, storedLine(13), { mode: 0o600 });
+    const link = fileOf(dir, '1');
+    fs.symlinkSync(outside, link);
+    let opens = 0;
+    const noOpen = wrapFs({
+      openSync(target, flags, mode) {
+        opens += 1;
+        return fs.openSync(target, flags, mode);
+      },
+    });
+    const viaFile = readIdentitySidecar('1', { dir, env: ENABLED, fs: noOpen });
+    assert.equal(opens, 0);
+    assert.equal(viaFile.corrupt, true);
+    assert.equal(viaFile.rows, null);
+    assert.equal(fs.readFileSync(outside).equals(Buffer.from(storedLine(13))), true);
+
+    const beforeOutside = bytes(outside);
+    let sawNofollow = false;
+    const raced = wrapFs({
+      lstatSync(target) {
+        if (target === link) return fs.statSync(outside);
+        return fs.lstatSync(target);
+      },
+      openSync(target, flags, mode) {
+        sawNofollow = (flags & fs.constants.O_NOFOLLOW) !== 0;
+        const err = new Error('ELOOP');
+        err.code = 'ELOOP';
+        throw err;
+      },
+    });
+    const toctou = readIdentitySidecar('1', { dir, env: ENABLED, fs: raced });
+    assert.equal(sawNofollow, true);
+    assert.equal(toctou.corrupt, true);
+    assert.equal(toctou.reason, 'sidecar_corrupt');
+    assert.equal(toctou.rows, null);
+    assert.equal(JSON.stringify(toctou).includes(hexId(13)), false);
+    assert.deepEqual(bytes(outside), beforeOutside);
+
+    for (const kind of ['dev', 'ino']) {
+      const one = scratch();
+      fs.chmodSync(one, 0o700);
+      fs.writeFileSync(fileOf(one, '1'), storedLine(14), { mode: 0o600 });
+      const fsImpl = wrapFs({
+        fstatSync(fd) {
+          return shiftStat(fs.fstatSync(fd), kind);
+        },
+      });
+      const swapped = readIdentitySidecar('1', { dir: one, env: ENABLED, fs: fsImpl });
+      assert.equal(swapped.corrupt, true, kind);
+      assert.equal(swapped.reason, 'sidecar_corrupt', kind);
+      assert.equal(swapped.rows, null, kind);
+    }
+
+    const shortDir = scratch();
+    fs.chmodSync(shortDir, 0o700);
+    fs.writeFileSync(fileOf(shortDir, '1'), storedLine(15), { mode: 0o600 });
+    let reads = 0;
+    const shortFs = wrapFs({
+      readSync() {
+        reads += 1;
+        if (reads > 3) throw new Error('spin');
+        return 0;
+      },
+    });
+    const short = readIdentitySidecar('1', { dir: shortDir, env: ENABLED, fs: shortFs });
+    assert.equal(short.corrupt, true);
+    assert.equal(short.reason, 'sidecar_corrupt');
+    assert.equal(short.rows, null);
+    assert.equal(reads, 1);
+
+    const missing = absentDir();
+    const absent = readIdentitySidecar('1', { dir: missing, env: ENABLED });
+    assert.deepEqual(absent.rows, []);
+    assert.equal(absent.corrupt, false);
+    assert.equal(fs.existsSync(missing), false);
+  });
+
+  test('T16 append refuses a swapped file, a non-file fd, a short write, and a loose directory mode', async () => {
+    const dir = scratch();
+    fs.chmodSync(dir, 0o700);
+    const file = fileOf(dir, '1');
+    fs.writeFileSync(file, storedLine(16), { mode: 0o600 });
+    const before = bytes(file);
+    let appendNofollow = false;
+    const loopFs = wrapFs({
+      openSync(target, flags, mode) {
+        if (target === file && (flags & fs.constants.O_APPEND)) {
+          appendNofollow = (flags & fs.constants.O_NOFOLLOW) !== 0;
+          const err = new Error('ELOOP');
+          err.code = 'ELOOP';
+          throw err;
+        }
+        return fs.openSync(target, flags, mode);
+      },
+    });
+    const looped = await appendIdentityRow('1', row(17), { dir, env: ENABLED, fs: loopFs });
+    assert.equal(appendNofollow, true);
+    assert.equal(looped.ok, false);
+    assert.equal(looped.error, 'sidecar_refused');
+    assert.deepEqual(bytes(file), before);
+
+    const opened = new Map();
+    const nonFileFs = wrapFs({
+      openSync(target, flags, mode) {
+        const fd = fs.openSync(target, flags, mode);
+        opened.set(fd, { target, flags });
+        return fd;
+      },
+      fstatSync(fd) {
+        const st = fs.fstatSync(fd);
+        const info = opened.get(fd);
+        if (info && info.target === file && (info.flags & fs.constants.O_APPEND)) {
+          return shiftStat(st, 'not-file');
+        }
+        return st;
+      },
+    });
+    const nonFile = await appendIdentityRow('1', row(18), { dir, env: ENABLED, fs: nonFileFs });
+    assert.equal(nonFile.ok, false);
+    assert.equal(nonFile.error, 'sidecar_refused');
+    assert.deepEqual(bytes(file), before);
+
+    let writes = 0;
+    const shortFs = wrapFs({
+      writeSync() {
+        writes += 1;
+        if (writes > 3) throw new Error('spin');
+        return 0;
+      },
+    });
+    const short = await appendIdentityRow('1', row(19), { dir, env: ENABLED, fs: shortFs });
+    assert.equal(short.status, 500);
+    assert.equal(short.error, 'sidecar_unavailable');
+    assert.equal(writes, 1);
+    assert.deepEqual(bytes(file), before);
+
+    const loose = scratch();
+    fs.chmodSync(loose, 0o755);
+    const tightened = await appendIdentityRow('2', row(20), { dir: loose, env: ENABLED });
+    assert.equal(tightened.ok, true, tightened.error);
+    assert.equal(fs.statSync(loose).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(fileOf(loose, '2')).mode & 0o777, 0o600);
+
+    const stuckDir = scratch();
+    fs.chmodSync(stuckDir, 0o755);
+    const stuckFs = wrapFs({
+      lstatSync(target) {
+        const st = fs.lstatSync(target);
+        if (target === stuckDir) return shiftStat(st, 'mode');
+        return st;
+      },
+      chmodSync(target, mode) {
+        if (target === stuckDir) return undefined;
+        return fs.chmodSync(target, mode);
+      },
+    });
+    const stuck = await appendIdentityRow('3', row(21), { dir: stuckDir, env: ENABLED, fs: stuckFs });
+    assert.equal(stuck.ok, false);
+    assert.equal(stuck.error, 'sidecar_refused');
+    assert.equal(fs.existsSync(fileOf(stuckDir, '3')), false);
+
+    const modeDir = scratch();
+    fs.chmodSync(modeDir, 0o700);
+    const modeFile = fileOf(modeDir, '4');
+    fs.writeFileSync(modeFile, storedLine(22), { mode: 0o644 });
+    fs.chmodSync(modeFile, 0o644);
+    assert.equal(fs.statSync(modeFile).mode & 0o777, 0o644);
+    const modeAppend = await appendIdentityRow('4', row(23), { dir: modeDir, env: ENABLED });
+    assert.equal(modeAppend.ok, true, modeAppend.error);
+    assert.equal(fs.statSync(modeFile).mode & 0o777, 0o600);
+  });
+
+  test('T16 the lock file is a regular file, exclusive, and closed when acquire fails', async () => {
+    const fifoDir = scratch();
+    fs.chmodSync(fifoDir, 0o700);
+    const fifo = path.join(fifoDir, '1.lock');
+    const made = spawnSync('mkfifo', [fifo]);
+    assert.equal(made.status, 0, made.stderr.toString());
+    const started = Date.now();
+    const fifoResult = await appendIdentityRow('1', row(24), { dir: fifoDir, env: ENABLED, lockTimeoutSeconds: 1 });
+    assert.ok(Date.now() - started < 500);
+    assert.equal(fifoResult.ok, false);
+    assert.equal(fifoResult.error, 'sidecar_refused');
+    assert.equal(fs.existsSync(fileOf(fifoDir, '1')), false);
+
+    async function lockLost(kind, hit) {
+      const dir = scratch();
+      fs.chmodSync(dir, 0o700);
+      const lockFile = path.join(dir, '1.lock');
+      let hits = 0;
+      const fsImpl = wrapFs({
+        lstatSync(target) {
+          if (target !== lockFile) return fs.lstatSync(target);
+          const st = fs.lstatSync(target);
+          hits += 1;
+          if (hits === hit) return shiftStat(st, kind);
+          return st;
+        },
+      });
+      const result = await appendIdentityRow('1', row(25), { dir, env: ENABLED, fs: fsImpl });
+      assert.equal(result.ok, false, `${kind}:${hit}`);
+      assert.equal(result.error, 'sidecar_lock_lost', `${kind}:${hit}`);
+      assert.equal(fs.existsSync(fileOf(dir, '1')), false, `${kind}:${hit}`);
+    }
+    await lockLost('dev', 1);
+    await lockLost('ino', 1);
+    await lockLost('dev', 2);
+    await lockLost('ino', 2);
+
+    const probeDir = scratch();
+    fs.chmodSync(probeDir, 0o700);
+    const probe = flockStub(probeDir, 0);
+    const probed = await appendIdentityRow('1', row(26), {
+      dir: probeDir,
+      env: ENABLED,
+      fs: wrapFs({ flockBin: probe.script }),
+    });
+    assert.equal(probed.ok, false);
+    assert.equal(probed.error, 'sidecar_lock_unavailable');
+    assert.equal(fs.existsSync(fileOf(probeDir, '1')), false);
+
+    const heldDir = scratch();
+    fs.chmodSync(heldDir, 0o700);
+    const heldLock = path.join(heldDir, '1.lock');
+    let heldHits = 0;
+    const closed = [];
+    const heldFs = wrapFs({
+      lstatSync(target) {
+        if (target !== heldLock) return fs.lstatSync(target);
+        const st = fs.lstatSync(target);
+        heldHits += 1;
+        if (heldHits === 2) return shiftStat(st, 'ino');
+        return st;
+      },
+      closeSync(fd) {
+        closed.push(fd);
+        return fs.closeSync(fd);
+      },
+    });
+    const held = await appendIdentityRow('1', row(27), { dir: heldDir, env: ENABLED, fs: heldFs });
+    assert.equal(held.error, 'sidecar_lock_lost');
+    assert.ok(closed.length >= 1);
+    const followed = await appendIdentityRow('1', row(28), { dir: heldDir, env: ENABLED, lockTimeoutSeconds: 1 });
+    assert.equal(followed.ok, true, followed.error);
+
+    const loopDir = scratch();
+    fs.chmodSync(loopDir, 0o700);
+    const loopLock = path.join(loopDir, '1.lock');
+    let loopNofollow = false;
+    const loopFs = wrapFs({
+      lstatSync(target) {
+        if (target === loopLock) {
+          const err = new Error('ENOENT');
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return fs.lstatSync(target);
+      },
+      openSync(target, flags, mode) {
+        if (target === loopLock) {
+          loopNofollow = (flags & fs.constants.O_NOFOLLOW) !== 0;
+          const err = new Error('ELOOP');
+          err.code = 'ELOOP';
+          throw err;
+        }
+        return fs.openSync(target, flags, mode);
+      },
+    });
+    const looped = await appendIdentityRow('1', row(29), { dir: loopDir, env: ENABLED, fs: loopFs });
+    assert.equal(loopNofollow, true);
+    assert.equal(looped.error, 'sidecar_refused');
+    assert.equal(fs.existsSync(fileOf(loopDir, '1')), false);
+
+    const linkDir = scratch();
+    fs.chmodSync(linkDir, 0o700);
+    const lockTarget = path.join(scratch(), 'lock-target');
+    fs.writeFileSync(lockTarget, 'locked');
+    fs.symlinkSync(lockTarget, path.join(linkDir, '1.lock'));
+    const linkStarted = Date.now();
+    const linked = await appendIdentityRow('1', row(30), { dir: linkDir, env: ENABLED, lockTimeoutSeconds: 1 });
+    assert.ok(Date.now() - linkStarted < 500);
+    assert.equal(linked.error, 'sidecar_refused');
+    assert.equal(fs.readFileSync(lockTarget, 'utf8'), 'locked');
+    assert.equal(fs.existsSync(fileOf(linkDir, '1')), false);
+
+    const timeoutDir = scratch();
+    fs.chmodSync(timeoutDir, 0o700);
+    const timeout = flockStub(timeoutDir, 75);
+    const timed = await appendIdentityRow('1', row(31), {
+      dir: timeoutDir,
+      env: ENABLED,
+      lockTimeoutSeconds: 0,
+      fs: wrapFs({ flockBin: timeout.script }),
+    });
+    assert.equal(timed.ok, true, timed.error);
+    const logged = fs.readFileSync(timeout.log, 'utf8');
+    assert.match(logged, /--timeout 5 /);
+    assert.equal(logged.includes('--timeout 0'), false);
+  });
 });
 
 describe('identity book export and public surfaces', { concurrency: false }, () => {
@@ -578,7 +1032,39 @@ describe('identity book export and public surfaces', { concurrency: false }, () 
       [`${base}/v1/book/slice`, {}],
       [`${base}/public/export/hemei-treasury?format=json`, {}],
       [`${base}/v1/agents/${agentId}/book/webhook`, {}],
+      [`${base}/receipt/chit-identity-missing-404`, {}],
+      [`${base}/receipt/chit-identity-missing-404?format=json`, {}],
+      [`${base}/receipt/chit-identity-missing-404.json`, {}],
+      [`${base}/receipt/chit-identity-missing-404?format=auditor`, {}],
+      [`${base}/receipt/chit-identity-missing-404/preimage`, {}],
     ];
+  }
+
+  function stableBody(sample) {
+    const type = String(sample.type || '');
+    if (type.includes('png') || type.includes('image/')) return sample.body;
+    let text = sample.body.toString('utf8');
+    text = text.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, 'TIME');
+    text = text.replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, (token) => {
+      const [header, payload] = token.split('.');
+      try {
+        const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        if (claims && typeof claims === 'object') {
+          for (const key of ['iat', 'exp', 'nbf']) {
+            if (Object.prototype.hasOwnProperty.call(claims, key)) claims[key] = 0;
+          }
+          for (const key of ['exported_at', 'generated_at', 'verified_at', 'observed_at']) {
+            if (Object.prototype.hasOwnProperty.call(claims, key)) claims[key] = 'TIME';
+          }
+          const next = Buffer.from(JSON.stringify(claims)).toString('base64url');
+          return `${header}.${next}.SIG`;
+        }
+      } catch {
+        /* leave a token that is not a JSON claim set */
+      }
+      return `${header}.${payload}.SIG`;
+    });
+    return Buffer.from(text);
   }
 
   test('T14 public receipt routes stay byte-identical with a populated sidecar', async () => {
@@ -606,8 +1092,11 @@ describe('identity book export and public surfaces', { concurrency: false }, () 
       assert.equal(text.includes('identity_rows'), false, url);
       assert.equal(text.includes('sidecar_corrupt'), false, url);
       assert.equal(text.includes(hexId(101)), false, url);
-      if (first[i].body.equals(second[i].body)) {
-        assert.equal(third[i].body.equals(first[i].body), true, url);
+      assert.equal(stableBody(first[i]).equals(stableBody(second[i])), true, url);
+      assert.equal(stableBody(third[i]).equals(stableBody(first[i])), true, url);
+      if (url.includes('/receipt/chit-identity-missing-404')) {
+        assert.equal(first[i].status, 404, url);
+        assert.equal(third[i].status, 404, url);
       }
     }
   });
@@ -702,6 +1191,9 @@ describe('identity book export and public surfaces', { concurrency: false }, () 
       assert.equal(text.includes(SENTINEL), false);
       assert.equal(text.includes(agentId), false);
       assert.equal(res.headers.get('cache-control'), 'private, no-store');
+      const vary = String(res.headers.get('vary') || '').toLowerCase();
+      assert.ok(vary.includes('x-xfuel-session'), vary);
+      assert.ok(vary.includes('x-xfuel-book-proof'), vary);
     }
     const notOptIn = await fetch(`${base}/v1/agents/${agentId}/book/export`, {
       method: 'POST',
@@ -788,6 +1280,69 @@ describe('identity book export and public surfaces', { concurrency: false }, () 
     delete plainBody.exported_at;
     delete optedBody.exported_at;
     assert.deepEqual(optedBody, plainBody);
+  });
+
+  test('T15 flag off export matches the unauthenticated book response', async () => {
+    const hint = '{"error":"possession_required","message":"Send your Chit402 book session from POST /v1/agents/register","docs":"https://www.chit402.com/docs/private-spend"}';
+    const plain = await grab(`${base}/v1/agents/01/book/export?format=json`);
+    assert.equal(plain.status, 401);
+    assert.equal(plain.body.toString('utf8'), hint);
+
+    process.env.CHIT_IDENTITY_ROWS_ENABLED = 'false';
+    try {
+      const opted = await grab(`${base}/v1/agents/01/book/export?format=json&include_identity=1`);
+      assert.equal(opted.status, 401);
+      assert.equal(opted.body.toString('utf8'), hint);
+      assert.equal(opted.body.toString('utf8').includes('invalid_agent_id'), false);
+
+      const byQuery = await fetch(`${base}/v1/agents/${agentId}/book/export?include_identity=1`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ include_identity: 1 }),
+      });
+      const queryText = await byQuery.text();
+      assert.equal(byQuery.status, 401);
+      assert.equal(queryText, hint);
+
+      const byBody = await fetch(`${base}/v1/agents/${agentId}/book/export`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ include_identity: 1 }),
+      });
+      const bodyText = await byBody.text();
+      assert.equal(byBody.status, 401);
+      assert.equal(bodyText, hint);
+    } finally {
+      process.env.CHIT_IDENTITY_ROWS_ENABLED = 'true';
+    }
+  });
+
+  test('T15 encoded include_identity is refused and uppercase JSON still opts in', async () => {
+    process.env.CHIT_IDENTITY_ROWS_ENABLED = 'true';
+    const encoded = [
+      `${base}/v1/agents/${agentId}/book/export?%69nclude_identity=1`,
+      `${base}/v1/agents/${agentId}/book/export?include_identity=%31`,
+    ];
+    for (const url of encoded) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-xfuel-session': session },
+        body: JSON.stringify({}),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 400, `${url} ${text}`);
+      assert.equal(text, FIXED_POST);
+      const vary = String(res.headers.get('vary') || '').toLowerCase();
+      assert.ok(vary.includes('x-xfuel-session'), vary);
+      assert.ok(vary.includes('x-xfuel-book-proof'), vary);
+    }
+
+    const shown = await grab(`${base}/v1/agents/${agentId}/book/export?format=JSON&include_identity=1`, {
+      'x-xfuel-session': session,
+    });
+    assert.equal(shown.status, 200);
+    const packed = JSON.parse(shown.body.toString('utf8'));
+    assert.equal(packed.identity_rows[0].row_id, hexId(101));
   });
 
   test('the default sidecar directory is not created by reads or by this suite', () => {

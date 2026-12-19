@@ -12,8 +12,9 @@
  * module has no deletion path, so a row is not removed while that receipt
  * is still inside its retention window.
  *
- * Reads do not create, repair, or shorten a file. A torn tail or a line
- * that is not one identity row marks the whole file corrupt. Concurrent
+ * Reads do not create, repair, or shorten a file. A torn tail, invalid
+ * UTF-8, a duplicate object key, or a line that is not one identity row
+ * marks the whole file corrupt. Concurrent
  * appends for one agent take an exclusive flock on a lock file opened
  * with O_NOFOLLOW, the same shape as the receipt log lock.
  */
@@ -127,6 +128,135 @@ function isStoredRow(value) {
 }
 
 /**
+ * True when a JSON text repeats an object key at the same object, at any
+ * depth. JSON.parse keeps the last key. A tampered line must not do that.
+ * A structural miss returns false so the caller can fail closed on parse.
+ */
+function jsonTextHasDuplicateKeys(text) {
+  let i = 0;
+  const n = text.length;
+
+  function skipWs() {
+    while (i < n) {
+      const c = text[i];
+      if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r') return;
+      i += 1;
+    }
+  }
+
+  function parseString() {
+    if (text[i] !== '"') return null;
+    i += 1;
+    let out = '';
+    while (i < n) {
+      const c = text[i];
+      if (c === '\\') {
+        const e = text[i + 1];
+        if (e === 'u') {
+          const hex = text.slice(i + 2, i + 6);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 6;
+          continue;
+        }
+        const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+        if (!Object.prototype.hasOwnProperty.call(map, e)) return null;
+        out += map[e];
+        i += 2;
+        continue;
+      }
+      if (c === '"') {
+        i += 1;
+        return out;
+      }
+      if (c.charCodeAt(0) < 0x20) return null;
+      out += c;
+      i += 1;
+    }
+    return null;
+  }
+
+  function parseNumber() {
+    const start = i;
+    if (text[i] === '-') i += 1;
+    if (text[i] === '0') i += 1;
+    else if (text[i] >= '1' && text[i] <= '9') {
+      while (text[i] >= '0' && text[i] <= '9') i += 1;
+    } else return false;
+    if (text[i] === '.') {
+      i += 1;
+      if (!(text[i] >= '0' && text[i] <= '9')) return false;
+      while (text[i] >= '0' && text[i] <= '9') i += 1;
+    }
+    if (text[i] === 'e' || text[i] === 'E') {
+      i += 1;
+      if (text[i] === '+' || text[i] === '-') i += 1;
+      if (!(text[i] >= '0' && text[i] <= '9')) return false;
+      while (text[i] >= '0' && text[i] <= '9') i += 1;
+    }
+    return i > start;
+  }
+
+  function parseValue() {
+    skipWs();
+    if (i >= n) return false;
+    const c = text[i];
+    if (c === '"') return parseString() !== null;
+    if (c === '{') return parseObject();
+    if (c === '[') return parseArray();
+    if (c === 't' && text.startsWith('true', i)) { i += 4; return true; }
+    if (c === 'f' && text.startsWith('false', i)) { i += 5; return true; }
+    if (c === 'n' && text.startsWith('null', i)) { i += 4; return true; }
+    if (c === '-' || (c >= '0' && c <= '9')) return parseNumber();
+    return false;
+  }
+
+  function parseObject() {
+    i += 1;
+    skipWs();
+    const seen = new Set();
+    if (text[i] === '}') { i += 1; return true; }
+    while (i < n) {
+      skipWs();
+      if (text[i] !== '"') return false;
+      const key = parseString();
+      if (key == null) return false;
+      if (seen.has(key)) return 'dup';
+      seen.add(key);
+      skipWs();
+      if (text[i] !== ':') return false;
+      i += 1;
+      const child = parseValue();
+      if (child === 'dup') return 'dup';
+      if (child !== true) return false;
+      skipWs();
+      if (text[i] === ',') { i += 1; continue; }
+      if (text[i] === '}') { i += 1; return true; }
+      return false;
+    }
+    return false;
+  }
+
+  function parseArray() {
+    i += 1;
+    skipWs();
+    if (text[i] === ']') { i += 1; return true; }
+    while (i < n) {
+      const child = parseValue();
+      if (child === 'dup') return 'dup';
+      if (child !== true) return false;
+      skipWs();
+      if (text[i] === ',') { i += 1; continue; }
+      if (text[i] === ']') { i += 1; return true; }
+      return false;
+    }
+    return false;
+  }
+
+  return parseValue() === 'dup';
+}
+
+/**
  * Fail closed. A missing file is an empty book. Anything that is not a
  * sequence of complete row lines is corrupt, including a torn last line
  * that would still parse.
@@ -142,6 +272,9 @@ export function parseIdentitySidecar(text) {
   const seen = new Map();
   for (const line of lines) {
     if (line.length === 0) return { corrupt: true, reason: 'sidecar_corrupt', rows: null };
+    if (jsonTextHasDuplicateKeys(line)) {
+      return { corrupt: true, reason: 'sidecar_corrupt', rows: null };
+    }
     let value;
     try {
       value = JSON.parse(line);
@@ -386,7 +519,19 @@ export function readIdentitySidecar(agentId, opts = {}) {
       if (n <= 0) break;
       off += n;
     }
-    const parsed = parseIdentitySidecar(buf.subarray(0, off).toString('utf8'));
+    if (off < buf.length) {
+      return { ok: false, served: true, corrupt: true, reason: 'sidecar_corrupt', rows: null };
+    }
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        return { ok: false, served: true, corrupt: true, reason: 'sidecar_corrupt', rows: null };
+      }
+      throw err;
+    }
+    const parsed = parseIdentitySidecar(text);
     if (parsed.corrupt) {
       return { ok: false, served: true, corrupt: true, reason: 'sidecar_corrupt', rows: null };
     }
