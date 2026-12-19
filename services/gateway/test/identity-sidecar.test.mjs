@@ -170,7 +170,7 @@ describe('identity sidecar storage', { concurrency: false }, () => {
     const src = fs.readFileSync(new URL('../src/identity-sidecar.js', import.meta.url), 'utf8');
     assert.equal(/\bunlink(Sync)?\s*\(/.test(src), false);
     assert.equal(/\brmSync\s*\(/.test(src), false);
-    assert.equal(/\bftruncate(Sync)?\s*\(/.test(src), false);
+    assert.equal(/\bftruncateSync\s*\(/.test(src), true);
     assert.equal(/\btruncate(Sync)?\s*\(/.test(src), false);
     assert.equal(src.includes('policy_hash'), false);
     assert.equal(src.includes('subject'), false);
@@ -761,6 +761,60 @@ describe('identity sidecar storage', { concurrency: false }, () => {
     assert.equal(short.error, 'sidecar_unavailable');
     assert.equal(writes, 1);
     assert.deepEqual(bytes(file), before);
+
+    const partialDir = scratch();
+    const seeded = await appendIdentityRow('1', row(40), { dir: partialDir, env: ENABLED });
+    assert.equal(seeded.ok, true, seeded.error);
+    const partialFile = fileOf(partialDir, '1');
+    const beforePartial = bytes(partialFile);
+    const beforeSize = beforePartial.length;
+    let partialWrites = 0;
+    const partialFs = wrapFs({
+      writeSync(fd, payload, offset, length) {
+        partialWrites += 1;
+        if (partialWrites === 1) {
+          const n = Math.max(1, Math.floor(length / 2));
+          return fs.writeSync(fd, payload, offset, n);
+        }
+        return 0;
+      },
+    });
+    const partial = await appendIdentityRow('1', row(41), { dir: partialDir, env: ENABLED, fs: partialFs });
+    assert.equal(partial.status, 500);
+    assert.equal(partial.error, 'sidecar_unavailable');
+    assert.equal(fs.statSync(partialFile).size, beforeSize);
+    assert.deepEqual(bytes(partialFile), beforePartial);
+    const afterPartial = readIdentitySidecar('1', { dir: partialDir, env: ENABLED });
+    assert.equal(afterPartial.ok, true);
+    assert.equal(afterPartial.corrupt, false);
+    assert.equal(afterPartial.rows.length, 1);
+
+    const thrownDir = scratch();
+    const thrownSeed = await appendIdentityRow('2', row(42), { dir: thrownDir, env: ENABLED });
+    assert.equal(thrownSeed.ok, true, thrownSeed.error);
+    const thrownFile = fileOf(thrownDir, '2');
+    const beforeThrown = bytes(thrownFile);
+    const thrownSize = beforeThrown.length;
+    let thrownWrites = 0;
+    const thrownFs = wrapFs({
+      writeSync(fd, payload, offset, length) {
+        thrownWrites += 1;
+        if (thrownWrites === 1) {
+          const n = Math.max(1, Math.floor(length / 2));
+          return fs.writeSync(fd, payload, offset, n);
+        }
+        throw Object.assign(new Error('mid-write'), { code: 'EIO' });
+      },
+    });
+    const thrown = await appendIdentityRow('2', row(43), { dir: thrownDir, env: ENABLED, fs: thrownFs });
+    assert.equal(thrown.status, 500);
+    assert.equal(thrown.error, 'sidecar_unavailable');
+    assert.equal(fs.statSync(thrownFile).size, thrownSize);
+    assert.deepEqual(bytes(thrownFile), beforeThrown);
+    const afterThrown = readIdentitySidecar('2', { dir: thrownDir, env: ENABLED });
+    assert.equal(afterThrown.ok, true);
+    assert.equal(afterThrown.corrupt, false);
+    assert.equal(afterThrown.rows.length, 1);
 
     const loose = scratch();
     fs.chmodSync(loose, 0o755);

@@ -609,10 +609,28 @@ function appendUnderLock(id, line, row, opts) {
         return fail(400, 'sidecar_refused');
       }
       fsImpl.fchmodSync(fd, IDENTITY_SIDECAR_FILE_MODE);
+      const beforeSize = opened.size;
+      const rollbackPartialWrite = () => {
+        try {
+          fsImpl.ftruncateSync(fd, beforeSize);
+          fsImpl.fsyncSync(fd);
+        } catch {
+          /* a failed rollback still returns sidecar_unavailable */
+        }
+      };
       let off = 0;
       while (off < payload.length) {
-        const n = fsImpl.writeSync(fd, payload, off, payload.length - off);
-        if (n <= 0) return fail(500, 'sidecar_unavailable');
+        let n;
+        try {
+          n = fsImpl.writeSync(fd, payload, off, payload.length - off);
+        } catch (err) {
+          rollbackPartialWrite();
+          throw err;
+        }
+        if (n <= 0) {
+          rollbackPartialWrite();
+          return fail(500, 'sidecar_unavailable');
+        }
         off += n;
       }
       fsImpl.fsyncSync(fd);
