@@ -160,6 +160,14 @@ import { VERIFIER_MIN, VERIFIER_MIN_HEADER, receiptPolicyAdvisory, withVerifierA
 import { writeAnchorWallets } from './anchor-wallets.js';
 import { receiptLaneForEntry } from './receipt-lane.js';
 import { readAgentBook, claimFromRequest, bindBookVerifier, setAgentBudget, queryLineage, packBook, exportAgentBook, BOOK_POSSESSION_REQUIRED_BODY, gateBookRead, clampBookLimit } from './agent-book.js';
+import {
+  INVALID_AGENT_ID_BODY,
+  IDENTITY_EXPORT_POST_REFUSED,
+  bodyIncludesIdentity,
+  canonicalAgentId,
+  loadIdentityExport,
+  queryIncludesIdentity,
+} from './identity-sidecar.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
 import {
@@ -5409,6 +5417,15 @@ export async function createApp() {
     return res.end(payload);
   }
 
+  function sendIdentityFixed(res, status, body) {
+    const payload = JSON.stringify(body);
+    res.status(status);
+    res.set('Content-Type', 'application/json; charset=utf-8');
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Content-Length', String(Buffer.byteLength(payload)));
+    return res.end(payload);
+  }
+
   function bookReadDeps(weekly = false) {
     return {
       ledger: usageSettled,
@@ -5736,6 +5753,11 @@ export async function createApp() {
   // GET|POST /v1/agents/:agent_id/book/export — possession-gated accounting export
   app.get('/v1/agents/:agent_id/book/export', privateNoStore(), async (req, res) => {
     try {
+      const identityOptIn = queryIncludesIdentity(req);
+      if (identityOptIn && canonicalAgentId(req.params.agent_id) == null) {
+        return sendIdentityFixed(res, 400, INVALID_AGENT_ID_BODY);
+      }
+
       const claim = claimFromRequest(req);
       const session = claim.session;
       const proof = claim.proof;
@@ -5771,6 +5793,22 @@ export async function createApp() {
       if (result.status !== 200) {
         return res.status(result.status).end();
       }
+      if (identityOptIn && String(format).toLowerCase() === 'json') {
+        const section = loadIdentityExport(req.params.agent_id, { env: process.env });
+        if (section.status === 400) return sendIdentityFixed(res, 400, section.body);
+        if (section.serve) {
+          const packed = { ...result.body };
+          if (Object.prototype.hasOwnProperty.call(section, 'identity_rows')) {
+            packed.identity_rows = section.identity_rows;
+          }
+          if (section.identity) packed.identity = section.identity;
+          res.type(result.contentType);
+          res.set('Cache-Control', 'private, no-store');
+          res.vary('X-XFuel-Session');
+          res.vary('X-XFuel-Book-Proof');
+          return res.json(packed);
+        }
+      }
       res.type(result.contentType);
       if (result.filename) {
         res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
@@ -5786,6 +5824,9 @@ export async function createApp() {
 
   app.post('/v1/agents/:agent_id/book/export', async (req, res) => {
     try {
+      if (queryIncludesIdentity(req) || bodyIncludesIdentity(req)) {
+        return sendIdentityFixed(res, 400, IDENTITY_EXPORT_POST_REFUSED);
+      }
       const body = req.body || {};
       const claim = claimFromRequest(req);
       const session = claim.session || body.session;
