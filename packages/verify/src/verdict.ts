@@ -5,6 +5,7 @@
  * COULD_NOT_CHECK do not contain the words invalid or INVALID.
  */
 
+import type { IdentityReport } from './identity-rows.js';
 import { payerCheckOutcome } from './payer.js';
 import { sessionAdvisoryLine, type NotCoveredBySignature } from './session-coverage.js';
 
@@ -111,6 +112,11 @@ export interface VerifyVerdict {
   anchored_late?: true;
   /** v13 only. Set when a live issuer-history document was refused. */
   live_extension?: string | null;
+  /**
+   * Set only when the caller passed identity rows or an identity policy.
+   * Absent on a receipt checked the same way as chit402-verify 0.5.1.
+   */
+  identity?: IdentityReport;
   verifier: {
     name: 'chit402-verify';
     version: string;
@@ -767,10 +773,77 @@ export function uncheckedAnchorLines(verdict: VerifyVerdict): string[] {
  * Human lines. COULD_NOT_CHECK says the receipt could not be checked.
  * The message line is `verdict.message`, the same string `--json` prints.
  */
+function paymentWord(result: VerdictResult): string {
+  if (result === 'verified' || result === 'verified_public') return 'VERIFIED';
+  if (result === 'invalid') return 'INVALID';
+  return 'COULD_NOT_CHECK';
+}
+
+function identityLines(verdict: VerifyVerdict): string[] {
+  const identity = verdict.identity;
+  if (!identity) return [];
+  const lines = [`Payment: ${paymentWord(identity.payment_result || verdict.result)}`];
+  if (identity.mode === 'informational') {
+    lines.push('Identity rows: informational only (signatures and bindings checked; no policy applied)');
+  }
+  if (identity.not_checked_rows > 0) {
+    lines.push(`Identity rows not checked: ${identity.not_checked_rows} (unknown schema)`);
+  }
+  if (identity.policy_signed === false) {
+    lines.push('policy: unsigned (caller-supplied, not principal-pinned)');
+  }
+  lines.push(`Identity assurance: ${identity.assurance}`);
+  if (identity.result === 'invalid') lines.push(`Identity row: INVALID (${identity.reason})`);
+  else if (identity.mode === 'enforced') lines.push(`Identity: ${identity.result}${identity.reason ? ` (${identity.reason})` : ''}`);
+  for (const source of identity.sources || []) {
+    lines.push(`Identity source ${source.kind}: ${source.effective}${source.reason ? ` (${source.reason})` : ''}`);
+  }
+  return lines;
+}
+
+/** Keep the payment verdict, then apply an identity result without turning exit 1 into exit 2. */
+export function attachIdentityVerdict(verdict: VerifyVerdict, identity: IdentityReport): VerifyVerdict {
+  const paymentExit = verdict.exit_code;
+  const identityExit = identity.exit_code;
+  const exit_code: 0 | 1 | 2 = paymentExit === 1 || identityExit === 1
+    ? 1
+    : paymentExit === 2 || identityExit === 2
+      ? 2
+      : 0;
+  let result = verdict.result;
+  let reason = verdict.reason;
+  let message = verdict.message;
+  let next_step = verdict.next_step;
+  if (identityExit === 1 && paymentExit !== 1) {
+    result = 'invalid';
+    reason = identity.reason;
+    message = 'The identity row does not verify.';
+    next_step = null;
+  } else if (exit_code === 2 && paymentExit === 0) {
+    result = 'could_not_check';
+    reason = identity.reason;
+    message = 'An identity check could not be completed.';
+    next_step = null;
+  }
+  return {
+    ...verdict,
+    result,
+    exit_code,
+    reason,
+    message,
+    next_step,
+    identity: {
+      ...identity,
+      payment_result: verdict.result,
+    },
+  };
+}
+
 export function humanVerdictLines(verdict: VerifyVerdict): string[] {
   const headline = overallLine(verdict);
   const couldNotCheck = headline === 'COULD_NOT_CHECK';
   const lines = [headline];
+  lines.push(...identityLines(verdict));
   if (verdict.message && verdict.message !== headline) lines.push(verdict.message);
   if (verdict.not_covered_by_signature && verdict.not_covered_by_signature.length > 0) {
     lines.push(sessionAdvisoryLine());
@@ -793,7 +866,12 @@ export function humanVerdictLines(verdict: VerifyVerdict): string[] {
     else if (pb.checked) lines.push(`Payer binding (EIP-712): does not match the signed receipt (${pb.reason}).`);
     else lines.push(`Payer binding (EIP-712): not checked (${pb.reason}).`);
   }
-  if (verdict.reason) lines.push(`Details: https://chit402.com/docs/verify#${verdictDocAnchor(verdict.reason)}`);
+  if (verdict.reason) {
+    const anchor = verdictDocAnchor(verdict.reason);
+    if ((VERDICT_DOC_ANCHORS as readonly string[]).includes(anchor)) {
+      lines.push(`Details: https://chit402.com/docs/verify#${anchor}`);
+    }
+  }
   if (verdict.history.source === 'bundled' && verdict.history.as_of) {
     lines.push(`Issuer history: as of ${verdict.history.as_of}`);
   }

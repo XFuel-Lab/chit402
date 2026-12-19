@@ -65,6 +65,12 @@ export const ISSUER_JWS_TYP = {
   anchorWallets: ['chit402-anchor-wallets+jwt'],
   x402Offer: ['chit402-x402-offer+jwt'],
   x402Receipt: ['chit402-x402-receipt+jwt'],
+  /** Book append position. Accepted only when joining an identity row to a receipt. */
+  bookSeq: ['chit402-book-seq+jwt'],
+  /** One identity source row. No other slot accepts this typ. */
+  identityRow: ['chit402-identity-row+jwt'],
+  /** Principal identity policy. No other slot accepts this typ. */
+  identityPolicy: ['chit402-identity-policy+jwt'],
 } as const satisfies Record<string, readonly (string | null)[]>;
 
 export type IssuerJwsTyp = string | null;

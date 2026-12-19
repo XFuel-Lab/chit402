@@ -13,9 +13,11 @@
 
 import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion } from './check-input.js';
+import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
+import { loadBundledIssuerHistory, type IssuerHistoryDocument } from './issuer-history.js';
 import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
-import { buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
+import { attachIdentityVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
 
 const HELP = `
@@ -46,6 +48,8 @@ Flags:
   --released <file>         Released v13 receipt beside a pending statement
   --served-response <file>  Saved response JSON for a served record
   --served-salt <hex>       64 hex characters from the served salt header
+  --identity-rows <file>    Identity rows (JSON array or x402.identity_bundle.v1). Checked only when this flag or a bundle is passed.
+  --identity-policy <file>  chit402.identity_policy.v1. Without it, rows are informational. With it, the policy is enforced.
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
@@ -99,6 +103,18 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--identity-rows') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--identity-rows needs a file';
+      i += 1;
+      continue;
+    }
+    if (arg === '--identity-policy') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--identity-policy needs a file';
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -115,6 +131,8 @@ function parseLocked(argv: string[]): {
   releasedFile: string | null;
   servedResponseFile: string | null;
   servedSalt: string | null;
+  identityRowsFile: string | null;
+  identityPolicyFile: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -126,6 +144,8 @@ function parseLocked(argv: string[]): {
     releasedFile: null as string | null,
     servedResponseFile: null as string | null,
     servedSalt: null as string | null,
+    identityRowsFile: null as string | null,
+    identityPolicyFile: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -142,6 +162,10 @@ function parseLocked(argv: string[]): {
       parsed.servedResponseFile = argv[++i];
     } else if (arg === '--served-salt' && argv[i + 1]) {
       parsed.servedSalt = argv[++i];
+    } else if (arg === '--identity-rows' && argv[i + 1]) {
+      parsed.identityRowsFile = argv[++i];
+    } else if (arg === '--identity-policy' && argv[i + 1]) {
+      parsed.identityPolicyFile = argv[++i];
     } else if (arg === '--offline') {
       parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
@@ -246,6 +270,9 @@ export async function runCli(): Promise<number> {
   if (removed === '--released needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-response needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
+  if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file') {
+    return lockedError(jsonEarly, 1, removed, 'unreadable');
+  }
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
 
   const args = parseLocked(argv);
@@ -296,11 +323,26 @@ export async function runCli(): Promise<number> {
     }
   }
 
+  let rowsText: string | null = null;
+  let policyText: string | null = null;
+  if (args.identityRowsFile) {
+    const read = readCapped(args.identityRowsFile, 2 * 1024 * 1024);
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    rowsText = read.text;
+  }
+  if (args.identityPolicyFile) {
+    const read = readCapped(args.identityPolicyFile, 128 * 1024);
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    policyText = read.text;
+  }
+  const local = localReceipt(args.positionals[0]);
+  if (!rowsText && local.bundleRows) rowsText = local.bundleRows;
+
   const loopback = loopbackRpcList(process.env.BASE_RPC_URL);
   const env = loopback
     ? { ...process.env, BASE_RPC_URL: loopback[0] }
     : process.env;
-  const outcome = await checkReceiptInput(args.positionals[0], {
+  const outcome = await checkReceiptInput(local.receiptArg, {
     issuerHistoryBytes,
     releasedPath: args.releasedFile,
     servedResponseText,
@@ -312,7 +354,86 @@ export async function runCli(): Promise<number> {
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
-  return printLocked(outcome.verdict, args.json);
+  if (rowsText == null && policyText == null) return printLocked(outcome.verdict, args.json);
+
+  // This command does not pass settlement or settledPayer. Online wiring of those
+  // two inputs is PR 3. evaluateIdentity already accepts both when a library caller supplies them.
+  // An --issuer-history file is added to identity trust only after checkReceiptInput
+  // accepted that file (source file and a passing key window). An unverified file adds no keys.
+  let suppliedHistory: IssuerHistoryDocument | null = null;
+  const historyFileAccepted = outcome.verdict.history.source === 'file' && outcome.verdict.checks.key_window === 'pass';
+  if (issuerHistoryBytes && historyFileAccepted) {
+    const preparedHistory = prepareExternalText(issuerHistoryBytes);
+    if (!preparedHistory.scan.duplicate && !preparedHistory.scan.loneSurrogate && !preparedHistory.scan.unscannable) {
+      try {
+        const parsed = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
+        if (parsed && Array.isArray(parsed.entries)) suppliedHistory = parsed;
+      } catch {
+        suppliedHistory = null;
+      }
+    }
+  }
+  const identity = evaluateIdentity({
+    rowsText,
+    policyText,
+    receipt: local.receipt,
+    history: identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory),
+    offline: args.offline,
+  });
+  return printLocked(attachIdentityVerdict(outcome.verdict, identity), args.json);
+}
+
+function readCapped(path: string, max: number): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: 'unreadable', message: `Error reading identity file: ${message}` };
+  }
+  if (bytes.length > max) {
+    return { ok: false, reason: 'identity_input_limit_exceeded', message: 'The identity input is too large.' };
+  }
+  if (utf8WasReplaced(bytes)) {
+    return { ok: false, reason: 'invalid_row_schema', message: 'The identity file is invalid.' };
+  }
+  return { ok: true, text: prepareExternalText(bytes).text };
+}
+
+function localReceipt(positional: string): { receiptArg: string; receipt: unknown | null; bundleRows: string | null } {
+  const kind = classifyReceiptInput(positional);
+  let text: string | null = null;
+  if (kind === 'json') text = positional;
+  else if (kind === 'other') {
+    try {
+      text = readFileSync(positional, 'utf8');
+    } catch {
+      return { receiptArg: positional, receipt: null, bundleRows: null };
+    }
+  } else {
+    return { receiptArg: positional, receipt: null, bundleRows: null };
+  }
+  const prepared = prepareExternalText(text);
+  if (prepared.utf8Replaced || prepared.scan.duplicate || prepared.scan.loneSurrogate || prepared.scan.unscannable) {
+    return { receiptArg: positional, receipt: null, bundleRows: null };
+  }
+  try {
+    const parsed = JSON.parse(prepared.text) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && (parsed as { schema?: unknown }).schema === 'x402.identity_bundle.v1'
+      && (parsed as { receipt?: unknown }).receipt
+      && typeof (parsed as { receipt?: unknown }).receipt === 'object') {
+      const body = parsed as { receipt: unknown; rows?: unknown };
+      return {
+        receiptArg: JSON.stringify(body.receipt),
+        receipt: body.receipt,
+        bundleRows: Array.isArray(body.rows) ? JSON.stringify(body.rows) : null,
+      };
+    }
+    return { receiptArg: positional, receipt: parsed, bundleRows: null };
+  } catch {
+    return { receiptArg: positional, receipt: null, bundleRows: null };
+  }
 }
 
 function isDirectRun(): boolean {

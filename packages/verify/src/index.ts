@@ -2790,6 +2790,20 @@ export {
 } from './jws.js';
 
 export {
+  evaluateIdentity,
+  identityTrustHistory,
+  evmEventOrder,
+  utcSecond,
+} from './identity-rows.js';
+export type {
+  IdentityReport,
+  IdentitySourceReport,
+  IdentityEvaluationInput,
+  SettlementPosition,
+  SettledPayer,
+} from './identity-rows.js';
+
+export {
   buildReceiptLane,
   receiptLaneFromVerification,
   receiptLaneDecision,
@@ -3007,6 +3021,7 @@ export {
 } from './public-attestation.js';
 export { verifyPublicBasePayment } from './public-payment.js';
 export {
+  attachIdentityVerdict,
   buildVerifyVerdict,
   verdictFromVerification,
   unsignedDocumentVerdict,
