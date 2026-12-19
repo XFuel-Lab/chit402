@@ -169,6 +169,7 @@ import {
   loadIdentityExport,
   queryIncludesIdentity,
 } from './identity-sidecar.js';
+import { scheduleIdentityReads } from './identity-runner.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
 import {
@@ -1599,6 +1600,12 @@ export async function createApp() {
     }
     if (!immutable && Object.prototype.hasOwnProperty.call(receipt, 'tolerance')) {
       snap.tolerance = receipt.tolerance;
+    }
+    // Off the money path. scheduleIdentityReads returns at once and never throws.
+    try {
+      scheduleIdentityReads(receipt, entry);
+    } catch {
+      logger.warn({ code: 'identity_schedule_failed', taskId: entry?.task_id }, 'identity schedule failed');
     }
   });
   const bookPolicy = new BookPolicyStore({
