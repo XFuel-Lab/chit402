@@ -68,3 +68,6 @@ secrets/
 # Paid idempotency journal (default path data/paid-idempotency.json) and
 # the .corrupt-* aside left when a parse fails. Never commit these.
 /data/paid-idempotency.json*
+
+# Holder-private identity sidecar rows. Never commit these.
+/data/identity-rows/

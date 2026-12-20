@@ -169,6 +169,7 @@ import {
   loadIdentityExport,
   queryIncludesIdentity,
 } from './identity-sidecar.js';
+import { scheduleIdentityReads } from './identity-runner.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
 import {
@@ -1586,6 +1587,15 @@ export async function createApp() {
     const immutable = issuerRootActive() || (Number.isFinite(version) && version >= 11);
     if (immutable && storedJws && receipt?.issuer_signature && receipt.issuer_signature.jws !== storedJws) {
       receipt.issuer_signature.jws = storedJws;
+    }
+    // Off the money path. Native collected rows have no receipt_snapshot, so
+    // identity reads must be queued before the snapshot early return.
+    if (receipt) {
+      try {
+        scheduleIdentityReads(receipt, entry);
+      } catch {
+        logger.warn({ code: 'identity_schedule_failed', taskId: entry?.task_id }, 'identity schedule failed');
+      }
     }
     const snap = entry?.receipt_snapshot;
     if (!snap || !receipt) return;
