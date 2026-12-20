@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import { jcsCanonicalize } from './offer-receipt.js';
 import { leafHashOf } from './public-attestation.js';
-import { signJwsAsync } from './issuer-key.js';
+import { signJwsAsync, verifyJws } from './issuer-key.js';
 
 export const IDENTITY_ROW_SCHEMA = 'x402.identity_row.v1';
 export const IDENTITY_ROW_CANON = 'chit402-jcs-v1';
@@ -137,11 +137,20 @@ function payloadObject(jws) {
   }
 }
 
-function signedJwsClaims(jws) {
-  if (typeof jws !== 'string') return null;
+function signedJwsClaims(jws, expectedTyp, jwk = null) {
+  if (typeof jws !== 'string' || jws.split('.').length !== 3) return null;
   const header = headerObject(jws);
   const claims = payloadObject(jws);
   if (!header || header.alg !== 'ES256' || !claims) return null;
+  if (typeof expectedTyp === 'string' && header.typ !== expectedTyp) return null;
+  if (jwk) {
+    try {
+      const verified = verifyJws(jws, jwk);
+      if (!verified || verified.valid !== true) return null;
+    } catch {
+      return null;
+    }
+  }
   return claims;
 }
 
@@ -149,32 +158,39 @@ function signedJwsClaims(jws) {
  * Signed receipt claims from the issuer JWS. Unsigned copies on the receipt
  * object are ignored. A missing JWS or a non-ES256 alg returns null.
  */
-export function signedReceiptClaims(receipt) {
+export function signedReceiptClaims(receipt, opts = {}) {
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
   const jws = receipt.issuer_signature && typeof receipt.issuer_signature.jws === 'string'
     ? receipt.issuer_signature.jws
     : null;
-  return signedJwsClaims(jws);
+  return signedJwsClaims(jws, 'chit402-receipt+jwt', opts.jwk || null);
 }
 
-export function signedBookClaims(receipt) {
+export function signedBookClaims(receipt, opts = {}) {
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
-  const book = receipt.book_chain && typeof receipt.book_chain === 'object' ? receipt.book_chain : null;
+  const book = receipt.book_chain && typeof receipt.book_chain === 'object' && !Array.isArray(receipt.book_chain)
+    ? receipt.book_chain
+    : null;
   const jws = book && book.issuer_signature && typeof book.issuer_signature.jws === 'string'
     ? book.issuer_signature.jws
     : null;
-  return signedJwsClaims(jws);
+  return signedJwsClaims(jws, 'chit402-book-seq+jwt', opts.jwk || null);
 }
 
-export function receiptJoinHash(receipt) {
-  const claims = signedReceiptClaims(receipt);
-  const book = signedBookClaims(receipt);
-  if (!claims || !book) return null;
-  const taskId = typeof claims.task_id === 'string' && claims.task_id ? claims.task_id : null;
-  if (typeof book.task_id === 'string' && book.task_id && taskId && book.task_id !== taskId) return null;
-  const rowHash = hex64(typeof book.row_hash === 'string' ? book.row_hash : '');
-  if (!taskId || !rowHash) return null;
-  return leafHashOf(taskId, rowHash);
+export function receiptJoinHash(receipt, opts = {}) {
+  try {
+    const claims = signedReceiptClaims(receipt, opts);
+    const book = signedBookClaims(receipt, opts);
+    if (!claims || !book) return null;
+    const taskId = typeof claims.task_id === 'string' && claims.task_id ? claims.task_id : null;
+    const bookTaskId = typeof book.task_id === 'string' && book.task_id ? book.task_id : null;
+    if (!taskId || !bookTaskId || bookTaskId !== taskId) return null;
+    const rowHash = hex64(typeof book.row_hash === 'string' ? book.row_hash : '');
+    if (!rowHash) return null;
+    return leafHashOf(taskId, rowHash);
+  } catch {
+    return null;
+  }
 }
 
 export function paymentKeyFromReceipt(receipt) {

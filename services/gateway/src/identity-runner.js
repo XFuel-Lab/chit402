@@ -111,12 +111,14 @@ function tokenIdOf(value) {
 export function signedErc8004AgentId(receipt) {
   const claims = signedReceiptClaims(receipt);
   if (!claims) return null;
-  return tokenIdOf(claims.erc8004_agent_id ?? claims.agent_id);
+  // PR 3 emits 0 rows until a receipt carries a signed erc8004_agent_id claim.
+  return tokenIdOf(claims.erc8004_agent_id);
 }
 
 export function signedMandateId(receipt) {
   const claims = signedReceiptClaims(receipt);
   if (!claims) return null;
+  // PR 3 emits 0 rows until a receipt carries a signed mandate_id claim.
   const candidate = claims.mandate_id;
   if (typeof candidate === 'string' && /^0x[0-9a-fA-F]{64}$/.test(candidate)) return candidate.toLowerCase();
   return null;
