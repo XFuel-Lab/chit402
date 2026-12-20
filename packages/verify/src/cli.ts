@@ -14,10 +14,11 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
-import { loadBundledIssuerHistory, type IssuerHistoryDocument } from './issuer-history.js';
+import { evaluateLineage } from './lineage-rows.js';
+import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
 import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
-import { attachIdentityVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
+import { attachIdentityVerdict, attachLineageVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
 
 const HELP = `
@@ -50,6 +51,8 @@ Flags:
   --served-salt <hex>       64 hex characters from the served salt header
   --identity-rows <file>    Identity rows (JSON array or x402.identity_bundle.v1). Checked only when this flag or a bundle is passed.
   --identity-policy <file>  chit402.identity_policy.v1. Without it, rows are informational. With it, the policy is enforced.
+  --lineage <file>          x402.lineage_bundle.v1. Checked only when this flag is passed. A receipt file, when given, must appear in the bundle.
+  --signed-head <file>      Signed tree head used with --lineage when a receipt has no embedded head.
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
@@ -115,6 +118,18 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--lineage') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--lineage needs a file';
+      i += 1;
+      continue;
+    }
+    if (arg === '--signed-head') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--signed-head needs a file';
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -133,6 +148,8 @@ function parseLocked(argv: string[]): {
   servedSalt: string | null;
   identityRowsFile: string | null;
   identityPolicyFile: string | null;
+  lineageFile: string | null;
+  signedHeadFile: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -146,6 +163,8 @@ function parseLocked(argv: string[]): {
     servedSalt: null as string | null,
     identityRowsFile: null as string | null,
     identityPolicyFile: null as string | null,
+    lineageFile: null as string | null,
+    signedHeadFile: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -166,6 +185,10 @@ function parseLocked(argv: string[]): {
       parsed.identityRowsFile = argv[++i];
     } else if (arg === '--identity-policy' && argv[i + 1]) {
       parsed.identityPolicyFile = argv[++i];
+    } else if (arg === '--lineage' && argv[i + 1]) {
+      parsed.lineageFile = argv[++i];
+    } else if (arg === '--signed-head' && argv[i + 1]) {
+      parsed.signedHeadFile = argv[++i];
     } else if (arg === '--offline') {
       parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
@@ -270,7 +293,8 @@ export async function runCli(): Promise<number> {
   if (removed === '--released needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-response needs a file') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
-  if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file') {
+  if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file'
+    || removed === '--lineage needs a file' || removed === '--signed-head needs a file') {
     return lockedError(jsonEarly, 1, removed, 'unreadable');
   }
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
@@ -286,14 +310,17 @@ export async function runCli(): Promise<number> {
     console.log(HELP);
     return 0;
   }
-  if (args.positionals.length === 0) {
+  if (args.signedHeadFile && !args.lineageFile) {
+    return lockedError(args.json, 1, '--signed-head requires --lineage', 'signature_invalid');
+  }
+  if (args.positionals.length === 0 && !args.lineageFile) {
     console.log(HELP);
     return 1;
   }
-  if (args.positionals.length !== 1) {
+  if (args.positionals.length > 1) {
     return lockedError(args.json, 1, 'removed in 0.4: pass one receipt id, url, or file', 'removed_flag');
   }
-  if (args.offline && classifyReceiptInput(args.positionals[0]) === 'url') {
+  if (args.positionals.length === 1 && args.offline && classifyReceiptInput(args.positionals[0]) === 'url') {
     return lockedError(args.json, 2, 'An http or https URL is not read in offline mode.', 'offline_url_input');
   }
 
@@ -335,6 +362,27 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     policyText = read.text;
   }
+  let lineageText: string | null = null;
+  let signedHeadText: string | null = null;
+  if (args.lineageFile) {
+    const read = readCapped(args.lineageFile, 2 * 1024 * 1024, 'lineage');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    lineageText = read.text;
+  }
+  if (args.signedHeadFile) {
+    const read = readCapped(args.signedHeadFile, 128 * 1024, 'signed-head');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    signedHeadText = read.text;
+  }
+  if (args.positionals.length === 0 && lineageText != null) {
+    return runStandaloneLineage({
+      json: args.json,
+      offline: args.offline,
+      lineageText,
+      signedHeadText,
+      issuerHistoryBytes,
+    });
+  }
   const local = localReceipt(args.positionals[0]);
   if (!rowsText && local.bundleRows) rowsText = local.bundleRows;
 
@@ -354,7 +402,7 @@ export async function runCli(): Promise<number> {
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
-  if (rowsText == null && policyText == null) return printLocked(outcome.verdict, args.json);
+  if (rowsText == null && policyText == null && lineageText == null) return printLocked(outcome.verdict, args.json);
 
   // This command does not pass settlement or settledPayer. Online wiring of those
   // two inputs is PR 3. evaluateIdentity already accepts both when a library caller supplies them.
@@ -373,31 +421,104 @@ export async function runCli(): Promise<number> {
       }
     }
   }
-  const identity = evaluateIdentity({
-    rowsText,
-    policyText,
-    receipt: local.receipt,
-    history: identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory),
-    offline: args.offline,
-  });
-  return printLocked(attachIdentityVerdict(outcome.verdict, identity), args.json);
+  const history = identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory);
+  let verdict = outcome.verdict;
+  if (rowsText != null || policyText != null) {
+    const identity = evaluateIdentity({
+      rowsText,
+      policyText,
+      receipt: local.receipt,
+      history,
+      offline: args.offline,
+    });
+    verdict = attachIdentityVerdict(verdict, identity);
+  }
+  if (lineageText != null) {
+    const lineage = await evaluateLineage({
+      bundleText: lineageText,
+      signedHeadText,
+      receipt: local.receipt,
+      history,
+      offline: args.offline,
+    });
+    verdict = attachLineageVerdict(verdict, lineage);
+  }
+  return printLocked(verdict, args.json);
 }
 
-function readCapped(path: string, max: number): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: 'unreadable', message: `Error reading identity file: ${message}` };
+    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : 'signed head file';
+    return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    return { ok: false, reason: 'identity_input_limit_exceeded', message: 'The identity input is too large.' };
+    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : 'lineage_input_limit_exceeded';
+    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : 'The identity input is too large.';
+    return { ok: false, reason, message };
   }
   if (utf8WasReplaced(bytes)) {
-    return { ok: false, reason: 'invalid_row_schema', message: 'The identity file is invalid.' };
+    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : 'invalid_row_schema';
+    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : 'The identity file is invalid.';
+    return { ok: false, reason, message };
   }
   return { ok: true, text: prepareExternalText(bytes).text };
+}
+
+async function runStandaloneLineage(input: {
+  json: boolean;
+  offline: boolean;
+  lineageText: string;
+  signedHeadText: string | null;
+  issuerHistoryBytes: string | null;
+}): Promise<number> {
+  const bundled = loadBundledIssuerHistory().document;
+  let suppliedHistory: IssuerHistoryDocument | null = null;
+  if (input.issuerHistoryBytes) {
+    const preparedHistory = prepareExternalText(input.issuerHistoryBytes);
+    if (preparedHistory.utf8Replaced || preparedHistory.scan.duplicate || preparedHistory.scan.loneSurrogate || preparedHistory.scan.unscannable) {
+      return lockedError(input.json, 1, 'The issuer-history document is invalid.', 'issuer_history_invalid');
+    }
+    let parsed: IssuerHistoryDocument;
+    try {
+      parsed = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
+    } catch {
+      return lockedError(input.json, 1, 'The issuer-history document is invalid.', 'issuer_history_invalid');
+    }
+    const signed = verifyIssuerHistoryDocument(parsed);
+    if (!signed.valid || !historyPrefixExtends(bundled, parsed)) {
+      return lockedError(input.json, 1, 'The issuer-history document is invalid.', 'issuer_history_invalid');
+    }
+    suppliedHistory = parsed;
+  }
+  const history = identityTrustHistory(bundled, suppliedHistory);
+  const lineage = await evaluateLineage({
+    bundleText: input.lineageText,
+    signedHeadText: input.signedHeadText,
+    history,
+    offline: input.offline,
+  });
+  const exit_code = lineage.result === 'invalid' ? 1 : lineage.result === 'incomplete' ? 2 : 0;
+  if (input.json) {
+    console.log(JSON.stringify({
+      exit_code,
+      result: exit_code === 0 ? 'verified' : exit_code === 1 ? 'invalid' : 'could_not_check',
+      reason: lineage.reason,
+      lineage,
+    }, null, 2));
+    return exit_code;
+  }
+  const headline = exit_code === 0 ? 'VERIFIED' : exit_code === 1 ? 'INVALID' : 'COULD_NOT_CHECK';
+  console.log(headline);
+  console.log(`Lineage: ${lineage.result}${lineage.reason ? ` (${lineage.reason})` : ''}`);
+  console.log(`completeness: ${lineage.completeness}`);
+  if (lineage.bound_later_edge_count !== 0) {
+    console.log('Some lineage edges were bound after settlement.');
+  }
+  return exit_code;
 }
 
 function localReceipt(positional: string): { receiptArg: string; receipt: unknown | null; bundleRows: string | null } {
