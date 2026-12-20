@@ -1590,7 +1590,9 @@ export async function createApp() {
     }
     // Off the money path. Native collected rows have no receipt_snapshot, so
     // identity reads must be queued before the snapshot early return.
-    if (receipt) {
+    // append starts this hook before the durable write. Schedule only when the
+    // book row is still indexed, so a failed persist cannot write sidecar rows.
+    if (receipt && entry?.task_id && usageSettled.findByTask(entry.task_id) === entry) {
       try {
         scheduleIdentityReads(receipt, entry);
       } catch {

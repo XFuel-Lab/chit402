@@ -164,12 +164,26 @@ export async function identityRpcCallAll(urls, method, params, opts = {}) {
   const list = parseRpcUrls(urls);
   if (list.length === 0 && typeof opts.rpcCall !== 'function') return fail('source_down');
   const targets = list.length > 0 ? list : [null];
-  const results = [];
+  const outcomes = [];
   for (const url of targets) {
-    const one = await identityRpcCall({ ...opts, url, method, params });
-    if (!one.ok) return one;
-    results.push(one.result);
+    outcomes.push(await identityRpcCall({ ...opts, url, method, params }));
   }
+  const failed = outcomes.filter((one) => !one.ok);
+  const succeeded = outcomes.filter((one) => one.ok);
+  if (failed.length > 0 && succeeded.length > 0) return fail('rpc_disagreement');
+  if (failed.length > 0) {
+    const reverted = failed.every((one) => one.reverted === true);
+    const plain = failed.every((one) => one.reverted !== true);
+    if (!reverted && !plain) return fail('rpc_disagreement');
+    if (reverted) {
+      const firstFail = failed[0];
+      return { ok: false, reason: firstFail.reason, reverted: true, error: firstFail.error };
+    }
+    const reasons = new Set(failed.map((one) => one.reason));
+    if (reasons.size > 1) return fail('rpc_disagreement');
+    return failed[0];
+  }
+  const results = succeeded.map((one) => one.result);
   const first = canonical(results[0]);
   if (first == null) return fail('source_down');
   for (let i = 1; i < results.length; i += 1) {
