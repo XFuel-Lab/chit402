@@ -102,7 +102,7 @@ export interface LineageReport {
   order_anomalies: Array<{ edge_id: string; parent_time: string; child_time: string }>;
   warnings: string[];
   max_depth: number;
-  spend_rollup_label: 'sum of included verified receipt gross amounts';
+  spend_rollup_label: 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments';
   spend_by_asset: Array<{
     chain_id: string;
     asset: string;
@@ -110,6 +110,9 @@ export interface LineageReport {
     receipt_count: number;
   }>;
 }
+
+const SPEND_ROLLUP_LABEL: LineageReport['spend_rollup_label'] =
+  'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments';
 
 export interface LineageEvaluationInput {
   bundleText?: string | null;
@@ -327,7 +330,7 @@ function emptyReport(result: LineageReport['result'], reason: string | null, ext
     order_anomalies: extra.order_anomalies ?? [],
     warnings: extra.warnings ?? [],
     max_depth: extra.max_depth ?? 0,
-    spend_rollup_label: 'sum of included verified receipt gross amounts',
+    spend_rollup_label: SPEND_ROLLUP_LABEL,
     spend_by_asset: extra.spend_by_asset ?? [],
   };
 }
@@ -1360,15 +1363,36 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (anomalies.length && !gap) gap = { exit: 2, reason: 'lineage_order_anomaly' };
 
   const spendMap = new Map<string, { chain_id: string; asset: string; total: bigint; count: number }>();
-  const seenSpend = new Set<string>();
+  const seenSpend = new Map<string, { asset: string; gross: string; payer: string | null }>();
   for (const hash of reach) {
     const node = nodes.get(hash);
     if (!node?.verified || !node.payment?.chainId || !node.payment.asset || node.payment.gross == null) continue;
-    const spendId = node.payment.txRef
-      ? `${node.payment.chainId}\n${node.payment.txRef}`
-      : hash;
-    if (seenSpend.has(spendId)) continue;
-    seenSpend.add(spendId);
+    if (node.payment.txRef) {
+      const spendId = `${node.payment.chainId}\n${node.payment.txRef}`;
+      const priorPay = seenSpend.get(spendId);
+      if (priorPay) {
+        const sameAsset = priorPay.asset === node.payment.asset;
+        const sameGross = BigInt(priorPay.gross) === BigInt(node.payment.gross);
+        if (!sameAsset || !sameGross) {
+          if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+          continue;
+        }
+        if (priorPay.payer == null || node.payment.payer == null) {
+          if (!gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
+          continue;
+        }
+        if (priorPay.payer !== node.payment.payer) {
+          if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+          continue;
+        }
+        continue;
+      }
+      seenSpend.set(spendId, {
+        asset: node.payment.asset,
+        gross: node.payment.gross,
+        payer: node.payment.payer,
+      });
+    }
     const key = `${node.payment.chainId}\n${node.payment.asset}`;
     const prior = spendMap.get(key) || { chain_id: node.payment.chainId, asset: node.payment.asset, total: 0n, count: 0 };
     prior.total += BigInt(node.payment.gross);

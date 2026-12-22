@@ -252,7 +252,7 @@ test('T1 multi-rail tree verifies offline with separate spend rows', async () =>
   const got = await run({ bundle: s.doc, history: s.history, receipt: s.parent });
   assert.equal(got.exit_code, 0, JSON.stringify(got));
   assert.equal(got.result, 'verified');
-  assert.equal(got.spend_rollup_label, 'sum of included verified receipt gross amounts');
+  assert.equal(got.spend_rollup_label, 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments');
   assert.equal(got.completeness, 'holder_assembled_partial');
   assert.equal(got.time_basis, 'issuer_issued_at_unanchored');
   assert.equal(got.spend_by_asset.length, 2);
@@ -1338,7 +1338,7 @@ function lineageReport(result, extra = {}) {
     order_anomalies: extra.order_anomalies ?? [],
     warnings: extra.warnings ?? [],
     max_depth: 0,
-    spend_rollup_label: 'sum of included verified receipt gross amounts',
+    spend_rollup_label: 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments',
     spend_by_asset: [],
     ...extra,
   };
@@ -2122,7 +2122,120 @@ test('standalone --lineage evaluates identity flags and fails closed on an inval
   const rowsBody = JSON.parse(rowsCli.stdout);
   assert.equal(typeof rowsBody.identity, 'object', rowsCli.stdout + rowsCli.stderr);
   assert.equal(rowsBody.identity.mode, 'informational');
+  assert.equal(rowsBody.identity.result, 'not_checked');
   assert.equal(rowsBody.lineage?.result, 'verified');
+
+  const rowsHuman = runCli(['--lineage', okFile, '--offline', '--identity-rows', rowsFile]);
+  assert.equal(rowsHuman.status, 0, rowsHuman.stdout + rowsHuman.stderr);
+  assert.match(rowsHuman.stdout, /Identity rows: not checked \(no receipt to join\)/);
+  assert.doesNotMatch(rowsHuman.stdout, /signatures and bindings checked/);
+});
+
+test('shared payment keys deduplicate or fail closed on conflict', async () => {
+  const s = scene();
+  const otherAsset = `0x${'11'.repeat(20)}`;
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const sharedTx = `0x${'aa'.repeat(32)}`;
+  const sharedRef = `base:${sharedTx}`;
+
+  const pair = async ({ childGross = '2000', childAsset = USDC, childPayer = PAYER, childPay } = {}) => {
+    const child = holder({
+      key: s.key,
+      taskId: s.childTask,
+      rowHash: '22'.repeat(32),
+      ref: sharedRef,
+      gross: childGross,
+      asset: childAsset,
+      payer: childPayer,
+      iat: IAT + 10,
+    });
+    const childHash = receiptLeafHash(s.childTask, '22'.repeat(32));
+    const edge = sealEdge(edgeBody({
+      edgeId: '0123456789abcdef0123456789abcdef',
+      parentHash: s.parentHash,
+      childHash,
+      parentTask: s.parentTask,
+      childTask: s.childTask,
+      parentPay: s.parentPay,
+      childPay: childPay ?? payKey({
+        tx: sharedTx,
+        asset: childAsset.toLowerCase(),
+        payer: childPayer.toLowerCase(),
+      }),
+    }), s.key);
+    return run({
+      bundle: bundle({
+        root: s.parentHash,
+        receipts: [wrap(s.parent, s.parentHash), wrap(child, childHash)],
+        edges: [edge],
+      }),
+      history: s.history,
+    });
+  };
+
+  const matched = await pair();
+  assert.equal(matched.exit_code, 0, JSON.stringify(matched));
+  assert.equal(matched.verified_receipt_count, 2);
+  assert.equal(matched.spend_by_asset.length, 1);
+  assert.equal(matched.spend_by_asset[0].total_gross_atomic, '2000');
+  assert.equal(matched.spend_by_asset[0].receipt_count, 1);
+  assert.equal(matched.spend_rollup_label, 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments');
+
+  const grossConflict = await pair({ childGross: '3000' });
+  assert.equal(grossConflict.exit_code, 1, JSON.stringify(grossConflict));
+  assert.equal(grossConflict.reason, 'lineage_payment_conflict');
+
+  const assetConflict = await pair({ childAsset: otherAsset });
+  assert.equal(assetConflict.exit_code, 1, JSON.stringify(assetConflict));
+  assert.equal(assetConflict.reason, 'lineage_payment_conflict');
+
+  const payerConflict = await pair({ childPayer: otherPayer });
+  assert.equal(payerConflict.exit_code, 1, JSON.stringify(payerConflict));
+  assert.equal(payerConflict.reason, 'lineage_payment_conflict');
+
+  const shellClaims = (taskId, leaf, issued) => ({
+    attested_at: '2024-06-01T00:03:00.000Z',
+    iss: 'chit402',
+    issued_at: issued,
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: '2000',
+      payee: `0x${'33'.repeat(20)}`,
+      rail: 'usdc',
+      ref: sharedRef,
+      settled_amount: '2000',
+    },
+    task_id: taskId,
+  });
+  const shellOf = (taskId, leaf, issued) => ({
+    schema: 'chit402.receipt_shell.v1',
+    task_id: taskId,
+    issued_at: issued,
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(taskId, leaf, issued)), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: leaf },
+  });
+  const parentShell = shellOf(s.parentTask, s.parentHash, '2024-06-01T00:01:00.000Z');
+  const childShell = shellOf(s.childTask, s.childHash, '2024-06-01T00:02:00.000Z');
+  const missingPayerEdge = sealEdge(edgeBody({
+    edgeId: '0123456789abcdef0123456789abcdef',
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: null,
+    childPay: null,
+  }), s.key);
+  const missingPayer = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childShell, s.childHash)],
+      edges: [missingPayerEdge],
+    }),
+    history: s.history,
+  });
+  assert.equal(missingPayer.exit_code, 2, JSON.stringify(missingPayer));
+  assert.equal(missingPayer.reason, 'lineage_payment_payer_not_checkable');
 });
 
 test('lineage branch matrix for schema, trust, payment, and head shapes', async () => {
