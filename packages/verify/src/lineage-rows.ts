@@ -1360,9 +1360,15 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (anomalies.length && !gap) gap = { exit: 2, reason: 'lineage_order_anomaly' };
 
   const spendMap = new Map<string, { chain_id: string; asset: string; total: bigint; count: number }>();
+  const seenSpend = new Set<string>();
   for (const hash of reach) {
     const node = nodes.get(hash);
     if (!node?.verified || !node.payment?.chainId || !node.payment.asset || node.payment.gross == null) continue;
+    const spendId = node.payment.txRef
+      ? `${node.payment.chainId}\n${node.payment.txRef}`
+      : hash;
+    if (seenSpend.has(spendId)) continue;
+    seenSpend.add(spendId);
     const key = `${node.payment.chainId}\n${node.payment.asset}`;
     const prior = spendMap.get(key) || { chain_id: node.payment.chainId, asset: node.payment.asset, total: 0n, count: 0 };
     prior.total += BigInt(node.payment.gross);

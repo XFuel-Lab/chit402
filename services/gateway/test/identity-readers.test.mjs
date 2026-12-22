@@ -1231,6 +1231,7 @@ describe('off money path runner', () => {
     const scheduleAt = serverSrc.indexOf('scheduleIdentityReads(receipt, entry)');
     const snapAt = serverSrc.indexOf('if (!snap || !receipt) return;');
     assert.equal(scheduleAt > 0 && snapAt > scheduleAt, true);
+    assert.equal(serverSrc.includes('usageSettled.findByTask(entry.task_id) === entry'), true);
     void logs;
     void orig;
   });
@@ -1542,6 +1543,65 @@ describe('round 2 mutant and branch coverage', () => {
       const offAppend = await offLedger.append(offReceipt, { agentId: 12 });
       assert.equal(offAppend.ok, true);
       assert.equal(Object.prototype.hasOwnProperty.call(offAppend.entry, 'receipt_snapshot'), false);
+      await new Promise((resolve) => setImmediate(resolve));
+      await _drainIdentityRunnerForTest(1000);
+      assert.equal(identityRunnerStats().scheduled, 0);
+      assert.equal(identityRunnerStats().rpcCalls, 0);
+      assert.equal(rpcCalls, 0);
+    } finally {
+      setReceiptBoundHook(null);
+      for (const key of Object.keys(enabled)) {
+        if (prev[key] === undefined) delete process.env[key];
+        else process.env[key] = prev[key];
+      }
+      _resetIdentityRunnerForTest();
+    }
+  });
+
+  test('a failed book persist does not schedule identity reads', async () => {
+    const receipt = nativeCollectedReceipt({
+      task_id: 'xfuel-00000000-0000-4000-8000-0000000000c1',
+    });
+    receipt.task_id = 'xfuel-00000000-0000-4000-8000-0000000000c1';
+    const dir = mkdtempSync(path.join(tmpdir(), 'identity-persist-'));
+    const enabled = {
+      CHIT_IDENTITY_ROWS_ENABLED: 'true',
+      CHIT_IDENTITY_ROWS_DIR: sidecarDir,
+      CHIT_IDENTITY_ERC8004_REGISTRY: REGISTRY,
+      CHIT_IDENTITY_MANDATE_CONTRACT: MANDATE,
+      CHIT_IDENTITY_POLICY_HASH: POLICY,
+    };
+    const prev = { ...process.env };
+    Object.assign(process.env, enabled);
+    let rpcCalls = 0;
+    const rpcCall = mockRpc({ wallet: PAYER, mandate: { payer: PAYER } });
+    let ledger;
+    setReceiptBoundHook(async (boundReceipt, entry) => {
+      await Promise.resolve();
+      if (boundReceipt && entry?.task_id && ledger?.findByTask(entry.task_id) === entry) {
+        scheduleIdentityReads(boundReceipt, entry, {
+          env: process.env,
+          rpcCall: async (...args) => {
+            rpcCalls += 1;
+            return rpcCall(...args);
+          },
+          sign: testSign,
+          dir: sidecarDir,
+        });
+      }
+    });
+    try {
+      _resetIdentityRunnerForTest();
+      ledger = new UsageSettledLedger({ dir, persist: true });
+      await ledger.ready;
+      const file = path.join(dir, 'usage-settled.jsonl');
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+      fs.mkdirSync(file);
+      await assert.rejects(
+        () => ledger.append(receipt, { agentId: 31 }),
+        (err) => err && err.code === 'persist_failed',
+      );
+      assert.equal(ledger.findByTask(receipt.task_id), null);
       await new Promise((resolve) => setImmediate(resolve));
       await _drainIdentityRunnerForTest(1000);
       assert.equal(identityRunnerStats().scheduled, 0);
@@ -2789,6 +2849,67 @@ describe('round 2 surviving mutant kills', () => {
     assert.equal(identityRunnerStats().active > 0, true);
     await _drainIdentityRunnerForTest(2000);
     assert.equal(identityRunnerStats().active, 0);
+  });
+
+  test('divergent RPC reverts are rpc_disagreement in either URL order', async () => {
+    async function rpcNode(ethCall) {
+      return localServer(async (req, res) => {
+        const body = await readJson(req);
+        res.setHeader('content-type', 'application/json');
+        if (body.method === 'eth_chainId') return res.end(rpcOk(body.id, '0x2105'));
+        if (body.method === 'eth_getTransactionReceipt') return res.end(rpcOk(body.id, txReceipt()));
+        if (body.method === 'eth_getBlockByHash') return res.end(rpcOk(body.id, blockResult()));
+        if (body.method === 'eth_call') return ethCall(body, res);
+        res.end(rpcOk(body.id, null));
+      });
+    }
+    const stateNode = await rpcNode((body, res) => {
+      const data = String(body.params?.[0]?.data || '');
+      if (data.startsWith(registryIface.getFunction('ownerOf').selector)) {
+        return res.end(rpcOk(body.id, addrWord(PAYER)));
+      }
+      if (data.startsWith(registryIface.getFunction('getAgentWallet').selector)) {
+        return res.end(rpcOk(body.id, addrWord(PAYER)));
+      }
+      if (data.startsWith(mandateIface.getFunction('getMandate').selector)) {
+        return res.end(rpcOk(body.id, encodeMandate({ payer: PAYER })));
+      }
+      return res.end(rpcOk(body.id, '0x'));
+    });
+    const revertNode = await rpcNode((body, res) => {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: 3, message: 'execution reverted' } }));
+    });
+    try {
+      for (const urls of [[revertNode.url, stateNode.url], [stateNode.url, revertNode.url]]) {
+        const registry = await observeErc8004(observeBase({
+          registry: REGISTRY, agent_id: AGENT_8004,
+        }), { rpcUrls: urls, timeoutMs: 400 });
+        assert.equal(registry.verdict, 'unverified', JSON.stringify(registry));
+        assert.equal(registry.reason, 'rpc_disagreement');
+        const mandate = await observeMandate(observeBase({
+          contract: MANDATE, mandate_id: MANDATE_ID,
+        }), { rpcUrls: urls, timeoutMs: 400 });
+        assert.equal(mandate.verdict, 'unverified', JSON.stringify(mandate));
+        assert.equal(mandate.reason, 'rpc_disagreement');
+      }
+      const bothRevert = await observeErc8004(observeBase({
+        registry: REGISTRY, agent_id: AGENT_8004,
+      }), { rpcUrls: [revertNode.url, revertNode.url], timeoutMs: 400 });
+      assert.equal(bothRevert.verdict, 'fails');
+      assert.equal(bothRevert.reason, 'registration_absent');
+      const splitCall = await identityRpcCallAll(
+        [revertNode.url, stateNode.url],
+        'eth_call',
+        [{ to: REGISTRY, data: registryIface.encodeFunctionData('ownerOf', [AGENT_8004]) }, { blockHash: BLOCK_HASH }],
+        { timeoutMs: 400 },
+      );
+      assert.equal(splitCall.ok, false);
+      assert.equal(splitCall.reason, 'rpc_disagreement');
+      assert.equal(splitCall.reverted, undefined);
+    } finally {
+      await stateNode.close();
+      await revertNode.close();
+    }
   });
 });
 
