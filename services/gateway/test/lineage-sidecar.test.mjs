@@ -379,11 +379,13 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
   test('T14 ownership isolation, dual-possession refusal, correction rows, and gateway timing', async () => {
     process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
     const headers = { 'x-xfuel-session': bookA.session };
+    _resetLineageSidecarOpenLogForTest();
     const foreignChild = await postJson(`${base}/v1/agents/${bookA.agentId}/book/lineage/link`, {
       child_task_id: parentB.taskId,
       parent_task_id: parentA.taskId,
       relation: 'delegated_spend',
     }, headers);
+    assert.deepEqual(_lineageSidecarOpenLogForTest(), []);
     const missingChild = await postJson(`${base}/v1/agents/${bookA.agentId}/book/lineage/link`, {
       child_task_id: 'xfuel-lineage-missing',
       parent_task_id: parentA.taskId,
@@ -394,6 +396,7 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(missingChild.status, 403);
     assert.equal(missingChild.text, OWNERSHIP);
 
+    _resetLineageSidecarOpenLogForTest();
     const foreignParent = await postJson(`${base}/v1/agents/${bookA.agentId}/book/lineage/link`, {
       child_task_id: childA.taskId,
       parent_task_id: parentB.taskId,
@@ -401,6 +404,7 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     }, headers);
     assert.equal(foreignParent.status, 403);
     assert.equal(foreignParent.text, OWNERSHIP);
+    assert.deepEqual(_lineageSidecarOpenLogForTest(), []);
 
     const exportForeign = await grab(
       `${base}/v1/agents/${bookA.agentId}/book/export?format=lineage&task_id=${parentB.taskId}`,
@@ -545,11 +549,15 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(JSON.stringify(edge).includes(parentA.taskId), false);
     assert.equal(Object.prototype.hasOwnProperty.call(edge.parent, 'agent_id'), false);
 
+    _resetLineageSidecarOpenLogForTest();
     const childExport = await grab(
       `${base}/v1/agents/${bookB.agentId}/book/export?format=lineage&task_id=${childB.taskId}`,
       { 'x-xfuel-session': bookB.session },
     );
     assert.equal(childExport.status, 200, childExport.text);
+    const childOpens = _lineageSidecarOpenLogForTest().join('\n');
+    assert.equal(childOpens.includes(`${bookA.agentId}.jsonl`), false);
+    assert.equal(childOpens.includes(`${bookA.agentId}.bookref`), false);
     const bundle = JSON.parse(childExport.text);
     assert.equal(bundle.schema, 'x402.lineage_bundle.v1');
     assert.equal(bundle.opaque_nodes.length, 1);
@@ -872,18 +880,21 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(src.includes('lineageOf'), false);
 
     const emptyDir = mkdtempSync(path.join(tmpdir(), 'lineage-empty-'));
+    const missingDir = path.join(emptyDir, 'missing-lineage');
     const prev = process.env.CHIT_LINEAGE_ROWS_DIR;
-    process.env.CHIT_LINEAGE_ROWS_DIR = emptyDir;
-    const read = readLineageSidecar(bookA.agentId, { dir: emptyDir, env: ENABLED });
+    process.env.CHIT_LINEAGE_ROWS_DIR = missingDir;
+    const read = readLineageSidecar(bookA.agentId, { dir: missingDir, env: ENABLED });
     assert.equal(read.ok, true);
     assert.deepEqual(read.rows, []);
-    assert.equal(fs.existsSync(emptyDir) && fs.readdirSync(emptyDir).length > 0, false);
+    assert.equal(fs.existsSync(missingDir), false);
     const exported = await grab(
       `${base}/v1/agents/${bookB.agentId}/book/export?format=lineage&task_id=${parentB.taskId}`,
       { 'x-xfuel-session': bookB.session },
     );
+    const created = fs.existsSync(missingDir);
     process.env.CHIT_LINEAGE_ROWS_DIR = prev;
     assert.equal(exported.status, 200, exported.text);
+    assert.equal(created, false);
 
     const ignore = spawnSync('git', ['check-ignore', '-q', 'data/lineage-rows/1.jsonl'], {
       cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
@@ -913,12 +924,42 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     fs.chmodSync(tornDir, 0o700);
     fs.writeFileSync(fileOf(tornDir, '2', 'jsonl'), '{"schema":"x402.lineage_row.v1"', { mode: 0o600 });
     assert.equal(readLineageSidecar('2', { dir: tornDir, env: ENABLED }).corrupt, true);
+    const validLine = fs.readFileSync(fileOf(sidecarDir, bookA.agentId, 'jsonl'), 'utf8').trim().split('\n')[0];
+    fs.writeFileSync(fileOf(tornDir, bookA.agentId, 'jsonl'), validLine, { mode: 0o600 });
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: tornDir, env: ENABLED }).corrupt, true);
     fs.writeFileSync(fileOf(tornDir, '2', 'jsonl'), '{}\n');
     assert.equal(readLineageSidecar('2', { dir: tornDir, env: ENABLED }).corrupt, true);
     fs.writeFileSync(fileOf(tornDir, '2', 'jsonl'), Buffer.from([0xff, 0x0a]));
     assert.equal(readLineageSidecar('2', { dir: tornDir, env: ENABLED }).corrupt, true);
+    const utfRow = JSON.parse(validLine);
+    const utfText = `${JSON.stringify(utfRow).replace(utfRow.child.task_id, `${utfRow.child.task_id}`)}\n`;
+    const utfBuf = Buffer.from(utfText, 'utf8');
+    const taskAt = utfBuf.indexOf(Buffer.from(utfRow.child.task_id, 'utf8'));
+    utfBuf[taskAt] = 0xff;
+    fs.writeFileSync(fileOf(tornDir, bookA.agentId, 'jsonl'), utfBuf, { mode: 0o600 });
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: tornDir, env: ENABLED }).corrupt, true);
     fs.writeFileSync(fileOf(tornDir, '2', 'jsonl'), '{"schema":"x402.lineage_row.v1","schema":"x"}\n');
     assert.equal(readLineageSidecar('2', { dir: tornDir, env: ENABLED }).corrupt, true);
+    const dupLine = validLine.replace('"schema":"x402.lineage_row.v1"', '"schema":"x402.lineage_row.v1","schema":"x402.lineage_row.v1"');
+    fs.writeFileSync(fileOf(tornDir, bookA.agentId, 'jsonl'), `${dupLine}\n`, { mode: 0o600 });
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: tornDir, env: ENABLED }).corrupt, true);
+    const shortFs = {
+      ...fs,
+      constants: fs.constants,
+      lstatSync: (...args) => fs.lstatSync(...args),
+      openSync: (...args) => fs.openSync(...args),
+      fstatSync: (...args) => fs.fstatSync(...args),
+      closeSync: (...args) => fs.closeSync(...args),
+      readSync: (fd, buf, off, len, pos) => {
+        const first = Buffer.from(`${validLine}\n`, 'utf8');
+        if (off >= first.length) return 0;
+        const n = Math.min(len, first.length - off);
+        first.copy(buf, off, off, off + n);
+        return n;
+      },
+    };
+    fs.writeFileSync(fileOf(tornDir, bookA.agentId, 'jsonl'), `${validLine}\n${validLine}\n`, { mode: 0o600 });
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: tornDir, env: ENABLED, fs: shortFs }).corrupt, true);
 
     const journal = fileOf(sidecarDir, bookA.agentId, 'jsonl');
     assert.equal(fs.statSync(sidecarDir).mode & 0o777, LINEAGE_SIDECAR_DIR_MODE);
@@ -1028,6 +1069,8 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
 
   test('T18 export writes nothing extra, strips unsigned parent fields, and public surfaces stay clean', async () => {
     process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    parentA.task.parent_ref = parentA.taskId;
+    parentA.task.lineage = { unsigned: true };
     const before = mtimesUnder(sidecarDir);
     const ledger = lateIssueLedger();
     const snapBefore = JSON.stringify(ledger.findByTask(childA.taskId));

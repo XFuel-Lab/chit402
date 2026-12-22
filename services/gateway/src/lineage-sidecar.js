@@ -511,7 +511,7 @@ function readRegularFile(fsImpl, file) {
     if (off < buf.length) return { corrupt: true };
     let text;
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, off));
     } catch (err) {
       if (err instanceof TypeError) return { corrupt: true };
       throw err;
@@ -929,6 +929,12 @@ export async function loadStoredHolderReceipt(taskId, deps = {}) {
   if (receipt.issuer_signature.jws !== storedJwsOf(task)) return null;
   if (entry?.book_chain) receipt.book_chain = cloneJson(entry.book_chain);
   if (entry?.row_hash) receipt.row_hash = entry.row_hash;
+  if (task && Object.prototype.hasOwnProperty.call(task, 'parent_ref') && !Object.prototype.hasOwnProperty.call(receipt, 'parent_ref')) {
+    receipt.parent_ref = cloneJson(task.parent_ref);
+  }
+  if (task && Object.prototype.hasOwnProperty.call(task, 'lineage') && !Object.prototype.hasOwnProperty.call(receipt, 'lineage')) {
+    receipt.lineage = cloneJson(task.lineage);
+  }
   return receipt;
 }
 

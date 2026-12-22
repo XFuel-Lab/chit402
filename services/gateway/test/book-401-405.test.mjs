@@ -422,11 +422,11 @@ test('library book reads still return a null 401 body', async () => {
   assert.equal(exported.body, null);
 });
 
-test('401 hint is referenced at the four book and export sites; llms files are unchanged', () => {
+test('401 hint is referenced at the book, export, and lineage link sites; llms files are unchanged', () => {
   const src = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const hits = src.split('\n').filter((line) => line.includes('BOOK_POSSESSION_REQUIRED_BODY'));
-  assert.equal(hits.length, 5, hits.join('\n'));
-  assert.equal(hits.filter((line) => line.includes('sendBookPossessionRequired')).length, 4);
+  assert.equal(hits.length, 6, hits.join('\n'));
+  assert.equal(hits.filter((line) => line.includes('sendBookPossessionRequired')).length, 5);
   assert.equal(hits.filter((line) => line.includes("from './agent-book.js'")).length, 1);
 
   const start = src.indexOf('const LLMS_TXT = `');
@@ -558,6 +558,8 @@ test('router walk: POST-only book routes match BOOK_POST_ONLY_SUBROUTES', () => 
   const seen = new Set(routes.map((r) => r.path).filter((p) => typeof p === 'string' && p.startsWith('/v1/agents/:agent_id/book/')));
   for (const pathName of seen) {
     if (has(pathName, 'post') && !has(pathName, 'get') && !has(pathName, 'head')) {
+      // Flag-off lineage link must look like an unmatched route, so GET stays 404 rather than 405.
+      if (pathName === '/v1/agents/:agent_id/book/lineage/link') continue;
       assert.ok(BOOK_POST_ONLY_SUBROUTES.includes(pathName), pathName);
     }
   }
