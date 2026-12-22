@@ -169,6 +169,23 @@ import {
   loadIdentityExport,
   queryIncludesIdentity,
 } from './identity-sidecar.js';
+import {
+  BOOK_OWNERSHIP_REQUIRED,
+  INVALID_LINEAGE_REQUEST,
+  LINEAGE_EXPORT_POST_REFUSED,
+  SIDECAR_CORRUPT_BODY,
+  UNMATCHED_NOT_FOUND,
+  bodyHasCredentialKeys,
+  canonicalAgentId as canonicalLineageAgentId,
+  classifyLinkBody,
+  exportLineageBundle,
+  headerPossession,
+  lineageRowsEnabled,
+  linkLineageEdge,
+  parentHeaderPossession,
+  queryFormatIsLineage,
+  requestWantsLineageExport,
+} from './lineage-sidecar.js';
 import { scheduleIdentityReads } from './identity-runner.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
@@ -5439,6 +5456,29 @@ export async function createApp() {
     return res.end(payload);
   }
 
+  function sendLineageFixed(res, status, body) {
+    return sendIdentityFixed(res, status, body);
+  }
+
+  function lineageReceiptDeps(req) {
+    return {
+      ledger: usageSettled,
+      findTask: (taskId) => {
+        try {
+          return _findTask(getAIListener(), taskId);
+        } catch {
+          return null;
+        }
+      },
+      baseUrl: baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts),
+      signingSecret: config.receipts?.signingSecret,
+    };
+  }
+
+  function lineageSidecarOpts() {
+    return { env: process.env };
+  }
+
   function bookReadDeps(weekly = false) {
     return {
       ledger: usageSettled,
@@ -5785,6 +5825,27 @@ export async function createApp() {
       }
 
       const format = req.query.format || 'csv';
+      if (queryFormatIsLineage(req) && lineageRowsEnabled(process.env)) {
+        if (canonicalLineageAgentId(req.params.agent_id) == null) {
+          return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);
+        }
+        const taskId = typeof req.query.task_id === 'string' ? req.query.task_id : '';
+        const exported = await exportLineageBundle({
+          agentId: req.params.agent_id,
+          taskId,
+          ledger: usageSettled,
+          receiptDeps: lineageReceiptDeps(req),
+          opts: lineageSidecarOpts(),
+        });
+        if (!exported.ok) {
+          if (exported.body) return sendLineageFixed(res, exported.status, exported.body);
+          return res.status(exported.status || 500).end();
+        }
+        res.set('Cache-Control', 'private, no-store');
+        res.vary('X-XFuel-Session');
+        res.vary('X-XFuel-Book-Proof');
+        return res.status(200).json(exported.bundle);
+      }
       const limit = req.query.limit;
       const baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
       const result = await exportAgentBook(id, {
@@ -5854,6 +5915,10 @@ export async function createApp() {
         return res.status(403).end();
       }
 
+      if (lineageRowsEnabled(process.env) && requestWantsLineageExport(req)) {
+        return sendLineageFixed(res, 400, LINEAGE_EXPORT_POST_REFUSED);
+      }
+
       const format = body.format || req.query.format || 'csv';
       const limit = body.limit ?? req.query.limit;
       const baseUrl = baseUrlFromReq(req, config.service.publicBaseUrl, config.service.publicHosts);
@@ -5886,6 +5951,91 @@ export async function createApp() {
       return res.send(result.body);
     } catch (err) {
       return sendPublicInternal(res, err, 'book export post error', 'book_export_failed', req);
+    }
+  });
+
+  // POST /v1/agents/:agent_id/book/lineage/link — possession-gated signed edge
+  app.post('/v1/agents/:agent_id/book/lineage/link', privateNoStore({
+    vary: ['X-XFuel-Parent-Session', 'X-XFuel-Parent-Book-Proof'],
+  }), async (req, res) => {
+    try {
+      if (!lineageRowsEnabled(process.env)) {
+        res.set('Cache-Control', 'private, no-store');
+        return res.status(404).json(UNMATCHED_NOT_FOUND);
+      }
+      const claim = headerPossession(req);
+      if (!claim.session && !claim.proof) {
+        return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
+      }
+      const idNum = Number(req.params.agent_id);
+      const checked = verifyBook({ agentId: idNum, window: 50, session: claim.session, proof: claim.proof });
+      if (!checked || checked.checked !== true || checked.valid !== true) {
+        return res.status(403).end();
+      }
+      if (canonicalLineageAgentId(req.params.agent_id) == null) {
+        return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);
+      }
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const childTaskId = typeof body.child_task_id === 'string' ? body.child_task_id : '';
+      const childEntry = usageSettled.findByTask(childTaskId);
+      if (!childEntry || Number(childEntry.agent_id) !== Number(req.params.agent_id)) {
+        return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);
+      }
+      if (bodyHasCredentialKeys(body)) {
+        return sendLineageFixed(res, 400, INVALID_LINEAGE_REQUEST);
+      }
+      const parentClaim = parentHeaderPossession(req);
+      const parentHeadersPresent = !!(parentClaim.session || parentClaim.proof);
+      const shape = classifyLinkBody(body, req.params.agent_id, parentHeadersPresent);
+      if (!shape.ok) {
+        return sendLineageFixed(res, 400, INVALID_LINEAGE_REQUEST);
+      }
+      if (shape.form === 'same_book') {
+        const parentEntry = usageSettled.findByTask(String(body.parent_task_id));
+        if (!parentEntry || Number(parentEntry.agent_id) !== Number(req.params.agent_id)) {
+          return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);
+        }
+      }
+      if (shape.form === 'dual_possession') {
+        if (!parentClaim.session && !parentClaim.proof) {
+          return res.status(403).end();
+        }
+        const parentAgentRaw = String(body.parent_agent_id);
+        const parentChecked = verifyBook({
+          agentId: Number(parentAgentRaw),
+          window: 50,
+          session: parentClaim.session,
+          proof: parentClaim.proof,
+        });
+        if (!parentChecked || parentChecked.checked !== true || parentChecked.valid !== true) {
+          return res.status(403).end();
+        }
+        const parentEntry = usageSettled.findByTask(String(body.parent_task_id));
+        if (!parentEntry || Number(parentEntry.agent_id) !== Number(parentAgentRaw)) {
+          return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);
+        }
+      }
+      const linked = await linkLineageEdge({
+        agentId: req.params.agent_id,
+        childTaskId,
+        relation: body.relation,
+        form: shape.form,
+        parentTaskId: body.parent_task_id,
+        parentAgentId: body.parent_agent_id,
+        parentReceiptHash: body.parent_receipt_hash,
+        ledger: usageSettled,
+        receiptDeps: lineageReceiptDeps(req),
+        opts: lineageSidecarOpts(),
+      });
+      if (!linked.ok) {
+        if (linked.body) return sendLineageFixed(res, linked.status, linked.body);
+        if (linked.error === 'sidecar_corrupt') return sendLineageFixed(res, 500, SIDECAR_CORRUPT_BODY);
+        if (linked.status === 403) return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);
+        return sendLineageFixed(res, linked.status || 500, { error: linked.error || 'sidecar_unavailable' });
+      }
+      return sendLineageFixed(res, linked.status, linked.row);
+    } catch (err) {
+      return sendPublicInternal(res, err, 'book lineage link error', 'book_lineage_link_failed', req);
     }
   });
 

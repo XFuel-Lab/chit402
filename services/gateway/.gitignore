@@ -71,3 +71,6 @@ secrets/
 
 # Holder-private identity sidecar rows. Never commit these.
 /data/identity-rows/
+
+# Holder-private signed lineage sidecar rows. Never commit these.
+/data/lineage-rows/
