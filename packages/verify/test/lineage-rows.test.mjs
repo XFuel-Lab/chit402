@@ -2131,6 +2131,128 @@ test('standalone --lineage evaluates identity flags and fails closed on an inval
   assert.doesNotMatch(rowsHuman.stdout, /signatures and bindings checked/);
 });
 
+test('standalone lineage and identity exit and reason precedence', () => {
+  const shell = corpusShell();
+  const okFile = writeTemp('precedence-ok.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const bad = structuredClone(shell);
+  bad.inclusion.leaf_hash = `${bad.inclusion.leaf_hash.slice(0, 63)}${bad.inclusion.leaf_hash.endsWith('0') ? '1' : '0'}`;
+  const invalidFile = writeTemp('precedence-invalid.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bad, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const bare = structuredClone(shell);
+  delete bare.public_attestation;
+  const incompleteFile = writeTemp('precedence-incomplete.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bare, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const invalidRows = writeTemp('precedence-bad-rows.json', [{ schema: 'x402.identity_row.v1' }]);
+  const invalidPolicy = writeTemp('precedence-bad-policy.json', {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+  });
+  const policyBody = {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+    canon: 'chit402-jcs-v1',
+    issued_at: '2024-06-01T00:00:00Z',
+    effective_position: {
+      form: 'evm_state',
+      chain_id: 'eip155:8453',
+      block_number: 1,
+      block_hash: `0x${'33'.repeat(32)}`,
+    },
+    combination_rule: 'all_required',
+    reject_unknown_rows: true,
+    require_chain_recompute: false,
+    trusted_row_kids: [],
+    required_sources: [{ kind: 'erc8004_registry', id: `eip155:8453:0x${'11'.repeat(20)}`, max_lag_blocks: 5 }],
+    optional_sources: [],
+  };
+  const policyHash = sha256(jcsCanonicalize(policyBody));
+  const validPolicy = writeTemp('precedence-policy.json', {
+    ...policyBody,
+    policy_hash: policyHash,
+    principal_signature: null,
+  });
+  const emptyRows = writeTemp('precedence-rows.json', []);
+
+  const run = (args) => {
+    const out = runCli([...args, '--offline', '--json']);
+    const body = JSON.parse(out.stdout);
+    return { status: out.status, body, text: out.stdout + out.stderr };
+  };
+
+  const verifiedInfo = run(['--lineage', okFile, '--identity-rows', emptyRows]);
+  assert.equal(verifiedInfo.status, 0, verifiedInfo.text);
+  assert.equal(verifiedInfo.body.exit_code, 0);
+  assert.equal(verifiedInfo.body.reason, null);
+  assert.equal(verifiedInfo.body.lineage.result, 'verified');
+  assert.equal(verifiedInfo.body.identity.result, 'not_checked');
+
+  const verifiedInvalidRows = run(['--lineage', okFile, '--identity-rows', invalidRows]);
+  assert.equal(verifiedInvalidRows.status, 1, verifiedInvalidRows.text);
+  assert.equal(verifiedInvalidRows.body.exit_code, 1);
+  assert.equal(verifiedInvalidRows.body.reason, 'invalid_row_schema');
+  assert.equal(verifiedInvalidRows.body.lineage.result, 'verified');
+  assert.equal(verifiedInvalidRows.body.identity.reason, 'invalid_row_schema');
+
+  const verifiedInvalidPolicy = run(['--lineage', okFile, '--identity-policy', invalidPolicy]);
+  assert.equal(verifiedInvalidPolicy.status, 1, verifiedInvalidPolicy.text);
+  assert.equal(verifiedInvalidPolicy.body.reason, 'invalid_policy');
+  assert.equal(verifiedInvalidPolicy.body.lineage.result, 'verified');
+
+  const verifiedPolicyGap = run(['--lineage', okFile, '--identity-policy', validPolicy]);
+  assert.equal(verifiedPolicyGap.status, 2, verifiedPolicyGap.text);
+  assert.equal(verifiedPolicyGap.body.exit_code, 2);
+  assert.equal(verifiedPolicyGap.body.reason, 'missing_required_source');
+  assert.equal(verifiedPolicyGap.body.lineage.result, 'verified');
+  assert.equal(verifiedPolicyGap.body.identity.result, 'unverified');
+
+  const invalidInfo = run(['--lineage', invalidFile, '--identity-rows', emptyRows]);
+  assert.equal(invalidInfo.status, 1, invalidInfo.text);
+  assert.equal(invalidInfo.body.lineage.result, 'invalid');
+  assert.equal(invalidInfo.body.reason, invalidInfo.body.lineage.reason);
+
+  const invalidAndInvalid = run(['--lineage', invalidFile, '--identity-rows', invalidRows]);
+  assert.equal(invalidAndInvalid.status, 1, invalidAndInvalid.text);
+  assert.equal(invalidAndInvalid.body.exit_code, 1);
+  assert.equal(invalidAndInvalid.body.lineage.result, 'invalid');
+  assert.equal(invalidAndInvalid.body.identity.reason, 'invalid_row_schema');
+  assert.equal(invalidAndInvalid.body.reason, invalidAndInvalid.body.lineage.reason);
+  assert.notEqual(invalidAndInvalid.body.reason, 'invalid_row_schema');
+
+  const invalidAndPolicy = run(['--lineage', invalidFile, '--identity-policy', validPolicy]);
+  assert.equal(invalidAndPolicy.status, 1, invalidAndPolicy.text);
+  assert.equal(invalidAndPolicy.body.reason, invalidAndPolicy.body.lineage.reason);
+  assert.equal(invalidAndPolicy.body.identity.reason, 'missing_required_source');
+
+  const incompleteInfo = run(['--lineage', incompleteFile, '--identity-rows', emptyRows]);
+  assert.equal(incompleteInfo.status, 2, incompleteInfo.text);
+  assert.equal(incompleteInfo.body.lineage.result, 'incomplete');
+  assert.equal(incompleteInfo.body.reason, incompleteInfo.body.lineage.reason);
+
+  const incompleteAndInvalid = run(['--lineage', incompleteFile, '--identity-rows', invalidRows]);
+  assert.equal(incompleteAndInvalid.status, 1, incompleteAndInvalid.text);
+  assert.equal(incompleteAndInvalid.body.exit_code, 1);
+  assert.equal(incompleteAndInvalid.body.reason, 'invalid_row_schema');
+  assert.equal(incompleteAndInvalid.body.lineage.result, 'incomplete');
+
+  const incompleteAndPolicy = run(['--lineage', incompleteFile, '--identity-policy', validPolicy]);
+  assert.equal(incompleteAndPolicy.status, 2, incompleteAndPolicy.text);
+  assert.equal(incompleteAndPolicy.body.exit_code, 2);
+  assert.equal(incompleteAndPolicy.body.lineage.result, 'incomplete');
+  assert.equal(incompleteAndPolicy.body.identity.reason, 'missing_required_source');
+  assert.equal(incompleteAndPolicy.body.reason, incompleteAndPolicy.body.lineage.reason);
+  assert.notEqual(incompleteAndPolicy.body.reason, 'missing_required_source');
+});
+
 test('shared payment keys deduplicate or fail closed on conflict', async () => {
   const s = scene();
   const otherAsset = `0x${'11'.repeat(20)}`;

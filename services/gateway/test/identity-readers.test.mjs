@@ -2911,6 +2911,86 @@ describe('round 2 surviving mutant kills', () => {
       await revertNode.close();
     }
   });
+
+  test('mixed RPC failures across URLs are rpc_disagreement', async () => {
+    async function rpcNode(handler) {
+      return localServer(async (req, res) => {
+        const body = await readJson(req);
+        res.setHeader('content-type', 'application/json');
+        if (body.method === 'eth_chainId') return res.end(rpcOk(body.id, '0x2105'));
+        if (body.method === 'eth_getTransactionReceipt') return res.end(rpcOk(body.id, txReceipt()));
+        if (body.method === 'eth_getBlockByHash') return res.end(rpcOk(body.id, blockResult()));
+        if (body.method === 'eth_call') return handler(body, res, req);
+        res.end(rpcOk(body.id, null));
+      });
+    }
+    const okNode = await rpcNode((body, res) => {
+      res.end(rpcOk(body.id, addrWord(PAYER)));
+    });
+    const revertNode = await rpcNode((body, res) => {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: 3, message: 'execution reverted' } }));
+    });
+    const downNode = await localServer((_req, res) => {
+      res.statusCode = 503;
+      res.end('no');
+    });
+    const hangNode = await localServer(() => {});
+    const resetNode = await localServer((req) => {
+      req.socket.destroy();
+    });
+    const call = (urls, timeoutMs = 250) => identityRpcCallAll(
+      urls,
+      'eth_call',
+      [{ to: REGISTRY, data: registryIface.encodeFunctionData('ownerOf', [AGENT_8004]) }, { blockHash: BLOCK_HASH }],
+      { timeoutMs },
+    );
+    try {
+      for (const urls of [
+        [revertNode.url, hangNode.url],
+        [hangNode.url, revertNode.url],
+        [revertNode.url, downNode.url],
+        [downNode.url, revertNode.url],
+        [revertNode.url, resetNode.url],
+        [resetNode.url, revertNode.url],
+      ]) {
+        const mixed = await call(urls, 80);
+        assert.equal(mixed.ok, false, JSON.stringify(mixed));
+        assert.equal(mixed.reason, 'rpc_disagreement', JSON.stringify({ urls, mixed }));
+        assert.equal(mixed.reverted, undefined);
+      }
+      for (const urls of [
+        [okNode.url, hangNode.url],
+        [hangNode.url, okNode.url],
+        [okNode.url, downNode.url],
+        [downNode.url, okNode.url],
+        [okNode.url, resetNode.url],
+        [resetNode.url, okNode.url],
+      ]) {
+        const mixed = await call(urls, 80);
+        assert.equal(mixed.ok, false, JSON.stringify(mixed));
+        assert.equal(mixed.reason, 'rpc_disagreement', JSON.stringify({ urls, mixed }));
+      }
+      const timeoutAndDown = await call([hangNode.url, downNode.url], 80);
+      assert.equal(timeoutAndDown.reason, 'rpc_disagreement');
+      const bothDown = await call([downNode.url, downNode.url], 250);
+      assert.equal(bothDown.ok, false);
+      assert.equal(bothDown.reason, 'source_down');
+      const bothRevert = await call([revertNode.url, revertNode.url], 250);
+      assert.equal(bothRevert.ok, false);
+      assert.equal(bothRevert.reverted, true);
+      const registry = await observeErc8004(observeBase({
+        registry: REGISTRY, agent_id: AGENT_8004,
+      }), { rpcUrls: [revertNode.url, downNode.url], timeoutMs: 250 });
+      assert.equal(registry.verdict, 'unverified', JSON.stringify(registry));
+      assert.equal(registry.reason, 'rpc_disagreement');
+    } finally {
+      await okNode.close();
+      await revertNode.close();
+      await downNode.close();
+      await hangNode.close();
+      await resetNode.close();
+    }
+  });
 });
 
 
