@@ -12,7 +12,7 @@
  */
 
 import { readFileSync, realpathSync } from 'node:fs';
-import { checkReceiptInput, classifyReceiptInput, packageVersion } from './check-input.js';
+import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
 import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
@@ -381,6 +381,8 @@ export async function runCli(): Promise<number> {
       lineageText,
       signedHeadText,
       issuerHistoryBytes,
+      rowsText,
+      policyText,
     });
   }
   const local = localReceipt(args.positionals[0]);
@@ -474,6 +476,8 @@ async function runStandaloneLineage(input: {
   lineageText: string;
   signedHeadText: string | null;
   issuerHistoryBytes: string | null;
+  rowsText: string | null;
+  policyText: string | null;
 }): Promise<number> {
   const bundled = loadBundledIssuerHistory().document;
   let suppliedHistory: IssuerHistoryDocument | null = null;
@@ -501,18 +505,55 @@ async function runStandaloneLineage(input: {
     history,
     offline: input.offline,
   });
-  const exit_code = lineage.result === 'invalid' ? 1 : lineage.result === 'incomplete' ? 2 : 0;
+  const identity = input.rowsText != null || input.policyText != null
+    ? evaluateIdentity({
+      rowsText: input.rowsText,
+      policyText: input.policyText,
+      receipt: null,
+      history,
+      offline: input.offline,
+    })
+    : null;
+  const lineageExit = lineage.result === 'invalid' ? 1 : lineage.result === 'incomplete' ? 2 : 0;
+  const identityExit = identity ? identity.exit_code : 0;
+  const exit_code = lineageExit === 1 || identityExit === 1
+    ? 1
+    : lineageExit === 2 || identityExit === 2
+      ? 2
+      : 0;
+  const reason = identityExit === 1 && lineageExit !== 1
+    ? identity?.reason ?? lineage.reason
+    : exit_code === 2 && lineageExit === 0
+      ? identity?.reason ?? lineage.reason
+      : lineage.reason;
   if (input.json) {
     console.log(JSON.stringify({
       exit_code,
       result: exit_code === 0 ? 'verified' : exit_code === 1 ? 'invalid' : 'could_not_check',
-      reason: lineage.reason,
+      reason,
       lineage,
+      ...(identity ? { identity } : {}),
     }, null, 2));
     return exit_code;
   }
   const headline = exit_code === 0 ? 'VERIFIED' : exit_code === 1 ? 'INVALID' : 'COULD_NOT_CHECK';
   console.log(headline);
+  if (identity) {
+    if (identity.mode === 'informational') {
+      console.log('Identity rows: informational only (signatures and bindings checked; no policy applied)');
+    }
+    if (identity.not_checked_rows > 0) {
+      console.log(`Identity rows not checked: ${identity.not_checked_rows} (unknown schema)`);
+    }
+    if (identity.policy_signed === false) {
+      console.log('policy: unsigned (caller-supplied, not principal-pinned)');
+    }
+    console.log(`Identity assurance: ${identity.assurance}`);
+    if (identity.result === 'invalid') console.log(`Identity row: INVALID (${identity.reason})`);
+    else if (identity.mode === 'enforced') {
+      console.log(`Identity: ${identity.result}${identity.reason ? ` (${identity.reason})` : ''}`);
+    }
+  }
   console.log(`Lineage: ${lineage.result}${lineage.reason ? ` (${lineage.reason})` : ''}`);
   console.log(`completeness: ${lineage.completeness}`);
   if (lineage.bound_later_edge_count !== 0) {
@@ -525,7 +566,13 @@ function localReceipt(positional: string): { receiptArg: string; receipt: unknow
   const kind = classifyReceiptInput(positional);
   let text: string | null = null;
   if (kind === 'json') text = positional;
-  else if (kind === 'other') {
+  else if (kind === 'stdin') {
+    try {
+      text = readCliStdin().toString('utf8');
+    } catch {
+      return { receiptArg: positional, receipt: null, bundleRows: null };
+    }
+  } else if (kind === 'other') {
     try {
       text = readFileSync(positional, 'utf8');
     } catch {

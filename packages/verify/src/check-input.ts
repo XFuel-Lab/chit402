@@ -1025,6 +1025,14 @@ export function receiptIdFromTarget(target: string): string | null {
   return id ? id[1] : null;
 }
 
+/** Stdin is consumed once. The CLI lineage join and the receipt check share these bytes. */
+let cliStdinMemo: Buffer | null = null;
+
+export function readCliStdin(): Buffer {
+  if (cliStdinMemo == null) cliStdinMemo = readFileSync(0);
+  return cliStdinMemo;
+}
+
 async function loadReceiptTarget(target: string, publicInput: boolean): Promise<LoadedReceipt> {
   if (target === '-') {
     if (publicInput) {
@@ -1032,7 +1040,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'UNREADABLE';
       throw err;
     }
-    const prepared = prepareExternalText(readFileSync(0));
+    const prepared = prepareExternalText(readCliStdin());
     const text = prepared.text;
     if (isBarePendingJws(text)) {
       const err = new Error('bare pending');

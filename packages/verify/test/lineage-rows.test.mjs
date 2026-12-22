@@ -216,7 +216,7 @@ async function run(input) {
   return { ...report, exit_code: lineageExitCode(report) };
 }
 
-function runCli(args, { traceNet = false } = {}) {
+function runCli(args, { traceNet = false, input } = {}) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   let trace = null;
@@ -229,7 +229,7 @@ function runCli(args, { traceNet = false } = {}) {
     delete env.CHIT402_STUB_HISTORY;
     nodeArgs.unshift('--import', pathToFileURL(harness).href);
   }
-  const result = spawnSync(process.execPath, nodeArgs, { encoding: 'utf8', env, timeout: 30000 });
+  const result = spawnSync(process.execPath, nodeArgs, { encoding: 'utf8', env, timeout: 30000, input });
   const calls = trace ? readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [];
   return { status: result.status, stdout: result.stdout || '', stderr: result.stderr || '', calls };
 }
@@ -2066,6 +2066,65 @@ test('standalone and paired CLI lineage modes', async () => {
   assert.match(JSON.parse(missingHeadRead.stdout).message, /signed head file/);
 });
 
+test('stdin receipt uses the same --lineage bundle membership check as a file', () => {
+  const shell = corpusShell();
+  const okDoc = bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+    edges: [],
+  });
+  const okFile = writeTemp('stdin-lineage-ok.json', okDoc);
+  const shellFile = writeTemp('stdin-shell.json', shell);
+  const fileIn = runCli([shellFile, '--lineage', okFile, '--offline', '--json']);
+  const stdinIn = runCli(['-', '--lineage', okFile, '--offline', '--json'], { input: JSON.stringify(shell) });
+  assert.equal(fileIn.status, 0, fileIn.stdout + fileIn.stderr);
+  assert.equal(stdinIn.status, fileIn.status, stdinIn.stdout + stdinIn.stderr);
+  assert.equal(JSON.parse(stdinIn.stdout).lineage.result, JSON.parse(fileIn.stdout).lineage.result);
+
+  const outsider = scene().parent;
+  const outsiderFile = writeTemp('stdin-outsider.json', outsider);
+  const fileOut = runCli([outsiderFile, '--lineage', okFile, '--offline', '--json']);
+  const stdinOut = runCli(['-', '--lineage', okFile, '--offline', '--json'], { input: JSON.stringify(outsider) });
+  const fileOutBody = JSON.parse(fileOut.stdout);
+  const stdinOutBody = JSON.parse(stdinOut.stdout);
+  assert.equal(fileOut.status, 1, fileOut.stdout + fileOut.stderr);
+  assert.equal(fileOutBody.lineage?.reason, 'lineage_receipt_binding_mismatch', fileOut.stdout);
+  assert.equal(stdinOut.status, fileOut.status, stdinOut.stdout + stdinOut.stderr);
+  assert.equal(stdinOutBody.lineage?.reason, 'lineage_receipt_binding_mismatch', stdinOut.stdout);
+});
+
+test('standalone --lineage evaluates identity flags and fails closed on an invalid policy', () => {
+  const shell = corpusShell();
+  const okDoc = bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+    edges: [],
+  });
+  const okFile = writeTemp('standalone-identity-ok.json', okDoc);
+  const invalidPolicy = writeTemp('standalone-bad-policy.json', {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+  });
+  const badPolicyCli = runCli(['--lineage', okFile, '--offline', '--json', '--identity-policy', invalidPolicy]);
+  assert.equal(badPolicyCli.status, 1, badPolicyCli.stdout + badPolicyCli.stderr);
+  const badPolicyBody = JSON.parse(badPolicyCli.stdout);
+  assert.equal(badPolicyBody.reason, 'invalid_policy');
+  assert.equal(badPolicyBody.identity?.reason, 'invalid_policy');
+  assert.equal(badPolicyBody.lineage?.result, 'verified');
+
+  const badPolicyHuman = runCli(['--lineage', okFile, '--offline', '--identity-policy', invalidPolicy]);
+  assert.equal(badPolicyHuman.status, 1, badPolicyHuman.stdout + badPolicyHuman.stderr);
+  assert.match(badPolicyHuman.stdout, /INVALID/);
+  assert.match(badPolicyHuman.stdout, /invalid_policy/);
+
+  const rowsFile = writeTemp('standalone-rows.json', []);
+  const rowsCli = runCli(['--lineage', okFile, '--offline', '--json', '--identity-rows', rowsFile]);
+  const rowsBody = JSON.parse(rowsCli.stdout);
+  assert.equal(typeof rowsBody.identity, 'object', rowsCli.stdout + rowsCli.stderr);
+  assert.equal(rowsBody.identity.mode, 'informational');
+  assert.equal(rowsBody.lineage?.result, 'verified');
+});
+
 test('lineage branch matrix for schema, trust, payment, and head shapes', async () => {
   const s = scene();
   const bad = async (bundleValue, extra = {}) => run({ bundle: bundleValue, history: s.history, ...extra });
@@ -2288,6 +2347,38 @@ test('lineage branch matrix for schema, trust, payment, and head shapes', async 
   });
   assert.equal(numericGot.exit_code, 0, JSON.stringify(numericGot));
   assert.equal(numericGot.spend_by_asset[0].total_gross_atomic, '2000');
+
+  const samePayChild = holder({
+    key: s.key,
+    taskId: s.childTask,
+    rowHash: '22'.repeat(32),
+    ref: `base:0x${'aa'.repeat(32)}`,
+    gross: '2000',
+    iat: IAT + 10,
+  });
+  const samePayChildHash = receiptLeafHash(s.childTask, '22'.repeat(32));
+  const samePayEdge = sealEdge(edgeBody({
+    edgeId: '0123456789abcdef0123456789abcdef',
+    parentHash: s.parentHash,
+    childHash: samePayChildHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: s.parentPay,
+    childPay: payKey({ tx: `0x${'aa'.repeat(32)}` }),
+  }), s.key);
+  const samePay = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(s.parent, s.parentHash), wrap(samePayChild, samePayChildHash)],
+      edges: [samePayEdge],
+    }),
+    history: s.history,
+  });
+  assert.equal(samePay.exit_code, 0, JSON.stringify(samePay));
+  assert.equal(samePay.verified_receipt_count, 2);
+  assert.equal(samePay.spend_by_asset.length, 1);
+  assert.equal(samePay.spend_by_asset[0].total_gross_atomic, '2000');
+  assert.equal(samePay.spend_by_asset[0].receipt_count, 1);
 
   const bareTx = sealEdge(edgeBody({
     edgeId: s.edge.edge_id,
