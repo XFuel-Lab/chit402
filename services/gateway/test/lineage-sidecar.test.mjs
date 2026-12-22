@@ -1108,4 +1108,51 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(sidecarSrc.includes('console.'), false);
     assert.equal(sidecarSrc.includes("from './logger.js'"), false);
   });
+
+  test('T18b lineageOf stops on cycles and stays unchanged on an acyclic chain', async () => {
+    const { UsageSettledLedger } = await import('../src/usage-settled.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const row = (taskId, parentRef) => ({
+      task_id: taskId,
+      payment_ref: `base:${taskId}`,
+      parent_ref: parentRef,
+      agent_id: 1,
+    });
+    ledger.entries.push(row('leaf', 'mid'), row('mid', 'root'), row('root', null));
+    for (const entry of ledger.entries) {
+      ledger.byTask.set(entry.task_id, entry);
+      ledger.byRef.set(entry.payment_ref, entry);
+    }
+    const acyclic = ledger.lineageOf('leaf');
+    assert.deepEqual(acyclic.ancestors.map((entry) => entry.task_id), ['mid', 'root']);
+    assert.equal(acyclic.root.task_id, 'root');
+    assert.equal(acyclic.depth, 2);
+
+    const loop = new UsageSettledLedger({ persist: false });
+    const a = row('cycle-a', 'cycle-b');
+    const b = row('cycle-b', 'cycle-a');
+    const self = row('cycle-self', 'cycle-self');
+    loop.entries.push(a, b, self);
+    for (const entry of loop.entries) {
+      loop.byTask.set(entry.task_id, entry);
+      loop.byRef.set(entry.payment_ref, entry);
+    }
+    const started = Date.now();
+    const two = loop.lineageOf('cycle-a');
+    const one = loop.lineageOf('cycle-self');
+    assert.ok(Date.now() - started < 1000);
+    assert.equal(two.ancestors.length, 1);
+    assert.equal(two.ancestors[0].task_id, 'cycle-b');
+    assert.equal(one.ancestors.length, 0);
+
+    const deep = new UsageSettledLedger({ persist: false });
+    for (let i = 0; i < 70; i += 1) {
+      const entry = row(`hop-${i}`, i === 69 ? null : `hop-${i + 1}`);
+      deep.entries.push(entry);
+      deep.byTask.set(entry.task_id, entry);
+      deep.byRef.set(entry.payment_ref, entry);
+    }
+    const capped = deep.lineageOf('hop-0');
+    assert.equal(capped.ancestors.length, 64);
+  });
 });
