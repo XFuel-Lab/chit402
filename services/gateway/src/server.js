@@ -184,6 +184,7 @@ import {
   linkLineageEdge,
   parentHeaderPossession,
   queryFormatIsLineage,
+  requestBodyHasDuplicateKeys,
   requestWantsLineageExport,
 } from './lineage-sidecar.js';
 import { scheduleIdentityReads } from './identity-runner.js';
@@ -5957,9 +5958,15 @@ export async function createApp() {
   });
 
   // POST /v1/agents/:agent_id/book/lineage/link — possession-gated signed edge
-  app.post('/v1/agents/:agent_id/book/lineage/link', privateNoStore({
-    vary: ['X-XFuel-Parent-Session', 'X-XFuel-Parent-Book-Proof'],
-  }), async (req, res) => {
+  // Flag off must look like an unmatched route, so private cache headers wait
+  // until the flag is on.
+  function lineageLinkPrivateNoStore(req, res, next) {
+    if (!lineageRowsEnabled(process.env)) return next();
+    return privateNoStore({
+      vary: ['X-XFuel-Parent-Session', 'X-XFuel-Parent-Book-Proof'],
+    })(req, res, next);
+  }
+  app.post('/v1/agents/:agent_id/book/lineage/link', lineageLinkPrivateNoStore, async (req, res) => {
     try {
       if (!lineageRowsEnabled(process.env)) {
         res.set('Cache-Control', 'private, no-store');
@@ -5976,6 +5983,10 @@ export async function createApp() {
       }
       if (canonicalLineageAgentId(req.params.agent_id) == null) {
         return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);
+      }
+      const rawBody = req.rawBody != null ? req.rawBody.toString('utf8') : '';
+      if (rawBody && requestBodyHasDuplicateKeys(rawBody)) {
+        return sendLineageFixed(res, 400, INVALID_LINEAGE_REQUEST);
       }
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
       const childTaskId = typeof body.child_task_id === 'string' ? body.child_task_id : '';

@@ -558,7 +558,7 @@ test('router walk: POST-only book routes match BOOK_POST_ONLY_SUBROUTES', () => 
   const seen = new Set(routes.map((r) => r.path).filter((p) => typeof p === 'string' && p.startsWith('/v1/agents/:agent_id/book/')));
   for (const pathName of seen) {
     if (has(pathName, 'post') && !has(pathName, 'get') && !has(pathName, 'head')) {
-      // Flag-off lineage link must look like an unmatched route, so GET stays 404 rather than 405.
+      // GET .../book/lineage/link is served by the existing GET .../book/lineage/:task_id route.
       if (pathName === '/v1/agents/:agent_id/book/lineage/link') continue;
       assert.ok(BOOK_POST_ONLY_SUBROUTES.includes(pathName), pathName);
     }

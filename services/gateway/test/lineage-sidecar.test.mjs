@@ -40,14 +40,26 @@ const {
   LINEAGE_SIDECAR_DIR_MODE,
   LINEAGE_SIDECAR_FILE_MODE,
   LINEAGE_SIDECAR_RETENTION_DAYS_FLOOR,
+  LINEAGE_WALK_CAP,
+  bodyHasCredentialKeys,
   canonicalAgentId,
+  classifyLinkBody,
   defaultLineageSidecarDir,
+  gatewayTiming,
+  isStoredLineageRow,
   lineageRowsEnabled,
   lineageSidecarRetention,
+  linkLineageEdge,
   parseLineageSidecar,
+  paymentKeyFromReceipt,
+  queryFormatIsLineage,
   readLineageSidecar,
   receiptLeafHash,
+  requestBodyHasDuplicateKeys,
+  requestWantsLineageExport,
+  resolveLineageSidecarDir,
   _resetLineageSidecarQueuesForTest,
+  _disableLineageSidecarOpenLogForTest,
   _lineageSidecarOpenLogForTest,
   _resetLineageSidecarOpenLogForTest,
 } = await import('../src/lineage-sidecar.js');
@@ -60,7 +72,7 @@ const { buildReceipt, mergeReceiptView } = await import('../src/receipt.js');
 const { loadStoredHolderReceipt } = await import('../src/lineage-sidecar.js');
 const { canonicalRegisterRecoverMessage } = await import('../src/agent-registry.js');
 const { lateIssueLedger } = await import('../src/usage-settled.js');
-const { getIssuerKid, getIssuerPublicKeyJwk } = await import('../src/issuer-key.js');
+const { getIssuerKid, getIssuerPublicKeyJwk, signJws } = await import('../src/issuer-key.js');
 const { Wallet } = await import('ethers');
 const { evaluateLineage, lineageExitCode } = await import(path.join(verifyRoot, 'dist/lineage-rows.js'));
 const { verifyReceipt } = await import(path.join(verifyRoot, 'dist/index.js'));
@@ -115,6 +127,7 @@ async function grab(url, headers = {}, init = {}) {
     type: res.headers.get('content-type'),
     vary: res.headers.get('vary'),
     cache: res.headers.get('cache-control'),
+    etag: res.headers.get('etag'),
     allow: res.headers.get('allow'),
     body,
     text: body.toString('utf8'),
@@ -315,6 +328,9 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
       assert.equal(linked.status, unmatched.status);
       assert.equal(linked.text, unmatched.text);
       assert.equal(linked.cache, unmatched.cache);
+      assert.equal(linked.vary, unmatched.vary);
+      assert.equal(linked.etag, unmatched.etag);
+      assert.equal(linked.type, unmatched.type);
     }
 
     const cases = [
@@ -886,6 +902,9 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     const read = readLineageSidecar(bookA.agentId, { dir: missingDir, env: ENABLED });
     assert.equal(read.ok, true);
     assert.deepEqual(read.rows, []);
+    _disableLineageSidecarOpenLogForTest();
+    readLineageSidecar(bookA.agentId, { dir: sidecarDir, env: ENABLED });
+    assert.deepEqual(_lineageSidecarOpenLogForTest(), []);
     assert.equal(fs.existsSync(missingDir), false);
     const exported = await grab(
       `${base}/v1/agents/${bookB.agentId}/book/export?format=lineage&task_id=${parentB.taskId}`,
@@ -1063,8 +1082,10 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
       }),
     ]);
     assert.ok(Date.now() - started < 15000);
-    assert.equal(left.status, 201, left.text);
-    assert.equal(right.status, 201, right.text);
+    const statuses = [left.status, right.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [201, 409], `${left.text} ${right.text}`);
+    const rejected = left.status === 409 ? left : right;
+    assert.equal(JSON.parse(rejected.text).error, 'lineage_cycle');
   });
 
   test('T18 export writes nothing extra, strips unsigned parent fields, and public surfaces stay clean', async () => {
@@ -1197,5 +1218,481 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     }
     const capped = deep.lineageOf('hop-0');
     assert.equal(capped.ancestors.length, 64);
+  });
+
+  test('link shape, sidecar fail-closed, timing, loader, and canonical ids stay pinned', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const headers = { 'x-xfuel-session': bookA.session };
+    const url = `${base}/v1/agents/${bookA.agentId}/book/lineage/link`;
+
+    const suppliedRef = await postJson(url, {
+      child_task_id: childA.taskId,
+      parent_task_id: parentA.taskId,
+      relation: 'delegated_spend',
+      parent_book_ref: 'ab'.repeat(16),
+    }, headers);
+    assert.equal(suppliedRef.status, 400);
+    assert.equal(suppliedRef.text, BAD_REQ);
+
+    const walletGap = Wallet.createRandom();
+    const parentGap = await mintTask(walletGap, 'xfuel-lineage-gap-parent');
+    const bookGap = await registerWallet(walletGap, parentGap);
+    await reseal(parentGap, bookGap.agentId);
+    const childGap = await mintTask(walletGap, 'xfuel-lineage-gap-child');
+    await credit(bookGap.agentId, walletGap, childGap);
+    await reseal(childGap, bookGap.agentId);
+    const parentHeadersOnUnconfirmed = await postJson(`${base}/v1/agents/${bookGap.agentId}/book/lineage/link`, {
+      child_task_id: childGap.taskId,
+      parent_receipt_hash: 'ab'.repeat(32),
+      relation: 'delegated_spend',
+    }, {
+      'x-xfuel-session': bookGap.session,
+      'x-xfuel-parent-session': bookA.session,
+    });
+    assert.equal(parentHeadersOnUnconfirmed.status, 400);
+    assert.equal(parentHeadersOnUnconfirmed.text, BAD_REQ);
+
+    const selfLoop = await postJson(`${base}/v1/agents/${bookGap.agentId}/book/lineage/link`, {
+      child_task_id: childGap.taskId,
+      parent_task_id: childGap.taskId,
+      relation: 'delegated_spend',
+    }, { 'x-xfuel-session': bookGap.session });
+    assert.equal(selfLoop.status, 400);
+    assert.equal(selfLoop.text, BAD_REQ);
+
+    const tmp = fileOf(sidecarDir, bookGap.agentId, 'bookref.tmp');
+    fs.mkdirSync(sidecarDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, 'stale-regular-temp\n', { mode: 0o600 });
+    const replaced = await postJson(`${base}/v1/agents/${bookGap.agentId}/book/lineage/link`, {
+      child_task_id: childGap.taskId,
+      parent_receipt_hash: 'cd'.repeat(32),
+      relation: 'delegated_spend',
+    }, { 'x-xfuel-session': bookGap.session });
+    assert.equal(replaced.status, 201, replaced.text);
+    assert.equal(fs.existsSync(tmp), false);
+    assert.match(fs.readFileSync(fileOf(sidecarDir, bookGap.agentId, 'bookref'), 'utf8'), /^[0-9a-f]{32}\n$/);
+
+    const bookrefPath = fileOf(sidecarDir, bookA.agentId, 'bookref');
+    const storedRef = fs.readFileSync(bookrefPath, 'utf8');
+    const hex = storedRef.trim();
+    for (const bad of [hex, `${hex} \n`, `${hex.toUpperCase()}\n`]) {
+      fs.writeFileSync(bookrefPath, bad, { mode: 0o600 });
+      const refused = await grab(
+        `${base}/v1/agents/${bookA.agentId}/book/export?format=lineage&task_id=${childA.taskId}`,
+        headers,
+      );
+      assert.equal(refused.status, 500, bad);
+      assert.equal(refused.text, CORRUPT);
+    }
+    fs.writeFileSync(bookrefPath, storedRef, { mode: 0o600 });
+
+    const journal = fileOf(sidecarDir, bookA.agentId, 'jsonl');
+    const journalBytes = fs.readFileSync(journal);
+    const validLine = journalBytes.toString('utf8').trim().split('\n')[0];
+    const row = JSON.parse(validLine);
+    const dup = { ...row, row_hash: '11'.repeat(32) };
+    fs.writeFileSync(journal, `${validLine}\n${JSON.stringify(dup)}\n`, { mode: 0o600 });
+    const dupRead = await grab(
+      `${base}/v1/agents/${bookA.agentId}/book/export?format=lineage&task_id=${childA.taskId}`,
+      headers,
+    );
+    assert.equal(dupRead.status, 500);
+    assert.equal(dupRead.text, CORRUPT);
+    fs.writeFileSync(journal, `${validLine}\n\n`, { mode: 0o600 });
+    const emptyLine = await grab(
+      `${base}/v1/agents/${bookA.agentId}/book/export?format=lineage&task_id=${childA.taskId}`,
+      headers,
+    );
+    assert.equal(emptyLine.status, 500);
+    assert.equal(emptyLine.text, CORRUPT);
+    fs.writeFileSync(journal, journalBytes, { mode: 0o600 });
+
+    const now = Date.parse('2026-06-01T00:00:00.000Z');
+    assert.equal(gatewayTiming({ recorded_at: new Date(now + 1).toISOString() }, now), 'bound_later');
+    assert.equal(gatewayTiming({ recorded_at: new Date(now - 300_000).toISOString() }, now), 'settlement_adjacent');
+    assert.equal(gatewayTiming({ recorded_at: new Date(now - 300_001).toISOString() }, now), 'bound_later');
+    const futureChild = await mintTask(bookA.wallet, 'xfuel-lineage-a-future');
+    await credit(bookA.agentId, bookA.wallet, futureChild);
+    await reseal(futureChild, bookA.agentId);
+    const futureRow = lateIssueLedger().findByTask(futureChild.taskId);
+    const originalFuture = futureRow.recorded_at;
+    futureRow.recorded_at = new Date(Date.now() + 60_000).toISOString();
+    const futureLink = await postJson(url, {
+      child_task_id: futureChild.taskId,
+      parent_task_id: parentA.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    futureRow.recorded_at = originalFuture;
+    assert.equal(futureLink.status, 201, futureLink.text);
+    assert.equal(JSON.parse(futureLink.text).timing, 'bound_later');
+
+    const task = getAIListener().activeTasks.get(childA.taskId);
+    const storedJws = task.issuerSignature?.jws || task.issuer_signature?.jws;
+    assert.equal(typeof storedJws, 'string');
+    const storeBefore = mtimesUnder(process.env.TASK_STORE_DIR);
+    const rebuilt = await loadStoredHolderReceipt(childA.taskId, {
+      findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      ledger: { findByTask: () => null },
+    });
+    assert.equal(rebuilt.issuer_signature.jws, storedJws);
+    assert.equal(task.issuerSignature?.jws || task.issuer_signature?.jws, storedJws);
+    const storeAfter = mtimesUnder(process.env.TASK_STORE_DIR);
+    assert.deepEqual([...storeAfter.entries()], [...storeBefore.entries()]);
+    const loaderSrc = fs.readFileSync(new URL('../src/lineage-sidecar.js', import.meta.url), 'utf8');
+    assert.match(loaderSrc, /persistSignature: false/);
+    assert.match(loaderSrc, /readOnly: true/);
+    assert.equal(loaderSrc.includes('persistSignature: true'), false);
+
+    const unsignedTask = { taskId: 'xfuel-lineage-unsigned' };
+    const missing = await loadStoredHolderReceipt(unsignedTask.taskId, {
+      findTask: () => unsignedTask,
+      ledger: { findByTask: () => null },
+    });
+    assert.equal(missing, null);
+    assert.equal(unsignedTask.issuerSignature, undefined);
+    assert.equal(unsignedTask.issuer_signature, undefined);
+
+    const forged = {
+      ...task,
+      issuerSignature: { jws: '' },
+      issuer_signature: { jws: storedJws },
+    };
+    const mismatched = await loadStoredHolderReceipt(childA.taskId, {
+      findTask: () => forged,
+      ledger: { findByTask: () => null },
+    });
+    assert.equal(mismatched, null);
+
+    const asset = `0x${'11'.repeat(20)}`;
+    const payer = `0x${'22'.repeat(20)}`;
+    const txRef = `0x${'33'.repeat(32)}`;
+    const signedPay = signJws({
+      payment: { ref: `base:${txRef}`, asset },
+      caller_binding: { payer_wallet: payer },
+    }).jws;
+    assert.deepEqual(paymentKeyFromReceipt({ issuer_signature: { jws: signedPay } }), {
+      chain_id: 'eip155:8453',
+      tx_ref: txRef,
+      asset,
+      payer,
+      auth_nonce: null,
+    });
+    const tamperedPay = `${signedPay.slice(0, -4)}abcd`;
+    assert.equal(paymentKeyFromReceipt({ issuer_signature: { jws: tamperedPay } }), null);
+
+    const padded = `0${bookA.agentId}`;
+    const paddedExport = await grab(
+      `${base}/v1/agents/${padded}/book/export?format=lineage&task_id=${childA.taskId}`,
+      headers,
+    );
+    const paddedLink = await postJson(`${base}/v1/agents/${padded}/book/lineage/link`, {
+      child_task_id: childA.taskId,
+      parent_task_id: parentA.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    assert.equal(paddedExport.status, 400, paddedExport.text);
+    assert.equal(JSON.parse(paddedExport.text).error, 'invalid_agent_id');
+    assert.equal(paddedLink.status, 400, paddedLink.text);
+    assert.equal(JSON.parse(paddedLink.text).error, 'invalid_agent_id');
+
+    const upper = await grab(
+      `${base}/v1/agents/${bookA.agentId}/book/export?format=LINEAGE&task_id=${childA.taskId}`,
+      headers,
+    );
+    assert.equal(upper.status, 200, upper.text);
+    assert.equal(JSON.parse(upper.text).schema, 'x402.lineage_bundle.v1');
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'false';
+    const mixedOff = await grab(
+      `${base}/v1/agents/${bookA.agentId}/book/export?format=Lineage&task_id=${childA.taskId}`,
+      headers,
+    );
+    const plainOff = await grab(`${base}/v1/agents/${bookA.agentId}/book/export`, headers);
+    assert.equal(mixedOff.status, plainOff.status);
+    assert.equal(mixedOff.text.includes('x402.lineage_bundle'), false);
+  });
+
+  test('link rejects cycles, depth overflow, non-string parent ids, and duplicate JSON keys', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const wallet = Wallet.createRandom();
+    const root = await mintTask(wallet, 'xfuel-lineage-cycle-p');
+    const book = await registerWallet(wallet, root);
+    await reseal(root, book.agentId);
+    const c1 = await mintTask(wallet, 'xfuel-lineage-cycle-c1');
+    await credit(book.agentId, wallet, c1);
+    await reseal(c1, book.agentId);
+    const c2 = await mintTask(wallet, 'xfuel-lineage-cycle-c2');
+    await credit(book.agentId, wallet, c2);
+    await reseal(c2, book.agentId);
+    const headers = { 'x-xfuel-session': book.session };
+    const url = `${base}/v1/agents/${book.agentId}/book/lineage/link`;
+
+    const first = await postJson(url, {
+      child_task_id: c1.taskId,
+      parent_task_id: root.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    const second = await postJson(url, {
+      child_task_id: c2.taskId,
+      parent_task_id: c1.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    assert.equal(first.status, 201, first.text);
+    assert.equal(second.status, 201, second.text);
+    const cycle = await postJson(url, {
+      child_task_id: root.taskId,
+      parent_task_id: c2.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    assert.equal(cycle.status, 409, cycle.text);
+    assert.equal(JSON.parse(cycle.text).error, 'lineage_cycle');
+    const exported = await grab(
+      `${base}/v1/agents/${book.agentId}/book/export?format=lineage&task_id=${c2.taskId}`,
+      headers,
+    );
+    assert.equal(exported.status, 200, exported.text);
+    assert.equal((await verifyBundle(JSON.parse(exported.text))).exit_code, 0);
+
+    const arrayParent = await postJson(url, {
+      child_task_id: c2.taskId,
+      parent_task_id: root.taskId,
+      parent_agent_id: [bookA.agentId],
+      relation: 'delegated_spend',
+    }, {
+      ...headers,
+      'x-xfuel-parent-session': bookA.session,
+    });
+    assert.equal(arrayParent.status, 400, arrayParent.text);
+    assert.equal(arrayParent.text, BAD_REQ);
+    assert.equal(classifyLinkBody({
+      child_task_id: c2.taskId,
+      parent_task_id: root.taskId,
+      parent_agent_id: [bookA.agentId],
+      relation: 'delegated_spend',
+    }, book.agentId, true).ok, false);
+
+    const dup = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-xfuel-session': book.session },
+      body: `{"child_task_id":"${c2.taskId}","child_task_id":"${c1.taskId}","parent_task_id":"${root.taskId}","relation":"delegated_spend"}`,
+    });
+    assert.equal(dup.status, 400);
+    assert.equal(await dup.text(), BAD_REQ);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":1,"a":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":1,"b":2}'), false);
+
+    const depthWallet = Wallet.createRandom();
+    const nodes = [];
+    const depthRoot = await mintTask(depthWallet, 'xfuel-lineage-depth-0');
+    const depthBook = await registerWallet(depthWallet, depthRoot);
+    await reseal(depthRoot, depthBook.agentId);
+    nodes.push(depthRoot);
+    for (let i = 1; i <= LINEAGE_WALK_CAP + 1; i += 1) {
+      const node = await mintTask(depthWallet, `xfuel-lineage-depth-${i}`);
+      await credit(depthBook.agentId, depthWallet, node);
+      await reseal(node, depthBook.agentId);
+      nodes.push(node);
+    }
+    const depthHeaders = { 'x-xfuel-session': depthBook.session };
+    const depthUrl = `${base}/v1/agents/${depthBook.agentId}/book/lineage/link`;
+    for (let i = 1; i <= LINEAGE_WALK_CAP; i += 1) {
+      const linked = await postJson(depthUrl, {
+        child_task_id: nodes[i].taskId,
+        parent_task_id: nodes[i - 1].taskId,
+        relation: 'delegated_spend',
+      }, depthHeaders);
+      assert.equal(linked.status, 201, `${i} ${linked.text}`);
+    }
+    const atCap = await grab(
+      `${base}/v1/agents/${depthBook.agentId}/book/export?format=lineage&task_id=${nodes[LINEAGE_WALK_CAP].taskId}`,
+      depthHeaders,
+    );
+    assert.equal(atCap.status, 200, atCap.text);
+    const atCapBundle = JSON.parse(atCap.text);
+    assert.equal(atCapBundle.edges.length, LINEAGE_WALK_CAP);
+    assert.equal(atCapBundle.root_receipt_hash, receiptLeafHash(
+      nodes[0].taskId,
+      lateIssueLedger().findByTask(nodes[0].taskId).row_hash,
+    ));
+    const atCapRoot = await grab(
+      `${base}/v1/agents/${depthBook.agentId}/book/export?format=lineage&task_id=${nodes[0].taskId}`,
+      depthHeaders,
+    );
+    assert.equal(atCapRoot.status, 200, atCapRoot.text);
+    const atCapRootBundle = JSON.parse(atCapRoot.text);
+    assert.equal(atCapRootBundle.edges.length, LINEAGE_WALK_CAP);
+    assert.equal((await verifyBundle(atCapRootBundle)).exit_code, 0);
+    const over = await postJson(depthUrl, {
+      child_task_id: nodes[LINEAGE_WALK_CAP + 1].taskId,
+      parent_task_id: nodes[LINEAGE_WALK_CAP].taskId,
+      relation: 'delegated_spend',
+    }, depthHeaders);
+    assert.equal(over.status, 409, over.text);
+    assert.equal(JSON.parse(over.text).error, 'lineage_depth_exceeded');
+  });
+
+  test('sidecar helpers, duplicate-key parse, read errors, and partial-write rollback', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    assert.equal(parseLineageSidecar('').corrupt, false);
+    assert.equal(parseLineageSidecar(null).corrupt, true);
+    assert.equal(parseLineageSidecar('{"a":1}').corrupt, true);
+    assert.equal(parseLineageSidecar('\n').corrupt, true);
+    assert.equal(parseLineageSidecar('{"schema":"x402.lineage_row.v1","schema":"x"}\n').corrupt, true);
+    assert.equal(parseLineageSidecar('{not json}\n').corrupt, true);
+    assert.equal(requestBodyHasDuplicateKeys('{"outer":{"k":1,"k":2}}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('[{"k":1},{"k":1}]'), false);
+    assert.equal(requestBodyHasDuplicateKeys(''), false);
+    assert.equal(requestBodyHasDuplicateKeys(null), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":"\\""}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a\\u0062":1,"ab":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"n":-1.5e+2,"ok":true,"z":null}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":[1,{"b":2,"c":3}]}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":[1,{"b":2,"b":3}]}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":1,}'), false);
+    assert.equal(isStoredLineageRow(null), false);
+    assert.equal(isStoredLineageRow({}), false);
+    assert.equal(isStoredLineageRow([]), false);
+
+    assert.equal(canonicalAgentId('1'), '1');
+    assert.equal(canonicalAgentId('0'), null);
+    assert.equal(canonicalAgentId('01'), null);
+    assert.equal(canonicalAgentId(1), null);
+    assert.equal(canonicalAgentId(''), null);
+    assert.equal(canonicalAgentId('1e2'), null);
+    assert.equal(canonicalAgentId(String(Number.MAX_SAFE_INTEGER)), String(Number.MAX_SAFE_INTEGER));
+    assert.equal(canonicalAgentId(String(Number.MAX_SAFE_INTEGER + 1)), null);
+    assert.equal(resolveLineageSidecarDir({ dir: '/tmp/lineage-explicit', env: { CHIT_LINEAGE_ROWS_DIR: '/tmp/lineage-env' } }), path.resolve('/tmp/lineage-explicit'));
+    assert.equal(resolveLineageSidecarDir({ dir: '  ', env: { CHIT_LINEAGE_ROWS_DIR: ' /tmp/lineage-env ' } }), path.resolve('/tmp/lineage-env'));
+    assert.equal(resolveLineageSidecarDir({ env: {} }), defaultLineageSidecarDir());
+    assert.equal(bodyHasCredentialKeys({ session: 'x' }), true);
+    assert.equal(bodyHasCredentialKeys({ child_task_id: 't' }), false);
+    assert.equal(bodyHasCredentialKeys(null), false);
+    assert.equal(queryFormatIsLineage({ query: { format: 'LINEAGE' } }), true);
+    assert.equal(queryFormatIsLineage({ query: { format: ['lineage'] } }), true);
+    assert.equal(queryFormatIsLineage({ query: { format: 'csv' } }), false);
+    assert.equal(requestWantsLineageExport({ query: {}, body: { format: 'Lineage' } }), true);
+    assert.equal(requestWantsLineageExport({ query: {}, body: ['lineage'] }), false);
+    assert.equal(gatewayTiming({}, Date.now()), 'bound_later');
+    assert.equal(gatewayTiming({ recorded_at: 'not-a-date' }, Date.now()), 'bound_later');
+    assert.equal(classifyLinkBody(null, '1', false).ok, false);
+    assert.equal(classifyLinkBody({ child_task_id: 1, parent_task_id: 'p', relation: 'delegated_spend' }, '1', false).ok, false);
+    assert.equal(classifyLinkBody({ child_task_id: 'c', parent_task_id: 2, relation: 'delegated_spend' }, '1', false).ok, false);
+    assert.equal(classifyLinkBody({ child_task_id: 'c', parent_task_id: 'p', relation: 'nope' }, '1', false).ok, false);
+    assert.equal(classifyLinkBody({ child_task_id: 'c', parent_task_id: 'p', relation: 'delegated_spend', timing: 'bound_later' }, '1', false).ok, false);
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: sidecarDir, env: { CHIT_LINEAGE_ROWS_ENABLED: 'false' } }).served, false);
+    assert.equal(readLineageSidecar('01', { dir: sidecarDir, env: ENABLED }).status, 400);
+
+    const journal = fileOf(sidecarDir, bookA.agentId, 'jsonl');
+    const sample = JSON.parse(fs.readFileSync(journal, 'utf8').trim().split('\n')[0]);
+    assert.equal(isStoredLineageRow(sample), true);
+    assert.equal(isStoredLineageRow({ ...sample, relation: 'nope' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, row_version: 2 }), false);
+    assert.equal(isStoredLineageRow({ ...sample, anchor_ref: 'x' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, extra: true }), false);
+    assert.equal(isStoredLineageRow({ ...sample, edge_id: 'zz' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, issued_at: '2026-06-01T00:00:00.000Z' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, cross_book: 'false' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, parent_consent: 'maybe' }), false);
+    assert.equal(isStoredLineageRow({ ...sample, row_hash: sample.row_hash.toUpperCase() }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, book_ref: 'ab' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, parent: { ...sample.parent, receipt_hash: sample.child.receipt_hash } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, signature: { ...sample.signature, alg: 'ES384' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { asset: 'USDC' } } }), false);
+    const missingTiming = { ...sample };
+    delete missingTiming.timing;
+    assert.equal(isStoredLineageRow(missingTiming), false);
+    assert.equal(parseLineageSidecar(`${JSON.stringify(sample)}\n`).corrupt, false);
+    assert.equal(parseLineageSidecar(`${JSON.stringify({ ...sample, relation: 'nope' })}\n`).corrupt, true);
+
+    const badDir = scratch();
+    fs.chmodSync(badDir, 0o700);
+    const denied = {
+      ...fs,
+      constants: fs.constants,
+      lstatSync: () => {
+        const err = new Error('denied');
+        err.code = 'EACCES';
+        throw err;
+      },
+    };
+    assert.equal(readLineageSidecar(bookA.agentId, { dir: badDir, env: ENABLED, fs: denied }).corrupt, true);
+    const fileDir = scratch();
+    const notDir = path.join(fileDir, 'not-a-dir');
+    fs.writeFileSync(notDir, 'nope');
+    assert.equal(readLineageSidecar('1', { dir: notDir, env: ENABLED }).corrupt, true);
+
+    const wallet = Wallet.createRandom();
+    const parent = await mintTask(wallet, 'xfuel-lineage-roll-parent');
+    const book = await registerWallet(wallet, parent);
+    await reseal(parent, book.agentId);
+    const child = await mintTask(wallet, 'xfuel-lineage-roll-child');
+    await credit(book.agentId, wallet, child);
+    await reseal(child, book.agentId);
+    const dir = scratch();
+    fs.chmodSync(dir, 0o700);
+    let writes = 0;
+    const partialFs = {
+      ...fs,
+      constants: fs.constants,
+      writeSync(fd, buf, off, len) {
+        writes += 1;
+        if (writes === 1) return fs.writeSync(fd, buf, off, Math.min(12, len));
+        return 0;
+      },
+    };
+    const ledger = lateIssueLedger();
+    const rolled = await linkLineageEdge({
+      agentId: book.agentId,
+      childTaskId: child.taskId,
+      relation: 'delegated_spend',
+      form: 'same_book',
+      parentTaskId: parent.taskId,
+      ledger,
+      receiptDeps: {
+        ledger,
+        findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      },
+      opts: { dir, env: ENABLED, fs: partialFs },
+    });
+    assert.equal(rolled.ok, false);
+    const rolledJournal = fileOf(dir, book.agentId, 'jsonl');
+    if (fs.existsSync(rolledJournal)) assert.equal(fs.statSync(rolledJournal).size, 0);
+    const retry = await linkLineageEdge({
+      agentId: book.agentId,
+      childTaskId: child.taskId,
+      relation: 'delegated_spend',
+      form: 'same_book',
+      parentTaskId: parent.taskId,
+      ledger,
+      receiptDeps: {
+        ledger,
+        findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      },
+      opts: { dir, env: ENABLED },
+    });
+    assert.equal(retry.ok, true, retry.error);
+    assert.equal(retry.status, 201);
+    assert.equal(fs.readFileSync(rolledJournal, 'utf8').trim().split('\n').length, 1);
+
+    const lockDir = scratch();
+    fs.chmodSync(lockDir, 0o700);
+    const lockTarget = path.join(scratch(), 'lock-target');
+    fs.writeFileSync(lockTarget, '');
+    fs.symlinkSync(lockTarget, fileOf(lockDir, book.agentId, 'lock'));
+    const locked = await linkLineageEdge({
+      agentId: book.agentId,
+      childTaskId: child.taskId,
+      relation: 'delegated_spend',
+      form: 'same_book',
+      parentTaskId: parent.taskId,
+      ledger,
+      receiptDeps: {
+        ledger,
+        findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      },
+      opts: { dir: lockDir, env: ENABLED },
+    });
+    assert.equal(locked.ok, false);
+    assert.equal(locked.error, 'sidecar_refused');
   });
 });
