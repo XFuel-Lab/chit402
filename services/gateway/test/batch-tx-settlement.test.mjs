@@ -3663,3 +3663,155 @@ test('reorg restamp resolves identical sibling transfers by leaf nonce', async (
     }
   });
 });
+
+test('nonce-paired house match rejects a leaf whose value differs from the paired transfer', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = {
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce: N1.slice(2),
+  };
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf), true);
+    assert.equal(sameTransfer(receipt, { ...leaf, value: 3000n }), false);
+  });
+});
+
+test('flag-on recordCollectedSpend prefers payment.auth_nonce over top-level auth_nonce', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger, recordSettleBookRow, recordCollectedSpend } = await import('../src/usage-settled.js');
+    const { AgentRegistry } = await import('../src/agent-registry.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordSettleBookRow({
+      taskId: 'pref-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N1,
+    });
+    const second = await recordSettleBookRow({
+      taskId: 'pref-2', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N2,
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.ok(first.entry);
+    assert.ok(second.entry);
+
+    const closed = await recordCollectedSpend({
+      task_id: 'pref-2',
+      auth_nonce: N1,
+      payment: {
+        rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000',
+        auth_nonce: N2,
+      },
+    }, { ledger, registry, agentId: second.agent_id, closeSettle: true });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.idempotent_replay, false);
+    assert.ok(closed.entry);
+    assert.equal(closed.entry.task_id, 'pref-2');
+    assert.equal(closed.entry.auth_nonce, N2);
+    assert.equal(closed.entry.fulfillment_closed, true);
+    assert.equal(ledger.findByTask('pref-2')?.fulfillment_closed, true);
+    assert.equal(ledger.findByTask('pref-1')?.fulfillment_closed === true, false);
+  });
+});
+
+test('flag-on book lookup canonicalizes a bare or uppercase top-level auth_nonce', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger, recordSettleBookRow, recordCollectedSpend } = await import('../src/usage-settled.js');
+    const { AgentRegistry } = await import('../src/agent-registry.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordSettleBookRow({
+      taskId: 'fall-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N1,
+    });
+    const second = await recordSettleBookRow({
+      taskId: 'fall-2', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N2,
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.ok(second.entry);
+
+    const bare = await recordCollectedSpend({
+      task_id: 'fall-bare',
+      auth_nonce: N2.slice(2),
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { ledger, registry, agentId: second.agent_id, payer: PAYER });
+    assert.equal(bare.ok, true, JSON.stringify(bare));
+    assert.equal(bare.duplicate, true);
+    assert.ok(bare.entry);
+    assert.equal(bare.entry.task_id, 'fall-2');
+    assert.equal(bare.entry.auth_nonce, N2);
+
+    const upper = await recordCollectedSpend({
+      task_id: 'fall-upper',
+      auth_nonce: `0x${N2.slice(2).toUpperCase()}`,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { ledger, registry, agentId: second.agent_id, payer: PAYER });
+    assert.equal(upper.ok, true, JSON.stringify(upper));
+    assert.equal(upper.duplicate, true);
+    assert.ok(upper.entry);
+    assert.equal(upper.entry.task_id, 'fall-2');
+    assert.equal(ledger.entries.filter((row) => row.payment_ref === `base:${TX}`).length, 2);
+
+    const late = await ledger.recordLateIssue({
+      task_id: 'fall-late',
+      auth_nonce: N1.slice(2),
+      payment: { ref: `base:${TX}`, settled_amount: '2000' },
+      issuer_signature: { jws: 'jws.fall.late' },
+    });
+    assert.equal(late.ok, true, JSON.stringify(late));
+    assert.equal(late.duplicate, true);
+    assert.ok(late.entry);
+    assert.equal(late.entry.task_id, 'fall-1');
+  });
+});
+
+test('flag-on late issue with no payment object uses top-level auth_nonce without throwing', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger } = await import('../src/usage-settled.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    let recorded;
+    try {
+      recorded = await ledger.recordLateIssue({
+        task_id: 'nopay-1',
+        auth_nonce: N1,
+        issuer_signature: { jws: 'jws.nopay.1' },
+      });
+    } catch (err) {
+      assert.fail(`recordLateIssue threw ${err && err.name}: ${err && err.message}`);
+    }
+    assert.ok(recorded);
+    assert.equal(recorded.ok, true, JSON.stringify(recorded));
+    assert.equal(recorded.duplicate, false);
+    assert.ok(recorded.entry);
+    assert.equal(recorded.entry.auth_nonce, N1);
+    assert.equal(recorded.entry.payment_ref, null);
+  });
+});
+
+test('house anchor confirmation rejects a non-string leaf nonce without throwing', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = {
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce: N1.slice(2),
+  };
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf), true);
+    let matched;
+    try {
+      matched = sameTransfer(receipt, { ...leaf, nonce: 12345 });
+    } catch (err) {
+      assert.fail(`sameTransfer threw ${err && err.name}: ${err && err.message}`);
+    }
+    assert.equal(matched, false);
+  });
+});
