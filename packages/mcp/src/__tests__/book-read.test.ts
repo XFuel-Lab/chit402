@@ -821,6 +821,17 @@ test('allowlisted summary, coverage, totals, and payee drop injected secrets', (
       payer_wallet: '0xdead',
       allowance: '1',
       policy: { kill_switch: true },
+      issuer_signature: {
+        alg: 'ES256',
+        typ: 'chit402-coverage+jws',
+        payload_version: 1,
+        jws: 'header.payload.sig',
+        kid: 'issuer-1',
+        issuer_jwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', kid: 'issuer-1', payer_wallet: '0xdead' },
+        payer_wallet: '0xdead',
+        allowance: '1',
+        policy: { kill_switch: true },
+      },
     },
     totals: {
       count: 1,
@@ -834,6 +845,9 @@ test('allowlisted summary, coverage, totals, and payee drop injected secrets', (
   const exportBlob = JSON.stringify(exported);
   assert.doesNotMatch(exportBlob, /payer_wallet|allowance|policy/);
   assert.equal((exported.totals as { usdc_sum: string }).usdc_sum, '2000');
+  const signature = (exported.coverage as { issuer_signature: { jws: string; kid: string } }).issuer_signature;
+  assert.equal(signature.jws, 'header.payload.sig');
+  assert.equal(signature.kid, 'issuer-1');
 });
 
 test('gateway 404 returns the literal uniform refusal', async () => {

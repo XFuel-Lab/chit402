@@ -514,6 +514,8 @@ const COVERAGE_KEYS = Object.freeze([
 
 const COVERAGE_SCOPE_KEYS = Object.freeze(['book_id', 'from', 'to', 'limit']);
 const COVERAGE_FILTER_KEYS = Object.freeze(['evidence', 'intent_id']);
+const ISSUER_SIGNATURE_KEYS = Object.freeze(['alg', 'typ', 'payload_version', 'jws', 'kid']);
+const ISSUER_JWK_KEYS = Object.freeze(['kty', 'crv', 'x', 'y', 'kid', 'alg', 'use']);
 const TOTALS_KEYS = Object.freeze(['count', 'usdc_sum']);
 const RAIL_TOTAL_KEYS = Object.freeze(['count', 'amount']);
 
@@ -537,6 +539,15 @@ function projectTopPayees(value: unknown): Array<Record<string, unknown>> {
   return out;
 }
 
+function projectIssuerSignature(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  const signature = pickKeys(value, ISSUER_SIGNATURE_KEYS);
+  if (isPlainObject(value.issuer_jwk)) {
+    signature.issuer_jwk = pickKeys(value.issuer_jwk, ISSUER_JWK_KEYS);
+  }
+  return signature;
+}
+
 function projectCoverage(value: unknown): Record<string, unknown> | null {
   if (!isPlainObject(value)) return null;
   const coverage = pickKeys(value, COVERAGE_KEYS);
@@ -546,6 +557,9 @@ function projectCoverage(value: unknown): Record<string, unknown> | null {
       scope.filters = pickKeys(value.scope.filters, COVERAGE_FILTER_KEYS);
     }
     coverage.scope = scope;
+  }
+  if (Object.prototype.hasOwnProperty.call(value, 'issuer_signature')) {
+    coverage.issuer_signature = projectIssuerSignature(value.issuer_signature);
   }
   return coverage;
 }
