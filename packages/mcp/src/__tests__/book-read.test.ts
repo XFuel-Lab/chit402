@@ -512,6 +512,51 @@ test('HttpBookSource is the stdio book source and resolveBookToken is used', () 
   assert.equal(typeof resolveBookToken, 'function');
 });
 
+test('unreadable gateway bodies are not reported as possession refusal', async () => {
+  await withToken(async () => {
+    const originalFetch = globalThis.fetch;
+    const { handlers } = captureTools();
+    try {
+      globalThis.fetch = (async () => new Response('', { status: 200 })) as typeof fetch;
+      const emptyOk = await handlers.get('get_weekly_book')!({ agent_id: 7 });
+      assert.equal(emptyOk.isError, true);
+      assert.match(emptyOk.content[0].text, /unreadable response/);
+      assert.doesNotMatch(emptyOk.content[0].text, /book_access_refused/);
+
+      globalThis.fetch = (async () => new Response('<html>nope</html>', { status: 502 })) as typeof fetch;
+      const htmlErr = await handlers.get('get_book_export')!({ agent_id: 7 });
+      assert.equal(htmlErr.isError, true);
+      assert.match(htmlErr.content[0].text, /HTTP 502/);
+      assert.doesNotMatch(htmlErr.content[0].text, /book_access_refused/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test('HTTP transport does not reuse the stdio book token', async () => {
+  await withToken(async () => {
+    const originalFetch = globalThis.fetch;
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    try {
+      const { handlers } = captureTools({ transport: 'http' });
+      for (const name of ['get_weekly_book', 'get_book_export'] as const) {
+        const res = await handlers.get(name)!({ agent_id: 7 });
+        assert.equal(res.isError, true);
+        assert.equal(res.content[0].text, BOOK_ACCESS_REFUSED);
+        assert.equal(res.structuredContent, undefined);
+      }
+      assert.equal(called, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 test('SDK tool calls for book-read validation never echo the raw input', async () => {
   await withToken(async () => {
     const server = buildServer({

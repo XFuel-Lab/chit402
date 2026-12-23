@@ -5,7 +5,7 @@
  * It is never placed in the body or the query string.
  */
 import type { McpConfig } from './config.js';
-import { resolveBookToken, withCredentialRedirect } from './config.js';
+import { withCredentialRedirect } from './config.js';
 import type { BookExportInput, WeeklyBookInput } from './book-read-shared.js';
 
 export interface BookReadResult {
@@ -46,11 +46,11 @@ async function readJsonBody(res: Response): Promise<Record<string, unknown> | nu
 export class HttpBookSource implements BookSource {
   constructor(
     private readonly config: McpConfig,
-    private readonly sessionOverride?: string,
+    private readonly getSession: () => string = () => '',
   ) {}
 
   private session(): string {
-    return this.sessionOverride ?? resolveBookToken();
+    return this.getSession();
   }
 
   async readWeekly(params: WeeklyBookInput): Promise<BookReadResult> {
@@ -91,6 +91,6 @@ export class HttpBookSource implements BookSource {
   }
 }
 
-export function bookSessionPresent(session: string | undefined = resolveBookToken()): boolean {
+export function bookSessionPresent(session: string | undefined = ''): boolean {
   return typeof session === 'string' && session.trim() !== '';
 }

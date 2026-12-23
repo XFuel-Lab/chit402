@@ -83,6 +83,25 @@ function isRefusalStatus(status: number): boolean {
   return status === 401 || status === 403 || status === 404;
 }
 
+/** Stdio reads the process book token. HTTP callers must not inherit it. */
+export function bookSessionForTransport(config: McpConfig): string {
+  if (config.transport !== 'stdio') return '';
+  return resolveBookToken();
+}
+
+function finishBookRead(
+  tool: 'get_weekly_book' | 'get_book_export',
+  result: { status: number; body: Record<string, unknown> | null },
+  project: (body: Record<string, unknown>) => Record<string, unknown>,
+  format: (projected: Record<string, unknown>) => string,
+): ReturnType<typeof ok> | ReturnType<typeof fail> | ReturnType<typeof refuse> {
+  if (isRefusalStatus(result.status)) return refuse();
+  if (result.status !== 200) return fail(`${tool} HTTP ${result.status}`);
+  if (result.body == null) return fail(`${tool} returned an unreadable response`);
+  const projected = project(result.body);
+  return ok(projected, format(projected));
+}
+
 type ValidateToolInput = (
   tool: { inputSchema?: unknown },
   args: unknown,
@@ -123,10 +142,12 @@ export async function runWeeklyBook(
   if (!bookSessionPresent(session)) return refuse();
   try {
     const result = await source.readWeekly(parsed.value);
-    if (isRefusalStatus(result.status) || result.body == null) return refuse();
-    if (result.status !== 200) return fail(`get_weekly_book HTTP ${result.status}`);
-    const projected = projectWeeklyBook(result.body, parsed.value);
-    return ok(projected, formatWeeklyBookText(projected));
+    return finishBookRead(
+      'get_weekly_book',
+      result,
+      (body) => projectWeeklyBook(body, parsed.value),
+      formatWeeklyBookText,
+    );
   } catch (err) {
     return fail(describeError(err));
   }
@@ -142,10 +163,12 @@ export async function runBookExport(
   if (!bookSessionPresent(session)) return refuse();
   try {
     const result = await source.exportJson(parsed.value);
-    if (isRefusalStatus(result.status) || result.body == null) return refuse();
-    if (result.status !== 200) return fail(`get_book_export HTTP ${result.status}`);
-    const projected = projectBookExport(result.body, parsed.value);
-    return ok(projected, formatBookExportText(projected));
+    return finishBookRead(
+      'get_book_export',
+      result,
+      (body) => projectBookExport(body, parsed.value),
+      formatBookExportText,
+    );
   } catch (err) {
     return fail(describeError(err));
   }
@@ -156,7 +179,8 @@ export function registerBookReadTools(
   config: McpConfig,
   source?: BookSource,
 ): void {
-  const bookSource = source ?? new HttpBookSource(config);
+  const getSession = () => bookSessionForTransport(config);
+  const bookSource = source ?? new HttpBookSource(config, getSession);
 
   server.registerTool(
     'get_weekly_book',
@@ -166,7 +190,7 @@ export function registerBookReadTools(
       inputSchema: weeklyBookInputSchema,
       annotations: { title: 'Get weekly book', ...BOOK_READ_ANNOTATIONS },
     },
-    async (args) => runWeeklyBook(bookSource, args, resolveBookToken()),
+    async (args) => runWeeklyBook(bookSource, args, getSession()),
   );
 
   server.registerTool(
@@ -177,7 +201,7 @@ export function registerBookReadTools(
       inputSchema: bookExportInputSchema,
       annotations: { title: 'Get book export', ...BOOK_READ_ANNOTATIONS },
     },
-    async (args) => runBookExport(bookSource, args, resolveBookToken()),
+    async (args) => runBookExport(bookSource, args, getSession()),
   );
 
   installBookReadValidation(server);
