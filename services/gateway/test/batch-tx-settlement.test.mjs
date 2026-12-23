@@ -28,6 +28,7 @@ import {
   clearChainReaderForTests,
   confirmSolanaTransaction,
   associatedTokenAddress,
+  noncedBatchAuthNonce,
 } from '../src/x402-chain.js';
 import { batchTxSettlementEnabled } from '../src/x402-flags.js';
 import { publicHealthBody } from '../src/public-metrics.js';
@@ -35,6 +36,10 @@ import { encodeBase58 } from '../src/payment-ref.js';
 import { resolveLateRecord } from '../src/late-issue.js';
 import { evmAuthKey } from '../src/late-issue.js';
 import { resetStuckPaymentAlertsForTests } from '../src/stuck-payment-alert.js';
+import {
+  listReceiptFailures,
+  resetReceiptFailuresForTests,
+} from '../src/receipt-failures.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -45,6 +50,9 @@ const OTHER = `0x${'33'.repeat(20)}`;
 const ROUTER = `0x${'77'.repeat(20)}`;
 const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const TX = `0x${'ab'.repeat(32)}`;
+const TX_OTHER = `0x${'cd'.repeat(32)}`;
+const ARC_SYSTEM = '0xfffffffffffffffffffffffffffffffffffffffe';
+const SOLANA_MAINNET_CAIP = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 const N1 = `0x${'11'.repeat(32)}`;
 const N2 = `0x${'22'.repeat(32)}`;
 const RESOURCE = 'https://api.chit402.com/v1/chat/completions';
@@ -1221,6 +1229,8 @@ test('paymentForRow agreeParkedReceipt and rereadBaseObservation pair bare-token
       });
       const got1 = paymentForRow(store, { txHash: TX.slice(2), paymentRef: bound1.hex });
       const got2 = paymentForRow(store, { txHash: `0x${TX.slice(2)}`, paymentRef: bound2.hex });
+      assert.ok(got1);
+      assert.ok(got2);
       assert.equal(got1.nonce, String(rec1.settlement.authNonce).replace(/^0x/, ''));
       assert.equal(got2.nonce, String(rec2.settlement.authNonce).replace(/^0x/, ''));
       assert.equal(got1.token, BARE_USDC);
@@ -1851,5 +1861,819 @@ test('writeSettleBookRow findByRef late-issue forks and forget keep sibling alia
     ledger._forget(second.entry);
     assert.equal(ledger.findByRef(`base:${TX}`), null);
     assert.equal(ledger.findByRef(`base:${TX}`, N2), null);
+  });
+});
+
+function lastFailureSub() {
+  const rows = listReceiptFailures();
+  assert.ok(rows.length > 0);
+  const last = rows[rows.length - 1];
+  assert.ok(last);
+  return last.sub_reason;
+}
+
+function pairedConfirmOpts(authorization = { from: PAYER, nonce: N1 }) {
+  return {
+    challenge: { asset: USDC, amount: '2000', network: 'base' },
+    expectedPayTo: HOUSE,
+    authorization,
+    facilitatorPayer: authorization.from,
+  };
+}
+
+async function openPendingLate({
+  store, nonce, authNonce = N1, taskId, receipt = batchIdentical(),
+} = {}) {
+  const pendingHeader = header({ nonce: authNonce });
+  store.put(nonce, {
+    resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+    issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+  });
+  const fac = await listenFac();
+  try {
+    const pending = await settleBoundPayment({
+      req: { headers: { 'x-payment': pendingHeader }, method: 'POST', path: '/v1/chat/completions' },
+      taskId,
+      cfg: {
+        enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+        gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+        challengeTtlMs: 120000, defaultRail: 'usdc', lateIssue: true,
+        lateForcePaymentOnly: true,
+        lateSigner: () => 'jws.late.pending',
+        lateAppendLog: () => {},
+        chainReader: async () => ({ ok: false, pending: true }),
+      },
+      priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+      store, paymentHeader: pendingHeader, clientVersion: 2, nonce,
+      serveStoredResponse: false, resolveQuote: async () => '2000',
+    });
+    assert.equal(pending.code, 'settle_pending', JSON.stringify(pending));
+  } finally {
+    await fac.close();
+  }
+  const row = store.findLate({ nonce }) || store.listLate().find((item) => item.nonce === nonce);
+  assert.ok(row);
+  return { row, receipt };
+}
+
+function lateResolveDeps(receipt, extra = {}) {
+  return {
+    cfg: {
+      lateIssue: true, payTo: HOUSE, network: 'base',
+      lateForcePaymentOnly: true,
+      chainReader: chainReaderFor(receipt),
+    },
+    signer: () => 'jws.late.resolve',
+    appendLog: () => {},
+    forcePaymentOnly: true,
+    chainReader: chainReaderFor(receipt),
+    ...extra,
+  };
+}
+
+test('durable putTxFacts survives reopen and txFactsOf returns the stored facts', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'chit-batch-facts-'));
+  const file = path.join(dir, 'store.json');
+  const store = new DurableChallengeStore(file, { createIfMissing: true });
+  const key = `base:${TX}|${N1}`;
+  const facts = { amount: '2000', nonce: 'c1', payer: PAYER, payTo: HOUSE };
+  store.putTxFacts(key, facts);
+  const live = store.txFactsOf(key);
+  assert.ok(live);
+  assert.equal(live.amount, '2000');
+  assert.equal(live.nonce, 'c1');
+  assert.equal(live.payer, PAYER);
+  const reopened = new DurableChallengeStore(file, { createIfMissing: false });
+  const loaded = reopened.txFactsOf(key);
+  assert.ok(loaded);
+  assert.equal(loaded.amount, '2000');
+  assert.equal(loaded.nonce, 'c1');
+  assert.equal(loaded.payTo, HOUSE);
+  assert.equal(reopened.txFactsOf(`base:${TX_OTHER}`), null);
+});
+
+test('noncedBatchAuthNonce stays on the bare path for empty Solana and Arc networks', async () => {
+  await withFlag('true', () => {
+    assert.equal(noncedBatchAuthNonce(null, N1), null);
+    assert.equal(noncedBatchAuthNonce('', N1), null);
+    assert.equal(noncedBatchAuthNonce('solana', N1), null);
+    assert.equal(noncedBatchAuthNonce(SOLANA_MAINNET_CAIP, N1), null);
+    assert.equal(noncedBatchAuthNonce('solana:mainnet', N1), N1);
+    assert.equal(noncedBatchAuthNonce('arc-testnet', N1), null);
+    assert.equal(noncedBatchAuthNonce('eip155:5042002', N1), null);
+    assert.equal(noncedBatchAuthNonce('arc:5042002', N1), N1);
+    assert.equal(noncedBatchAuthNonce('base', N1), N1);
+    assert.equal(noncedBatchAuthNonce('eip155:8453', N1), N1);
+  });
+  await withFlag(null, () => {
+    assert.equal(noncedBatchAuthNonce('base', N1), null);
+  });
+});
+
+test('paired confirmation ignores Arc system logs and refuses mismatched transfers', async () => {
+  await withFlag('true', () => {
+    const arcBetween = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      {
+        address: ARC_SYSTEM,
+        topics: [TRANSFER, pad(PAYER), pad(HOUSE)],
+        data: ethers.toBeHex(2000n * 10n ** 12n, 32),
+        logIndex: '0x1',
+      },
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    assert.equal(pairedTransferIndex(arcBetween.logs, wantPair()), 2);
+    const arcOk = confirmEvmReceipt(arcBetween, pairedConfirmOpts());
+    assert.equal(arcOk.ok, true, JSON.stringify(arcOk));
+    assert.equal(arcOk.amount, '2000');
+
+    const wrongTopic = receiptOf([
+      { ...authLog(PAYER, N1, '0x0'), topics: [TRANSFER, pad(PAYER), pad(N1)] },
+      transferLog(PAYER, HOUSE, 2000n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(wrongTopic.logs, wantPair()), null);
+
+    const wrongFrom = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(OTHER, HOUSE, 2000n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(wrongFrom.logs, wantPair()), null);
+
+    const wrongTo = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER, OTHER, 2000n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(wrongTo.logs, wantPair()), null);
+
+    const wrongValue = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER, HOUSE, 1999n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(wrongValue.logs, wantPair()), null);
+
+    const twoTopicThenPair = receiptOf([
+      { address: USDC, topics: [AUTH_USED, pad(PAYER)], data: pad(N1), logIndex: '0x0' },
+      authLog(PAYER, N1, '0x1'),
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    const twoTopicOk = confirmEvmReceipt(twoTopicThenPair, pairedConfirmOpts());
+    assert.equal(twoTopicOk.ok, true, JSON.stringify(twoTopicOk));
+
+    const decoyThenPair = receiptOf([
+      {
+        address: USDC,
+        topics: [TRANSFER, pad(PAYER), pad(N1)],
+        data: ethers.toBeHex(1n, 32),
+        logIndex: '0x0',
+      },
+      authLog(PAYER, N1, '0x1'),
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    const decoyOk = confirmEvmReceipt(decoyThenPair, pairedConfirmOpts());
+    assert.equal(decoyOk.ok, true, JSON.stringify(decoyOk));
+    assert.equal(decoyOk.localLogIndex, 2);
+
+    const wrongFromConfirm = confirmEvmReceipt(receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(OTHER, HOUSE, 2000n, '0x1'),
+    ]), pairedConfirmOpts());
+    assert.equal(wrongFromConfirm.ok, false);
+
+    const wrongToConfirm = confirmEvmReceipt(receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER, OTHER, 2000n, '0x1'),
+    ]), pairedConfirmOpts());
+    assert.equal(wrongToConfirm.ok, false);
+
+    const stamped = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER, HOUSE, 2000n, '0x1'),
+    ]);
+    stamped.transactionIndex = '0x3';
+    stamped.blockNumber = '0x2a';
+    const confirmed = confirmEvmReceipt(stamped, pairedConfirmOpts());
+    assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
+    assert.equal(confirmed.transactionIndex, 3);
+    assert.equal(confirmed.blockNumber, 42);
+  });
+});
+
+test('late ledger flag-off refuses a second auth key on the same tx and flag-on allows siblings', () => {
+  const bare = `base:${TX}`;
+  const off = new ChallengeStore();
+  assert.equal(off.putLate({
+    pending_id: 'late-off-a', state: 'unknown', auth_key: 'auth-a', tx_ref: null,
+  }).ok, true);
+  assert.equal(off.putLate({
+    pending_id: 'late-off-b', state: 'unknown', auth_key: 'auth-b', tx_ref: null,
+  }).ok, true);
+  const firstOff = off.casLate('late-off-a', 'unknown', 'confirmed', { tx_ref: bare });
+  assert.ok(firstOff);
+  assert.equal(off.casLate('late-off-b', 'unknown', 'confirmed', { tx_ref: bare }), null);
+  const ledgerOff = off.appendLateLedger({ auth_key: 'auth-a', tx_ref: bare, pending_id: 'late-off-a' });
+  assert.ok(ledgerOff);
+  assert.equal(ledgerOff.duplicate, false);
+  const dupOff = off.appendLateLedger({ auth_key: 'auth-b', tx_ref: bare, pending_id: 'late-off-b' });
+  assert.ok(dupOff);
+  assert.equal(dupOff.duplicate, true);
+
+  withFlag('true', () => {
+    const on = new ChallengeStore();
+    const a = on.appendLateLedger({ auth_key: 'auth-a', tx_ref: bare, pending_id: 'late-on-a' });
+    const b = on.appendLateLedger({ auth_key: 'auth-b', tx_ref: bare, pending_id: 'late-on-b' });
+    assert.ok(a);
+    assert.ok(b);
+    assert.equal(a.duplicate, false);
+    assert.equal(b.duplicate, false);
+
+    assert.equal(on.putLate({
+      pending_id: 'late-self', state: 'unknown', auth_key: 'auth-self', tx_ref: bare,
+    }).ok, true);
+    const self = on.casLate('late-self', 'unknown', 'confirmed', { tx_ref: bare, why: 'confirmed' });
+    assert.ok(self);
+    assert.equal(self.state, 'confirmed');
+    assert.equal(self.tx_ref, bare);
+  });
+});
+
+test('bare spent checks and lease expiry stay scoped to the matching tx', () => {
+  const bare = `base:${TX}`;
+  const other = `base:${TX_OTHER}`;
+  const composite = `${bare}|${N1}`;
+  const sibling = `${bare}|${N2}`;
+  const store = new ChallengeStore();
+  store.markTxSpent(bare);
+  assert.equal(store.isBareTxSpent(bare), true);
+  assert.equal(store.isBareTxSpent(other), false);
+
+  const leased = new ChallengeStore();
+  const t0 = 1_700_000_000_000;
+  assert.equal(leased.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), true);
+  assert.equal(leased.hasLiveLeasePrefix(bare, t0), true);
+  assert.equal(leased.hasLiveLeasePrefix(other, t0), false);
+  assert.equal(leased.reserveTx(other, 'auth-o', 'bare-other', 1_000, t0), true);
+  const held = leased.txReserved.get(composite);
+  assert.ok(held);
+  assert.equal(leased.hasLiveLeasePrefix(bare, held.until), false);
+  assert.equal(leased.reserveTx(bare, 'auth-b', 'bare', 1_000, held.until), true);
+
+  const expired = new ChallengeStore();
+  assert.equal(expired.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), true);
+  const expiredHeld = expired.txReserved.get(composite);
+  assert.ok(expiredHeld);
+  assert.equal(expired.reserveTx(bare, 'auth-b', 'bare', 1_000, expiredHeld.until + 1), true);
+
+  const refresh = new ChallengeStore();
+  assert.equal(refresh.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), true);
+  assert.equal(refresh.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0 + 10), true);
+  assert.equal(refresh.reserveSettlement({
+    bare, composite, authKey: null, owner: 'owner-b', leaseMs: 5_000,
+  }, t0 + 10), false);
+  assert.equal(refresh.reserveSettlement({
+    bare, composite, authKey: 'auth-other', owner: 'owner-b', leaseMs: 5_000,
+  }, t0 + 10), false);
+
+  const authHeld = new ChallengeStore();
+  assert.equal(authHeld.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), true);
+  assert.equal(authHeld.reserveSettlement({
+    bare, composite: sibling, authKey: 'auth-n', owner: 'owner-b', leaseMs: 5_000,
+  }, t0), false);
+  assert.equal(authHeld.reserveSettlement({
+    bare, composite: sibling, authKey: 'auth-n', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), false);
+});
+
+test('paymentForRow refuses mismatched facts and falls back to a single sibling', async () => {
+  await withFlag('true', async () => {
+    const store = new ChallengeStore();
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    const receipt = batchIdentical();
+    try {
+      const first = await settleOnce({
+        store, fac, challengeNonce: `0x${'b3'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt,
+      });
+      assert.equal(first.kind, 'settled', JSON.stringify(first));
+      const rec = store.replayRecord(`0x${'b3'.repeat(32)}`);
+      assert.ok(rec);
+      assert.ok(rec.settlement);
+      const { houseAuthorizationKey } = await import('../src/v13-issue.js');
+      const bound = houseAuthorizationKey({
+        chainId: 8453,
+        token: rec.settlement.token,
+        authorizer: rec.settlement.authorizer,
+        nonce: rec.settlement.authNonce,
+      });
+      assert.ok(bound);
+      const single = paymentForRow(store, { txHash: TX.slice(2) });
+      assert.ok(single);
+      assert.equal(single.nonce, String(rec.settlement.authNonce).replace(/^0x/, ''));
+
+      const savedTx = rec.settlement.txRef;
+      rec.settlement.txRef = `base:${TX_OTHER}`;
+      assert.equal(paymentForRow(store, { txHash: TX.slice(2), paymentRef: bound.hex }), null);
+      rec.settlement.txRef = savedTx;
+
+      const savedNonce = rec.settlement.authNonce;
+      rec.settlement.authNonce = 'not-a-nonce';
+      assert.equal(paymentForRow(store, { txHash: TX.slice(2), paymentRef: bound.hex }), null);
+      rec.settlement.authNonce = savedNonce;
+
+      assert.equal(paymentForRow(store, {
+        txHash: TX.slice(2), paymentRef: `0x${'ff'.repeat(32)}`,
+      }), null);
+
+      const second = await settleOnce({
+        store, fac, challengeNonce: `0x${'b4'.repeat(32)}`,
+        paymentHeader: header({ nonce: N2 }), receipt,
+      });
+      assert.equal(second.kind, 'settled', JSON.stringify(second));
+      assert.equal(paymentForRow(store, { txHash: TX.slice(2) }), null);
+    } finally {
+      await fac.close();
+    }
+  });
+});
+
+test('spent-tx replays log tx_spent and a live lease logs reserve_lost without spending the nonce', async () => {
+  const storeBareFirst = new ChallengeStore();
+  setActiveChallengeStore(storeBareFirst);
+  const fac = await listenFac();
+  try {
+    const bare = await settleOnce({
+      store: storeBareFirst, fac, challengeNonce: `0x${'c5'.repeat(32)}`,
+      paymentHeader: header({ nonce: N1 }), receipt: legacyOrderReceipt(),
+    });
+    assert.equal(bare.kind, 'settled', JSON.stringify(bare));
+    resetReceiptFailuresForTests();
+    await withFlag('true', async () => {
+      const nonce = `0x${'c6'.repeat(32)}`;
+      const nonced = await settleOnce({
+        store: storeBareFirst, fac, challengeNonce: nonce,
+        paymentHeader: header({ nonce: N2 }), receipt: batchIdentical(),
+      });
+      assert.equal(nonced.kind, 'failed');
+      assert.equal(nonced.code, 'payment_replayed');
+      assert.equal(lastFailureSub(), 'tx_spent');
+      assert.equal(storeBareFirst.isSpent(nonce), true);
+    });
+  } finally {
+    await fac.close();
+  }
+
+  const storeNoncedFirst = new ChallengeStore();
+  setActiveChallengeStore(storeNoncedFirst);
+  const fac2 = await listenFac();
+  try {
+    await withFlag('true', async () => {
+      const nonced = await settleOnce({
+        store: storeNoncedFirst, fac: fac2, challengeNonce: `0x${'c7'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt: batchIdentical(),
+      });
+      assert.equal(nonced.kind, 'settled', JSON.stringify(nonced));
+      const spentComposite = new ChallengeStore();
+      setActiveChallengeStore(spentComposite);
+      spentComposite.markTxSpent(`base:${TX}|${N1}`);
+      resetReceiptFailuresForTests();
+      const replayNonce = `0x${'c8'.repeat(32)}`;
+      const replay = await settleOnce({
+        store: spentComposite, fac: fac2, challengeNonce: replayNonce,
+        paymentHeader: header({ nonce: N1 }), receipt: batchIdentical(),
+      });
+      assert.equal(replay.kind, 'failed');
+      assert.equal(replay.code, 'payment_replayed');
+      assert.equal(lastFailureSub(), 'tx_spent');
+      assert.equal(spentComposite.isSpent(replayNonce), true);
+      setActiveChallengeStore(storeNoncedFirst);
+    });
+    resetReceiptFailuresForTests();
+    const bareNonce = `0x${'c9'.repeat(32)}`;
+    const bare = await settleOnce({
+      store: storeNoncedFirst, fac: fac2, challengeNonce: bareNonce,
+      paymentHeader: header({ nonce: N2 }), receipt: legacyOrderReceipt({ nonce: N2 }),
+    });
+    assert.equal(bare.kind, 'failed');
+    assert.equal(bare.code, 'payment_replayed');
+    assert.equal(lastFailureSub(), 'tx_spent');
+    assert.equal(storeNoncedFirst.isSpent(bareNonce), true);
+  } finally {
+    await fac2.close();
+  }
+
+  await withFlag('true', async () => {
+    const store = new ChallengeStore();
+    setActiveChallengeStore(store);
+    const fac3 = await listenFac();
+    const nonce = `0x${'ca'.repeat(32)}`;
+    try {
+      assert.equal(store.reserveTx(`base:${TX}`, 'auth-bare', 'bare-owner', 60_000), true);
+      resetReceiptFailuresForTests();
+      const blocked = await settleOnce({
+        store, fac: fac3, challengeNonce: nonce,
+        paymentHeader: header({ nonce: N1 }), receipt: singleReceipt(),
+      });
+      assert.equal(blocked.kind, 'failed');
+      assert.equal(blocked.code, 'payment_replayed');
+      assert.equal(lastFailureSub(), 'reserve_lost');
+      assert.equal(store.isSpent(nonce), false);
+    } finally {
+      await fac3.close();
+    }
+  });
+});
+
+test('composite settle writes bare tx facts for the booked transfer', async () => {
+  await withFlag('true', async () => {
+    const store = new ChallengeStore();
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    try {
+      const out = await settleOnce({
+        store, fac, challengeNonce: `0x${'cb'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt: singleReceipt(),
+      });
+      assert.equal(out.kind, 'settled', JSON.stringify(out));
+      const facts = store.txFactsOf(`base:${TX}`);
+      assert.ok(facts);
+      assert.equal(facts.amount, '2000');
+      assert.equal(facts.nonce, `0x${'cb'.repeat(32)}`);
+    } finally {
+      await fac.close();
+    }
+  });
+});
+
+test('in-memory inflight blocks the same bare tx and allows an unrelated bare settle', async () => {
+  const runGated = async ({ flag, nonce, challengeNonce, store, fac, gate, receipt, tx }) => withFlag(flag, () => settleBoundPayment({
+    req: { headers: { 'x-payment': header({ nonce }), 'x-payment-nonce': challengeNonce }, method: 'POST', path: '/v1/chat/completions' },
+    taskId: `t-${challengeNonce.slice(0, 10)}`,
+    cfg: {
+      enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+      gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+      challengeTtlMs: 120000, defaultRail: 'usdc',
+      chainReader: async (args) => {
+        await gate;
+        return chainReaderFor(receipt)(args);
+      },
+    },
+    priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+    store, paymentHeader: header({ nonce }), clientVersion: 2, nonce: challengeNonce,
+    serveStoredResponse: false, resolveQuote: async () => '2000',
+  }));
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      inner.put(`0x${'d3'.repeat(32)}`, {
+        resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+        issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+      });
+      const firstP = runGated({
+        flag: null, nonce: N1, challengeNonce: `0x${'d3'.repeat(32)}`, store, fac, gate,
+        receipt: legacyOrderReceipt(),
+      });
+      await sleep(80);
+      const blocked = await settleOnce({
+        store, fac, challengeNonce: `0x${'d4'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt: legacyOrderReceipt(),
+      });
+      assert.equal(blocked.kind, 'failed');
+      assert.equal(blocked.reason || blocked.code, 'payment_replayed');
+      release();
+      const first = await firstP;
+      assert.equal(first.kind, 'settled', JSON.stringify(first));
+    } finally {
+      await fac.close();
+    }
+  }
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const facA = await listenFac({ tx: TX });
+    const facB = await listenFac({ tx: TX_OTHER });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      await withFlag('true', async () => {
+        inner.put(`0x${'d5'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        const firstP = runGated({
+          flag: 'true', nonce: N1, challengeNonce: `0x${'d5'.repeat(32)}`, store, fac: facA, gate,
+          receipt: singleReceipt(),
+        });
+        await sleep(80);
+        delete process.env[FLAG];
+        const other = await settleOnce({
+          store, fac: facB, challengeNonce: `0x${'d6'.repeat(32)}`,
+          paymentHeader: header({ nonce: N2 }), receipt: legacyOrderReceipt({ nonce: N2 }),
+        });
+        process.env[FLAG] = 'true';
+        assert.equal(other.kind, 'settled', JSON.stringify(other));
+        release();
+        const first = await firstP;
+        assert.equal(first.kind, 'settled', JSON.stringify(first));
+      });
+    } finally {
+      await facA.close();
+      await facB.close();
+    }
+  }
+});
+
+test('late resolve refuses spent keys, waits on a live lease, and skips release after spend', async () => {
+  process.env.X402_LATE_ISSUE = '1';
+  try {
+    await withFlag('true', async () => {
+      const storeBare = new ChallengeStore();
+      setActiveChallengeStore(storeBare);
+      const openedBare = await openPendingLate({
+        store: storeBare, nonce: `0x${'e3'.repeat(32)}`, authNonce: N1, taskId: 'late-bare-spent',
+      });
+      storeBare.markTxSpent(`base:${TX}`);
+      const bareSpent = await resolveLateRecord(storeBare, openedBare.row, lateResolveDeps(openedBare.receipt));
+      assert.ok(bareSpent);
+      assert.equal(bareSpent.duplicate, true);
+      const bareRow = storeBare.getLate(openedBare.row.pending_id);
+      assert.ok(bareRow);
+      assert.equal(bareRow.why, 'tx_already_receipted');
+
+      const storeComp = new ChallengeStore();
+      setActiveChallengeStore(storeComp);
+      const openedComp = await openPendingLate({
+        store: storeComp, nonce: `0x${'e4'.repeat(32)}`, authNonce: N1, taskId: 'late-comp-spent',
+      });
+      storeComp.markTxSpent(`base:${TX}|${N1}`);
+      const compSpent = await resolveLateRecord(storeComp, openedComp.row, lateResolveDeps(openedComp.receipt));
+      assert.ok(compSpent);
+      assert.equal(compSpent.duplicate, true);
+      const compRow = storeComp.getLate(openedComp.row.pending_id);
+      assert.ok(compRow);
+      assert.equal(compRow.why, 'tx_already_receipted');
+
+      const storeLease = new ChallengeStore();
+      setActiveChallengeStore(storeLease);
+      const openedLease = await openPendingLate({
+        store: storeLease, nonce: `0x${'e5'.repeat(32)}`, authNonce: N1, taskId: 'late-leased',
+      });
+      assert.equal(storeLease.reserveSettlement({
+        bare: `base:${TX}`, composite: `base:${TX}|${N1}`, authKey: 'held', owner: 'holder', leaseMs: 60_000,
+      }), true);
+      const leased = await resolveLateRecord(storeLease, openedLease.row, lateResolveDeps(openedLease.receipt));
+      assert.ok(leased);
+      assert.equal(leased.state, 'confirmed');
+      const leasedRow = storeLease.getLate(openedLease.row.pending_id);
+      assert.ok(leasedRow);
+      assert.equal(leasedRow.why, 'tx_reserved');
+
+      const storeBareLease = new ChallengeStore();
+      setActiveChallengeStore(storeBareLease);
+      const openedBareLease = await openPendingLate({
+        store: storeBareLease, nonce: `0x${'e6'.repeat(32)}`, authNonce: N1, taskId: 'late-bare-lease',
+      });
+      assert.equal(storeBareLease.reserveTx(`base:${TX}`, 'auth-bare', 'bare-holder', 60_000), true);
+      const bareLeased = await resolveLateRecord(
+        storeBareLease, openedBareLease.row, lateResolveDeps(openedBareLease.receipt),
+      );
+      assert.ok(bareLeased);
+      assert.equal(bareLeased.state, 'confirmed');
+      const bareLeasedRow = storeBareLease.getLate(openedBareLease.row.pending_id);
+      assert.ok(bareLeasedRow);
+      assert.equal(bareLeasedRow.why, 'tx_reserved');
+
+      const storeIssue = new ChallengeStore();
+      setActiveChallengeStore(storeIssue);
+      const openedIssue = await openPendingLate({
+        store: storeIssue, nonce: `0x${'e7'.repeat(32)}`, authNonce: N1, taskId: 'late-issue-release',
+      });
+      let releaseCalls = 0;
+      const origRelease = storeIssue.releaseTx.bind(storeIssue);
+      storeIssue.releaseTx = (...args) => {
+        releaseCalls += 1;
+        return origRelease(...args);
+      };
+      const issued = await resolveLateRecord(storeIssue, openedIssue.row, lateResolveDeps(openedIssue.receipt));
+      assert.ok(issued);
+      assert.ok(issued.jws, JSON.stringify(issued));
+      assert.equal(storeIssue.isTxSpent(`base:${TX}|${N1}`), true);
+      assert.equal(releaseCalls, 0);
+      const issuedRow = storeIssue.getLate(openedIssue.row.pending_id);
+      assert.ok(issuedRow);
+      assert.ok(issuedRow.public_receipt);
+      assert.equal(issuedRow.public_receipt.auth_nonce, N1);
+    });
+
+    const storeOffSpent = new ChallengeStore();
+    setActiveChallengeStore(storeOffSpent);
+    const openedOff = await openPendingLate({
+      store: storeOffSpent, nonce: `0x${'e8'.repeat(32)}`, authNonce: N1, taskId: 'late-off-after-comp',
+      receipt: legacyOrderReceipt(),
+    });
+    storeOffSpent.markTxSpent(`base:${TX}|${N1}`);
+    const offSpent = await resolveLateRecord(
+      storeOffSpent, openedOff.row, lateResolveDeps(legacyOrderReceipt()),
+    );
+    assert.ok(offSpent);
+    assert.equal(offSpent.duplicate, true);
+    const offRow = storeOffSpent.getLate(openedOff.row.pending_id);
+    assert.ok(offRow);
+    assert.equal(offRow.why, 'tx_already_receipted');
+
+    const storeOffIssue = new ChallengeStore();
+    setActiveChallengeStore(storeOffIssue);
+    const openedOffIssue = await openPendingLate({
+      store: storeOffIssue, nonce: `0x${'e9'.repeat(32)}`, authNonce: N1, taskId: 'late-off-receipt',
+      receipt: legacyOrderReceipt(),
+    });
+    const issuedOff = await resolveLateRecord(
+      storeOffIssue, openedOffIssue.row, lateResolveDeps(legacyOrderReceipt()),
+    );
+    assert.ok(issuedOff);
+    assert.ok(issuedOff.jws, JSON.stringify(issuedOff));
+    const offIssuedRow = storeOffIssue.getLate(openedOffIssue.row.pending_id);
+    assert.ok(offIssuedRow);
+    assert.ok(offIssuedRow.public_receipt);
+    assert.equal(Object.prototype.hasOwnProperty.call(offIssuedRow.public_receipt, 'auth_nonce'), false);
+  } finally {
+    delete process.env.X402_LATE_ISSUE;
+  }
+});
+
+test('book reload and append treat same-nonce refs as collisions and forget keeps siblings', async () => {
+  const { UsageSettledLedger } = await import('../src/usage-settled.js');
+
+  const reload = async (rows) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'chit-batch-reload-'));
+    writeFileSync(
+      path.join(dir, 'usage-settled.jsonl'),
+      `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`,
+    );
+    const ledger = new UsageSettledLedger({ dir, persist: true });
+    await ledger.ready;
+    return ledger;
+  };
+
+  const sameNonce = await reload([
+    {
+      agent_id: 1, task_id: 'same-a', payment_ref: `base:${TX}`, auth_nonce: N1, seq: 1,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+    {
+      agent_id: 1, task_id: 'same-b', payment_ref: `base:${TX}`, auth_nonce: N1, seq: 2,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+  ]);
+  assert.equal(sameNonce.refCollisionCount, 1);
+  const sameForks = sameNonce.seqReport(1).duplicate_rows.filter((f) => f.kind === 'duplicate_payment_ref');
+  assert.equal(sameForks.length > 0, true, JSON.stringify(sameNonce.seqReport(1)));
+
+  const distinct = await reload([
+    {
+      agent_id: 1, task_id: 'diff-a', payment_ref: `base:${TX}`, auth_nonce: N1, seq: 1,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+    {
+      agent_id: 1, task_id: 'diff-b', payment_ref: `base:${TX}`, auth_nonce: N2, seq: 2,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+  ]);
+  assert.equal(distinct.refCollisionCount, 0);
+  assert.equal(distinct.findByRef(`base:${TX}`, N1)?.task_id, 'diff-a');
+  assert.equal(distinct.findByRef(`base:${TX}`, N2)?.task_id, 'diff-b');
+
+  const bareBare = await reload([
+    {
+      agent_id: 1, task_id: 'bare-a', payment_ref: `base:${TX}`, seq: 1,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+    {
+      agent_id: 1, task_id: 'bare-b', payment_ref: `base:${TX}`, seq: 2,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+  ]);
+  assert.equal(bareBare.refCollisionCount, 1);
+
+  const bareNonced = await reload([
+    {
+      agent_id: 1, task_id: 'mix-bare', payment_ref: `base:${TX}`, seq: 1,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+    {
+      agent_id: 1, task_id: 'mix-nonced', payment_ref: `base:${TX}`, auth_nonce: N1, seq: 2,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+  ]);
+  assert.equal(bareNonced.refCollisionCount, 1);
+
+  const noncedBare = await reload([
+    {
+      agent_id: 1, task_id: 'mix-nonced-first', payment_ref: `base:${TX}`, auth_nonce: N1, seq: 1,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+    {
+      agent_id: 1, task_id: 'mix-bare-second', payment_ref: `base:${TX}`, seq: 2,
+      collected: true, rail: 'usdc', amount: '2000',
+    },
+  ]);
+  assert.equal(noncedBare.refCollisionCount, 1);
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const first = await ledger.append({
+      task_id: 'append-1',
+      auth_nonce: N1,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    assert.ok(first);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const dup = await ledger.append({
+      task_id: 'append-1b',
+      auth_nonce: N1,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    assert.ok(dup);
+    assert.equal(dup.ok, false);
+    assert.equal(dup.code, 'duplicate_ref');
+    const sibling = await ledger.append({
+      task_id: 'append-2',
+      auth_nonce: N2,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    assert.ok(sibling);
+    assert.equal(sibling.ok, true, JSON.stringify(sibling));
+  });
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const first = await ledger.append({
+      task_id: 'forget-first',
+      auth_nonce: N1,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    const second = await ledger.append({
+      task_id: 'forget-second',
+      auth_nonce: N2,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(ledger.entries[0], first.entry);
+    ledger._forget(first.entry);
+    assert.equal(ledger.findByRef(`base:${TX}`, N1), null);
+    const bareAfter = ledger.findByRef(`base:${TX}`);
+    assert.ok(bareAfter);
+    assert.equal(bareAfter.task_id, 'forget-second');
+    assert.notEqual(bareAfter.task_id, 'forget-first');
+  });
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const unrelated = await ledger.append({
+      task_id: 'forget-other',
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX_OTHER}`, amount: '2000' },
+    }, { agentId: 1 });
+    const first = await ledger.append({
+      task_id: 'forget-sib-1',
+      auth_nonce: N1,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    const second = await ledger.append({
+      task_id: 'forget-sib-2',
+      auth_nonce: N2,
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000' },
+    }, { agentId: 1 });
+    assert.equal(unrelated.ok, true);
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    ledger._forget(first.entry);
+    const keptNonce = ledger.findByRef(`base:${TX}`, N2);
+    const keptBare = ledger.findByRef(`base:${TX}`);
+    const keptOther = ledger.findByRef(`base:${TX_OTHER}`);
+    assert.ok(keptNonce);
+    assert.ok(keptBare);
+    assert.ok(keptOther);
+    assert.equal(keptNonce.task_id, 'forget-sib-2');
+    assert.equal(keptBare.task_id, 'forget-sib-2');
+    assert.equal(keptOther.task_id, 'forget-other');
+    assert.notEqual(keptBare.task_id, 'forget-other');
   });
 });
