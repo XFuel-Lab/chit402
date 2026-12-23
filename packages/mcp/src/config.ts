@@ -23,6 +23,8 @@ register_agent is POST /v1/agents/register. A wallet with USDC can pay the $0.00
 
 get_agent_book is read-only. It is GET|POST /v1/agents/:agent_id/book, possession-gated last-N collected spend for that agent_id. It does not set or clear a budget. Not a public index. Do not paste a human private key.
 
+get_weekly_book and get_book_export are read-only. They read the weekly book view and the JSON audit export. The session goes in CHIT402_BOOK_TOKEN on stdio, never in tool arguments or chat. Reported OpenRouter rows appear only when the OpenRouter book was bound to the agent_id at creation.
+
 verify_receipt returns the chit402-verify verdict for one receipt: VERIFIED (exit 0), INVALID (exit 1) or COULD_NOT_CHECK (exit 2), with a reason. It fetches only from the issuer host.
 
 quote_task previews a price. get_health reads API health.
@@ -80,6 +82,7 @@ MISC
 ENVIRONMENT (CLI flags take precedence; CHIT402_* wins over XFUEL_* aliases)
   CHIT402_API_URL, CHIT_API_URL, XFUEL_API_URL
   CHIT402_API_KEY, CHIT_API_KEY, XFUEL_API_KEY
+  CHIT402_BOOK_TOKEN, CHIT_BOOK_TOKEN
   CHIT402_MCP_TRANSPORT, XFUEL_MCP_TRANSPORT
   CHIT402_MCP_HOST, XFUEL_MCP_HOST
   CHIT402_MCP_PORT, XFUEL_MCP_PORT
@@ -219,6 +222,14 @@ export function publicApiUrl(apiUrl: string): string {
   } catch {
     return '[invalid-url]';
   }
+}
+
+/**
+ * Book possession token for stdio get_weekly_book / get_book_export.
+ * CHIT402_BOOK_TOKEN wins over CHIT_BOOK_TOKEN. Never read from tool arguments.
+ */
+export function resolveBookToken(): string {
+  return firstEnv(['CHIT402_BOOK_TOKEN', 'CHIT_BOOK_TOKEN']) ?? '';
 }
 
 /** First set env var. Whitespace-only is unset. Earlier names win. The value is trimmed. */

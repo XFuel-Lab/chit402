@@ -16,6 +16,8 @@ const REQUIRED = [
   'verify_receipt',
   'register_agent',
   'get_agent_book',
+  'get_weekly_book',
+  'get_book_export',
   'get_health',
 ];
 
@@ -42,6 +44,9 @@ const fakeServer = {
   registerTool(name, def, handler) {
     handlers.set(name, handler);
     defs.set(name, def);
+  },
+  async validateToolInput(_tool, args) {
+    return args;
   },
 };
 

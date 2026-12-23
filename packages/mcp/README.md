@@ -1,10 +1,10 @@
 # Chit402 MCP (`xfuel-mcp` / `chit402-mcp`)
 
-MCP server for Chit402. Seven tools. The paid door is `chat_completions`.
+MCP server for Chit402. Nine tools. The paid door is `chat_completions`.
 
 **Paid door:** `list_models`, then `chat_completions` (`POST /v1/chat/completions`). Every call is x402 USDC on Base or Solana, with a $0.002 floor. The demo key pays the same as a caller with no API key. The response includes a signed ES256 receipt and `verify_url`.
 
-**Book:** `register_agent`, then `get_agent_book` (read-only, possession-gated last-N spend). The book tool does not set or clear a budget.
+**Book:** `register_agent`, then `get_agent_book` (read-only, possession-gated last-N spend). `get_weekly_book` reads the weekly view. `get_book_export` reads the JSON audit pack. These book tools do not set or clear a budget. On stdio, the weekly and export tools take the possession session from `CHIT402_BOOK_TOKEN` (fallback `CHIT_BOOK_TOKEN`), never from tool arguments or chat. The package HTTP transport does not reuse that env token. Reported OpenRouter rows appear only when the OpenRouter book was bound to the `agent_id` at creation. Unbound `orb_` books are not reachable by `agent_id` session in v1.
 
 **Prove it:** `verify_receipt` (the `chit402-verify` verdict: VERIFIED, INVALID, or COULD_NOT_CHECK; issuer host only). SP1 settlement proofs are not offered. A chat body that carries `chit402_pending` is shown as PENDING: a signed promise, still awaiting an anchor. It is not a receipt. A 409 `payment_outcome_held` handle says the payment was received and the completion cannot be resent.
 
@@ -76,11 +76,14 @@ A collected call can return the book session in the `x-xfuel-book-session` respo
 | `verify_receipt` | `chit402-verify` verdict (exit 0 / 1 / 2 and a reason), fetched from the issuer host only |
 | `register_agent` | `POST /v1/agents/register`. Bind `agentWallet` plus a collected receipt, or pay the $0.002 stamp, and receive `agent_id` |
 | `get_agent_book` | Read-only possession-gated last-N collected spend. No budget input. |
+| `get_weekly_book` | Read-only weekly book. Session from `CHIT402_BOOK_TOKEN` on stdio. |
+| `get_book_export` | Read-only JSON audit export. Session from `CHIT402_BOOK_TOKEN` on stdio. |
 | `get_health` | API health and fee config |
 
 ### API gaps (honest)
 
 - **Book** requires a possession `session` from `register_agent`. Demo receipts do not qualify for registration.
+- **Weekly book and JSON export** on stdio read `CHIT402_BOOK_TOKEN` or `CHIT_BOOK_TOKEN`. Do not paste the session into chat or tool arguments.
 - A budget cap, when one exists, is set on the gateway. This MCP tool only reads the book.
 - Book policy, assign, dispute, ingest, rotate, and lineage endpoints exist on the gateway and are not MCP tools. Call HTTP if you need them.
 - **Payment** for the paid door is x402, client-side. MCP does not take a private key.

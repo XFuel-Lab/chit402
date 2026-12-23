@@ -3,6 +3,15 @@
 All notable changes to the Chit402 MCP server are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+- `get_weekly_book`: read-only `POST /v1/agents/:agent_id/book?view=weekly`. Session is `CHIT402_BOOK_TOKEN` on stdio (fallback `CHIT_BOOK_TOKEN`), never a tool argument. The package HTTP transport does not reuse that env token.
+- `get_book_export`: read-only `GET /v1/agents/:agent_id/book/export?format=json`. Same session rule.
+- Reported OpenRouter rows appear only when the OpenRouter book was bound to the `agent_id` at creation. Unbound `orb_` books are not reachable by `agent_id` session in v1.
+- Committed `shared/book-read.mjs` holds the shared projection, strict validators, and `totals_by_trust` with zero MCP SDK or zod runtime imports.
+- Book-read tools reject a `CHIT402_BOOK_TOKEN` that is not a valid header value, never echo unknown input key names, and copy only allowlisted summary, coverage, and totals fields. Export coverage keeps the issuer signature so a holder can still check the coverage hashes.
+
 ## 0.6.0
 
 ### Added

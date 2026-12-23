@@ -12,6 +12,8 @@ const CORE_TOOLS = [
   'verify_receipt',
   'register_agent',
   'get_agent_book',
+  'get_weekly_book',
+  'get_book_export',
   'get_health',
 ];
 
@@ -40,7 +42,7 @@ test('describeHold names the handles and does not say rejected', () => {
   assert.equal(describeHold({ message: 'Do not pay again.' }), 'Do not pay again.');
 });
 
-test('the seven tools are the whole surface; board tools are not registered', () => {
+test('the nine tools are the whole surface; board tools are not registered', () => {
   const names = new Set<string>();
   const config: McpConfig = {
     apiUrl: 'https://api.chit402.com',
@@ -52,6 +54,9 @@ test('the seven tools are the whole surface; board tools are not registered', ()
   registerTools({
     registerTool(name: string) {
       names.add(name);
+    },
+    async validateToolInput(_tool: unknown, args: unknown) {
+      return args;
     },
   } as never, { client: {} as XFuelClient, config });
   assert.deepEqual([...names].sort(), [...CORE_TOOLS].sort());

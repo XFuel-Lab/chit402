@@ -33,6 +33,14 @@ const TOOLS: Array<{ name: string; description: string }> = [
     name: 'get_agent_book',
     description: 'Read-only possession-gated last-N collected spend for one agent_id. Does not set or clear a budget. Not a public index.',
   },
+  {
+    name: 'get_weekly_book',
+    description: 'Read-only weekly book for one agent_id. Session is CHIT402_BOOK_TOKEN on stdio, never a tool argument.',
+  },
+  {
+    name: 'get_book_export',
+    description: 'Read-only JSON book export for one agent_id. Session is CHIT402_BOOK_TOKEN on stdio, never a tool argument.',
+  },
   { name: 'get_health', description: 'Server health, fee config, and demo limits. Read-only.' },
 ];
 
