@@ -33,7 +33,7 @@ import {
 import { acceptCoreLine } from '../../chit-sealer/lines.js';
 import { leafHash } from '../../../packages/cs2-core/merkle/index.js';
 import { getActiveChallengeStore } from './x402-durable-store.js';
-import { localTransferIndex } from './x402-chain.js';
+import { localTransferIndex, noncedBatchAuthNonce } from './x402-chain.js';
 import { bookLeaf, openIntake, readIntakeLeaves, readPendingLines, updateLeaf } from '../../chit-store/intake.js';
 import { healUnbookedSettlements, houseRowRetired, readV13Runtime, rebuildHouseLine } from './v13-issue.js';
 import { createSupersedingStatement, pendingStatementEnabled } from './pending-statement.js';
@@ -791,14 +791,20 @@ function receiptStatusOk(receipt) {
   return receipt.status === '0x1' || receipt.status === '0x01' || receipt.status === 1;
 }
 
-function sameTransfer(receipt, leaf) {
-  if (!receiptStatusOk(receipt)) return false;
-  return localTransferIndex(receipt.logs, {
+function leafTransferWant(leaf) {
+  const batchNonce = noncedBatchAuthNonce('base', leaf?.nonce ? `0x${String(leaf.nonce).replace(/^0x/, '')}` : null);
+  return {
     token: leaf.token,
     from: leaf.from,
     to: leaf.to,
     value: leaf.value,
-  }) != null;
+    ...(batchNonce ? { authNonce: batchNonce } : {}),
+  };
+}
+
+export function sameTransfer(receipt, leaf) {
+  if (!receiptStatusOk(receipt)) return false;
+  return localTransferIndex(receipt.logs, leafTransferWant(leaf)) != null;
 }
 
 function markHashMismatches(session, point, leaves) {
@@ -958,12 +964,7 @@ async function reconcileReorged(session, leaves) {
       if (!noted || noted.ok !== true || !noted.row || noted.row.state !== 'reorged') continue;
       if (blockHash === leaf.blockHash) continue;
       const txIndex = present[0].transactionIndex != null ? Number(BigInt(present[0].transactionIndex)) : null;
-      const localLogIndex = localTransferIndex(present[0].logs, {
-        token: leaf.token,
-        from: leaf.from,
-        to: leaf.to,
-        value: leaf.value,
-      });
+      const localLogIndex = localTransferIndex(present[0].logs, leafTransferWant(leaf));
       if (!Number.isInteger(txIndex) || !Number.isInteger(localLogIndex)) continue;
       let blockTime = null;
       let timeOk = Array.isArray(session.rpc.urls) && session.rpc.urls.length > 0;
