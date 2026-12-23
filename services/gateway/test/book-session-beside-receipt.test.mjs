@@ -370,7 +370,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
     ],
     remember: [
       sliceBetween(settled, '_rememberLoaded(row) {', '_forget(row) {'),
-      '4d89c4af0f2a50214283ed27d3a3e3c3b9d645492370a729000f84ed59f2211c',
+      '0de49b5dca38bdedf96a28aa00f38c9c370da56183a45b792859da8a5f3d01fa',
     ],
     append: [
       sliceBetween(settled, 'async append(receipt, {', '_applyArrival(entry, ingressReceipt) {'),

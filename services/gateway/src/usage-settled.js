@@ -627,8 +627,6 @@ function closeUpdateSet(entry) {
  * @param {{ byRef?: Map<string, object>, _indexingLoad?: boolean, refCollisionCount?: number, _noteFork?: Function }} ledger
  * @param {object} row
  */
-const BOOK_AUTH_NONCE = /^0x[0-9a-f]{64}$/;
-
 function bookAuthNonce(value) {
   if (typeof value !== 'string') return null;
   const prefixed = /^[0-9a-fA-F]{64}$/.test(value) ? `0x${value}` : value;
@@ -655,6 +653,27 @@ function paymentRefConflict(prior, row) {
   return true;
 }
 
+function paymentRefPrior(byRef, key, nonce) {
+  if (!byRef) return null;
+  const keyed = byRef.get(paymentRefNonceKey(key, nonce));
+  if (keyed) return keyed;
+  if (!nonce) return byRef.get(key) || null;
+  const bare = byRef.get(key);
+  if (bare && !rowBookNonce(bare)) return bare;
+  return null;
+}
+
+function remainingPaymentRefRow(entries, key, raw, skip) {
+  const list = Array.isArray(entries) ? entries : [];
+  for (const entry of list) {
+    if (!entry || entry === skip || !entry.payment_ref) continue;
+    const entryRaw = String(entry.payment_ref);
+    const entryKey = paymentRefIndexKey(entryRaw) || entryRaw;
+    if (entryKey === key || entryRaw === raw) return entry;
+  }
+  return null;
+}
+
 function indexRowPaymentRef(ledger, row) {
   if (!ledger?.byRef || !row?.payment_ref) return;
   const raw = String(row.payment_ref);
@@ -662,7 +681,7 @@ function indexRowPaymentRef(ledger, row) {
   const key = norm || raw;
   const nonce = rowBookNonce(row);
   const indexKey = paymentRefNonceKey(key, nonce);
-  const prior = ledger.byRef.get(indexKey) || (!nonce ? ledger.byRef.get(key) : null);
+  const prior = paymentRefPrior(ledger.byRef, key, nonce);
   if (prior && prior !== row && paymentRefConflict(prior, row)) {
     if (ledger._indexingLoad) ledger.refCollisionCount = (ledger.refCollisionCount || 0) + 1;
     if (typeof ledger._noteFork === 'function') {
@@ -1150,7 +1169,7 @@ export class UsageSettledLedger {
       const key = norm || raw;
       const nonce = rowBookNonce(row);
       const indexKey = paymentRefNonceKey(key, nonce);
-      const prior = this.byRef.get(indexKey);
+      const prior = paymentRefPrior(this.byRef, key, nonce);
       if (prior && prior !== row && paymentRefConflict(prior, row)) {
         if (this._indexingLoad) this.refCollisionCount += 1;
         this._noteFork(row.agent_id, {
@@ -1208,11 +1227,18 @@ export class UsageSettledLedger {
       const nonce = rowBookNonce(row);
       const indexKey = paymentRefNonceKey(key, nonce);
       if (this.byRef.get(indexKey) === row) this.byRef.delete(indexKey);
-      if (this.byRef.get(key) === row) this.byRef.delete(key);
-      if (raw !== key && this.byRef.get(raw) === row) this.byRef.delete(raw);
       if (nonce) {
         const rawNonce = paymentRefNonceKey(raw, nonce);
         if (this.byRef.get(rawNonce) === row) this.byRef.delete(rawNonce);
+      }
+      const sibling = remainingPaymentRefRow(this.entries, key, raw, row);
+      if (this.byRef.get(key) === row) {
+        if (sibling) this.byRef.set(key, sibling);
+        else this.byRef.delete(key);
+      }
+      if (raw !== key && this.byRef.get(raw) === row) {
+        if (sibling) this.byRef.set(raw, sibling);
+        else this.byRef.delete(raw);
       }
     }
     if (row?.task_id && this.byTask.get(String(row.task_id)) === row) {

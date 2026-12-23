@@ -2627,7 +2627,7 @@ async function withBookSpend(receipt, {
  * Write UsageSettled at x402 settle time so a book row exists even if inference fails later.
  * Export reads ledger rows only — not live wallet scrape.
  */
-async function writeSettleBookRow({
+export async function writeSettleBookRow({
   taskId, payment, model, req, ledger, registry, boundSession, agentId = null,
   issuanceCommitment = null,
   disputeWindow = null,

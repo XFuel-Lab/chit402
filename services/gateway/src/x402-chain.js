@@ -51,13 +51,14 @@ export function compositeSettlementKey(bare, nonce) {
 }
 
 function tokenLogsInOrder(logs, token) {
-  const want = String(token || '').toLowerCase();
+  const bare = (value) => String(value || '').toLowerCase().replace(/^0x/, '');
+  const want = bare(token);
   const out = [];
   const list = Array.isArray(logs) ? logs : [];
   for (let i = 0; i < list.length; i += 1) {
     const log = list[i];
     if (isArcSystemLog(log)) continue;
-    if (want && String(log?.address || '').toLowerCase() !== want) continue;
+    if (want && bare(log?.address) !== want) continue;
     out.push({ log, index: i });
   }
   return out;
@@ -74,7 +75,10 @@ export function pairedTransferIndex(logs, want = {}) {
   const token = String(want.token || '').toLowerCase();
   const from = bare(want.from);
   const to = bare(want.to);
-  const value = want.value == null || want.value === '' ? null : BigInt(want.value);
+  let value = null;
+  if (want.value != null && want.value !== '') {
+    try { value = BigInt(want.value); } catch { return null; }
+  }
   const filtered = tokenLogsInOrder(logs, token || null);
   const hits = [];
   for (let k = 0; k < filtered.length; k += 1) {

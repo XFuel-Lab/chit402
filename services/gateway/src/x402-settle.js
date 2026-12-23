@@ -331,7 +331,7 @@ function idempotentReplay(decision) {
   };
 }
 
-async function rereadBaseObservation(rec, cfg) {
+export async function rereadBaseObservation(rec, cfg) {
   const settlement = rec?.settlement;
   if (!settlement || typeof settlement !== 'object') return null;
   if (isSolanaNetwork(rec.network || settlement.network)) return null;
@@ -756,11 +756,17 @@ function paymentFromSettlement(rec) {
   };
 }
 
-function txMatches(txRef, want) {
-  return normTxHex(txRef) === want && want !== '';
+function txHashOf(value) {
+  const raw = String(value || '').toLowerCase();
+  const matched = raw.match(/(?:^|:)(?:0x)?([0-9a-f]{64})$/);
+  return matched ? matched[1] : '';
 }
 
-function paymentForRow(store, row) {
+function txMatches(txRef, want) {
+  return txHashOf(txRef) === want && want !== '';
+}
+
+export function paymentForRow(store, row) {
   const want = normTxHex(row && row.txHash);
   if (!want || !store) return null;
   if (typeof store.txFactsOf !== 'function' || typeof store.replayRecord !== 'function') return null;
@@ -834,7 +840,7 @@ async function blockStamp(url, fetchImpl, blockNumber, signal) {
   return { hash, time };
 }
 
-async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
+export async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
   const signal = AbortSignal.timeout(timeoutMs);
   let seen;
   try {

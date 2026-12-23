@@ -14,10 +14,16 @@ import { ethers } from 'ethers';
 
 import { ChallengeStore } from '../src/x402-adapter.js';
 import { DurableChallengeStore, setActiveChallengeStore } from '../src/x402-durable-store.js';
-import { settleBoundPayment } from '../src/x402-settle.js';
+import {
+  settleBoundPayment,
+  paymentForRow,
+  agreeParkedReceipt,
+  rereadBaseObservation,
+} from '../src/x402-settle.js';
 import {
   confirmEvmReceipt,
   localTransferIndex,
+  pairedTransferIndex,
   readEvmAuthorization,
   clearChainReaderForTests,
   confirmSolanaTransaction,
@@ -45,6 +51,10 @@ const RESOURCE = 'https://api.chit402.com/v1/chat/completions';
 const pad = (a) => ethers.zeroPadValue(a, 32);
 const TRANSFER = ethers.id('Transfer(address,address,uint256)');
 const AUTH_USED = ethers.id('AuthorizationUsed(address,bytes32)');
+const APPROVAL = ethers.id('Approval(address,address,uint256)');
+const BARE_USDC = USDC.slice(2).toLowerCase();
+const BARE_PAYER = PAYER.slice(2).toLowerCase();
+const BARE_HOUSE = HOUSE.slice(2).toLowerCase();
 const FLAG = 'CHIT_BATCH_TX_SETTLEMENT_ENABLED';
 
 const SOL_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
@@ -909,8 +919,10 @@ test('book rows for two batched authorizations stay distinct across reload', asy
     assert.equal(second.duplicate, false);
     assert.notEqual(first.entry.task_id, second.entry.task_id);
     assert.equal(ledger.entries.filter((e) => e.payment_ref === `base:${TX}`).length, 2);
-    const forks = (ledger.forks || ledger._forks || []).filter?.((f) => f.kind === 'duplicate_payment_ref') || [];
+    const agentId = first.entry.agent_id;
+    const forks = ledger.seqReport(agentId).duplicate_rows.filter((f) => f.kind === 'duplicate_payment_ref');
     assert.equal(forks.length, 0);
+    assert.equal((ledger._forks.get(Number(agentId)) || []).filter((f) => f.kind === 'duplicate_payment_ref').length, 0);
     const replay = await recordSettleBookRow({
       taskId: 'book-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
       model: 'xfuel/auto', ledger, registry, authNonce: N1,
@@ -1017,4 +1029,827 @@ test('reserveTx bare path still works and composite keys persist as strings', ()
   });
   assert.equal(loaded.isTxSpent(`base:${TX}`), true);
   assert.equal(evmAuthKey('base', USDC, PAYER, N1).endsWith(N1), true);
+});
+
+function wantPair(extra = {}) {
+  return {
+    token: USDC, from: PAYER, to: HOUSE, value: '2000', authNonce: N1, ...extra,
+  };
+}
+
+function approvalLog(owner, spender, value, logIndex) {
+  return {
+    address: USDC,
+    topics: [APPROVAL, pad(owner), pad(spender)],
+    data: ethers.toBeHex(value, 32),
+    logIndex: logIndex != null ? logIndex : '0x1',
+  };
+}
+
+function storeWithoutReserve(inner = new ChallengeStore()) {
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === 'reserveTx' || prop === 'reserveSettlement') return undefined;
+      if (prop === 'findLate') return () => null;
+      if (prop === 'putLate') {
+        return (row) => {
+          if (!row || !row.pending_id) return { ok: false, reason: 'replay_store_unavailable' };
+          target.late.push(row);
+          return { ok: true, row };
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function listenRpc(receipt) {
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      let result = null;
+      if (body.method === 'eth_getTransactionReceipt') result = receipt;
+      if (body.method === 'eth_getBlockByNumber') {
+        const tag = body.params?.[0];
+        result = {
+          number: tag === 'finalized' ? '0x20' : (receipt.blockNumber || '0x10'),
+          hash: receipt.blockHash,
+          timestamp: '0x64',
+        };
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? 1, result }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
+    resolve({
+      url: `http://127.0.0.1:${server.address().port}`,
+      close: () => new Promise((r) => server.close(r)),
+    });
+  }));
+}
+
+function parkedFetch(receipt) {
+  return async (_url, init) => {
+    const body = JSON.parse(init.body);
+    let result = null;
+    if (body.method === 'eth_getTransactionReceipt') result = receipt;
+    if (body.method === 'eth_getBlockByNumber') {
+      result = { hash: receipt.blockHash, timestamp: '0x64', number: receipt.blockNumber };
+    }
+    const payload = JSON.stringify({ jsonrpc: '2.0', id: body.id ?? 1, result });
+    return {
+      ok: true,
+      text: async () => payload,
+      json: async () => JSON.parse(payload),
+    };
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('pairedTransferIndex accepts bare and 0x token from to and refuses bad pairings', async () => {
+  await withFlag('true', async () => {
+    const logs = batchIdentical().logs;
+    assert.equal(pairedTransferIndex(logs, wantPair()), 1);
+    assert.equal(pairedTransferIndex(logs, wantPair({ authNonce: N2 })), 3);
+    assert.equal(pairedTransferIndex(logs, wantPair({
+      token: BARE_USDC, from: BARE_PAYER, to: BARE_HOUSE,
+    })), 1);
+    assert.equal(localTransferIndex(logs, wantPair({
+      token: BARE_USDC, from: `0x${BARE_PAYER}`, to: BARE_HOUSE, authNonce: N2,
+    })), 3);
+    assert.equal(pairedTransferIndex(logs, wantPair({ value: 'not-a-uint' })), null);
+    assert.equal(pairedTransferIndex(logs, wantPair({ value: '2000.5' })), null);
+
+    const foreign = receiptOf([
+      { ...authLog(PAYER, N1, '0x0'), address: OTHER },
+      { ...transferLog(PAYER, HOUSE, 2000n, '0x1'), address: OTHER },
+      authLog(PAYER, N1, '0x2'),
+      transferLog(PAYER, HOUSE, 2000n, '0x3'),
+    ]);
+    assert.equal(pairedTransferIndex(foreign.logs, wantPair({ token: BARE_USDC })), 3);
+
+    const approvalNext = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      approvalLog(PAYER, HOUSE, 2000n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(approvalNext.logs, wantPair()), null);
+    assert.equal(confirmEvmReceipt(approvalNext, {
+      challenge: { asset: USDC, amount: '2000', network: 'base' },
+      expectedPayTo: HOUSE,
+      authorization: { from: PAYER, nonce: N1 },
+      facilitatorPayer: PAYER,
+    }).ok, false);
+
+    const wrongFrom = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(OTHER, HOUSE, 2000n, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(wrongFrom.logs, wantPair()), null);
+
+    const lastAuth = receiptOf([
+      transferLog(PAYER, HOUSE, 2000n, '0x0'),
+      authLog(PAYER, N1, '0x1'),
+    ]);
+    assert.equal(pairedTransferIndex(lastAuth.logs, wantPair()), null);
+
+    const dupAuth = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER, HOUSE, 2000n, '0x1'),
+      authLog(PAYER, N1, '0x2'),
+      transferLog(PAYER, HOUSE, 2000n, '0x3'),
+    ]);
+    assert.equal(pairedTransferIndex(dupAuth.logs, wantPair()), null);
+
+    const interveningToken = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(PAYER_B, HOUSE, 1n, '0x1'),
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    assert.equal(pairedTransferIndex(interveningToken.logs, wantPair()), null);
+
+    const interveningOther = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      { ...transferLog(PAYER, HOUSE, 2000n, '0x1'), address: OTHER },
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    assert.equal(pairedTransferIndex(interveningOther.logs, wantPair()), 2);
+  });
+});
+
+test('paymentForRow agreeParkedReceipt and rereadBaseObservation pair bare-token batched transfers', async () => {
+  await withFlag('true', async () => {
+    const store = new ChallengeStore();
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    const receipt = batchIdentical();
+    const rpc = await listenRpc(receipt);
+    try {
+      const first = await settleOnce({
+        store, fac, challengeNonce: `0x${'61'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt,
+      });
+      const second = await settleOnce({
+        store, fac, challengeNonce: `0x${'62'.repeat(32)}`,
+        paymentHeader: header({ nonce: N2 }), receipt,
+      });
+      assert.equal(first.kind, 'settled', JSON.stringify(first));
+      assert.equal(second.kind, 'settled', JSON.stringify(second));
+
+      const rec1 = store.replayRecord(`0x${'61'.repeat(32)}`);
+      const rec2 = store.replayRecord(`0x${'62'.repeat(32)}`);
+      assert.equal(String(rec1.settlement.token).startsWith('0x'), false);
+      const { houseAuthorizationKey } = await import('../src/v13-issue.js');
+      assert.equal(paymentForRow(store, { txHash: TX.slice(2) }), null);
+      const bound1 = houseAuthorizationKey({
+        chainId: 8453,
+        token: rec1.settlement.token,
+        authorizer: rec1.settlement.authorizer,
+        nonce: rec1.settlement.authNonce,
+      });
+      const bound2 = houseAuthorizationKey({
+        chainId: 8453,
+        token: rec2.settlement.token,
+        authorizer: rec2.settlement.authorizer,
+        nonce: rec2.settlement.authNonce,
+      });
+      const got1 = paymentForRow(store, { txHash: TX.slice(2), paymentRef: bound1.hex });
+      const got2 = paymentForRow(store, { txHash: `0x${TX.slice(2)}`, paymentRef: bound2.hex });
+      assert.equal(got1.nonce, String(rec1.settlement.authNonce).replace(/^0x/, ''));
+      assert.equal(got2.nonce, String(rec2.settlement.authNonce).replace(/^0x/, ''));
+      assert.equal(got1.token, BARE_USDC);
+      assert.equal(got2.token, BARE_USDC);
+
+      const parked1 = await agreeParkedReceipt(
+        ['http://primary.example.test/rpc', 'http://secondary.example.org/rpc'],
+        parkedFetch(receipt),
+        TX.slice(2),
+        { ...got1, nonce: got1.nonce },
+        2000,
+      );
+      const parked2 = await agreeParkedReceipt(
+        ['http://primary.example.test/rpc', 'http://secondary.example.org/rpc'],
+        parkedFetch(receipt),
+        TX.slice(2),
+        got2,
+        2000,
+      );
+      assert.equal(parked1.ok, true, JSON.stringify(parked1));
+      assert.equal(parked2.ok, true, JSON.stringify(parked2));
+      assert.equal(parked1.observation.localLogIndex, 1);
+      assert.equal(parked2.observation.localLogIndex, 3);
+
+      const obs1 = await rereadBaseObservation({
+        ...rec1, network: 'base', asset: USDC, payTo: HOUSE, payer: PAYER,
+      }, { baseRpcUrl: rpc.url });
+      const obs2 = await rereadBaseObservation({
+        ...rec2, network: 'base', asset: USDC, payTo: HOUSE, payer: PAYER,
+      }, { baseRpcUrl: rpc.url });
+      assert.equal(obs1.localLogIndex, 1);
+      assert.equal(obs2.localLogIndex, 3);
+    } finally {
+      await fac.close();
+      await rpc.close();
+    }
+  });
+});
+
+test('in-memory inflight fallback covers composite bare and sibling keys', async () => {
+  const runGated = async ({ flag, nonce, challengeNonce, store, fac, gate, receipt }) => withFlag(flag, () => settleBoundPayment({
+    req: { headers: { 'x-payment': header({ nonce }), 'x-payment-nonce': challengeNonce }, method: 'POST', path: '/v1/chat/completions' },
+    taskId: `t-${challengeNonce.slice(0, 10)}`,
+    cfg: {
+      enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+      gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+      challengeTtlMs: 120000, defaultRail: 'usdc',
+      chainReader: async (args) => {
+        await gate;
+        return chainReaderFor(receipt)(args);
+      },
+    },
+    priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+    store, paymentHeader: header({ nonce }), clientVersion: 2, nonce: challengeNonce,
+    serveStoredResponse: false, resolveQuote: async () => '2000',
+  }));
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      await withFlag('true', async () => {
+        inner.put(`0x${'71'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        inner.put(`0x${'72'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        const firstP = runGated({
+          flag: 'true', nonce: N1, challengeNonce: `0x${'71'.repeat(32)}`, store, fac, gate,
+          receipt: singleReceipt(),
+        });
+        await sleep(80);
+        const blocked = await settleOnce({
+          store, fac, challengeNonce: `0x${'72'.repeat(32)}`,
+          paymentHeader: header({ nonce: N1 }), receipt: singleReceipt(),
+        });
+        assert.equal(blocked.kind, 'failed');
+        assert.equal(blocked.reason || blocked.code, 'payment_replayed');
+        release();
+        const first = await firstP;
+        assert.equal(first.kind, 'settled', JSON.stringify(first));
+      });
+    } finally {
+      await fac.close();
+    }
+  }
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      await withFlag('true', async () => {
+        inner.put(`0x${'73'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        inner.put(`0x${'74'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        const firstP = runGated({
+          flag: 'true', nonce: N1, challengeNonce: `0x${'73'.repeat(32)}`, store, fac, gate,
+          receipt: batchIdentical(),
+        });
+        await sleep(80);
+        const sibling = runGated({
+          flag: 'true', nonce: N2, challengeNonce: `0x${'74'.repeat(32)}`, store, fac, gate,
+          receipt: batchIdentical(),
+        });
+        await sleep(40);
+        release();
+        const [a, b] = await Promise.all([firstP, sibling]);
+        assert.equal(a.kind, 'settled', JSON.stringify(a));
+        assert.equal(b.kind, 'settled', JSON.stringify(b));
+      });
+    } finally {
+      await fac.close();
+    }
+  }
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      inner.put(`0x${'75'.repeat(32)}`, {
+        resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+        issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+      });
+      const firstP = runGated({
+        flag: null, nonce: N1, challengeNonce: `0x${'75'.repeat(32)}`, store, fac, gate,
+        receipt: legacyOrderReceipt(),
+      });
+      await sleep(80);
+      const nonced = await withFlag('true', () => settleOnce({
+        store, fac, challengeNonce: `0x${'76'.repeat(32)}`,
+        paymentHeader: header({ nonce: N2 }), receipt: batchIdentical(),
+      }));
+      assert.equal(nonced.kind, 'failed');
+      assert.equal(nonced.reason || nonced.code, 'payment_replayed');
+      release();
+      const first = await firstP;
+      assert.equal(first.kind, 'settled', JSON.stringify(first));
+    } finally {
+      await fac.close();
+    }
+  }
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    try {
+      await withFlag('true', async () => {
+        inner.put(`0x${'77'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        const firstP = runGated({
+          flag: 'true', nonce: N1, challengeNonce: `0x${'77'.repeat(32)}`, store, fac, gate,
+          receipt: singleReceipt(),
+        });
+        await sleep(80);
+        delete process.env[FLAG];
+        const bare = await settleOnce({
+          store, fac, challengeNonce: `0x${'78'.repeat(32)}`,
+          paymentHeader: header({ nonce: N2 }), receipt: legacyOrderReceipt({ nonce: N2 }),
+        });
+        process.env[FLAG] = 'true';
+        assert.equal(bare.kind, 'failed');
+        assert.equal(bare.reason || bare.code, 'payment_replayed');
+        release();
+        const first = await firstP;
+        assert.equal(first.kind, 'settled', JSON.stringify(first));
+      });
+    } finally {
+      await fac.close();
+    }
+  }
+
+  {
+    const inner = new ChallengeStore();
+    const store = storeWithoutReserve(inner);
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    try {
+      await withFlag('true', async () => {
+        inner.put(`0x${'79'.repeat(32)}`, {
+          resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+          issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+        });
+        const failed = await settleBoundPayment({
+          req: { headers: {}, method: 'POST', path: '/v1/chat/completions' },
+          taskId: 't-inflight-release',
+          cfg: {
+            enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+            gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+            challengeTtlMs: 120000, defaultRail: 'usdc', lateIssue: false,
+            chainReader: async () => ({ ok: false, pending: true }),
+          },
+          priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+          store, paymentHeader: header({ nonce: N1 }), clientVersion: 2, nonce: `0x${'79'.repeat(32)}`,
+          serveStoredResponse: false, resolveQuote: async () => '2000',
+        });
+        assert.notEqual(failed.kind, 'settled');
+        const retry = await settleOnce({
+          store, fac, challengeNonce: `0x${'7a'.repeat(32)}`,
+          paymentHeader: header({ nonce: N1 }), receipt: singleReceipt(),
+        });
+        assert.equal(retry.kind, 'settled', JSON.stringify(retry));
+      });
+    } finally {
+      await fac.close();
+    }
+  }
+});
+
+test('adapter and durable store refuse spent keys and live leases', () => {
+  const bare = `base:${TX}`;
+  const composite = `${bare}|${N1}`;
+  const sibling = `${bare}|${N2}`;
+  const exercise = (store) => {
+    assert.equal(store.isBareTxSpent(bare), false);
+    store.markTxSpent(composite, { amount: '2000' });
+    assert.equal(store.isTxSpent(composite), true);
+    assert.equal(store.isBareTxSpent(bare), true);
+    assert.equal(store.reserveTx(bare, 'auth-bare', 'bare', 60_000), false);
+    assert.equal(store.reserveSettlement({
+      bare, composite: sibling, authKey: 'auth-sib', owner: 'n2', leaseMs: 60_000,
+    }), true);
+    store.releaseTx(sibling, 'auth-sib', 'n2');
+
+    const live = new ChallengeStore();
+    live.markTxSpent(bare);
+    assert.equal(live.isBareTxSpent(bare), true);
+    assert.equal(live.reserveSettlement({
+      bare, composite, owner: 'n', leaseMs: 60_000,
+    }), false);
+
+    const spentC = new ChallengeStore();
+    spentC.markTxSpent(composite);
+    assert.equal(spentC.reserveSettlement({
+      bare, composite, owner: 'n', leaseMs: 60_000,
+    }), false);
+
+    const authSpent = new ChallengeStore();
+    authSpent.markAuthSpent('auth-1', bare);
+    assert.equal(authSpent.reserveSettlement({
+      bare, composite, authKey: 'auth-1', owner: 'n', leaseMs: 60_000,
+    }), false);
+
+    const bareLease = new ChallengeStore();
+    assert.equal(bareLease.reserveTx(bare, 'auth-b', 'bare', 60_000), true);
+    assert.equal(bareLease.reserveSettlement({
+      bare, composite, authKey: 'auth-n', owner: 'n', leaseMs: 60_000,
+    }), false);
+    bareLease.releaseTx(bare, 'auth-b', 'bare');
+
+    const held = new ChallengeStore();
+    assert.equal(held.reserveSettlement({
+      bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 60_000,
+    }), true);
+    assert.equal(held.reserveSettlement({
+      bare, composite, authKey: 'auth-n', owner: 'owner-b', leaseMs: 60_000,
+    }), false);
+    assert.equal(held.reserveSettlement({
+      bare, composite: sibling, authKey: 'auth-n', owner: 'owner-b', leaseMs: 60_000,
+    }), false);
+    assert.equal(held.hasLiveLeasePrefix(bare), true);
+    assert.equal(held.reserveTx(bare, 'auth-bare', 'bare', 60_000), false);
+    assert.equal(held.releaseTx(composite, 'auth-n', 'owner-a'), true);
+    assert.equal(held.hasLiveLeasePrefix(bare), false);
+    held.putTxFacts(composite, { amount: '2000', nonce: 'c1' });
+    held.putTxFacts(bare, { amount: '2000', nonce: 'bare' });
+    const matched = held.txFactsMatching(bare);
+    assert.equal(matched.some((row) => row.key === composite), true);
+    assert.equal(matched.some((row) => row.key === bare), true);
+    assert.equal(held.reserveSettlement({
+      bare, composite, authKey: 'auth-n', owner: 'owner-b', leaseMs: 60_000,
+    }), true);
+    held.releaseTx(composite, 'auth-n', 'owner-b');
+  };
+
+  exercise(new ChallengeStore());
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'chit-batch-durable-'));
+  const file = path.join(dir, 'store.json');
+  const durable = new DurableChallengeStore(file, { createIfMissing: true });
+  durable.markTxSpent(composite, { amount: '2000', nonce: 'c1' });
+  assert.equal(durable.isBareTxSpent(bare), true);
+  assert.equal(durable.reserveSettlement({
+    bare, composite: sibling, owner: 'n2', leaseMs: 60_000,
+  }), true);
+  durable.releaseTx(sibling, null, 'n2');
+  durable.putTxFacts(composite, { amount: '2000', nonce: 'c1' });
+  durable.putTxFacts(bare, { amount: '9', nonce: 'bare' });
+  const matched = durable.txFactsMatching(bare);
+  assert.equal(matched.some((row) => row.key === composite), true);
+  const freshFile = path.join(dir, 'fresh.json');
+  const fresh = new DurableChallengeStore(freshFile, { createIfMissing: true });
+  assert.equal(fresh.reserveSettlement({
+    bare, composite, authKey: 'auth-n', owner: 'owner-a', leaseMs: 60_000,
+  }), true);
+  assert.equal(fresh.reserveTx(bare, 'auth-b', 'bare', 60_000), false);
+  assert.equal(fresh.releaseTx(composite, 'auth-n', 'owner-a'), true);
+  assert.equal(fresh.reserveTx(bare, 'auth-b', 'bare', 60_000), true);
+});
+
+test('late-issuing the first batched authorization leaves the sibling free', async () => {
+  await withFlag('true', async () => {
+    process.env.X402_LATE_ISSUE = '1';
+    const store = new ChallengeStore();
+    setActiveChallengeStore(store);
+    const fac = await listenFac();
+    const receipt = batchIdentical();
+    try {
+      const pendingHeader = header({ nonce: N1 });
+      const nonce = `0x${'83'.repeat(32)}`;
+      store.put(nonce, {
+        resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+        issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+      });
+      const pending = await settleBoundPayment({
+        req: { headers: { 'x-payment': pendingHeader }, method: 'POST', path: '/v1/chat/completions' },
+        taskId: 'late-batch-first',
+        cfg: {
+          enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+          gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+          challengeTtlMs: 120000, defaultRail: 'usdc', lateIssue: true,
+          lateForcePaymentOnly: true,
+          lateSigner: () => 'jws.late.first',
+          lateAppendLog: () => {},
+          chainReader: async () => ({ ok: false, pending: true }),
+        },
+        priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+        store, paymentHeader: pendingHeader, clientVersion: 2, nonce,
+        serveStoredResponse: false, resolveQuote: async () => '2000',
+      });
+      assert.equal(pending.code, 'settle_pending', JSON.stringify(pending));
+      const row = store.listLate()[0];
+      await assert.rejects(() => resolveLateRecord(store, row, {
+        cfg: {
+          lateIssue: true, payTo: HOUSE, network: 'base',
+          lateForcePaymentOnly: true,
+          crashBeforeLedger: true,
+          chainReader: chainReaderFor(receipt),
+        },
+        signer: () => 'jws.late.first',
+        appendLog: () => {},
+        forcePaymentOnly: true,
+        crashBeforeLedger: true,
+        chainReader: chainReaderFor(receipt),
+      }));
+      assert.equal(store.txReserved.size, 0);
+      const issued = await resolveLateRecord(store, store.getLate(row.pending_id), {
+        cfg: {
+          lateIssue: true, payTo: HOUSE, network: 'base',
+          lateForcePaymentOnly: true,
+          chainReader: chainReaderFor(receipt),
+        },
+        signer: () => 'jws.late.first',
+        appendLog: () => {},
+        forcePaymentOnly: true,
+        chainReader: chainReaderFor(receipt),
+      });
+      assert.ok(issued.jws, JSON.stringify(issued));
+      assert.equal(store.isTxSpent(`base:${TX}|${N1}`), true);
+      assert.equal(store.isTxSpent(`base:${TX}`), false);
+      const issuedRow = store.getLate(row.pending_id);
+      assert.equal(issuedRow.public_receipt?.auth_nonce, N1);
+      const sibling = await settleOnce({
+        store, fac, challengeNonce: `0x${'84'.repeat(32)}`,
+        paymentHeader: header({ nonce: N2 }), receipt,
+      });
+      assert.equal(sibling.kind, 'settled', JSON.stringify(sibling));
+      const replay = await settleOnce({
+        store, fac, challengeNonce: `0x${'85'.repeat(32)}`,
+        paymentHeader: header({ nonce: N1 }), receipt,
+      });
+      assert.equal(replay.kind, 'failed');
+      assert.equal(replay.reason || replay.code, 'payment_replayed');
+      const again = await resolveLateRecord(store, store.getLate(row.pending_id), {
+        cfg: { lateIssue: true, payTo: HOUSE, network: 'base', chainReader: chainReaderFor(receipt) },
+        signer: () => 'jws.late.first.2',
+        appendLog: () => {},
+        forcePaymentOnly: true,
+        chainReader: chainReaderFor(receipt),
+      });
+      assert.equal(again.jws, issued.jws);
+    } finally {
+      delete process.env.X402_LATE_ISSUE;
+      await fac.close();
+    }
+  });
+});
+
+test('late-issue bare and nonced collisions fail closed in both orders', async () => {
+  process.env.X402_LATE_ISSUE = '1';
+  const fac = await listenFac();
+  try {
+    const storeNonced = new ChallengeStore();
+    setActiveChallengeStore(storeNonced);
+    await withFlag('true', async () => {
+      const pendingHeader = header({ nonce: N1 });
+      const nonce = `0x${'86'.repeat(32)}`;
+      storeNonced.put(nonce, {
+        resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+        issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+      });
+      const pending = await settleBoundPayment({
+        req: { headers: { 'x-payment': pendingHeader }, method: 'POST', path: '/v1/chat/completions' },
+        taskId: 'late-nonced-first',
+        cfg: {
+          enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+          gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+          challengeTtlMs: 120000, defaultRail: 'usdc', lateIssue: true,
+          lateForcePaymentOnly: true,
+          lateSigner: () => 'jws.late.nonced',
+          lateAppendLog: () => {},
+          chainReader: async () => ({ ok: false, pending: true }),
+        },
+        priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+        store: storeNonced, paymentHeader: pendingHeader, clientVersion: 2, nonce,
+        serveStoredResponse: false, resolveQuote: async () => '2000',
+      });
+      assert.equal(pending.code, 'settle_pending', JSON.stringify(pending));
+      const issued = await resolveLateRecord(storeNonced, storeNonced.listLate()[0], {
+        cfg: { lateIssue: true, payTo: HOUSE, network: 'base', chainReader: chainReaderFor(batchIdentical()) },
+        signer: () => 'jws.late.nonced',
+        appendLog: () => {},
+        forcePaymentOnly: true,
+        chainReader: chainReaderFor(batchIdentical()),
+      });
+      assert.ok(issued.jws, JSON.stringify(issued));
+    });
+    const bare = await settleOnce({
+      store: storeNonced, fac, challengeNonce: `0x${'87'.repeat(32)}`,
+      paymentHeader: header({ nonce: N2 }), receipt: legacyOrderReceipt({ nonce: N2 }),
+    });
+    assert.equal(bare.kind, 'failed');
+    assert.equal(bare.reason || bare.code, 'payment_replayed');
+
+    const storeBare = new ChallengeStore();
+    setActiveChallengeStore(storeBare);
+    const settledBare = await settleOnce({
+      store: storeBare, fac, challengeNonce: `0x${'88'.repeat(32)}`,
+      paymentHeader: header({ nonce: N1 }), receipt: legacyOrderReceipt(),
+    });
+    assert.equal(settledBare.kind, 'settled', JSON.stringify(settledBare));
+    await withFlag('true', async () => {
+      const pendingHeader = header({ nonce: N2 });
+      const nonce = `0x${'89'.repeat(32)}`;
+      storeBare.put(nonce, {
+        resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+        issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+      });
+      const pending = await settleBoundPayment({
+        req: { headers: { 'x-payment': pendingHeader }, method: 'POST', path: '/v1/chat/completions' },
+        taskId: 'late-after-bare',
+        cfg: {
+          enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+          gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+          challengeTtlMs: 120000, defaultRail: 'usdc', lateIssue: true,
+          lateForcePaymentOnly: true,
+          lateSigner: () => 'jws.late.after.bare',
+          lateAppendLog: () => {},
+          chainReader: async () => ({ ok: false, pending: true }),
+        },
+        priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+        store: storeBare, paymentHeader: pendingHeader, clientVersion: 2, nonce,
+        serveStoredResponse: false, resolveQuote: async () => '2000',
+      });
+      if (pending.code === 'settle_pending') {
+        const late = await resolveLateRecord(storeBare, storeBare.listLate()[0], {
+          cfg: { lateIssue: true, payTo: HOUSE, network: 'base', chainReader: chainReaderFor(batchIdentical()) },
+          signer: () => 'jws.late.after.bare',
+          appendLog: () => {},
+          forcePaymentOnly: true,
+          chainReader: chainReaderFor(batchIdentical()),
+        });
+        assert.equal(late.duplicate, true, JSON.stringify(late));
+        assert.equal(late.jws == null, true);
+      } else {
+        assert.equal(pending.kind, 'failed');
+        assert.equal(pending.reason || pending.code, 'payment_replayed');
+      }
+    });
+  } finally {
+    delete process.env.X402_LATE_ISSUE;
+    await fac.close();
+  }
+});
+
+test('writeSettleBookRow findByRef late-issue forks and forget keep sibling aliases', async () => {
+  const { UsageSettledLedger, recordSettleBookRow } = await import('../src/usage-settled.js');
+  const { writeSettleBookRow } = await import('../src/openai-gateway.js');
+  const { AgentRegistry } = await import('../src/agent-registry.js');
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const req = { headers: {}, body: {} };
+    const first = await writeSettleBookRow({
+      taskId: 'write-1',
+      payment: { ref: `base:${TX}`, amount: '2000', payer: PAYER, nonce: N1 },
+      model: 'xfuel/auto',
+      req,
+      ledger,
+      registry,
+    });
+    const second = await writeSettleBookRow({
+      taskId: 'write-2',
+      payment: { ref: `base:${TX}`, amount: '2000', payer: PAYER, nonce: N2 },
+      model: 'xfuel/auto',
+      req,
+      ledger,
+      registry,
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(first.duplicate, false);
+    assert.equal(second.duplicate, false);
+    assert.equal(ledger.findByRef(`base:${TX}`, N1)?.task_id, 'write-1');
+    assert.equal(ledger.findByRef(`base:${TX}`, N2)?.task_id, 'write-2');
+    assert.equal(ledger.findByRef(`base:${TX}`)?.task_id, 'write-1');
+  });
+
+  {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const bare = await recordSettleBookRow({
+      taskId: 'legacy-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry,
+    });
+    assert.equal(bare.ok, true);
+    assert.equal(ledger.findByRef(`base:${TX}`, N1)?.task_id, 'legacy-1');
+    assert.equal(ledger.findByRef(`base:${TX}`)?.auth_nonce == null, true);
+  }
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const one = await ledger.recordLateIssue({
+      task_id: 'late-book-1',
+      payment: { ref: `base:${TX}`, auth_nonce: N1, settled_amount: '2000' },
+      issuer_signature: { jws: 'jws.late.book.1' },
+    });
+    const two = await ledger.recordLateIssue({
+      task_id: 'late-book-2',
+      payment: { ref: `base:${TX}`, auth_nonce: N2, settled_amount: '2000' },
+      issuer_signature: { jws: 'jws.late.book.2' },
+    });
+    const dup = await ledger.recordLateIssue({
+      task_id: 'late-book-1b',
+      payment: { ref: `base:${TX}`, auth_nonce: N1, settled_amount: '2000' },
+      issuer_signature: { jws: 'jws.late.book.1b' },
+    });
+    assert.equal(one.duplicate, false);
+    assert.equal(two.duplicate, false);
+    assert.equal(dup.duplicate, true);
+    assert.equal(ledger.findByRef(`base:${TX}`, N1)?.task_id, 'late-book-1');
+    assert.equal(ledger.findByRef(`base:${TX}`, N2)?.task_id, 'late-book-2');
+  });
+
+  const forkReload = async (order) => {
+    const dir = mkdtempSync(path.join(tmpdir(), `chit-batch-fork-${order}-`));
+    const ledger = new UsageSettledLedger({ dir, persist: true });
+    const bareRow = {
+      task_id: 'fork-bare', payment_ref: `base:${TX}`, agent_id: 1, collected: true,
+      rail: 'usdc', amount: '2000',
+    };
+    const noncedRow = {
+      task_id: 'fork-nonced', payment_ref: `base:${TX}`, agent_id: 1, collected: true,
+      rail: 'usdc', amount: '2000', auth_nonce: N1,
+    };
+    if (order === 'bare-then-nonced') {
+      await ledger._index(bareRow);
+      await ledger._index(noncedRow);
+    } else {
+      await ledger._index(noncedRow);
+      await ledger._index(bareRow);
+    }
+    const liveForks = ledger.seqReport(1).duplicate_rows.filter((f) => f.kind === 'duplicate_payment_ref');
+    assert.equal(liveForks.length > 0, true, JSON.stringify(ledger.seqReport(1)));
+    const reloaded = new UsageSettledLedger({ dir, persist: true });
+    await reloaded.ready;
+    assert.equal(reloaded.refCollisionCount > 0, true);
+    const forks = reloaded.seqReport(1).duplicate_rows.filter((f) => f.kind === 'duplicate_payment_ref');
+    assert.equal(forks.length > 0, true, JSON.stringify(reloaded.seqReport(1)));
+  };
+  await forkReload('bare-then-nonced');
+  await forkReload('nonced-then-bare');
+
+  await withFlag('true', async () => {
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordSettleBookRow({
+      taskId: 'forget-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N1,
+    });
+    const second = await recordSettleBookRow({
+      taskId: 'forget-2', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N2,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(ledger.findByRef(`base:${TX}`)?.task_id, 'forget-1');
+    ledger._forget(first.entry);
+    assert.equal(ledger.findByRef(`base:${TX}`, N1), null);
+    assert.equal(ledger.findByRef(`base:${TX}`, N2)?.task_id, 'forget-2');
+    assert.equal(ledger.findByRef(`base:${TX}`)?.task_id, 'forget-2');
+    ledger._forget(second.entry);
+    assert.equal(ledger.findByRef(`base:${TX}`), null);
+    assert.equal(ledger.findByRef(`base:${TX}`, N2), null);
+  });
 });
