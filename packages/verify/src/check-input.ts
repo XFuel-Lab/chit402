@@ -998,13 +998,16 @@ export async function verifyPublicShell(
     return withPrint(withPrint(withPrint(verdict, OFFLINE_ANCHOR_LINE), OFFLINE_HEAD_LINE), OFFLINE_TRANSFER_LINE);
   }
 
-  // On chain: exactly one matching Transfer of the signed settled amount.
+  // On chain: the signed settled amount to the signed payee. A signed
+  // payment.auth_nonce binds a batched EIP-3009 settlement to that
+  // authorization; without it the legacy single-Transfer check applies.
   const paid = await verifyPublicBasePayment({
     ref: claims.payment.ref,
     asset: claims.payment.asset,
     payee: claims.payment.payee,
     settledAmount: claims.payment.settled_amount,
     rpcUrl: opts.rpcUrl,
+    authNonce: claims.payment.auth_nonce,
   });
   checks.payment_binding = paid.state;
   if (paid.state === 'fail') {
