@@ -3,6 +3,18 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.2 — 2026-12-23
+
+### Added: holder-private identity rows and policy
+- `--identity-rows` checks `x402.identity_row.v1` rows. `--identity-policy` checks a `chit402.identity_policy.v1` policy. Without a policy, rows are informational. A receipt checked without these flags keeps its previous verdict. (#778)
+
+### Added: offline signed lineage bundles
+- `--lineage` verifies an `x402.lineage_bundle.v1` bundle offline, including standalone mode with no receipt file. (#781)
+- Follow-ups: stdin receipt membership, payment-deduplicated spend, fail-closed conflicting spend keys, and batch-tx `payment.auth_nonce` as a spend key. (#783, #785, #786)
+
+### Compatibility
+- Existing `0.5.1` receipts stay backward-compatible: verified exit 0 online and `--offline` against live prod receipts.
+
 ## 0.5.1
 
 ### Changed: offline embedded inclusion

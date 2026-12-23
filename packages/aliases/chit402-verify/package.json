@@ -1,6 +1,6 @@
 {
   "name": "@xfuel/verify",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Check a Chit402 signed receipt offline, with no network calls: signature, payment binding and output hash.",
   "type": "module",
   "main": "./index.js",
@@ -56,6 +56,6 @@
     "directory": "packages/aliases/chit402-verify"
   },
   "dependencies": {
-    "chit402-verify": "0.5.1"
+    "chit402-verify": "0.5.2"
   }
 }
