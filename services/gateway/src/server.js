@@ -57,7 +57,7 @@ import {
   applyPaymentToOwedTask,
   configureRollingLedger,
 } from './rolling-settlement.js';
-import { buildReceipt, renderReceiptNotFound, buildVerifyUrl, baseUrlFromReq, normalizeTaskIdForLookup, proofOutcomeOf, verifyReceiptMultiKey, verifyOriginHandoff, verifyDestAck, issueSessionHandoffReceipt, mergeReceiptView, decodeReceiptClaims, storedReceiptJson, stampCoveringTreeHead, redactPublicReceipt } from './receipt.js';
+import { buildReceipt, renderReceiptNotFound, buildVerifyUrl, baseUrlFromReq, normalizeTaskIdForLookup, proofOutcomeOf, verifyReceiptMultiKey, verifyOriginHandoff, verifyDestAck, issueSessionHandoffReceipt, mergeReceiptView, decodeReceiptClaims, storedReceiptJson, stampCoveringTreeHead, redactPublicReceipt, settleAuthNonceHex } from './receipt.js';
 import {
   configureOpenRouterBroadcast,
   findOpenRouterPublicReceipt,
@@ -2375,6 +2375,7 @@ export async function createApp() {
       let payerWallet = null;
       let payTo = null;
       let paymentAsset = null;
+      let settleAuthNonce = null;
       // The payment this HTTP response settled, even when rolling stamps the
       // ref onto a previous task and leaves this call's paymentRef empty.
       let settledResponseRef = null;
@@ -2468,6 +2469,7 @@ export async function createApp() {
                   payerWallet = hs.payerWallet || null;
                   payTo = hs.payTo || null;
                   paymentAsset = hs.asset || null;
+                  settleAuthNonce = settleAuthNonceHex(hs.nonce);
                 }
               } else {
                 if (decision.pending) markSettleFailed(payerId, hs.code || hs.reason);
@@ -2514,6 +2516,7 @@ export async function createApp() {
               settledResponsePayer = decision.payerWallet || null;
               payTo = decision.payTo || null;
               paymentAsset = decision.asset || null;
+              settleAuthNonce = settleAuthNonceHex(decision.nonce);
             } else {
               if (decision.reason === 'gateway_not_configured') {
                 return res.status(503).json({ error: 'x402_unavailable', code: 'gateway_not_configured' });
@@ -2719,6 +2722,7 @@ export async function createApp() {
         boundSettledAmount: settledAmount || null,
         payTo: payTo || null,
         paymentAsset: paymentAsset || null,
+        ...(settleAuthNonce ? { settleAuthNonce } : {}),
         session: boundSession,
         agentPubkey: boundSession?.agent_pubkey || null,
         ...(() => {

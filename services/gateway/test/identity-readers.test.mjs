@@ -1689,9 +1689,9 @@ describe('round 2 mutant and branch coverage', () => {
     const withNonce = paymentKeyFromReceipt(holderReceipt({ auth_nonce: nonce }));
     assert.equal(withNonce.auth_nonce, nonce);
     const payNonce = paymentKeyFromReceipt(holderReceipt({
-      payment: { rail: 'usdc', ref: `base:${TX}`, asset: USDC, auth_nonce: nonce.toUpperCase().replace('0X', '0x') },
+      payment: { rail: 'usdc', ref: `base:${TX}`, asset: USDC, auth_nonce: nonce },
     }));
-    assert.equal(payNonce.auth_nonce, nonce);
+    assert.equal(payNonce.auth_nonce, null);
     assert.equal(paymentKeyFromReceipt(holderReceipt({
       payment: { rail: 'usdc', ref: `base:${TX}`, asset: 'not-an-address' },
     })), null);

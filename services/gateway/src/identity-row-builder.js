@@ -208,7 +208,10 @@ export function paymentKeyFromReceipt(receipt) {
   const payer = evmAddr(typeof caller?.payer_wallet === 'string' ? caller.payer_wallet : '');
   if (!txRef || !asset || !payer) return null;
   let authNonce = null;
-  const rawNonce = claims.auth_nonce ?? payment?.auth_nonce ?? null;
+  // Identity rows stay backward-compatible: do not copy payment.auth_nonce
+  // from the signed holder receipt. A top-level claims.auth_nonce, when
+  // present, is still accepted.
+  const rawNonce = claims.auth_nonce ?? null;
   if (typeof rawNonce === 'string' && EVM_HASH.test(rawNonce)) authNonce = rawNonce.toLowerCase();
   return {
     chain_id: split.chainId,
