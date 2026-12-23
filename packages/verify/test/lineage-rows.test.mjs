@@ -252,7 +252,7 @@ test('T1 multi-rail tree verifies offline with separate spend rows', async () =>
   const got = await run({ bundle: s.doc, history: s.history, receipt: s.parent });
   assert.equal(got.exit_code, 0, JSON.stringify(got));
   assert.equal(got.result, 'verified');
-  assert.equal(got.spend_rollup_label, 'sum of included verified receipt gross amounts');
+  assert.equal(got.spend_rollup_label, 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments');
   assert.equal(got.completeness, 'holder_assembled_partial');
   assert.equal(got.time_basis, 'issuer_issued_at_unanchored');
   assert.equal(got.spend_by_asset.length, 2);
@@ -1338,7 +1338,7 @@ function lineageReport(result, extra = {}) {
     order_anomalies: extra.order_anomalies ?? [],
     warnings: extra.warnings ?? [],
     max_depth: 0,
-    spend_rollup_label: 'sum of included verified receipt gross amounts',
+    spend_rollup_label: 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments',
     spend_by_asset: [],
     ...extra,
   };
@@ -2122,7 +2122,426 @@ test('standalone --lineage evaluates identity flags and fails closed on an inval
   const rowsBody = JSON.parse(rowsCli.stdout);
   assert.equal(typeof rowsBody.identity, 'object', rowsCli.stdout + rowsCli.stderr);
   assert.equal(rowsBody.identity.mode, 'informational');
+  assert.equal(rowsBody.identity.result, 'not_checked');
   assert.equal(rowsBody.lineage?.result, 'verified');
+
+  const rowsHuman = runCli(['--lineage', okFile, '--offline', '--identity-rows', rowsFile]);
+  assert.equal(rowsHuman.status, 0, rowsHuman.stdout + rowsHuman.stderr);
+  assert.match(rowsHuman.stdout, /Identity rows: not checked \(no receipt to join\)/);
+  assert.doesNotMatch(rowsHuman.stdout, /signatures and bindings checked/);
+
+  const invalidRows = writeTemp('standalone-bad-rows.json', [{ schema: 'x402.identity_row.v1' }]);
+  const invalidRowsHuman = runCli(['--lineage', okFile, '--offline', '--identity-rows', invalidRows]);
+  assert.equal(invalidRowsHuman.status, 1, invalidRowsHuman.stdout + invalidRowsHuman.stderr);
+  assert.match(invalidRowsHuman.stdout, /INVALID/);
+  assert.match(invalidRowsHuman.stdout, /Identity rows: INVALID \(invalid_row_schema\)/);
+  assert.match(invalidRowsHuman.stdout, /Identity row: INVALID \(invalid_row_schema\)/);
+  assert.doesNotMatch(invalidRowsHuman.stdout, /signatures and bindings checked/);
+  assert.doesNotMatch(invalidRowsHuman.stdout, /informational only/);
+
+  assert.match(badPolicyHuman.stdout, /Identity row: INVALID \(invalid_policy\)/);
+  assert.doesNotMatch(badPolicyHuman.stdout, /signatures and bindings checked/);
+  assert.doesNotMatch(badPolicyHuman.stdout, /informational only/);
+});
+
+test('standalone lineage and identity exit and reason precedence', () => {
+  const shell = corpusShell();
+  const okFile = writeTemp('precedence-ok.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(shell, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const bad = structuredClone(shell);
+  bad.inclusion.leaf_hash = `${bad.inclusion.leaf_hash.slice(0, 63)}${bad.inclusion.leaf_hash.endsWith('0') ? '1' : '0'}`;
+  const invalidFile = writeTemp('precedence-invalid.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bad, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const bare = structuredClone(shell);
+  delete bare.public_attestation;
+  const incompleteFile = writeTemp('precedence-incomplete.json', bundle({
+    root: shell.inclusion.leaf_hash,
+    receipts: [wrap(bare, shell.inclusion.leaf_hash)],
+    edges: [],
+  }));
+  const invalidRows = writeTemp('precedence-bad-rows.json', [{ schema: 'x402.identity_row.v1' }]);
+  const invalidPolicy = writeTemp('precedence-bad-policy.json', {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+  });
+  const policyBody = {
+    schema: 'chit402.identity_policy.v1',
+    policy_version: 1,
+    canon: 'chit402-jcs-v1',
+    issued_at: '2024-06-01T00:00:00Z',
+    effective_position: {
+      form: 'evm_state',
+      chain_id: 'eip155:8453',
+      block_number: 1,
+      block_hash: `0x${'33'.repeat(32)}`,
+    },
+    combination_rule: 'all_required',
+    reject_unknown_rows: true,
+    require_chain_recompute: false,
+    trusted_row_kids: [],
+    required_sources: [{ kind: 'erc8004_registry', id: `eip155:8453:0x${'11'.repeat(20)}`, max_lag_blocks: 5 }],
+    optional_sources: [],
+  };
+  const policyHash = sha256(jcsCanonicalize(policyBody));
+  const validPolicy = writeTemp('precedence-policy.json', {
+    ...policyBody,
+    policy_hash: policyHash,
+    principal_signature: null,
+  });
+  const emptyRows = writeTemp('precedence-rows.json', []);
+
+  const run = (args) => {
+    const out = runCli([...args, '--offline', '--json']);
+    const body = JSON.parse(out.stdout);
+    return { status: out.status, body, text: out.stdout + out.stderr };
+  };
+
+  const verifiedInfo = run(['--lineage', okFile, '--identity-rows', emptyRows]);
+  assert.equal(verifiedInfo.status, 0, verifiedInfo.text);
+  assert.equal(verifiedInfo.body.exit_code, 0);
+  assert.equal(verifiedInfo.body.reason, null);
+  assert.equal(verifiedInfo.body.lineage.result, 'verified');
+  assert.equal(verifiedInfo.body.identity.result, 'not_checked');
+
+  const verifiedInvalidRows = run(['--lineage', okFile, '--identity-rows', invalidRows]);
+  assert.equal(verifiedInvalidRows.status, 1, verifiedInvalidRows.text);
+  assert.equal(verifiedInvalidRows.body.exit_code, 1);
+  assert.equal(verifiedInvalidRows.body.reason, 'invalid_row_schema');
+  assert.equal(verifiedInvalidRows.body.lineage.result, 'verified');
+  assert.equal(verifiedInvalidRows.body.identity.reason, 'invalid_row_schema');
+
+  const verifiedInvalidPolicy = run(['--lineage', okFile, '--identity-policy', invalidPolicy]);
+  assert.equal(verifiedInvalidPolicy.status, 1, verifiedInvalidPolicy.text);
+  assert.equal(verifiedInvalidPolicy.body.reason, 'invalid_policy');
+  assert.equal(verifiedInvalidPolicy.body.lineage.result, 'verified');
+
+  const verifiedPolicyGap = run(['--lineage', okFile, '--identity-policy', validPolicy]);
+  assert.equal(verifiedPolicyGap.status, 2, verifiedPolicyGap.text);
+  assert.equal(verifiedPolicyGap.body.exit_code, 2);
+  assert.equal(verifiedPolicyGap.body.reason, 'missing_required_source');
+  assert.equal(verifiedPolicyGap.body.lineage.result, 'verified');
+  assert.equal(verifiedPolicyGap.body.identity.result, 'unverified');
+
+  const invalidInfo = run(['--lineage', invalidFile, '--identity-rows', emptyRows]);
+  assert.equal(invalidInfo.status, 1, invalidInfo.text);
+  assert.equal(invalidInfo.body.lineage.result, 'invalid');
+  assert.equal(invalidInfo.body.reason, invalidInfo.body.lineage.reason);
+
+  const invalidAndInvalid = run(['--lineage', invalidFile, '--identity-rows', invalidRows]);
+  assert.equal(invalidAndInvalid.status, 1, invalidAndInvalid.text);
+  assert.equal(invalidAndInvalid.body.exit_code, 1);
+  assert.equal(invalidAndInvalid.body.lineage.result, 'invalid');
+  assert.equal(invalidAndInvalid.body.identity.reason, 'invalid_row_schema');
+  assert.equal(invalidAndInvalid.body.reason, invalidAndInvalid.body.lineage.reason);
+  assert.notEqual(invalidAndInvalid.body.reason, 'invalid_row_schema');
+
+  const invalidAndPolicy = run(['--lineage', invalidFile, '--identity-policy', validPolicy]);
+  assert.equal(invalidAndPolicy.status, 1, invalidAndPolicy.text);
+  assert.equal(invalidAndPolicy.body.reason, invalidAndPolicy.body.lineage.reason);
+  assert.equal(invalidAndPolicy.body.identity.reason, 'missing_required_source');
+
+  const incompleteInfo = run(['--lineage', incompleteFile, '--identity-rows', emptyRows]);
+  assert.equal(incompleteInfo.status, 2, incompleteInfo.text);
+  assert.equal(incompleteInfo.body.lineage.result, 'incomplete');
+  assert.equal(incompleteInfo.body.reason, incompleteInfo.body.lineage.reason);
+
+  const incompleteAndInvalid = run(['--lineage', incompleteFile, '--identity-rows', invalidRows]);
+  assert.equal(incompleteAndInvalid.status, 1, incompleteAndInvalid.text);
+  assert.equal(incompleteAndInvalid.body.exit_code, 1);
+  assert.equal(incompleteAndInvalid.body.reason, 'invalid_row_schema');
+  assert.equal(incompleteAndInvalid.body.lineage.result, 'incomplete');
+
+  const incompleteAndPolicy = run(['--lineage', incompleteFile, '--identity-policy', validPolicy]);
+  assert.equal(incompleteAndPolicy.status, 2, incompleteAndPolicy.text);
+  assert.equal(incompleteAndPolicy.body.exit_code, 2);
+  assert.equal(incompleteAndPolicy.body.lineage.result, 'incomplete');
+  assert.equal(incompleteAndPolicy.body.identity.reason, 'missing_required_source');
+  assert.equal(incompleteAndPolicy.body.reason, incompleteAndPolicy.body.lineage.reason);
+  assert.notEqual(incompleteAndPolicy.body.reason, 'missing_required_source');
+});
+
+test('shared payment keys deduplicate or fail closed on conflict', async () => {
+  const s = scene();
+  const otherAsset = `0x${'11'.repeat(20)}`;
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const sharedTx = `0x${'aa'.repeat(32)}`;
+  const sharedRef = `base:${sharedTx}`;
+
+  const pair = async ({ childGross = '2000', childAsset = USDC, childPayer = PAYER, childPay } = {}) => {
+    const child = holder({
+      key: s.key,
+      taskId: s.childTask,
+      rowHash: '22'.repeat(32),
+      ref: sharedRef,
+      gross: childGross,
+      asset: childAsset,
+      payer: childPayer,
+      iat: IAT + 10,
+    });
+    const childHash = receiptLeafHash(s.childTask, '22'.repeat(32));
+    const edge = sealEdge(edgeBody({
+      edgeId: '0123456789abcdef0123456789abcdef',
+      parentHash: s.parentHash,
+      childHash,
+      parentTask: s.parentTask,
+      childTask: s.childTask,
+      parentPay: s.parentPay,
+      childPay: childPay ?? payKey({
+        tx: sharedTx,
+        asset: childAsset.toLowerCase(),
+        payer: childPayer.toLowerCase(),
+      }),
+    }), s.key);
+    return run({
+      bundle: bundle({
+        root: s.parentHash,
+        receipts: [wrap(s.parent, s.parentHash), wrap(child, childHash)],
+        edges: [edge],
+      }),
+      history: s.history,
+    });
+  };
+
+  const matched = await pair();
+  assert.equal(matched.exit_code, 0, JSON.stringify(matched));
+  assert.equal(matched.verified_receipt_count, 2);
+  assert.equal(matched.spend_by_asset.length, 1);
+  assert.equal(matched.spend_by_asset[0].total_gross_atomic, '2000');
+  assert.equal(matched.spend_by_asset[0].receipt_count, 1);
+  assert.equal(matched.spend_rollup_label, 'sum of payment-deduplicated verified receipt gross amounts; receipt_count is unique payments');
+
+  const grossConflict = await pair({ childGross: '3000' });
+  assert.equal(grossConflict.exit_code, 1, JSON.stringify(grossConflict));
+  assert.equal(grossConflict.reason, 'lineage_payment_conflict');
+
+  const assetConflict = await pair({ childAsset: otherAsset });
+  assert.equal(assetConflict.exit_code, 1, JSON.stringify(assetConflict));
+  assert.equal(assetConflict.reason, 'lineage_payment_conflict');
+
+  const payerConflict = await pair({ childPayer: otherPayer });
+  assert.equal(payerConflict.exit_code, 1, JSON.stringify(payerConflict));
+  assert.equal(payerConflict.reason, 'lineage_payment_conflict');
+
+  const shellClaims = (taskId, leaf, issued) => ({
+    attested_at: '2024-06-01T00:03:00.000Z',
+    iss: 'chit402',
+    issued_at: issued,
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: '2000',
+      payee: `0x${'33'.repeat(20)}`,
+      rail: 'usdc',
+      ref: sharedRef,
+      settled_amount: '2000',
+    },
+    task_id: taskId,
+  });
+  const shellOf = (taskId, leaf, issued) => ({
+    schema: 'chit402.receipt_shell.v1',
+    task_id: taskId,
+    issued_at: issued,
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(taskId, leaf, issued)), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: leaf },
+  });
+  const parentShell = shellOf(s.parentTask, s.parentHash, '2024-06-01T00:01:00.000Z');
+  const childShell = shellOf(s.childTask, s.childHash, '2024-06-01T00:02:00.000Z');
+  const missingPayerEdge = sealEdge(edgeBody({
+    edgeId: '0123456789abcdef0123456789abcdef',
+    parentHash: s.parentHash,
+    childHash: s.childHash,
+    parentTask: s.parentTask,
+    childTask: s.childTask,
+    parentPay: null,
+    childPay: null,
+  }), s.key);
+  const missingPayer = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childShell, s.childHash)],
+      edges: [missingPayerEdge],
+    }),
+    history: s.history,
+  });
+  assert.equal(missingPayer.exit_code, 2, JSON.stringify(missingPayer));
+  assert.equal(missingPayer.reason, 'lineage_payment_payer_not_checkable');
+});
+
+test('shared payment keys stay order-independent and keep later distinct spend', async () => {
+  const s = scene();
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const sharedTx = `0x${'aa'.repeat(32)}`;
+  const sharedRef = `base:${sharedTx}`;
+  const thirdTask = 'xfuel-00000000-0000-4000-8000-0000000000a3';
+  const thirdRow = '33'.repeat(32);
+  const thirdHash = receiptLeafHash(thirdTask, thirdRow);
+  const shellClaims = (taskId, leaf, issued, ref = sharedRef, gross = '2000') => ({
+    attested_at: '2024-06-01T00:03:00.000Z',
+    iss: 'chit402',
+    issued_at: issued,
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: gross,
+      payee: `0x${'33'.repeat(20)}`,
+      rail: 'usdc',
+      ref,
+      settled_amount: gross,
+    },
+    task_id: taskId,
+  });
+  const shellOf = (taskId, leaf, issued, ref, gross) => ({
+    schema: 'chit402.receipt_shell.v1',
+    task_id: taskId,
+    issued_at: issued,
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(taskId, leaf, issued, ref, gross)), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: leaf },
+  });
+  const holderOf = (taskId, rowHash, payer, ref = sharedRef, gross = '2000') => holder({
+    key: s.key,
+    taskId,
+    rowHash,
+    ref,
+    gross,
+    payer,
+    iat: IAT + 10,
+  });
+  const edgeOf = (id, parentHash, childHash, parentTask, childTask) => sealEdge(edgeBody({
+    edgeId: id,
+    parentHash,
+    childHash,
+    parentTask,
+    childTask,
+    parentPay: null,
+    childPay: null,
+  }), s.key);
+
+  const parentShell = shellOf(s.parentTask, s.parentHash, '2024-06-01T00:01:00.000Z');
+  const childP1 = holderOf(s.childTask, '22'.repeat(32), PAYER);
+  const thirdP2 = holderOf(thirdTask, thirdRow, otherPayer);
+  const parentP1 = holderOf(s.parentTask, '11'.repeat(32), PAYER);
+  const childShell = shellOf(s.childTask, s.childHash, '2024-06-01T00:02:00.000Z');
+
+  const shellThenP1ThenP2 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('0123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('1123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(shellThenP1ThenP2.exit_code, 1, JSON.stringify(shellThenP1ThenP2));
+  assert.equal(shellThenP1ThenP2.reason, 'lineage_payment_conflict');
+
+  const p1ThenShellThenP2 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(childShell, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('2123456789abcdef0123456789abcdef', s.parentHash, thirdHash, s.parentTask, thirdTask),
+        edgeOf('3123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(p1ThenShellThenP2.exit_code, 1, JSON.stringify(p1ThenShellThenP2));
+  assert.equal(p1ThenShellThenP2.reason, 'lineage_payment_conflict');
+
+  const starShellRoot = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('4123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('5123456789abcdef0123456789abcdef', s.parentHash, thirdHash, s.parentTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(starShellRoot.exit_code, 1, JSON.stringify(starShellRoot));
+  assert.equal(starShellRoot.reason, 'lineage_payment_conflict');
+
+  const shellThenP1 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash)],
+      edges: [edgeOf('6123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(shellThenP1.exit_code, 2, JSON.stringify(shellThenP1));
+  assert.equal(shellThenP1.reason, 'lineage_payment_payer_not_checkable');
+
+  const p1ThenShell = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(childShell, s.childHash)],
+      edges: [edgeOf('7123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(p1ThenShell.exit_code, 2, JSON.stringify(p1ThenShell));
+  assert.equal(p1ThenShell.reason, 'lineage_payment_payer_not_checkable');
+
+  const distinctTx = `0x${'bb'.repeat(32)}`;
+  const dupChild = holderOf(s.childTask, '22'.repeat(32), PAYER);
+  const distinctThird = holderOf(thirdTask, thirdRow, PAYER, `base:${distinctTx}`, '3000');
+  const dupDupDistinct = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(dupChild, s.childHash), wrap(distinctThird, thirdHash)],
+      edges: [
+        edgeOf('8123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('9123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(dupDupDistinct.exit_code, 0, JSON.stringify(dupDupDistinct));
+  assert.equal(dupDupDistinct.verified_receipt_count, 3);
+  assert.equal(dupDupDistinct.spend_by_asset.length, 1);
+  assert.equal(dupDupDistinct.spend_by_asset[0].total_gross_atomic, '5000');
+  assert.equal(dupDupDistinct.spend_by_asset[0].receipt_count, 2);
+
+  const sepoliaChild = holderOf(s.childTask, '22'.repeat(32), PAYER, `base-sepolia:${sharedTx}`);
+  const twoChains = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(sepoliaChild, s.childHash)],
+      edges: [edgeOf('a123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(twoChains.exit_code, 0, JSON.stringify(twoChains));
+  assert.equal(twoChains.spend_by_asset.length, 2);
+  assert.deepEqual(twoChains.spend_by_asset.map((row) => row.chain_id), ['eip155:8453', 'eip155:84532']);
+  assert.equal(twoChains.spend_by_asset[0].receipt_count, 1);
+  assert.equal(twoChains.spend_by_asset[1].receipt_count, 1);
+  assert.equal(twoChains.spend_by_asset.reduce((n, row) => n + row.receipt_count, 0), 2);
+
+  const paddedParent = holderOf(s.parentTask, '11'.repeat(32), PAYER, sharedRef, '02000');
+  const plainChild = holderOf(s.childTask, '22'.repeat(32), PAYER, sharedRef, '2000');
+  const paddedGross = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(paddedParent, s.parentHash), wrap(plainChild, s.childHash)],
+      edges: [edgeOf('b123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(paddedGross.exit_code, 0, JSON.stringify(paddedGross));
+  assert.equal(paddedGross.spend_by_asset.length, 1);
+  assert.equal(paddedGross.spend_by_asset[0].receipt_count, 1);
+  assert.equal(BigInt(paddedGross.spend_by_asset[0].total_gross_atomic), 2000n);
 });
 
 test('lineage branch matrix for schema, trust, payment, and head shapes', async () => {
