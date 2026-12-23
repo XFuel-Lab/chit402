@@ -3,7 +3,7 @@
  * chit402-mcp: Model Context Protocol server for Chit402.
  *
  * Tools: chat_completions, list_models, quote_task, verify_receipt,
- * register_agent, get_agent_book, get_health.
+ * register_agent, get_agent_book, get_weekly_book, get_book_export, get_health.
  * stdio for local clients, streamable HTTP for remote use.
  *
  * IMPORTANT: on stdio, stdout is the JSON-RPC channel. All logging must go to
@@ -24,6 +24,7 @@ import {
   helpText,
   publicApiUrl,
   redactSecrets,
+  resolveBookToken,
   SERVER_NAME,
   SERVER_VERSION,
   type McpConfig,
@@ -56,7 +57,7 @@ function jsonRpcError(res: Response, status: number, code: number, message: stri
 
 function logError(config: McpConfig, label: string, err: unknown): void {
   const raw = err instanceof Error ? err.message : String(err);
-  const text = redactSecrets(raw, [config.apiKey, config.httpAuthToken]).slice(0, 500);
+  const text = redactSecrets(raw, [config.apiKey, config.httpAuthToken, resolveBookToken()]).slice(0, 500);
   console.error(`[${SERVER_NAME}] ${label}: ${text}`);
 }
 
@@ -172,7 +173,7 @@ async function main(): Promise<void> {
   let secrets: Array<string | undefined> = [];
   try {
     const { config, action } = parseArgs(process.argv.slice(2));
-    secrets = [config.apiKey, config.httpAuthToken];
+    secrets = [config.apiKey, config.httpAuthToken, resolveBookToken()];
 
     if (action === 'help') {
       process.stdout.write(helpText());

@@ -15,6 +15,8 @@ const CORE_TOOLS = [
   'verify_receipt',
   'register_agent',
   'get_agent_book',
+  'get_weekly_book',
+  'get_book_export',
   'get_health',
 ] as const;
 
@@ -53,7 +55,14 @@ const READ_ONLY = new Set([
   'quote_task',
   'verify_receipt',
   'get_agent_book',
+  'get_weekly_book',
+  'get_book_export',
   'get_health',
+]);
+
+const BOOK_READ = new Set([
+  'get_weekly_book',
+  'get_book_export',
 ]);
 
 type ToolHandler = (args: Record<string, unknown>) => Promise<{
@@ -105,7 +114,7 @@ test('SERVER_VERSION matches package.json and the server name is chit402-mcp', (
   assert.equal(SERVER_NAME, 'chit402-mcp');
 });
 
-test('exactly the seven tools are registered; removed tools and pay_with_usdc are absent', () => {
+test('exactly the nine tools are registered; removed tools and pay_with_usdc are absent', () => {
   const { handlers } = captureTools({});
   for (const name of CORE_TOOLS) {
     assert.ok(handlers.has(name), `missing tool: ${name}`);
@@ -123,7 +132,7 @@ test('tool annotations match read vs paid behavior', () => {
   for (const name of CORE_TOOLS) {
     const ann = defs.get(name)?.annotations;
     assert.ok(ann, `missing annotations: ${name}`);
-    assert.equal(ann!.openWorldHint, true, name);
+    assert.equal(ann!.openWorldHint, BOOK_READ.has(name) ? false : true, name);
     assert.equal(ann!.destructiveHint, false, name);
     assert.equal(ann!.readOnlyHint, READ_ONLY.has(name), name);
     assert.equal(ann!.idempotentHint, READ_ONLY.has(name), name);

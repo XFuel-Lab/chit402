@@ -16,6 +16,8 @@ const REQUIRED = [
   'verify_receipt',
   'register_agent',
   'get_agent_book',
+  'get_weekly_book',
+  'get_book_export',
   'get_health',
 ];
 

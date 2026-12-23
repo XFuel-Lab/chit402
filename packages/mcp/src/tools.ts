@@ -3,6 +3,7 @@
  *
  * Paid door: chat_completions (POST /v1/chat/completions, x402 USDC, $0.002 floor).
  * Book path: register_agent, then get_agent_book (read-only, possession-gated).
+ * get_weekly_book and get_book_export are additional read-only book views.
  * Receipt path: verify_receipt (chit402-verify verdict). SP1 settlement proofs are not offered.
  */
 import { z } from 'zod';
@@ -12,6 +13,7 @@ import type { TaskQuoteParams } from 'xfuel-sdk';
 import type { McpConfig } from './config.js';
 import { withCredentialRedirect } from './config.js';
 import { fetchAgentBook } from './agent-book.js';
+import { registerBookReadTools } from './book-read-tools.js';
 import { verifyUrlOf, withReceiptFields } from './receipt-fields.js';
 import { runVerifyReceipt } from './verify-receipt.js';
 import { ok, fail, describeError, describeHold } from './format.js';
@@ -97,7 +99,7 @@ Does not accept a human private key.
 Pass the session issued by register_agent (or an HMAC over agent_id + window
 using that session). Unauth or wrong proof returns 401/403 with an empty body.`;
 
-/** Register the seven Chit402 tools on `server`. */
+/** Register the Chit402 tools on `server`. */
 export function registerTools(server: McpServer, ctx: ToolContext): void {
   const { client, config } = ctx;
 
@@ -359,4 +361,6 @@ Returns JSON: the /health payload (status, server, version, fee_config, chains, 
       }
     },
   );
+
+  registerBookReadTools(server, config);
 }

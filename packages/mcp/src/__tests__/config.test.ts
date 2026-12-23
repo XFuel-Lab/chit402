@@ -13,6 +13,7 @@ import {
   parseArgs,
   redactSecrets,
   refuseCredentialedRedirects,
+  resolveBookToken,
   withCredentialRedirect,
   type RedirectLockableClient,
 } from '../config.js';
@@ -28,6 +29,8 @@ const ENV_KEYS = [
   'CHIT402_API_KEY',
   'CHIT_API_URL',
   'CHIT_API_KEY',
+  'CHIT402_BOOK_TOKEN',
+  'CHIT_BOOK_TOKEN',
   'XFUEL_MCP_TRANSPORT',
   'XFUEL_MCP_PORT',
   'XFUEL_MCP_HOST',
@@ -583,5 +586,24 @@ test('invalid --port falls back to the default', () => {
     const { parsed } = parseOk(['--port', 'not-a-number']);
     const { config } = parsed;
     assert.equal(config.port, 3033);
+  });
+});
+
+test('CHIT402_BOOK_TOKEN wins over CHIT_BOOK_TOKEN and redactSecrets strips it', () => {
+  withCleanEnv(() => {
+    process.env.CHIT_BOOK_TOKEN = 'chit-book-token-alias';
+    process.env.CHIT402_BOOK_TOKEN = 'chit402-book-token-primary';
+    assert.equal(resolveBookToken(), 'chit402-book-token-primary');
+    delete process.env.CHIT402_BOOK_TOKEN;
+    assert.equal(resolveBookToken(), 'chit-book-token-alias');
+    const redacted = redactSecrets(
+      'session=chit-book-token-alias leaked',
+      [resolveBookToken()],
+    );
+    assert.equal(redacted, 'session=[redacted] leaked');
+    assert.doesNotMatch(redacted, /chit-book-token-alias/);
+    process.env.CHIT402_BOOK_TOKEN = '   ';
+    process.env.CHIT_BOOK_TOKEN = 'chit-book-token-alias';
+    assert.equal(resolveBookToken(), 'chit-book-token-alias');
   });
 });
