@@ -10,12 +10,13 @@
  *
  * When `authNonce` is present, the receipt is bound to that EIP-3009
  * authorization: exactly one AuthorizationUsed(authorizer, nonce) on the
- * asset, and exactly one Transfer in that authorization's window (until
- * the next AuthorizationUsed on the asset) from the authorizer to the
- * payee for the settled amount. Sibling settlements in a batched tx are
- * ignored. The sender is the token sender, not tx.from, reported as a
- * chain fact; it is not signed and is not a payer claim. A receipt with a
- * removed log is could_not_check.
+ * asset, and the immediately following log on that asset must be
+ * Transfer(from = authorizer, to = payee, value = settledAmount).
+ * Non-asset router logs are ignored; a later fee-split Transfer is not
+ * the paired settlement. Sibling settlements in a batched tx are ignored.
+ * The sender is the token sender, not tx.from, reported as a chain fact;
+ * it is not signed and is not a payer claim. A receipt with a removed
+ * log is could_not_check.
  *
  * An RPC that does not answer, errors, or returns null is could_not_check.
  */
@@ -130,13 +131,13 @@ function mismatch(): PublicPaymentOutcome {
   return { state: 'fail', reason: 'transfer_mismatch', from: null };
 }
 
-function isAssetLog(log: RpcLog | undefined, asset: string): boolean {
+function isAssetLog(log: RpcLog | undefined, asset: string): log is RpcLog {
   return typeof log?.address === 'string' && log.address.toLowerCase() === asset;
 }
 
 function isAuthorizationUsed(log: RpcLog | undefined, asset: string): boolean {
   return isAssetLog(log, asset)
-    && Array.isArray(log?.topics)
+    && Array.isArray(log.topics)
     && log.topics.length >= 1
     && String(log.topics[0]).toLowerCase() === EIP3009_AUTHORIZATION_USED_TOPIC;
 }
@@ -149,37 +150,35 @@ function matchNoncedAuthorization(
   authNonce: string,
 ): PublicPaymentOutcome {
   if (typeof authNonce !== 'string' || !AUTH_NONCE.test(authNonce)) return mismatch();
-  const authLogs: Array<{ log: RpcLog; index: number }> = [];
-  for (let i = 0; i < logs.length; i += 1) {
-    const log = logs[i];
+  const assetLogs = logs.filter((log) => isAssetLog(log, asset));
+  const hits: number[] = [];
+  for (let k = 0; k < assetLogs.length; k += 1) {
+    const log = assetLogs[k];
+    const topics = log.topics;
     if (
       isAuthorizationUsed(log, asset)
-      && Array.isArray(log.topics)
-      && log.topics.length === 3
-      && String(log.topics[2]).toLowerCase() === authNonce
+      && topics
+      && topics.length === 3
+      && String(topics[2]).toLowerCase() === authNonce
     ) {
-      authLogs.push({ log, index: i });
+      hits.push(k);
     }
   }
-  if (authLogs.length !== 1) return mismatch();
-  const authorizer = topicAddress(authLogs[0].log.topics?.[1]);
+  if (hits.length !== 1) return mismatch();
+  const authorizer = topicAddress(assetLogs[hits[0]].topics?.[1]);
   if (authorizer == null) return mismatch();
-  const matches: RpcLog[] = [];
-  for (let i = authLogs[0].index + 1; i < logs.length; i += 1) {
-    const log = logs[i];
-    if (isAuthorizationUsed(log, asset)) break;
-    if (
-      isAssetLog(log, asset)
-      && Array.isArray(log.topics)
-      && log.topics.length === 3
-      && String(log.topics[0]).toLowerCase() === ERC20_TRANSFER_TOPIC
-      && topicAddress(log.topics[1]) === authorizer
-      && topicAddress(log.topics[2]) === payee
-    ) {
-      const amount = hexToBigInt(log.data);
-      if (amount != null && amount.toString() === settledAmount) matches.push(log);
-    }
+  const paired = assetLogs[hits[0] + 1];
+  if (
+    !paired
+    || !Array.isArray(paired.topics)
+    || paired.topics.length !== 3
+    || String(paired.topics[0]).toLowerCase() !== ERC20_TRANSFER_TOPIC
+    || topicAddress(paired.topics[1]) !== authorizer
+    || topicAddress(paired.topics[2]) !== payee
+  ) {
+    return mismatch();
   }
-  if (matches.length !== 1) return mismatch();
+  const amount = hexToBigInt(paired.data);
+  if (amount == null || amount.toString() !== settledAmount) return mismatch();
   return { state: 'pass', reason: null, from: authorizer };
 }
