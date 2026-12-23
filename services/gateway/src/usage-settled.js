@@ -1962,10 +1962,23 @@ export class UsageSettledLedger {
     }
 
     const ancestors = [];
+    const visited = new Set();
+    const mark = (row) => {
+      if (!row) return;
+      if (row.task_id) visited.add(`task:${row.task_id}`);
+      if (row.payment_ref) visited.add(`ref:${row.payment_ref}`);
+    };
+    const seen = (row) => (
+      (row?.task_id && visited.has(`task:${row.task_id}`))
+      || (row?.payment_ref && visited.has(`ref:${row.payment_ref}`))
+    );
+    mark(self);
     let current = self;
-    while (current?.parent_ref) {
+    while (current?.parent_ref && ancestors.length < 64) {
       const parent = this.findByRef(current.parent_ref) || this.findByTask(current.parent_ref);
       if (!parent) break;
+      if (seen(parent)) break;
+      mark(parent);
       ancestors.push(parent);
       current = parent;
     }

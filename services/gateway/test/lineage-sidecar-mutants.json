@@ -1,0 +1,175 @@
+{
+  "test": ["node", "--test", "--test-concurrency=1", "services/gateway/test/lineage-sidecar.test.mjs"],
+  "timeoutMs": 30000,
+  "gate": 90.0,
+  "mutants": [
+    {
+      "id": "child-link-ownership",
+      "edits": [
+        {
+          "file": "services/gateway/src/server.js",
+          "find": "      if (!childEntry || Number(childEntry.agent_id) !== Number(req.params.agent_id)) {\n        return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);\n      }",
+          "replace": "      if (!childEntry) {\n        return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);\n      }"
+        },
+        {
+          "file": "services/gateway/src/lineage-sidecar.js",
+          "find": "  const childEntry = ownedEntry(input.ledger, input.childTaskId, id);\n  if (!childEntry) return { ...fail(403, 'book_ownership_required'), body: BOOK_OWNERSHIP_REQUIRED };",
+          "replace": "  const childEntry = input.ledger.findByTask(input.childTaskId);\n  if (!childEntry) return { ...fail(403, 'book_ownership_required'), body: BOOK_OWNERSHIP_REQUIRED };"
+        }
+      ]
+    },
+    {
+      "id": "export-task-ownership",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  if (Number(entry.agent_id) !== Number(agentId)) return null;\n  return entry;\n}\n\nfunction isCorrectionRow(entry) {",
+      "replace": "  return entry;\n}\n\nfunction isCorrectionRow(entry) {"
+    },
+    {
+      "id": "same-book-parent-ownership",
+      "edits": [
+        {
+          "file": "services/gateway/src/server.js",
+          "find": "        if (!parentEntry || Number(parentEntry.agent_id) !== Number(req.params.agent_id)) {\n          return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);\n        }",
+          "replace": "        if (!parentEntry) {\n          return sendLineageFixed(res, 403, BOOK_OWNERSHIP_REQUIRED);\n        }"
+        },
+        {
+          "file": "services/gateway/src/lineage-sidecar.js",
+          "find": "    const parentEntry = ownedEntry(input.ledger, input.parentTaskId, id);\n    if (!parentEntry) return { ...fail(403, 'book_ownership_required'), body: BOOK_OWNERSHIP_REQUIRED };",
+          "replace": "    const parentEntry = input.ledger.findByTask(input.parentTaskId);\n    if (!parentEntry) return { ...fail(403, 'book_ownership_required'), body: BOOK_OWNERSHIP_REQUIRED };"
+        }
+      ]
+    },
+    {
+      "id": "skip-torn-tail",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  if (!text.endsWith('\\n')) return { corrupt: true, reason: 'sidecar_corrupt', rows: null };",
+      "replace": "  if (!text.endsWith('\\n')) text = `${text}\\n`;"
+    },
+    {
+      "id": "skip-invalid-utf8",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "      text = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, off));",
+      "replace": "      text = new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, off));"
+    },
+    {
+      "id": "skip-duplicate-key",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "    if (jsonTextHasDuplicateKeys(line)) {\n      return { corrupt: true, reason: 'sidecar_corrupt', rows: null };\n    }",
+      "replace": "    if (false && jsonTextHasDuplicateKeys(line)) {\n      return { corrupt: true, reason: 'sidecar_corrupt', rows: null };\n    }"
+    },
+    {
+      "id": "skip-short-read",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "    if (off < buf.length) return { corrupt: true };",
+      "replace": "    if (false && off < buf.length) return { corrupt: true };"
+    },
+    {
+      "id": "drop-partial-write-rollback",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "        fsImpl.ftruncateSync(fd, beforeSize);\n        fsImpl.fsyncSync(fd);",
+      "replace": "        fsImpl.fsyncSync(fd);"
+    },
+    {
+      "id": "leak-parent-agent-id",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "      opaque.set(edge.parent.receipt_hash, {\n        receipt_hash: edge.parent.receipt_hash,\n        book_ref: edge.parent.book_ref,\n        node_status: 'cross_book_opaque',\n      });",
+      "replace": "      opaque.set(edge.parent.receipt_hash, {\n        receipt_hash: edge.parent.receipt_hash,\n        book_ref: edge.parent.book_ref,\n        node_status: 'cross_book_opaque',\n        parent_agent_id: edge.parent.task_id,\n      });"
+    },
+    {
+      "id": "allow-post-lineage-export",
+      "file": "services/gateway/src/server.js",
+      "find": "      if (lineageRowsEnabled(process.env) && requestWantsLineageExport(req)) {\n        return sendLineageFixed(res, 400, LINEAGE_EXPORT_POST_REFUSED);\n      }",
+      "replace": "      if (false && lineageRowsEnabled(process.env) && requestWantsLineageExport(req)) {\n        return sendLineageFixed(res, 400, LINEAGE_EXPORT_POST_REFUSED);\n      }"
+    },
+    {
+      "id": "export-when-flag-off",
+      "file": "services/gateway/src/server.js",
+      "find": "      if (queryFormatIsLineage(req) && lineageRowsEnabled(process.env)) {",
+      "replace": "      if (queryFormatIsLineage(req)) {"
+    },
+    {
+      "id": "canonical-before-possession",
+      "file": "services/gateway/src/server.js",
+      "find": "      const claim = claimFromRequest(req);\n      const session = claim.session;\n      const proof = claim.proof;\n      if (!session && !proof) {\n        return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);\n      }\n\n      const id = Number(req.params.agent_id);\n      const checked = verifyBook({ agentId: id, window: 50, session, proof });\n      if (!checked || checked.checked !== true || checked.valid !== true) {\n        return res.status(403).end();\n      }\n\n      const format = req.query.format || 'csv';\n      if (queryFormatIsLineage(req) && lineageRowsEnabled(process.env)) {\n        if (canonicalLineageAgentId(req.params.agent_id) == null) {\n          return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);\n        }",
+      "replace": "      if (queryFormatIsLineage(req) && lineageRowsEnabled(process.env) && canonicalLineageAgentId(req.params.agent_id) == null) {\n        return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);\n      }\n      const claim = claimFromRequest(req);\n      const session = claim.session;\n      const proof = claim.proof;\n      if (!session && !proof) {\n        return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);\n      }\n\n      const id = Number(req.params.agent_id);\n      const checked = verifyBook({ agentId: id, window: 50, session, proof });\n      if (!checked || checked.checked !== true || checked.valid !== true) {\n        return res.status(403).end();\n      }\n\n      const format = req.query.format || 'csv';\n      if (queryFormatIsLineage(req) && lineageRowsEnabled(process.env)) {\n        if (canonicalLineageAgentId(req.params.agent_id) == null) {\n          return sendLineageFixed(res, 400, INVALID_AGENT_ID_BODY);\n        }"
+    },
+    {
+      "id": "idempotency-on-edge-id",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "    if (row.child.receipt_hash === childHash && row.parent.receipt_hash === parentHash && row.relation === relation) {",
+      "replace": "    if (row.edge_id === childHash) {"
+    },
+    {
+      "id": "mint-bookref-when-memory-empty",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  if (!ref.missing) return { ok: true, value: ref.value };\n  if (!journal.empty) return { ok: false, status: 500, error: 'sidecar_corrupt' };\n  if (!create) return { ok: true, value: null };",
+      "replace": "  if (!ref.missing && create) return { ok: true, value: crypto.randomBytes(16).toString('hex') };\n  if (!ref.missing) return { ok: true, value: ref.value };\n  if (!journal.empty) return { ok: false, status: 500, error: 'sidecar_corrupt' };\n  if (!create) return { ok: true, value: null };"
+    },
+    {
+      "id": "export-creates-sidecar",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  const loaded = readLineageSidecar(id, { ...opts, env: envOf(opts) });\n  if (!loaded.ok || loaded.corrupt) return { ok: false, status: 500, body: SIDECAR_CORRUPT_BODY };",
+      "replace": "  ensureDir(opts.fs || fs, resolveLineageSidecarDir(opts));\n  const loaded = readLineageSidecar(id, { ...opts, env: envOf(opts) });\n  if (!loaded.ok || loaded.corrupt) return { ok: false, status: 500, body: SIDECAR_CORRUPT_BODY };"
+    },
+    {
+      "id": "lineage-cycle-wrong-key",
+      "file": "services/gateway/src/usage-settled.js",
+      "find": "      if (seen(parent)) break;",
+      "replace": "      if (seen({ task_id: parent.parent_ref })) break;"
+    },
+    {
+      "id": "link-ignores-flag-off",
+      "file": "services/gateway/src/server.js",
+      "find": "      if (!lineageRowsEnabled(process.env)) {\n        res.set('Cache-Control', 'private, no-store');\n        return res.status(404).json(UNMATCHED_NOT_FOUND);\n      }",
+      "replace": "      if (false && !lineageRowsEnabled(process.env)) {\n        res.set('Cache-Control', 'private, no-store');\n        return res.status(404).json(UNMATCHED_NOT_FOUND);\n      }"
+    },
+    {
+      "id": "export-opens-other-book",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "    if (!parentInBook) {\n      opaque.set(edge.parent.receipt_hash, {",
+      "replace": "    if (!parentInBook) {\n      const otherDir = resolveLineageSidecarDir(opts);\n      for (const name of fs.readdirSync(otherDir)) {\n        if (name.endsWith('.jsonl') && name !== `${id}.jsonl`) readLineageSidecar(name.slice(0, -6), { ...opts, env: envOf(opts) });\n      }\n      opaque.set(edge.parent.receipt_hash, {"
+    },
+    {
+      "id": "honor-caller-timing",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  'child_task_id', 'parent_task_id', 'parent_agent_id', 'parent_receipt_hash', 'relation',\n]);\n\nexport function classifyLinkBody(body, agentId, parentHeadersPresent) {\n  if (!plainRow(body)) return { ok: false };\n  for (const key of Object.keys(body)) {\n    if (!LINK_BODY_KEYS.has(key)) return { ok: false };\n  }\n  if (presentField(body, 'timing') || presentField(body, 'parent_book_ref')) return { ok: false };",
+      "replace": "  'child_task_id', 'parent_task_id', 'parent_agent_id', 'parent_receipt_hash', 'relation', 'timing',\n]);\n\nexport function classifyLinkBody(body, agentId, parentHeadersPresent) {\n  if (!plainRow(body)) return { ok: false };\n  for (const key of Object.keys(body)) {\n    if (!LINK_BODY_KEYS.has(key)) return { ok: false };\n  }\n  if (presentField(body, 'parent_book_ref')) return { ok: false };"
+    },
+    {
+      "id": "downgrade-failed-dual-possession",
+      "file": "services/gateway/src/server.js",
+      "find": "        if (!parentChecked || parentChecked.checked !== true || parentChecked.valid !== true) {\n          return res.status(403).end();\n        }",
+      "replace": "        if (!parentChecked || parentChecked.checked !== true || parentChecked.valid !== true) {\n          shape.form = 'unconfirmed';\n        }"
+    },
+    {
+      "id": "keep-unsigned-parent-ref",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  if (Object.prototype.hasOwnProperty.call(out, 'parent_ref')) delete out.parent_ref;",
+      "replace": "  if (false && Object.prototype.hasOwnProperty.call(out, 'parent_ref')) delete out.parent_ref;"
+    },
+    {
+      "id": "mint-missing-bookref-with-journal",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  if (!journal.empty) return { ok: false, status: 500, error: 'sidecar_corrupt' };\n  if (!create) return { ok: true, value: null };",
+      "replace": "  if (!create) return { ok: true, value: null };"
+    },
+    {
+      "id": "parent-bookref-before-possession",
+      "file": "services/gateway/src/server.js",
+      "find": "      if (shape.form === 'dual_possession') {\n        if (!parentClaim.session && !parentClaim.proof) {\n          return res.status(403).end();\n        }",
+      "replace": "      if (shape.form === 'dual_possession') {\n        const { resolveBookref } = await import('./lineage-sidecar.js');\n        resolveBookref(String(body.parent_agent_id), { create: true, opts: lineageSidecarOpts() });\n        if (!parentClaim.session && !parentClaim.proof) {\n          return res.status(403).end();\n        }"
+    },
+    {
+      "id": "accept-body-possession",
+      "file": "services/gateway/src/lineage-sidecar.js",
+      "find": "  const session = headers['x-xfuel-session'] || null;\n  const proof = headers['x-xfuel-book-proof'] || null;",
+      "replace": "  const session = headers['x-xfuel-session'] || req?.body?.session || null;\n  const proof = headers['x-xfuel-book-proof'] || req?.body?.proof || null;"
+    },
+    {
+      "id": "possession-before-flag-off-link",
+      "file": "services/gateway/src/server.js",
+      "find": "      if (!lineageRowsEnabled(process.env)) {\n        res.set('Cache-Control', 'private, no-store');\n        return res.status(404).json(UNMATCHED_NOT_FOUND);\n      }\n      const claim = headerPossession(req);\n      if (!claim.session && !claim.proof) {\n        return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);\n      }",
+      "replace": "      const claim = headerPossession(req);\n      if (!lineageRowsEnabled(process.env)) {\n        if (!claim.session && !claim.proof) {\n          return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);\n        }\n        res.set('Cache-Control', 'private, no-store');\n        return res.status(404).json(UNMATCHED_NOT_FOUND);\n      }\n      if (!claim.session && !claim.proof) {\n        return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);\n      }"
+    }
+  ]
+}
