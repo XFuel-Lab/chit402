@@ -37,9 +37,19 @@ const TERMINAL_SET = new Set(TERMINAL_CLOSURE_STATES);
 const METHOD_SET = new Set(CLOSE_METHODS);
 
 const AUTH_NONCE_RE = /^0x[0-9a-f]{64}$/;
+const TX_HASH_RE = /^0x[0-9a-f]{64}$/;
 const PERMIT2_NONCE_RE = /^(0|[1-9][0-9]*)$/;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const UINT256_MAX = (1n << 256n) - 1n;
+const BOOK_STRIP_KEYS = new Set([
+  'payer',
+  'payer_wallet',
+  'owner',
+  'from',
+  'authorizer',
+  'session',
+  'session_id',
+]);
 
 const EIP3009_BOUNDARY = 'finalized_block_timestamp >= validBefore';
 const PERMIT2_BOUNDARY = 'finalized_block_timestamp > deadline';
@@ -59,16 +69,16 @@ function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function present(value) {
-  return value != null && value !== false;
-}
-
 function asBigInt(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isInteger(value)) return BigInt(value);
-  if (typeof value === 'string' && /^-?(0|[1-9][0-9]*)$/.test(value.trim())) {
+  if (typeof value === 'bigint') return value < 0n ? null : value;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value.trim())) {
     try {
-      return BigInt(value.trim());
+      const n = BigInt(value.trim());
+      return n < 0n ? null : n;
     } catch {
       return null;
     }
@@ -198,10 +208,10 @@ function applyGuards(input, closeMethod) {
 
   if (input?.range_complete !== true) return unchecked(closeMethod, 'range_incomplete');
 
-  const readFrom = asBigInt(pick(input, evm
+  const readFromRaw = pick(input, evm
     ? ['read_from_block', 'readFromBlock']
-    : ['read_from_slot', 'readFromSlot', 'read_from_block', 'readFromBlock']));
-  const earliest = asBigInt(pick(input, [
+    : ['read_from_slot', 'readFromSlot', 'read_from_block', 'readFromBlock']);
+  const earliestRaw = pick(input, [
     'earliest_required_block',
     'earliestRequiredBlock',
     'signing_block',
@@ -210,12 +220,31 @@ function applyGuards(input, closeMethod) {
     'validAfterBlock',
     'earliest_required_slot',
     'signing_slot',
-  ]));
+  ]);
+  const readFrom = asBigInt(readFromRaw);
+  const earliest = asBigInt(earliestRaw);
+  if (readFromRaw !== undefined || earliestRaw !== undefined) {
+    if (readFromRaw !== undefined && readFrom == null) {
+      return unchecked(closeMethod, 'range_incomplete');
+    }
+    if (earliestRaw !== undefined && earliest == null) {
+      return unchecked(closeMethod, 'range_incomplete');
+    }
+  }
   if (readFrom != null && earliest != null && readFrom > earliest) {
     return unchecked(closeMethod, 'range_starts_after_signing');
   }
 
   const hashMatches = pick(input, ['finalized_block_hash_matches', 'finalizedBlockHashMatches']);
+  if (input?.finality_established === false || input?.finalized === false) {
+    return unchecked(closeMethod, 'finality_not_established');
+  }
+  if (input?.finality === false) {
+    return unchecked(closeMethod, 'finality_not_established');
+  }
+  if (typeof input?.finality === 'string' && input.finality !== 'finalized') {
+    return unchecked(closeMethod, 'finality_not_established');
+  }
   const finality = pick(input, ['finality', 'finality_established', 'finalized']);
   const established = hashMatches === true
     || finality === true
@@ -269,8 +298,9 @@ function matchingTransferPresent(input) {
 
 function cancelLogOf(input) {
   const log = pick(input, ['authorization_canceled_log', 'authorizationCanceledLog']);
-  if (!present(log)) return null;
-  return log === true ? {} : (isPlainObject(log) ? log : {});
+  if (log === true) return {};
+  if (!isPlainObject(log)) return null;
+  return log;
 }
 
 function classifyEip3009(input) {
@@ -319,7 +349,13 @@ function classifyEip3009(input) {
     });
   }
   if (expired) {
-    if (authState === true) {
+    if (authState !== true && authState !== false) {
+      return unchecked('eip3009', 'authorization_state_unreadable', {
+        expiry_applies: true,
+        boundary,
+      });
+    }
+    if (authState === true && cancelLog == null) {
       return result({
         close_method: 'eip3009',
         state: 'could_not_be_checked',
@@ -362,8 +398,25 @@ function classifyEip3009(input) {
   });
 }
 
-function transferMatchesPermit2(transfer, input) {
+function permit2TransferFieldsComplete(transfer, input) {
   if (!isPlainObject(transfer)) return false;
+  const auth = authorizationOf(input);
+  const token = transfer.token_contract ?? transfer.token;
+  const recipient = transfer.to;
+  const value = asBigInt(transfer.value ?? transfer.amount_atomic ?? transfer.amount);
+  const payer = auth.payer ?? auth.from ?? input?.payer;
+  const fromKnown = transfer.from_owner === true
+    || transfer.from_owner === false
+    || transfer.from != null;
+  return isEvmAddress(token)
+    && isEvmAddress(recipient)
+    && value != null
+    && fromKnown
+    && (transfer.from_owner === true || payer != null);
+}
+
+function transferMatchesPermit2(transfer, input) {
+  if (!permit2TransferFieldsComplete(transfer, input)) return false;
   const auth = authorizationOf(input);
   const signed = domainOf(input, 'signed') || {};
   const token = signed.token_contract
@@ -382,7 +435,7 @@ function transferMatchesPermit2(transfer, input) {
 
   const value = asBigInt(transfer.value ?? transfer.amount_atomic ?? transfer.amount);
   const need = asBigInt(auth.amount_atomic ?? auth.amount ?? auth.value ?? input?.amount_atomic);
-  if (value == null || need == null || value < need) return false;
+  if (value == null || need == null || value < 0n || need < 0n || value < need) return false;
   return true;
 }
 
@@ -392,17 +445,34 @@ function invalidationLogOf(input) {
     'unorderedNonceInvalidationLog',
   ]);
   if (!isPlainObject(log)) return null;
-  if (log.tx_hash == null || log.log_index == null || log.owner == null
-    || log.word_pos == null || log.mask == null) {
-    return null;
-  }
+  if (typeof log.tx_hash !== 'string' || !TX_HASH_RE.test(log.tx_hash)) return null;
+  if (!Number.isSafeInteger(log.log_index) || log.log_index < 0) return null;
+  if (!isEvmAddress(log.owner)) return null;
+  const auth = authorizationOf(input);
+  const payer = auth.payer ?? input?.payer;
+  if (payer != null && !sameEvmAddress(log.owner, payer)) return null;
+  const nonce = asBigInt(auth.permit2_nonce ?? input?.permit2_nonce);
+  const word = asBigInt(log.word_pos);
+  const mask = asBigInt(log.mask);
+  if (nonce == null || word == null || mask == null || mask === 0n) return null;
+  if (word !== (nonce >> 8n)) return null;
+  const bit = nonce & 255n;
+  if (((mask >> bit) & 1n) !== 1n) return null;
   return log;
+}
+
+function consumingTxFailed(tx) {
+  if (tx.success === false || tx.reverted === true) return true;
+  const status = tx.status ?? tx.receipt_status;
+  if (status === 0 || status === '0' || status === '0x0' || status === false) return true;
+  return false;
 }
 
 function consumingTxOf(input) {
   const tx = pick(input, ['consuming_tx', 'consumingTx']);
   if (!isPlainObject(tx) || typeof tx.tx_hash !== 'string' || tx.tx_hash === '') return null;
   if (!Array.isArray(tx.transfers)) return null;
+  if (consumingTxFailed(tx)) return null;
   return tx;
 }
 
@@ -414,7 +484,7 @@ function classifyPermit2(input) {
     });
   }
   const nonce = auth.permit2_nonce ?? input?.permit2_nonce;
-  if (!canonicalPermit2Nonce(String(nonce ?? ''))) {
+  if (!canonicalPermit2Nonce(nonce)) {
     return unchecked('permit2_signature_transfer', 'invalid_permit2_nonce', { expiry_applies: true });
   }
   const signed = domainOf(input, 'signed');
@@ -452,12 +522,35 @@ function classifyPermit2(input) {
     const consuming = consumingTxOf(input);
     if (consuming) {
       const matched = consuming.transfers.some((transfer) => transferMatchesPermit2(transfer, input));
+      if (matched) {
+        return result({
+          close_method: 'permit2_signature_transfer',
+          state: 'settled',
+          expiry_applies: true,
+          boundary,
+          reason: null,
+          consuming_evidence: { kind: 'consuming_tx', tx_hash: consuming.tx_hash },
+        });
+      }
+      const demonstratedMismatch = consuming.transfers.length > 0
+        && consuming.transfers.every((transfer) => permit2TransferFieldsComplete(transfer, input));
+      if (!demonstratedMismatch) {
+        return result({
+          close_method: 'permit2_signature_transfer',
+          state: 'could_not_be_checked',
+          closed: false,
+          expiry_applies: true,
+          boundary,
+          reason: 'permit2_consuming_tx_not_found',
+          consuming_evidence: null,
+        });
+      }
       return result({
         close_method: 'permit2_signature_transfer',
-        state: matched ? 'settled' : 'cancelled',
+        state: 'cancelled',
         expiry_applies: true,
         boundary,
-        reason: matched ? null : 'permit2_nonce_consumed_by_other_transfer',
+        reason: 'permit2_nonce_consumed_by_other_transfer',
         consuming_evidence: { kind: 'consuming_tx', tx_hash: consuming.tx_hash },
       });
     }
@@ -480,12 +573,9 @@ function classifyPermit2(input) {
   }
 
   if (matchingTransferPresent(input)) {
-    return result({
-      close_method: 'permit2_signature_transfer',
-      state: 'settled',
+    return unchecked('permit2_signature_transfer', 'permit2_contradictory_transfer_with_unset_bit', {
       expiry_applies: true,
       boundary,
-      reason: null,
     });
   }
   if (ts > deadline) {
@@ -706,6 +796,14 @@ export function validateClosureRow(row) {
   if (row.supersedes != null && (typeof row.supersedes !== 'string' || row.supersedes.trim() === '')) {
     pushError(errors, 'supersedes_must_be_non_empty_string');
   }
+  if (typeof row.supersedes === 'string' && row.supersedes.trim() !== '') {
+    if (typeof row.reason !== 'string' || row.reason.trim() === '') {
+      pushError(errors, 'correction_reason_required');
+    }
+  }
+  if (row.receipt_ref != null && (typeof row.receipt_ref !== 'string' || row.receipt_ref.trim() === '')) {
+    pushError(errors, 'bad_receipt_ref');
+  }
 
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
@@ -724,16 +822,19 @@ export function validateClosureTransition(prevRow, nextRow) {
   if (!STATE_SET.has(prevRow.state) || !STATE_SET.has(nextRow.state)) {
     return { ok: false, reason: 'unknown_state' };
   }
+  if (typeof prevRow.closure_id !== 'string' || prevRow.closure_id.trim() === '') {
+    return { ok: false, reason: 'closure_id_required' };
+  }
+  if (typeof nextRow.closure_id !== 'string' || nextRow.closure_id.trim() === '') {
+    return { ok: false, reason: 'closure_id_required' };
+  }
+  if (nextRow.closure_id === prevRow.closure_id) {
+    return { ok: false, reason: TERMINAL_SET.has(prevRow.state) ? 'terminal_row_immutable' : 'closure_id_must_advance' };
+  }
   if (!TERMINAL_SET.has(prevRow.state)) {
     return { ok: true };
   }
-  const inPlace = typeof prevRow.closure_id === 'string'
-    && prevRow.closure_id !== ''
-    && nextRow.closure_id === prevRow.closure_id;
-  if (inPlace) {
-    return { ok: false, reason: 'terminal_row_immutable' };
-  }
-  if (nextRow.supersedes !== prevRow.closure_id) {
+  if (typeof nextRow.supersedes !== 'string' || nextRow.supersedes !== prevRow.closure_id) {
     return { ok: false, reason: 'terminal_requires_supersedes' };
   }
   if (typeof nextRow.reason !== 'string' || nextRow.reason.trim() === '') {
@@ -747,7 +848,7 @@ function stripPayerDeep(value) {
   if (!isPlainObject(value)) return value;
   const out = {};
   for (const [key, child] of Object.entries(value)) {
-    if (key === 'payer' || key === 'payer_wallet') continue;
+    if (BOOK_STRIP_KEYS.has(key)) continue;
     out[key] = stripPayerDeep(child);
   }
   return out;
@@ -763,21 +864,50 @@ export function projectClosureRowForBook(row) {
   return stripPayerDeep(row);
 }
 
+function namedAttempt(row) {
+  if (typeof row?.attempt_ref === 'string' && row.attempt_ref.trim() !== '') return row.attempt_ref.trim();
+  if (typeof row?.attempt_id === 'string' && row.attempt_id.trim() !== '') return row.attempt_id.trim();
+  return null;
+}
+
 function attemptKey(row, byId) {
-  if (typeof row?.attempt_id === 'string' && row.attempt_id !== '') return `attempt:${row.attempt_id}`;
+  const chain = [];
   let current = row;
   const seen = new Set();
-  while (current && typeof current.supersedes === 'string' && current.supersedes !== '') {
-    if (seen.has(current.supersedes)) break;
-    seen.add(current.supersedes);
+  let cyclic = false;
+  while (current) {
+    chain.push(current);
+    const id = typeof current.closure_id === 'string' ? current.closure_id : '';
+    if (id) {
+      if (seen.has(id)) {
+        cyclic = true;
+        break;
+      }
+      seen.add(id);
+    }
+    if (typeof current.supersedes !== 'string' || current.supersedes === '') break;
+    if (seen.has(current.supersedes)) {
+      cyclic = true;
+      break;
+    }
     const prev = byId.get(current.supersedes);
-    if (!prev) return `id:${current.supersedes}`;
+    if (!prev) {
+      const named = chain.map(namedAttempt).find(Boolean);
+      if (named) return `attempt:${named}`;
+      return `id:${current.supersedes}`;
+    }
     current = prev;
   }
-  if (typeof current?.closure_id === 'string' && current.closure_id !== '') {
-    return `id:${current.closure_id}`;
+  const named = chain.map(namedAttempt).find(Boolean);
+  if (named) return `attempt:${named}`;
+  if (cyclic) {
+    return `cycle:${[...seen].sort().join('|')}`;
   }
-  return `row:${byId.size}`;
+  const root = chain[chain.length - 1];
+  if (typeof root?.closure_id === 'string' && root.closure_id !== '') {
+    return `id:${root.closure_id}`;
+  }
+  return `row:${chain.length}`;
 }
 
 /**
@@ -796,39 +926,11 @@ export function summarizeClosureRows(rows) {
   };
   if (!Array.isArray(rows) || rows.length === 0) return summary;
 
-  const latestById = new Map();
   const history = [];
+  const byId = new Map();
   for (const row of rows) {
     if (!isPlainObject(row)) continue;
     history.push(row);
-    if (typeof row.closure_id === 'string' && row.closure_id !== '') {
-      latestById.set(row.closure_id, row);
-    }
-  }
-
-  const superseded = new Set();
-  for (const row of history) {
-    if (typeof row.supersedes === 'string' && row.supersedes !== '') {
-      superseded.add(row.supersedes);
-    }
-  }
-
-  const tips = [];
-  const seenTipIds = new Set();
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const row = history[i];
-    const id = typeof row.closure_id === 'string' ? row.closure_id : null;
-    if (id) {
-      if (seenTipIds.has(id)) continue;
-      seenTipIds.add(id);
-      if (superseded.has(id)) continue;
-      if (latestById.get(id) !== row) continue;
-    }
-    tips.push(row);
-  }
-
-  const byId = new Map();
-  for (const row of history) {
     if (typeof row.closure_id === 'string' && row.closure_id !== '') byId.set(row.closure_id, row);
   }
 
@@ -839,17 +941,12 @@ export function summarizeClosureRows(rows) {
     historyByAttempt.get(key).push(row);
   }
 
-  const countedAttempts = new Set();
-  for (const tip of tips) {
+  for (const chain of historyByAttempt.values()) {
+    const tip = chain[chain.length - 1];
     if (tip.state === 'open') summary.open += 1;
     else if (tip.state === 'expired_unsettled') summary.expired_unsettled += 1;
     else if (tip.state === 'cancelled') summary.cancelled += 1;
     else if (tip.state === 'could_not_be_checked') summary.could_not_be_checked += 1;
-
-    const key = attemptKey(tip, byId);
-    if (countedAttempts.has(key)) continue;
-    countedAttempts.add(key);
-    const chain = historyByAttempt.get(key) || [tip];
     const sawOpen = chain.some((row) => row.state === 'open');
     if (sawOpen && tip.state === 'settled') summary.settled_after_open += 1;
   }
