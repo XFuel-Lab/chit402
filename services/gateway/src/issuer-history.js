@@ -139,6 +139,40 @@ function readExtraEntries() {
 }
 
 /**
+ * Public keys a stored receipt may still verify against: the latest sealed
+ * history snapshot, then ISSUER_HISTORY_EXTRA. The live signing key is not
+ * included; callers check that separately.
+ */
+export function issuerHistoryPublicKeys() {
+  const keys = [];
+  const seen = new Set();
+  const latest = historyStore.versions[historyStore.versions.length - 1] || null;
+  for (const entry of sealedEntriesOf(latest)) {
+    if (!entry || typeof entry.kid !== 'string' || !entry.jwk || seen.has(entry.kid)) continue;
+    seen.add(entry.kid);
+    keys.push(entry);
+  }
+  for (const entry of readExtraEntries()) {
+    if (seen.has(entry.kid)) continue;
+    seen.add(entry.kid);
+    keys.push(entry);
+  }
+  return keys;
+}
+
+/** Latest sealed issuer-history document, or null when none is loaded. */
+export function latestIssuerHistoryDocument() {
+  const latest = historyStore.versions[historyStore.versions.length - 1] || null;
+  if (!latest?.body) return null;
+  try {
+    const doc = JSON.parse(latest.body);
+    return doc && typeof doc === 'object' ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Production kid keeps the first ES256 deployment date. Any other live kid
  * uses an explicit not_before (history entry or ISSUER_KEY_NOT_BEFORE).
  * Missing means unknown: the window check fails closed, and the key is not

@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { RETENTION_DAYS_FLOOR } from './receipt-policy.js';
 import { jcsCanonicalize } from './offer-receipt.js';
 import { signJwsAsync, verifyJws, getIssuerPublicKeyJwk, getIssuerKid } from './issuer-key.js';
+import { issuerHistoryPublicKeys, issuerKeyWindow, latestIssuerHistoryDocument } from './issuer-history.js';
 import { buildReceipt } from './receipt.js';
 
 export const LINEAGE_SIDECAR_DIR_MODE = 0o700;
@@ -404,12 +405,9 @@ function walkAncestors(startHash, startAgentId, opts) {
     cursor = parent;
     hops += 1;
     if (hops > LINEAGE_WALK_CAP) return { hops, cycle: false, hashes, overflow: true, corrupt: false };
-    if (edge.cross_book) {
-      const next = typeof edge.parent.book_ref === 'string' ? owners.get(edge.parent.book_ref) : null;
-      if (!next) {
-        if (edge.parent.book_ref == null) return { hops, cycle: false, hashes, overflow: false, corrupt: false };
-        return { hops, cycle: false, hashes, overflow: false, corrupt: true };
-      }
+    if (edge.cross_book && typeof edge.parent.book_ref === 'string') {
+      const next = owners.get(edge.parent.book_ref);
+      if (!next) return { hops, cycle: false, hashes, overflow: false, corrupt: true };
       agentId = next;
     }
   }
@@ -427,7 +425,6 @@ function descendantHops(rows, startHash) {
     if (depth > max) max = depth;
     if (max > LINEAGE_WALK_CAP) return { hops: max, cycle: false, overflow: true };
     for (const edge of byParent.get(hash) || []) {
-      if (edge.cross_book) continue;
       stack.push([edge.child.receipt_hash, depth + 1]);
     }
   }
@@ -926,13 +923,44 @@ function solanaWord(value, min, max) {
   return value.length >= min && value.length <= max && /^[1-9A-HJ-NP-Za-km-z]+$/.test(value);
 }
 
+function jwsKid(jws) {
+  try {
+    const header = JSON.parse(Buffer.from(String(jws).split('.')[0], 'base64url').toString('utf8'));
+    return typeof header?.kid === 'string' ? header.kid : '';
+  } catch {
+    return '';
+  }
+}
+
+function receiptVerifyJwk(jws) {
+  const current = getIssuerPublicKeyJwk();
+  const kid = jwsKid(jws);
+  if (!kid || kid === current.kid || kid === getIssuerKid()) return { jwk: current, historical: false };
+  for (const entry of issuerHistoryPublicKeys()) {
+    if (entry?.kid !== kid || !entry.jwk) continue;
+    if (entry.status === 'revoked' || (entry.revoked_at != null && entry.revoked_at !== '')) return null;
+    return { jwk: { ...entry.jwk, kid: entry.kid }, historical: true };
+  }
+  return null;
+}
+
 export function paymentKeyFromReceipt(receipt) {
   const jws = receipt?.issuer_signature?.jws;
   if (typeof jws !== 'string') return null;
-  const jwk = getIssuerPublicKeyJwk();
-  const verified = verifyJws(jws, jwk);
+  const resolved = receiptVerifyJwk(jws);
+  if (!resolved) return null;
+  const verified = verifyJws(jws, resolved.jwk);
   if (!verified?.valid) return null;
   const claims = verified.payload;
+  if (resolved.historical) {
+    const history = latestIssuerHistoryDocument();
+    const kid = jwsKid(jws);
+    const listed = Array.isArray(history?.entries) && history.entries.some((entry) => entry?.kid === kid);
+    if (listed) {
+      const window = issuerKeyWindow(history, kid, claims?.iat);
+      if (!window.ok) return null;
+    }
+  }
   if (!claims || typeof claims !== 'object') return null;
   const payment = claims.payment && typeof claims.payment === 'object' ? claims.payment : null;
   const ref = typeof payment?.ref === 'string' ? payment.ref : null;
@@ -1322,6 +1350,13 @@ export async function exportLineageBundle(input) {
   }
 
   const bookTasks = sameBookTaskIds(input.ledger, id);
+  const hashToTask = new Map();
+  const entries = Array.isArray(input.ledger?.entries) ? input.ledger.entries : [];
+  for (const entry of entries) {
+    if (Number(entry.agent_id) !== Number(id)) continue;
+    const hash = leafHashForEntry(entry);
+    if (hash) hashToTask.set(hash, entry.task_id);
+  }
   const includedEdges = [];
   const hashes = new Set([startHash]);
   const opaque = new Map();
@@ -1335,8 +1370,8 @@ export async function exportLineageBundle(input) {
     includedEdges.push(edge);
     hashes.add(edge.parent.receipt_hash);
     hashes.add(edge.child.receipt_hash);
-    const parentTask = edge.parent.task_id;
-    const parentInBook = parentTask && bookTasks.has(parentTask) && edge.cross_book === false;
+    const localParentTask = hashToTask.get(edge.parent.receipt_hash);
+    const parentInBook = Boolean(localParentTask && bookTasks.has(localParentTask));
     if (!parentInBook) {
       opaque.set(edge.parent.receipt_hash, {
         receipt_hash: edge.parent.receipt_hash,
@@ -1365,7 +1400,6 @@ export async function exportLineageBundle(input) {
     const [current, depth] = queue.shift();
     const kids = byParent.get(current) || [];
     for (const edge of kids) {
-      if (edge.cross_book) continue;
       if (!edge.child.task_id || !bookTasks.has(edge.child.task_id)) continue;
       if (hops + depth + 1 > LINEAGE_WALK_CAP) {
         return { ok: false, status: 409, body: { error: 'lineage_depth_exceeded' } };
@@ -1384,14 +1418,6 @@ export async function exportLineageBundle(input) {
   }
   if (hops + downHops > LINEAGE_WALK_CAP) {
     return { ok: false, status: 409, body: { error: 'lineage_depth_exceeded' } };
-  }
-
-  const hashToTask = new Map();
-  const entries = Array.isArray(input.ledger?.entries) ? input.ledger.entries : [];
-  for (const entry of entries) {
-    if (Number(entry.agent_id) !== Number(id)) continue;
-    const hash = leafHashForEntry(entry);
-    if (hash) hashToTask.set(hash, entry.task_id);
   }
 
   const receipts = [];
