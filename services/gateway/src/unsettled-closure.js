@@ -329,6 +329,7 @@ function classifyEip3009(input) {
     ? asBigInt(pick(cancelLog, ['timestamp', 'block_timestamp', 'blockTimestamp']))
     : null;
   const cancelPriorToExpiry = cancelLog != null && (cancelTs != null ? cancelTs < validBefore : !expired);
+  const cancelTimeUnknown = cancelLog != null && cancelTs == null;
 
   if (transfer) {
     return result({
@@ -351,6 +352,12 @@ function classifyEip3009(input) {
   if (expired) {
     if (authState !== true && authState !== false) {
       return unchecked('eip3009', 'authorization_state_unreadable', {
+        expiry_applies: true,
+        boundary,
+      });
+    }
+    if (authState === true && cancelTimeUnknown) {
+      return unchecked('eip3009', 'authorization_canceled_timestamp_unreadable', {
         expiry_applies: true,
         boundary,
       });
@@ -415,8 +422,34 @@ function permit2TransferFieldsComplete(transfer, input) {
     && (transfer.from_owner === true || payer != null);
 }
 
+function permit2ExpectedRecipient(input) {
+  const auth = authorizationOf(input);
+  return auth.expected_recipient ?? auth.recipient ?? auth.to
+    ?? input?.expected_recipient ?? input?.recipient;
+}
+
+function permit2ExpectedAmount(input) {
+  const auth = authorizationOf(input);
+  return asBigInt(auth.amount_atomic ?? auth.amount ?? auth.value ?? input?.amount_atomic);
+}
+
+function permit2MatchContextComplete(input) {
+  const signed = domainOf(input, 'signed') || {};
+  const auth = authorizationOf(input);
+  const token = signed.token_contract
+    ?? pick(input, ['token_contract'])
+    ?? auth.token_contract;
+  const need = permit2ExpectedAmount(input);
+  return isEvmAddress(token)
+    && isEvmAddress(permit2ExpectedRecipient(input))
+    && need != null
+    && need >= 0n;
+}
+
 function transferMatchesPermit2(transfer, input) {
-  if (!permit2TransferFieldsComplete(transfer, input)) return false;
+  if (!permit2TransferFieldsComplete(transfer, input) || !permit2MatchContextComplete(input)) {
+    return false;
+  }
   const auth = authorizationOf(input);
   const signed = domainOf(input, 'signed') || {};
   const token = signed.token_contract
@@ -429,12 +462,10 @@ function transferMatchesPermit2(transfer, input) {
     || (payer != null && sameEvmAddress(transfer.from, payer));
   if (!fromOwner) return false;
 
-  const recipient = auth.expected_recipient ?? auth.recipient ?? auth.to
-    ?? input?.expected_recipient ?? input?.recipient;
-  if (!sameEvmAddress(transfer.to, recipient)) return false;
+  if (!sameEvmAddress(transfer.to, permit2ExpectedRecipient(input))) return false;
 
   const value = asBigInt(transfer.value ?? transfer.amount_atomic ?? transfer.amount);
-  const need = asBigInt(auth.amount_atomic ?? auth.amount ?? auth.value ?? input?.amount_atomic);
+  const need = permit2ExpectedAmount(input);
   if (value == null || need == null || value < 0n || need < 0n || value < need) return false;
   return true;
 }
@@ -532,7 +563,8 @@ function classifyPermit2(input) {
           consuming_evidence: { kind: 'consuming_tx', tx_hash: consuming.tx_hash },
         });
       }
-      const demonstratedMismatch = consuming.transfers.length > 0
+      const demonstratedMismatch = permit2MatchContextComplete(input)
+        && consuming.transfers.length > 0
         && consuming.transfers.every((transfer) => permit2TransferFieldsComplete(transfer, input));
       if (!demonstratedMismatch) {
         return result({
@@ -870,44 +902,8 @@ function namedAttempt(row) {
   return null;
 }
 
-function attemptKey(row, byId) {
-  const chain = [];
-  let current = row;
-  const seen = new Set();
-  let cyclic = false;
-  while (current) {
-    chain.push(current);
-    const id = typeof current.closure_id === 'string' ? current.closure_id : '';
-    if (id) {
-      if (seen.has(id)) {
-        cyclic = true;
-        break;
-      }
-      seen.add(id);
-    }
-    if (typeof current.supersedes !== 'string' || current.supersedes === '') break;
-    if (seen.has(current.supersedes)) {
-      cyclic = true;
-      break;
-    }
-    const prev = byId.get(current.supersedes);
-    if (!prev) {
-      const named = chain.map(namedAttempt).find(Boolean);
-      if (named) return `attempt:${named}`;
-      return `id:${current.supersedes}`;
-    }
-    current = prev;
-  }
-  const named = chain.map(namedAttempt).find(Boolean);
-  if (named) return `attempt:${named}`;
-  if (cyclic) {
-    return `cycle:${[...seen].sort().join('|')}`;
-  }
-  const root = chain[chain.length - 1];
-  if (typeof root?.closure_id === 'string' && root.closure_id !== '') {
-    return `id:${root.closure_id}`;
-  }
-  return `row:${chain.length}`;
+function closureIdOf(row) {
+  return typeof row?.closure_id === 'string' && row.closure_id !== '' ? row.closure_id : null;
 }
 
 /**
@@ -927,18 +923,59 @@ export function summarizeClosureRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return summary;
 
   const history = [];
-  const byId = new Map();
   for (const row of rows) {
     if (!isPlainObject(row)) continue;
     history.push(row);
-    if (typeof row.closure_id === 'string' && row.closure_id !== '') byId.set(row.closure_id, row);
+  }
+  if (history.length === 0) return summary;
+
+  const parent = history.map((_, index) => index);
+  const find = (index) => {
+    let current = index;
+    while (parent[current] !== current) {
+      parent[current] = parent[parent[current]];
+      current = parent[current];
+    }
+    return current;
+  };
+  const union = (left, right) => {
+    const a = find(left);
+    const b = find(right);
+    if (a !== b) parent[b] = a;
+  };
+
+  const indexById = new Map();
+  const indexByAttempt = new Map();
+  const indexByDangling = new Map();
+  for (let index = 0; index < history.length; index += 1) {
+    const row = history[index];
+    const id = closureIdOf(row);
+    if (id) {
+      if (indexById.has(id)) union(indexById.get(id), index);
+      else indexById.set(id, index);
+    }
+    const named = namedAttempt(row);
+    if (named) {
+      if (indexByAttempt.has(named)) union(indexByAttempt.get(named), index);
+      else indexByAttempt.set(named, index);
+    }
+  }
+  for (let index = 0; index < history.length; index += 1) {
+    const supersedes = history[index].supersedes;
+    if (typeof supersedes !== 'string' || supersedes === '') continue;
+    if (indexById.has(supersedes)) {
+      union(indexById.get(supersedes), index);
+      continue;
+    }
+    if (indexByDangling.has(supersedes)) union(indexByDangling.get(supersedes), index);
+    else indexByDangling.set(supersedes, index);
   }
 
   const historyByAttempt = new Map();
-  for (const row of history) {
-    const key = attemptKey(row, byId);
+  for (let index = 0; index < history.length; index += 1) {
+    const key = find(index);
     if (!historyByAttempt.has(key)) historyByAttempt.set(key, []);
-    historyByAttempt.get(key).push(row);
+    historyByAttempt.get(key).push(history[index]);
   }
 
   for (const chain of historyByAttempt.values()) {

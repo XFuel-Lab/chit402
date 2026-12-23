@@ -1261,3 +1261,70 @@ test('boundary integers, cancel flags, schema gaps, and summary tips', () => {
   assert.equal(byAttemptId.open, 0);
   assert.equal(byAttemptId.could_not_be_checked, 1);
 });
+
+test('undated EIP-3009 cancel after expiry stays unchecked when the nonce is used', () => {
+  const undated = evaluateChecked({
+    ...eipExpired(),
+    authorizationState: true,
+    authorization_canceled_log: true,
+  });
+  assert.equal(undated.state, 'could_not_be_checked');
+  assert.equal(undated.reason, 'authorization_canceled_timestamp_unreadable');
+  assert.equal(undated.closed, false);
+
+  const unused = evaluateChecked({
+    ...eipExpired(),
+    authorizationState: false,
+    authorization_canceled_log: { note: 'undated' },
+  });
+  assert.equal(unused.state, 'expired_unsettled');
+});
+
+test('Permit2 consumed nonce stays unchecked when match fields are unreadable', () => {
+  const base = permitMatch();
+  const missingRecipient = evaluateChecked({
+    ...base,
+    authorization: {
+      permit2_nonce: base.authorization.permit2_nonce,
+      payer: base.authorization.payer,
+      amount_atomic: base.authorization.amount_atomic,
+      deadline: base.authorization.deadline,
+    },
+  });
+  assert.equal(missingRecipient.state, 'could_not_be_checked');
+  assert.equal(missingRecipient.reason, 'permit2_consuming_tx_not_found');
+
+  const missingAmount = evaluateChecked({
+    ...base,
+    authorization: {
+      permit2_nonce: base.authorization.permit2_nonce,
+      payer: base.authorization.payer,
+      expected_recipient: base.authorization.expected_recipient,
+      deadline: base.authorization.deadline,
+    },
+  });
+  assert.equal(missingAmount.state, 'could_not_be_checked');
+  assert.equal(missingAmount.reason, 'permit2_consuming_tx_not_found');
+});
+
+test('summarizeClosureRows keeps anonymous rows separate and joins names found later', () => {
+  const anonymous = summarizeClosureRows([
+    { state: 'open' },
+    { state: 'settled' },
+  ]);
+  assert.equal(anonymous.open, 1);
+  assert.equal(anonymous.settled_after_open, 0);
+
+  const namedLater = summarizeClosureRows([
+    { closure_id: 'early-open', state: 'open' },
+    {
+      closure_id: 'later-paid',
+      attempt_id: 'att-later',
+      state: 'settled',
+      supersedes: 'early-open',
+      reason: 'transfer_finalized',
+    },
+  ]);
+  assert.equal(namedLater.open, 0);
+  assert.equal(namedLater.settled_after_open, 1);
+});
