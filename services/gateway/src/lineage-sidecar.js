@@ -58,6 +58,7 @@ const ROW_KEYS = [
 const PARENT_KEYS = ['book_ref', 'payment_key', 'receipt_hash', 'task_id'];
 const CHILD_KEYS = ['book_ref', 'payment_key', 'receipt_hash', 'task_id'];
 const PAYMENT_KEYS = ['asset', 'auth_nonce', 'chain_id', 'payer', 'tx_ref'];
+const AUTH_NONCE = /^0x[0-9a-f]{64}$/;
 const SIG_KEYS = ['alg', 'jws', 'kid'];
 const BODY_CREDENTIAL_KEYS = [
   'session', 'proof', 'hmac', 'parent_session', 'parent_book_proof', 'parent_proof', 'parent_hmac',
@@ -1007,8 +1008,9 @@ export function paymentKeyFromReceipt(receipt) {
   else if (payerRaw && split?.solana && solanaWord(payerRaw, 32, 44)) payer = payerRaw;
   if (!split?.chainId || !txRef || !asset || !payer) return null;
   let auth_nonce = null;
-  if (typeof claims.auth_nonce === 'string' && claims.auth_nonce.length > 0) auth_nonce = claims.auth_nonce;
-  else if (typeof payment?.auth_nonce === 'string' && payment.auth_nonce.length > 0) auth_nonce = payment.auth_nonce;
+  if (typeof payment?.auth_nonce === 'string' && AUTH_NONCE.test(payment.auth_nonce)) {
+    auth_nonce = payment.auth_nonce;
+  }
   return { chain_id: split.chainId, tx_ref: txRef, asset, payer, auth_nonce };
 }
 

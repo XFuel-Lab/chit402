@@ -10,7 +10,7 @@ import { settlementProofAllowed } from './prove-gate.js';
 import { settlementProofEnabled } from './settlement-proof-flag.js';
 import {
   buildVerifyUrl, baseUrlFromReq, buildReceipt as buildSignedReceipt, mergeReceiptView, privacyOf,
-  loadServedLegacyFlag, servedLegacyEnabled,
+  loadServedLegacyFlag, servedLegacyEnabled, settleAuthNonceHex,
 } from './receipt.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
@@ -1712,6 +1712,7 @@ async function registerTaskAndProve({
         : (payment?.amount != null ? String(payment.amount) : null),
       payTo: payment?.payTo || null,
       paymentAsset: payment?.asset || null,
+      ...(settleAuthNonceHex(payment?.nonce) ? { settleAuthNonce: settleAuthNonceHex(payment.nonce) } : {}),
       issuanceCommitment: payment?.issuance_commitment || null,
       disputeWindow: payment?.dispute_window || null,
       session: session || null,
@@ -1921,7 +1922,7 @@ export function meteringPaymentFromDecision(decision) {
     dispute_window: decision?.dispute_window || null,
     idempotentReplay: decision?.idempotentReplay === true,
     chainId: decision.chainId ?? null,
-    nonce: decision.nonce ?? null,
+    nonce: settleAuthNonceHex(decision?.nonce),
     token: decision.token ?? null,
     authorizer: decision.authorizer ?? null,
     observation: decision.observation || null,

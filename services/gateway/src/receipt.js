@@ -79,6 +79,8 @@ import {
   renderV11ReceiptHtml,
 } from './v11-seal.js';
 import { settlementProofEnabled } from './settlement-proof-flag.js';
+import { canonicalAuthNonce } from './x402-chain.js';
+import { isSolanaNetwork } from './x402-facilitator.js';
 
 /** Legacy site-wide OG asset (marketing pages only — receipt HTML uses per-receipt /og.png). */
 export const CHIT402_OG_IMAGE_URL = 'https://www.chit402.com/og-image.png';
@@ -572,6 +574,9 @@ function mergeReceiptViewInner(receipt) {
       platform_fee_bps: claims.payment?.platform_fee_bps ?? null,
       asset: claims.payment?.asset ?? null,
       payee: claims.payment?.payee ?? null,
+      ...(signedPaymentAuthNonce(claims.payment?.auth_nonce)
+        ? { auth_nonce: signedPaymentAuthNonce(claims.payment.auth_nonce) }
+        : {}),
       explorer_url: safeExplorerUrl(paymentMeta.explorer_url, claims.payment?.ref),
       tier2_proof: paymentMeta.tier2_proof ?? null,
       floor_applied: paymentMeta.floor_applied ?? null,
@@ -1240,6 +1245,41 @@ export function fulfillmentEnvelopeOf(task, {
  * A hydrated payload <= 7 keeps the historical fee fields so a re-sign is not
  * invented here; buildReceipt only constructs the v8 shape for new receipts.
  */
+/** Lowercase `0x` + 64 hex, or null. Settle-path nonces may arrive with or without `0x`. */
+export function signedPaymentAuthNonce(value) {
+  if (typeof value !== 'string') return null;
+  const prefixed = /^[0-9a-fA-F]{64}$/.test(value) ? `0x${value}` : value;
+  const canonical = canonicalAuthNonce(prefixed);
+  return canonical && /^0x[0-9a-f]{64}$/.test(canonical) ? canonical : null;
+}
+
+/** Persistable settle-path nonce: lowercase 64 hex without `0x`, or null. */
+export function settleAuthNonceHex(value) {
+  const signed = signedPaymentAuthNonce(value);
+  return signed ? signed.slice(2) : null;
+}
+
+function evmPaymentRef(ref) {
+  const network = networkFromPaymentRef(ref);
+  if (!network) return false;
+  if (isSolanaNetwork(network) || String(network).toLowerCase().startsWith('solana')) return false;
+  return true;
+}
+
+/**
+ * auth_nonce for a newly issued holder receipt. Reads only the settle-path
+ * nonce stored on the task. Client task.meta copies are ignored.
+ */
+function receiptAuthNonceOf(task, { paymentRef, inheritedTask, reportedRail, v13Receipt }) {
+  if (inheritedTask || reportedRail || v13Receipt || issuerRootActive()) return null;
+  if (!paymentRef || !evmPaymentRef(paymentRef)) return null;
+  const rail = String(task?.intent?.paymentRail || 'usdc').toLowerCase();
+  if (rail !== 'usdc') return null;
+  const method = String(task?.meta?.assetTransferMethod || task?.meta?.asset_transfer_method || '').toLowerCase();
+  if (method && method !== 'eip3009') return null;
+  return signedPaymentAuthNonce(task?.meta?.settleAuthNonce ?? null);
+}
+
 function paymentClaimsOf(view) {
   if (isInheritedSettlement(view)) {
     return {
@@ -1251,11 +1291,15 @@ function paymentClaimsOf(view) {
     };
   }
   const p = view.payment || {};
+  const authNonce = typeof p.auth_nonce === 'string' && /^0x[0-9a-f]{64}$/.test(p.auth_nonce)
+    ? p.auth_nonce
+    : null;
+  const withAuthNonce = (claims) => (authNonce ? { ...claims, auth_nonce: authNonce } : claims);
   const legacy = !Object.prototype.hasOwnProperty.call(p, 'settled_amount')
     && !p.accounting
     && (p.net_amount != null || p.fee_amount != null || p.protocol_fee_bps != null || p.fee_bps != null);
   if (legacy) {
-    return {
+    return withAuthNonce({
       rail: p.rail ?? null,
       ref: p.ref ?? null,
       asset: p.asset ?? null,
@@ -1266,9 +1310,9 @@ function paymentClaimsOf(view) {
       protocol_fee_bps: p.protocol_fee_bps ?? p.fee_bps ?? null,
       platform_fee: p.platform_fee ?? null,
       platform_fee_bps: p.platform_fee_bps ?? null,
-    };
+    });
   }
-  return {
+  return withAuthNonce({
     rail: p.rail ?? null,
     ref: p.ref ?? null,
     asset: p.asset ?? null,
@@ -1278,7 +1322,7 @@ function paymentClaimsOf(view) {
       ? (p.settled_amount ?? null)
       : (p.gross_amount ?? null),
     accounting: p.accounting ?? null,
-  };
+  });
 }
 
 function clientRequestBinding(view) {
@@ -1498,6 +1542,9 @@ function publicPaymentBlock(payment) {
   if (payment.protocol_fee_bps != null) block.protocol_fee_bps = payment.protocol_fee_bps;
   if (payment.platform_fee != null && !payment.accounting) block.platform_fee = payment.platform_fee;
   if (payment.platform_fee_bps != null && !payment.accounting) block.platform_fee_bps = payment.platform_fee_bps;
+  if (typeof payment.auth_nonce === 'string' && /^0x[0-9a-f]{64}$/.test(payment.auth_nonce)) {
+    block.auth_nonce = payment.auth_nonce;
+  }
   return block;
 }
 
@@ -2890,6 +2937,15 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
   // update the cache does not already cover) must hit disk immediately when
   // this task is a rehydrated snapshot: flushAll only walks the hot map.
   const v13Receipt = task?.meta?.receiptTrack === 'v13';
+  const settleAuthNonce = receiptAuthNonceOf(task, {
+    paymentRef,
+    inheritedTask,
+    reportedRail,
+    v13Receipt,
+  });
+  if (settleAuthNonce && draft.payment && typeof draft.payment === 'object') {
+    draft.payment.auth_nonce = settleAuthNonce;
+  }
   const rememberIssuerSignature = (signature) => {
     if (v13Receipt) return;
     if (!persistSignature || !task || typeof task !== 'object' || !signature?.jws) return;
@@ -4478,6 +4534,8 @@ export default {
   resolvePinnedIssuerJwk,
   paymentAssetOf,
   payeeOf,
+  signedPaymentAuthNonce,
+  settleAuthNonceHex,
   proofScopeOf,
   callerBindingOf,
   issueSessionHandoffReceipt,
