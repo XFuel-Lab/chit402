@@ -19,7 +19,7 @@ import {
 } from './x402-flags.js';
 import { normalizePaymentRef, sameNetwork, canonicalNetwork, encodeBase58 } from './payment-ref.js';
 import { testSwitchesOn } from './test-switch.js';
-import { canonicalAuthNonce, confirmSettlement, evmAuthorizationRefusalDetail, evmFinality, expectedEvmChainId, facilitatorFieldsOk, localTransferIndex, readEvmAuthorization, readEvmReceipt, getChainReaderForTests, settlementRefusal, settlementSolanaRpcUrl } from './x402-chain.js';
+import { canonicalAuthNonce, compositeSettlementKey, confirmSettlement, evmAuthorizationRefusalDetail, evmFinality, expectedEvmChainId, facilitatorFieldsOk, localTransferIndex, noncedBatchAuthNonce, readEvmAuthorization, readEvmReceipt, getChainReaderForTests, settlementRefusal, settlementSolanaRpcUrl } from './x402-chain.js';
 import { authorizationKey } from '../../../packages/cs2-core/line/index.mjs';
 import { findByPaymentRef, houseIntakeDir, openIntake, readIntakeLeaves, tokenHashHex } from '../../chit-store/intake.js';
 import { readPaymentReceipts } from '../../chit-sealer/rpc-base.js';
@@ -306,6 +306,17 @@ function declaredEvmAsset(decoded) {
  */
 const inflightTx = new Set();
 const inflightAuth = new Set();
+
+function inflightBlocks(bare, composite) {
+  if (!bare) return false;
+  if (composite) return inflightTx.has(bare) || inflightTx.has(composite);
+  if (inflightTx.has(bare)) return true;
+  const prefix = `${bare}|`;
+  for (const key of inflightTx) {
+    if (String(key).startsWith(prefix)) return true;
+  }
+  return false;
+}
 /** In-process waiters for a challenge that is already settling. */
 const inflightByNonce = new Map();
 
@@ -320,7 +331,7 @@ function idempotentReplay(decision) {
   };
 }
 
-async function rereadBaseObservation(rec, cfg) {
+export async function rereadBaseObservation(rec, cfg) {
   const settlement = rec?.settlement;
   if (!settlement || typeof settlement !== 'object') return null;
   if (isSolanaNetwork(rec.network || settlement.network)) return null;
@@ -336,11 +347,16 @@ async function rereadBaseObservation(rec, cfg) {
     const blockTime = Number.isFinite(fin && fin.blockTimestamp) ? fin.blockTimestamp : null;
     const blockHash = String((fin && fin.blockHash) || receipt.blockHash || '').replace(/^0x/, '').toLowerCase();
     const txIndex = Number.isInteger(receipt.transactionIndex) ? receipt.transactionIndex : null;
+    const batchNonce = noncedBatchAuthNonce(
+      rec.network || settlement.network,
+      settlement.authNonce,
+    );
     const localLogIndex = localTransferIndex(receipt.logs, {
       token: settlement.token || rec.asset,
       from: settlement.authorizer || settlement.payer || rec.payer,
       to: settlement.payTo || rec.payTo,
       value: settlement.amount,
+      ...(batchNonce ? { authNonce: batchNonce } : {}),
     });
     return {
       blockNumber: receipt.blockNumber,
@@ -740,16 +756,50 @@ function paymentFromSettlement(rec) {
   };
 }
 
-function txMatches(txRef, want) {
-  return normTxHex(txRef) === want && want !== '';
+function txHashOf(value) {
+  const raw = String(value || '').toLowerCase();
+  const matched = raw.match(/(?:^|:)(?:0x)?([0-9a-f]{64})$/);
+  return matched ? matched[1] : '';
 }
 
-function paymentForRow(store, row) {
+function txMatches(txRef, want) {
+  return txHashOf(txRef) === want && want !== '';
+}
+
+export function paymentForRow(store, row) {
   const want = normTxHex(row && row.txHash);
   if (!want || !store) return null;
   if (typeof store.txFactsOf !== 'function' || typeof store.replayRecord !== 'function') return null;
   const ref = normalizePaymentRef('eip155:8453', `0x${want}`);
   if (!ref.ok) return null;
+  const candidates = typeof store.txFactsMatching === 'function'
+    ? store.txFactsMatching(ref.key)
+    : [{ key: ref.key, facts: store.txFactsOf(ref.key) }];
+  let fallback = null;
+  const seen = new Set();
+  for (const entry of candidates) {
+    const facts = entry && entry.facts;
+    const nonce = facts && facts.nonce;
+    if (!nonce) continue;
+    const rec = store.replayRecord(nonce);
+    if (!rec || !txMatches(rec.settlement && rec.settlement.txRef, want)) continue;
+    const payment = paymentFromSettlement(rec);
+    if (!payment) continue;
+    const id = `${payment.authorizer}|${payment.nonce}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (!fallback) fallback = payment;
+    if (row?.paymentRef) {
+      const bound = houseAuthorizationKey(payment);
+      if (bound.ok && bound.hex === row.paymentRef) return payment;
+    }
+  }
+  if (row?.paymentRef && fallback) {
+    const bound = houseAuthorizationKey(fallback);
+    if (bound.ok && bound.hex !== row.paymentRef) return null;
+  }
+  if (seen.size > 1 && !row?.paymentRef) return null;
+  if (fallback) return fallback;
   const facts = store.txFactsOf(ref.key);
   const nonce = facts && facts.nonce;
   if (!nonce) return null;
@@ -790,7 +840,7 @@ async function blockStamp(url, fetchImpl, blockNumber, signal) {
   return { hash, time };
 }
 
-async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
+export async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
   const signal = AbortSignal.timeout(timeoutMs);
   let seen;
   try {
@@ -820,7 +870,14 @@ async function agreeParkedReceipt(urls, fetchImpl, txHash, payment, timeoutMs) {
   if (leftBlock == null || rightBlock == null || leftBlock !== rightBlock) return { ok: false, retry: true };
   if (!leftHash || leftHash !== rightHash) return { ok: false, retry: true };
   if (leftIndex == null || rightIndex == null || leftIndex !== rightIndex) return { ok: false, retry: true };
-  const want = { token: payment.token, from: payment.from, to: payment.to, value: payment.value };
+  const batchNonce = noncedBatchAuthNonce('base', payment.nonce);
+  const want = {
+    token: payment.token,
+    from: payment.from,
+    to: payment.to,
+    value: payment.value,
+    ...(batchNonce ? { authNonce: batchNonce } : {}),
+  };
   const logLeft = localTransferIndex(left.logs, want);
   const logRight = localTransferIndex(right.logs, want);
   if (!Number.isInteger(logLeft) || logLeft !== logRight) return { ok: false, retry: true };
@@ -2011,9 +2068,20 @@ export async function settleBoundPayment({
   // Named exception: tx_spent, auth_spent_post, reserve_lost, inflight_tx.
   // The original payment already has its receipt. These are the replays.
   // They stay 409 payment_replayed and carry no handle.
+  const batchNonce = !solana
+    ? noncedBatchAuthNonce(challenge.network, auth?.nonce)
+    : null;
+  const compositeKey = batchNonce ? compositeSettlementKey(norm.key, batchNonce) : null;
+  const spentKey = compositeKey || norm.key;
   let txSpent;
   try {
-    txSpent = active.isTxSpent(norm.key);
+    if (compositeKey) {
+      txSpent = active.isTxSpent(norm.key) || active.isTxSpent(compositeKey);
+    } else if (typeof active.isBareTxSpent === 'function') {
+      txSpent = active.isBareTxSpent(norm.key);
+    } else {
+      txSpent = active.isTxSpent(norm.key);
+    }
   } catch (err) {
     logger.warn({ err: err.message, taskId }, 'x402: spent-tx check failed after settle');
     return await hold('local_failure', 'settle_unconfirmed');
@@ -2045,28 +2113,43 @@ export async function settleBoundPayment({
   // on every exit that did not mark the tx spent. The in-memory sets remain
   // only for a store that has no reserveTx.
   const reserveOwner = `${process.pid}:${nonce}`;
-  const canReserve = typeof active.reserveTx === 'function';
+  const canReserve = compositeKey
+    ? typeof active.reserveSettlement === 'function' || typeof active.reserveTx === 'function'
+    : typeof active.reserveTx === 'function';
   let reserved = false;
   if (canReserve) {
     try {
-      reserved = active.reserveTx(norm.key, authKey, reserveOwner, 180_000) === true;
+      if (compositeKey && typeof active.reserveSettlement === 'function') {
+        reserved = active.reserveSettlement({
+          bare: norm.key,
+          composite: compositeKey,
+          authKey,
+          owner: reserveOwner,
+          leaseMs: 180_000,
+        }) === true;
+      } else {
+        reserved = active.reserveTx(spentKey, authKey, reserveOwner, 180_000) === true;
+      }
     } catch (err) {
       logger.warn({ err: err.message }, 'x402: reserveTx failed after settle');
       return await hold('local_failure', 'settle_unconfirmed');
     }
     if (!reserved) {
       try {
-        if (active.isTxSpent(norm.key) || (authKey && active.isAuthSpent(authKey))) {
+        const spentNow = compositeKey
+          ? (active.isTxSpent(norm.key) || active.isTxSpent(compositeKey))
+          : (typeof active.isBareTxSpent === 'function' ? active.isBareTxSpent(norm.key) : active.isTxSpent(norm.key));
+        if (spentNow || (authKey && active.isAuthSpent(authKey))) {
           active.markSpent(nonce, { txRef: norm.key, replay: true });
         }
       } catch { /* another holder has the lease; the replay answer stands */ }
       return refused(req, 'payment_replayed', { network: net, sub: 'reserve_lost' });
     }
-  } else if (inflightTx.has(norm.key) || (authKey && inflightAuth.has(authKey))) {
+  } else if (inflightBlocks(norm.key, compositeKey) || (authKey && inflightAuth.has(authKey))) {
     active.markSpent(nonce, { txRef: norm.key, replay: true });
     return refused(req, 'payment_replayed', { network: net, sub: 'inflight_tx' });
   } else {
-    inflightTx.add(norm.key);
+    inflightTx.add(spentKey);
     if (authKey) inflightAuth.add(authKey);
   }
   try {
@@ -2078,11 +2161,11 @@ export async function settleBoundPayment({
     if (canReserve) {
       if (reserved) {
         try {
-          if (!active.isTxSpent(norm.key)) active.releaseTx(norm.key, authKey, reserveOwner);
+          if (!active.isTxSpent(spentKey)) active.releaseTx(spentKey, authKey, reserveOwner);
         } catch { /* the lease expires */ }
       }
     } else {
-      inflightTx.delete(norm.key);
+      inflightTx.delete(spentKey);
       if (authKey) inflightAuth.delete(authKey);
     }
   }
@@ -2160,7 +2243,7 @@ export async function settleBoundPayment({
     const held = await hold('payer', 'payer_mismatch', { terminal: true });
     try {
       active.markSpent(nonce, { txRef: norm.key, payer: chain.payer, rejected: 'payer_mismatch' });
-      active.markTxSpent(norm.key);
+      active.markTxSpent(spentKey);
     } catch (err) {
       logger.warn({ err: err.message, taskId }, 'x402: spent mark failed after payer mismatch');
     }
@@ -2191,7 +2274,7 @@ export async function settleBoundPayment({
     authorizer: house.authorizer,
     observation: house.observation,
   });
-  active.markTxSpent(norm.key, {
+  const spentFacts = {
     amount: String(chain.amount),
     payer: chain.payer,
     payTo: chain.payTo,
@@ -2203,7 +2286,11 @@ export async function settleBoundPayment({
       logIndex: chain.logIndex ?? null,
       slot: chain.slot ?? null,
     },
-  });
+  };
+  active.markTxSpent(spentKey, spentFacts);
+  if (compositeKey && typeof active.putTxFacts === 'function' && !active.txFactsOf(norm.key)) {
+    active.putTxFacts(norm.key, spentFacts);
+  }
   if (authKey) active.markAuthSpent(authKey, norm.key);
 
   let issuance_commitment = null;

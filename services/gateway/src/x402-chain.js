@@ -7,7 +7,7 @@ import { ethers } from 'ethers';
 import logger from './logger.js';
 import { decodeBase58, encodeBase58, isEvmTxHash, isSolanaSignature, sameNetwork } from './payment-ref.js';
 import { isSolanaNetwork, decodePaymentHeader } from './x402-facilitator.js';
-import { sameEvmAddress, samePayee, truncateWallet } from './x402-flags.js';
+import { batchTxSettlementEnabled, sameEvmAddress, samePayee, truncateWallet } from './x402-flags.js';
 import {
   setChainReaderForTests,
   clearChainReaderForTests,
@@ -17,7 +17,7 @@ import {
 } from './x402-chain-hook.js';
 import { withRpcTimeout } from './receipt-log-anchor.js';
 import {
-  ARC_CHAINS, arcNetwork, evmRpcUrlFor, evmSettlementSide, isArcSystemLog, lateIssueWindow,
+  ARC_CHAINS, arcNetwork, evmRpcUrlFor, evmSettlementSide, isArcId, isArcSystemLog, lateIssueWindow,
 } from './arc-rail.js';
 
 export {
@@ -30,8 +30,91 @@ export {
 
 const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');
 
+const AUTH_USED_TOPIC = ethers.id('AuthorizationUsed(address,bytes32)');
+
+/**
+ * Canonical EIP-3009 nonce for a nonced batch settlement, or null when this
+ * payment stays on the bare tx path.
+ */
+export function noncedBatchAuthNonce(network, nonce, env = process.env) {
+  if (!batchTxSettlementEnabled(env)) return null;
+  if (!network || isSolanaNetwork(network) || isArcId(network)) return null;
+  const prefixed = typeof nonce === 'string' && /^[0-9a-fA-F]{64}$/.test(nonce)
+    ? `0x${nonce}`
+    : nonce;
+  return canonicalAuthNonce(prefixed);
+}
+
+export function compositeSettlementKey(bare, nonce) {
+  if (!bare || !nonce) return null;
+  return `${bare}|${nonce}`;
+}
+
+function tokenLogsInOrder(logs, token) {
+  const bare = (value) => String(value || '').toLowerCase().replace(/^0x/, '');
+  const want = bare(token);
+  const out = [];
+  const list = Array.isArray(logs) ? logs : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const log = list[i];
+    if (isArcSystemLog(log)) continue;
+    if (want && bare(log?.address) !== want) continue;
+    out.push({ log, index: i });
+  }
+  return out;
+}
+
+/**
+ * Paired Transfer immediately after the unique AuthorizationUsed(P, N).
+ * Returns the Transfer's index in `logs`, or null.
+ */
+export function pairedTransferIndex(logs, want = {}) {
+  const authNonce = canonicalAuthNonce(want.authNonce);
+  if (!authNonce) return null;
+  const bare = (value) => String(value || '').toLowerCase().replace(/^0x/, '');
+  const token = String(want.token || '').toLowerCase();
+  const from = bare(want.from);
+  const to = bare(want.to);
+  let value = null;
+  if (want.value != null && want.value !== '') {
+    try { value = BigInt(want.value); } catch { return null; }
+  }
+  const filtered = tokenLogsInOrder(logs, token || null);
+  const hits = [];
+  for (let k = 0; k < filtered.length; k += 1) {
+    const log = filtered[k].log;
+    const topics = log && log.topics;
+    if (!topics || topics.length < 3) continue;
+    if (String(topics[0] || '').toLowerCase() !== AUTH_USED_TOPIC.toLowerCase()) continue;
+    const authorizer = topicAddress(topics[1]);
+    const nonce = topics[2] ? String(topics[2]).toLowerCase() : null;
+    if (!authorizer || !nonce) continue;
+    if (from && bare(authorizer).slice(-40) !== from.slice(-40)) continue;
+    if (nonce !== authNonce) continue;
+    hits.push(k);
+  }
+  if (hits.length !== 1) return null;
+  const next = filtered[hits[0] + 1];
+  if (!next) return null;
+  const transfer = next.log;
+  const topics = transfer && transfer.topics;
+  if (!topics || topics.length < 3) return null;
+  if (String(topics[0] || '').toLowerCase() !== TRANSFER_TOPIC.toLowerCase()) return null;
+  if (from && bare(topics[1]).slice(-40) !== from.slice(-40)) return null;
+  if (to && bare(topics[2]).slice(-40) !== to.slice(-40)) return null;
+  if (value != null) {
+    let got = null;
+    try { got = BigInt(transfer.data || '0x0'); } catch { got = null; }
+    if (got !== value) return null;
+  }
+  return next.index;
+}
+
 /** Index of the single matching Transfer inside a receipt, or null. */
 export function localTransferIndex(logs, want = {}) {
+  if (canonicalAuthNonce(want.authNonce)) {
+    return pairedTransferIndex(logs, want);
+  }
   const bare = (value) => String(value || '').toLowerCase().replace(/^0x/, '');
   const token = bare(want.token);
   const from = bare(want.from);
@@ -56,7 +139,6 @@ export function localTransferIndex(logs, want = {}) {
   }
   return hits.length === 1 ? hits[0] : null;
 }
-const AUTH_USED_TOPIC = ethers.id('AuthorizationUsed(address,bytes32)');
 // Late-issue search window (chunk size, chunk cap, margin, block time) is per
 // chain: see lateIssueWindow in arc-rail.js. Base keeps 2,000 x 2 chunks, a
 // 64-block margin and 2 s blocks.
@@ -423,6 +505,17 @@ export function confirmEvmReceipt(receipt, {
   const wantPayer = payer || facilitatorPayer;
   if (!wantPayer) return { ok: false, code: 'settle_unconfirmed' };
 
+  const batchNonce = noncedBatchAuthNonce(challenge?.network, authorization?.nonce);
+  if (batchNonce) {
+    return confirmPairedEvmReceipt(receipt, {
+      challenge,
+      expectedPayTo,
+      wantPayer,
+      asset,
+      authNonce: batchNonce,
+    });
+  }
+
   const matches = [];
   const auths = [];
   for (let i = 0; i < (receipt.logs || []).length; i += 1) {
@@ -483,6 +576,69 @@ export function confirmEvmReceipt(receipt, {
     transferCount: 1,
     logIndex: matches[0].logIndex,
     localLogIndex: Number.isInteger(matches[0].localLogIndex) ? matches[0].localLogIndex : null,
+    transactionIndex: receipt.transactionIndex != null ? Number(BigInt(receipt.transactionIndex)) : null,
+    blockNumber: receipt.blockNumber != null ? Number(receipt.blockNumber) : null,
+    network: challenge.network || null,
+    blockHash: receipt.blockHash || null,
+    status: 1,
+  };
+}
+
+/**
+ * Nonced confirmation: one AuthorizationUsed(P, N) immediately followed by
+ * the Transfer that pays this quote. Sibling transfers in the same tx are
+ * ignored.
+ */
+function confirmPairedEvmReceipt(receipt, {
+  challenge,
+  expectedPayTo,
+  wantPayer,
+  asset,
+  authNonce,
+}) {
+  const logs = receipt.logs || [];
+  const filtered = tokenLogsInOrder(logs, asset);
+  const hits = [];
+  for (let k = 0; k < filtered.length; k += 1) {
+    const log = filtered[k].log;
+    const topics = log && log.topics;
+    if (!topics || topics.length < 3) continue;
+    if (String(topics[0] || '').toLowerCase() !== AUTH_USED_TOPIC.toLowerCase()) continue;
+    const authorizer = topicAddress(topics[1]);
+    const nonce = topics[2] ? String(topics[2]).toLowerCase() : null;
+    if (authorizer && sameEvmAddress(authorizer, wantPayer) && nonce === authNonce) {
+      hits.push(k);
+    }
+  }
+  if (hits.length !== 1) return { ok: false, code: 'settle_unconfirmed' };
+  const paired = filtered[hits[0] + 1];
+  if (!paired) return { ok: false, code: 'settle_unconfirmed' };
+  const transfer = paired.log;
+  const topics = transfer && transfer.topics;
+  if (!topics || topics.length < 3) return { ok: false, code: 'settle_unconfirmed' };
+  if (String(topics[0] || '').toLowerCase() !== TRANSFER_TOPIC.toLowerCase()) {
+    return { ok: false, code: 'settle_unconfirmed' };
+  }
+  const from = topicAddress(topics[1]);
+  const to = topicAddress(topics[2]);
+  let value = 0n;
+  try { value = BigInt(transfer.data || '0x0'); } catch { value = 0n; }
+  if (!from || !to || !sameEvmAddress(from, wantPayer) || !samePayee(to, expectedPayTo)) {
+    return { ok: false, code: 'settle_unconfirmed' };
+  }
+  const min = BigInt(String(challenge.amount));
+  if (value < min) return { ok: false, code: 'settle_unconfirmed' };
+  return {
+    ok: true,
+    confirmed: true,
+    amount: value.toString(),
+    payer: ethers.getAddress(from),
+    payTo: ethers.getAddress(to),
+    authorizer: ethers.getAddress(wantPayer),
+    asset: transfer.address ? ethers.getAddress(transfer.address) : ethers.getAddress(challenge.asset),
+    transferCount: 1,
+    logIndex: transfer.logIndex != null ? Number(transfer.logIndex) : paired.index,
+    localLogIndex: paired.index,
     transactionIndex: receipt.transactionIndex != null ? Number(BigInt(receipt.transactionIndex)) : null,
     blockNumber: receipt.blockNumber != null ? Number(receipt.blockNumber) : null,
     network: challenge.network || null,

@@ -232,9 +232,15 @@ export class DurableChallengeStore {
   isAuthSpent(key) { return this._with((s) => s.isAuthSpent(key)); }
   markAuthSpent(key, ref) { return this._with((s) => s.markAuthSpent(key, ref)); }
   isTxSpent(key) { return this._with((s) => s.isTxSpent(key)); }
+  isBareTxSpent(bare) { return this._with((s) => s.isBareTxSpent(bare)); }
   markTxSpent(key, facts) { return this._with((s) => s.markTxSpent(key, facts)); }
+  putTxFacts(key, facts) { return this._with((s) => s.putTxFacts(key, facts)); }
+  txFactsMatching(bare) { return this._with((s) => s.txFactsMatching(bare)); }
   reserveTx(key, authKey, owner, leaseMs) {
     return this._with((s) => s.reserveTx(key, authKey, owner, leaseMs));
+  }
+  reserveSettlement(spec) {
+    return this._with((s) => s.reserveSettlement(spec));
   }
   releaseTx(key, authKey, owner) {
     return this._with((s) => s.releaseTx(key, authKey, owner));

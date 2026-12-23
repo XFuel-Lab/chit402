@@ -62,7 +62,7 @@ import {
   notePaidFulfillment,
   takeServedReceipt,
 } from './paid-response-replay.js';
-import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
+import { batchTxSettlementEnabled, clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
 import { abortUnfinishedPaidIdempotency, forgetPaidHandle, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, paidHandleStored, paidIdempotencyArmed, rememberPaidHandle, storesPaidOutcome } from './paid-idempotency.js';
 import { loadPendingStatementFlag, pendingStatementEnabled, prepareHousePendingCompletion, replaceStatementDroppingServed } from './pending-statement.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
@@ -2627,7 +2627,7 @@ async function withBookSpend(receipt, {
  * Write UsageSettled at x402 settle time so a book row exists even if inference fails later.
  * Export reads ledger rows only — not live wallet scrape.
  */
-async function writeSettleBookRow({
+export async function writeSettleBookRow({
   taskId, payment, model, req, ledger, registry, boundSession, agentId = null,
   issuanceCommitment = null,
   disputeWindow = null,
@@ -2657,6 +2657,7 @@ async function writeSettleBookRow({
       issuanceCommitment: issuanceCommitment ?? payment?.issuance_commitment ?? null,
       disputeWindow: disputeWindow ?? payment?.dispute_window ?? null,
       receiptTrack,
+      authNonce: batchTxSettlementEnabled() ? (payment?.nonce || null) : null,
     });
     if (!recorded.ok) {
       logger.warn(
