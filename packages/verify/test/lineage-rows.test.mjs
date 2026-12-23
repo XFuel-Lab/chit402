@@ -70,13 +70,16 @@ function holder({
   ref,
   iat = IAT,
   gross = '2000',
+  nonce,
   extra = {},
 }) {
+  const payment = { rail: 'usdc', ref, asset, gross_amount: gross };
+  if (nonce !== undefined) payment.auth_nonce = nonce;
   const claims = {
     task_id: taskId,
     payload_version: 7,
     iat,
-    payment: { rail: 'usdc', ref, asset, gross_amount: gross },
+    payment,
     caller_binding: { payer_wallet: payer },
   };
   const book = { schema: 'chit402.book_seq.v1', task_id: taskId, row_hash: rowHash };
@@ -3065,6 +3068,13 @@ test('lineage survivor branches for receipts, payments, heads, and graphs', asyn
       receipts: s.doc.receipts,
       edges: [edgeWith({ parentPay: { ...s.parentPay, auth_nonce: `0X${'11'.repeat(16)}` } })],
     }),
+  }, 1, 'invalid_lineage_schema');
+  await check({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: s.doc.receipts,
+      edges: [edgeWith({ parentPay: { ...s.parentPay, auth_nonce: `0x${'11'.repeat(32)}` } })],
+    }),
   }, 2, 'lineage_payment_key_not_checkable');
   await check({
     bundle: bundle({ root: s.parentHash, receipts: s.doc.receipts, edges: [{ ...s.edge, parent: { ...s.edge.parent, payment_key: [] } }] }),
@@ -3488,16 +3498,18 @@ test('lineage survivor branches for receipts, payments, heads, and graphs', asyn
   }, 2, 'lineage_incomplete', { verified_receipt_count: 1 });
   const nonceEdge = edgeWith({ parentPay: { ...s.parentPay, auth_nonce: `0x${'11'.repeat(16)}` } });
   await check({
+    bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [nonceEdge] }),
+  }, 1, 'invalid_lineage_schema');
+  await check({
     bundle: bundle({ root: s.parentHash, receipts: [wrap(s.parent, s.parentHash)], edges: [sealEdge(edgeBody({
       edgeId: s.edge.edge_id,
       parentHash: s.parentHash,
       childHash: ghost,
       parentTask: s.parentTask,
       childTask: s.childTask,
-      parentPay: { ...s.parentPay, auth_nonce: `0x${'11'.repeat(16)}` },
+      parentPay: { ...s.parentPay, auth_nonce: `0x${'11'.repeat(32)}` },
     }), s.key)] }),
   }, 2, 'lineage_payment_key_not_checkable');
-  void nonceEdge;
 
   const childBase = holder({
     key: s.key,
@@ -3606,4 +3618,303 @@ test('lineage survivor branches for receipts, payments, heads, and graphs', asyn
   await check({
     bundle: bundle({ root: s.parentHash, receipts: [wrap(unschematized, s.parentHash)], edges: [] }),
   }, 2, 'receipt_hash_unavailable', { verified_receipt_count: 0 });
+});
+
+test('batch payment auth_nonce is checked on receipts, keys, and spend', async () => {
+  const s = scene();
+  const nonceA = `0x${'11'.repeat(32)}`;
+  const nonceB = `0x${'22'.repeat(32)}`;
+  const otherAsset = `0x${'11'.repeat(20)}`;
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const sharedTx = `0x${'aa'.repeat(32)}`;
+  const sharedRef = `base:${sharedTx}`;
+  const thirdTask = 'xfuel-00000000-0000-4000-8000-0000000000a3';
+  const thirdRow = '33'.repeat(32);
+  const thirdHash = receiptLeafHash(thirdTask, thirdRow);
+  const check = async (input, exit, reason, extra = {}) => {
+    const got = await run({ history: s.history, ...input });
+    assert.equal(got.exit_code, exit, JSON.stringify(got));
+    assert.equal(got.reason, reason, JSON.stringify(got));
+    for (const [key, value] of Object.entries(extra)) assert.deepEqual(got[key], value, `${key} ${JSON.stringify(got)}`);
+    return got;
+  };
+  const holderOf = ({
+    taskId, rowHash, payer = PAYER, asset = USDC, gross = '2000', nonce, iat = IAT + 10, ref = sharedRef,
+  }) => holder({
+    key: s.key, taskId, rowHash, payer, asset, gross, nonce, iat, ref,
+  });
+  const edgeOf = (id, parentHash, childHash, parentTask, childTask, parentPay = null, childPay = null) => sealEdge(edgeBody({
+    edgeId: id,
+    parentHash,
+    childHash,
+    parentTask,
+    childTask,
+    parentPay,
+    childPay,
+  }), s.key);
+  const pair = async ({
+    parentNonce, childNonce, childGross = '2000', childAsset = USDC, childPayer = PAYER,
+    parentPay = null, childPay = null, parentGross = '2000',
+  } = {}) => {
+    const parent = holderOf({
+      taskId: s.parentTask, rowHash: '11'.repeat(32), nonce: parentNonce, iat: IAT, gross: parentGross,
+    });
+    const child = holderOf({
+      taskId: s.childTask, rowHash: '22'.repeat(32), nonce: childNonce, gross: childGross,
+      asset: childAsset, payer: childPayer,
+    });
+    return run({
+      bundle: bundle({
+        root: s.parentHash,
+        receipts: [wrap(parent, s.parentHash), wrap(child, s.childHash)],
+        edges: [edgeOf('0123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask, parentPay, childPay)],
+      }),
+      history: s.history,
+    });
+  };
+
+  const distinctNonces = await pair({ parentNonce: nonceA, childNonce: nonceB });
+  assert.equal(distinctNonces.exit_code, 0, JSON.stringify(distinctNonces));
+  assert.equal(distinctNonces.spend_by_asset[0].receipt_count, 2);
+  assert.equal(distinctNonces.spend_by_asset[0].total_gross_atomic, '4000');
+
+  const distinctAmounts = await pair({ parentNonce: nonceA, childNonce: nonceB, childGross: '3000' });
+  assert.equal(distinctAmounts.exit_code, 0, JSON.stringify(distinctAmounts));
+  assert.equal(distinctAmounts.spend_by_asset[0].receipt_count, 2);
+  assert.equal(distinctAmounts.spend_by_asset[0].total_gross_atomic, '5000');
+
+  const distinctPayers = await pair({ parentNonce: nonceA, childNonce: nonceB, childPayer: otherPayer });
+  assert.equal(distinctPayers.exit_code, 0, JSON.stringify(distinctPayers));
+  assert.equal(distinctPayers.spend_by_asset[0].receipt_count, 2);
+  assert.equal(distinctPayers.spend_by_asset[0].total_gross_atomic, '4000');
+
+  const sameNonce = await pair({ parentNonce: nonceA, childNonce: nonceA });
+  assert.equal(sameNonce.exit_code, 0, JSON.stringify(sameNonce));
+  assert.equal(sameNonce.spend_by_asset[0].receipt_count, 1);
+  assert.equal(sameNonce.spend_by_asset[0].total_gross_atomic, '2000');
+
+  const sameNonceGross = await pair({ parentNonce: nonceA, childNonce: nonceA, childGross: '3000' });
+  assert.equal(sameNonceGross.exit_code, 1, JSON.stringify(sameNonceGross));
+  assert.equal(sameNonceGross.reason, 'lineage_payment_conflict');
+
+  const sameNonceAsset = await pair({ parentNonce: nonceA, childNonce: nonceA, childAsset: otherAsset });
+  assert.equal(sameNonceAsset.exit_code, 1, JSON.stringify(sameNonceAsset));
+  assert.equal(sameNonceAsset.reason, 'lineage_payment_conflict');
+
+  const sameNoncePayer = await pair({ parentNonce: nonceA, childNonce: nonceA, childPayer: otherPayer });
+  assert.equal(sameNoncePayer.exit_code, 1, JSON.stringify(sameNoncePayer));
+  assert.equal(sameNoncePayer.reason, 'lineage_payment_conflict');
+
+  const parentP1 = holderOf({ taskId: s.parentTask, rowHash: '11'.repeat(32), nonce: nonceA, iat: IAT });
+  const childP1 = holderOf({ taskId: s.childTask, rowHash: '22'.repeat(32), nonce: nonceA });
+  const thirdP2 = holderOf({ taskId: thirdTask, rowHash: thirdRow, payer: otherPayer, nonce: nonceA });
+  const shellClaims = (taskId, leaf, issued) => ({
+    attested_at: '2024-06-01T00:03:00.000Z',
+    iss: 'chit402',
+    issued_at: issued,
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: '2000',
+      payee: `0x${'33'.repeat(20)}`,
+      rail: 'usdc',
+      ref: sharedRef,
+      settled_amount: '2000',
+    },
+    task_id: taskId,
+  });
+  const shellOf = (taskId, leaf, issued) => ({
+    schema: 'chit402.receipt_shell.v1',
+    task_id: taskId,
+    issued_at: issued,
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(taskId, leaf, issued)), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: leaf },
+  });
+  const parentShell = shellOf(s.parentTask, s.parentHash, '2024-06-01T00:01:00.000Z');
+  const shellThenP1ThenP2 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('0123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('1123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(shellThenP1ThenP2.exit_code, 1, JSON.stringify(shellThenP1ThenP2));
+  assert.equal(shellThenP1ThenP2.reason, 'lineage_payment_conflict');
+
+  const noPayerClaims = {
+    task_id: s.childTask,
+    payload_version: 7,
+    iat: IAT + 10,
+    payment: { rail: 'usdc', ref: sharedRef, asset: USDC, gross_amount: '2000', auth_nonce: nonceA },
+  };
+  const childNoPayer = holderOf({ taskId: s.childTask, rowHash: '22'.repeat(32), nonce: nonceA });
+  childNoPayer.issuer_signature = {
+    ...childNoPayer.issuer_signature,
+    jws: signBytes(JSON.stringify(noPayerClaims), 'chit402-receipt+jwt', s.key),
+  };
+  delete childNoPayer.caller_binding;
+  const sameNonceNullPayer = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(childNoPayer, s.childHash)],
+      edges: [edgeOf('2123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(sameNonceNullPayer.exit_code, 2, JSON.stringify(sameNonceNullPayer));
+  assert.equal(sameNonceNullPayer.reason, 'lineage_payment_payer_not_checkable');
+
+  const mixedSame = await pair({ parentNonce: nonceA, childNonce: undefined });
+  assert.equal(mixedSame.exit_code, 2, JSON.stringify(mixedSame));
+  assert.equal(mixedSame.reason, 'lineage_payment_nonce_mixed');
+  assert.equal(mixedSame.spend_by_asset[0].receipt_count, 1);
+  assert.equal(mixedSame.spend_by_asset[0].total_gross_atomic, '2000');
+
+  const mixedDiff = await pair({ parentNonce: nonceA, childNonce: undefined, childGross: '3000' });
+  assert.equal(mixedDiff.exit_code, 2, JSON.stringify(mixedDiff));
+  assert.equal(mixedDiff.reason, 'lineage_payment_nonce_mixed');
+  assert.equal(mixedDiff.spend_by_asset[0].receipt_count, 1);
+
+  const mixedConflictParent = holderOf({ taskId: s.parentTask, rowHash: '11'.repeat(32), nonce: nonceA, iat: IAT });
+  const mixedConflictChild = holderOf({
+    taskId: s.childTask, rowHash: '22'.repeat(32), nonce: nonceA, gross: '3000',
+  });
+  const mixedPlain = holderOf({ taskId: thirdTask, rowHash: thirdRow, nonce: undefined });
+  const mixedConflict = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [
+        wrap(mixedConflictParent, s.parentHash),
+        wrap(mixedConflictChild, s.childHash),
+        wrap(mixedPlain, thirdHash),
+      ],
+      edges: [
+        edgeOf('3123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('4123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(mixedConflict.exit_code, 1, JSON.stringify(mixedConflict));
+  assert.equal(mixedConflict.reason, 'lineage_payment_conflict');
+
+  const unnonced = await pair();
+  assert.equal(unnonced.exit_code, 0, JSON.stringify(unnonced));
+  assert.equal(unnonced.spend_by_asset[0].receipt_count, 1);
+  assert.equal(unnonced.spend_by_asset[0].total_gross_atomic, '2000');
+
+  const malformed = async (nonce) => {
+    const parent = holderOf({
+      taskId: s.parentTask, rowHash: '11'.repeat(32), nonce, iat: IAT, ref: `base:${sharedTx}`,
+    });
+    return run({
+      bundle: bundle({ root: s.parentHash, receipts: [wrap(parent, s.parentHash)], edges: [] }),
+      history: s.history,
+    });
+  };
+  for (const nonce of [`0x${'AA'.repeat(32)}`, `0x${'11'.repeat(31)}a`, '11'.repeat(32), 1, { n: nonceA }]) {
+    const got = await malformed(nonce);
+    assert.equal(got.exit_code, 1, JSON.stringify({ nonce, got }));
+    assert.equal(got.reason, 'lineage_payment_nonce_malformed');
+  }
+  const explicitNull = await malformed(null);
+  assert.equal(explicitNull.exit_code, 0, JSON.stringify(explicitNull));
+  assert.equal(explicitNull.verified_receipt_count, 1);
+
+  await check({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: s.doc.receipts,
+      edges: [sealEdge(edgeBody({
+        edgeId: s.edge.edge_id,
+        parentHash: s.parentHash,
+        childHash: s.childHash,
+        parentTask: s.parentTask,
+        childTask: s.childTask,
+        parentPay: { ...s.parentPay, auth_nonce: `0x${'AA'.repeat(32)}` },
+        childPay: s.childPay,
+      }), s.key)],
+    }),
+  }, 1, 'invalid_lineage_schema');
+  await check({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: s.doc.receipts,
+      edges: [sealEdge(edgeBody({
+        edgeId: s.edge.edge_id,
+        parentHash: s.parentHash,
+        childHash: s.childHash,
+        parentTask: s.parentTask,
+        childTask: s.childTask,
+        parentPay: { ...s.parentPay, auth_nonce: `0x${'11'.repeat(31)}` },
+        childPay: s.childPay,
+      }), s.key)],
+    }),
+  }, 1, 'invalid_lineage_schema');
+
+  const bothNull = await pair({
+    parentPay: payKey({ tx: sharedTx }),
+    childPay: payKey({ tx: sharedTx }),
+  });
+  assert.equal(bothNull.exit_code, 0, JSON.stringify(bothNull));
+
+  const equalNonce = await pair({
+    parentNonce: nonceA,
+    childNonce: nonceA,
+    parentPay: payKey({ tx: sharedTx, nonce: nonceA }),
+    childPay: payKey({ tx: sharedTx, nonce: nonceA }),
+  });
+  assert.equal(equalNonce.exit_code, 0, JSON.stringify(equalNonce));
+
+  const differentNonce = await pair({
+    parentNonce: nonceA,
+    childNonce: nonceA,
+    parentPay: payKey({ tx: sharedTx, nonce: nonceB }),
+    childPay: payKey({ tx: sharedTx, nonce: nonceA }),
+  });
+  assert.equal(differentNonce.exit_code, 1, JSON.stringify(differentNonce));
+  assert.equal(differentNonce.reason, 'lineage_payment_key_mismatch');
+
+  const keyNonceMissing = await pair({
+    parentNonce: undefined,
+    childNonce: undefined,
+    parentPay: payKey({ tx: sharedTx, nonce: nonceA }),
+    childPay: payKey({ tx: sharedTx }),
+  });
+  assert.equal(keyNonceMissing.exit_code, 2, JSON.stringify(keyNonceMissing));
+  assert.equal(keyNonceMissing.reason, 'lineage_payment_key_not_checkable');
+
+  const receiptNonceOnly = await pair({
+    parentNonce: nonceA,
+    childNonce: nonceB,
+    parentPay: payKey({ tx: sharedTx }),
+    childPay: payKey({ tx: sharedTx }),
+  });
+  assert.equal(receiptNonceOnly.exit_code, 0, JSON.stringify(receiptNonceOnly));
+  assert.equal(receiptNonceOnly.spend_by_asset[0].receipt_count, 2);
+
+  const solPlain = await run({ bundle: s.doc, history: s.history });
+  assert.equal(solPlain.exit_code, 0, JSON.stringify(solPlain));
+  const solNonce = holder({
+    key: s.key,
+    taskId: s.childTask,
+    rowHash: '22'.repeat(32),
+    ref: `solana:${SOL_TX}`,
+    asset: SOL_ASSET,
+    payer: SOL_PAYER,
+    gross: '3000',
+    iat: IAT + 10,
+    nonce: nonceA,
+  });
+  await check({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(s.parent, s.parentHash), wrap(solNonce, s.childHash)],
+      edges: [s.edge],
+    }),
+  }, 1, 'lineage_payment_nonce_malformed');
 });
