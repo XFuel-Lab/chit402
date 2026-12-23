@@ -2,13 +2,20 @@
  * On-chain check for a public attestation (0.4.6, Base only).
  *
  * Reads the Base transaction receipt and requires: chain 8453, status 1,
- * at least BASE_ANCHOR_MIN_CONFIRMATIONS blocks of depth, and exactly one
+ * at least BASE_ANCHOR_MIN_CONFIRMATIONS blocks of depth, and a matching
+ * USDC settlement. Without a signed auth nonce, that is exactly one
  * Transfer log from the signed asset contract to the signed payee, with an
  * amount equal to the signed settled_amount. Zero or two such logs is a
- * mismatch; other Transfers in the same tx (fee splits) are ignored. The
- * sender is the token sender (topics[1]), not tx.from, reported as a chain
- * fact; it is not signed and is not a payer claim. A receipt with a removed
- * log is could_not_check.
+ * mismatch; other Transfers in the same tx (fee splits) are ignored.
+ *
+ * When `authNonce` is present, the receipt is bound to that EIP-3009
+ * authorization: exactly one AuthorizationUsed(authorizer, nonce) on the
+ * asset, and exactly one Transfer in that authorization's window (until
+ * the next AuthorizationUsed on the asset) from the authorizer to the
+ * payee for the settled amount. Sibling settlements in a batched tx are
+ * ignored. The sender is the token sender, not tx.from, reported as a
+ * chain fact; it is not signed and is not a payer claim. A receipt with a
+ * removed log is could_not_check.
  *
  * An RPC that does not answer, errors, or returns null is could_not_check.
  */
@@ -18,12 +25,18 @@ import { jsonRpc } from './rpc-deadline.js';
 import { BASE_RPC_URL, ERC20_TRANSFER_TOPIC } from './base-payer.js';
 import { BASE_ANCHOR_MIN_CONFIRMATIONS } from './anchor-witness.js';
 
+/** keccak256("AuthorizationUsed(address,bytes32)") */
+export const EIP3009_AUTHORIZATION_USED_TOPIC = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5';
+
+const AUTH_NONCE = /^0x[0-9a-f]{64}$/;
+
 export interface PublicPaymentInput {
   ref: string;
   asset: string;
   payee: string;
   settledAmount: string;
   rpcUrl?: string;
+  authNonce?: string | null;
 }
 
 export interface PublicPaymentOutcome {
@@ -94,6 +107,9 @@ export async function verifyPublicBasePayment(input: PublicPaymentInput): Promis
   }
   const asset = input.asset.toLowerCase();
   const payee = input.payee.toLowerCase();
+  if (input.authNonce != null) {
+    return matchNoncedAuthorization(logs, asset, payee, input.settledAmount, input.authNonce);
+  }
   const transfers = logs.filter((log) => (
     typeof log?.address === 'string'
     && log.address.toLowerCase() === asset
@@ -108,4 +124,62 @@ export async function verifyPublicBasePayment(input: PublicPaymentInput): Promis
     return { state: 'fail', reason: 'transfer_mismatch', from: null };
   }
   return { state: 'pass', reason: null, from: topicAddress(transfers[0].topics?.[1]) };
+}
+
+function mismatch(): PublicPaymentOutcome {
+  return { state: 'fail', reason: 'transfer_mismatch', from: null };
+}
+
+function isAssetLog(log: RpcLog | undefined, asset: string): boolean {
+  return typeof log?.address === 'string' && log.address.toLowerCase() === asset;
+}
+
+function isAuthorizationUsed(log: RpcLog | undefined, asset: string): boolean {
+  return isAssetLog(log, asset)
+    && Array.isArray(log?.topics)
+    && log.topics.length >= 1
+    && String(log.topics[0]).toLowerCase() === EIP3009_AUTHORIZATION_USED_TOPIC;
+}
+
+function matchNoncedAuthorization(
+  logs: RpcLog[],
+  asset: string,
+  payee: string,
+  settledAmount: string,
+  authNonce: string,
+): PublicPaymentOutcome {
+  if (typeof authNonce !== 'string' || !AUTH_NONCE.test(authNonce)) return mismatch();
+  const authLogs: Array<{ log: RpcLog; index: number }> = [];
+  for (let i = 0; i < logs.length; i += 1) {
+    const log = logs[i];
+    if (
+      isAuthorizationUsed(log, asset)
+      && Array.isArray(log.topics)
+      && log.topics.length === 3
+      && String(log.topics[2]).toLowerCase() === authNonce
+    ) {
+      authLogs.push({ log, index: i });
+    }
+  }
+  if (authLogs.length !== 1) return mismatch();
+  const authorizer = topicAddress(authLogs[0].log.topics?.[1]);
+  if (authorizer == null) return mismatch();
+  const matches: RpcLog[] = [];
+  for (let i = authLogs[0].index + 1; i < logs.length; i += 1) {
+    const log = logs[i];
+    if (isAuthorizationUsed(log, asset)) break;
+    if (
+      isAssetLog(log, asset)
+      && Array.isArray(log.topics)
+      && log.topics.length === 3
+      && String(log.topics[0]).toLowerCase() === ERC20_TRANSFER_TOPIC
+      && topicAddress(log.topics[1]) === authorizer
+      && topicAddress(log.topics[2]) === payee
+    ) {
+      const amount = hexToBigInt(log.data);
+      if (amount != null && amount.toString() === settledAmount) matches.push(log);
+    }
+  }
+  if (matches.length !== 1) return mismatch();
+  return { state: 'pass', reason: null, from: authorizer };
 }

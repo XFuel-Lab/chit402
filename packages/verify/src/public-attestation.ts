@@ -55,6 +55,7 @@ export interface PublicReceiptClaims {
     rail: 'usdc';
     ref: string;
     settled_amount: string;
+    auth_nonce?: string;
   };
   task_id: string;
 }
