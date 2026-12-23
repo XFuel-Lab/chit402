@@ -177,128 +177,123 @@ function noteOpen(file) {
   openLog.push(String(file));
 }
 
+const JSON_ESCAPES = Object.freeze({
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+});
+
 function jsonTextHasDuplicateKeys(text) {
   let i = 0;
   const n = text.length;
-
-  function skipWs() {
-    while (i < n) {
-      const c = text[i];
-      if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r') return;
-      i += 1;
-    }
-  }
-
-  function parseString() {
+  const skip = () => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i += 1;
+  };
+  const readString = () => {
     if (text[i] !== '"') return null;
     i += 1;
     let out = '';
     while (i < n) {
       const c = text[i];
-      if (c === '\\') {
-        const e = text[i + 1];
-        if (e === 'u') {
-          const hex = text.slice(i + 2, i + 6);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-          out += String.fromCharCode(Number.parseInt(hex, 16));
-          i += 6;
-          continue;
-        }
-        const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-        if (!Object.prototype.hasOwnProperty.call(map, e)) return null;
-        out += map[e];
-        i += 2;
-        continue;
-      }
       if (c === '"') {
         i += 1;
         return out;
       }
-      if (c.charCodeAt(0) < 0x20) return null;
-      out += c;
-      i += 1;
+      if (c !== '\\') {
+        out += c;
+        i += 1;
+        continue;
+      }
+      const esc = text[i + 1];
+      if (esc === 'u') {
+        const hex = text.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 6;
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(JSON_ESCAPES, esc)) return null;
+      out += JSON_ESCAPES[esc];
+      i += 2;
     }
     return null;
-  }
-
-  function parseNumber() {
+  };
+  const readValue = () => {
+    skip();
+    if (i >= n) return false;
+    if (text[i] === '"') return readString() !== null;
+    if (text[i] === '{') return readObject();
+    if (text[i] === '[') return readArray();
     const start = i;
-    if (text[i] === '-') i += 1;
-    if (text[i] === '0') i += 1;
-    else if (text[i] >= '1' && text[i] <= '9') {
-      while (text[i] >= '0' && text[i] <= '9') i += 1;
-    } else return false;
-    if (text[i] === '.') {
+    while (i < n && text[i] !== ',' && text[i] !== '}' && text[i] !== ']' && text[i] !== ' ' && text[i] !== '\t' && text[i] !== '\n' && text[i] !== '\r') {
       i += 1;
-      if (!(text[i] >= '0' && text[i] <= '9')) return false;
-      while (text[i] >= '0' && text[i] <= '9') i += 1;
-    }
-    if (text[i] === 'e' || text[i] === 'E') {
-      i += 1;
-      if (text[i] === '+' || text[i] === '-') i += 1;
-      if (!(text[i] >= '0' && text[i] <= '9')) return false;
-      while (text[i] >= '0' && text[i] <= '9') i += 1;
     }
     return i > start;
-  }
-
-  function parseValue() {
-    skipWs();
-    if (i >= n) return false;
-    const c = text[i];
-    if (c === '"') return parseString() !== null;
-    if (c === '{') return parseObject();
-    if (c === '[') return parseArray();
-    if (c === 't' && text.startsWith('true', i)) { i += 4; return true; }
-    if (c === 'f' && text.startsWith('false', i)) { i += 5; return true; }
-    if (c === 'n' && text.startsWith('null', i)) { i += 4; return true; }
-    if (c === '-' || (c >= '0' && c <= '9')) return parseNumber();
-    return false;
-  }
-
-  function parseObject() {
+  };
+  const readObject = () => {
     i += 1;
-    skipWs();
+    skip();
     const seen = new Set();
-    if (text[i] === '}') { i += 1; return true; }
+    if (text[i] === '}') {
+      i += 1;
+      return true;
+    }
     while (i < n) {
-      skipWs();
-      if (text[i] !== '"') return false;
-      const key = parseString();
+      skip();
+      const key = readString();
       if (key == null) return false;
       if (seen.has(key)) return 'dup';
       seen.add(key);
-      skipWs();
+      skip();
       if (text[i] !== ':') return false;
       i += 1;
-      const child = parseValue();
+      const child = readValue();
       if (child === 'dup') return 'dup';
       if (child !== true) return false;
-      skipWs();
-      if (text[i] === ',') { i += 1; continue; }
-      if (text[i] === '}') { i += 1; return true; }
+      skip();
+      if (text[i] === ',') {
+        i += 1;
+        continue;
+      }
+      if (text[i] === '}') {
+        i += 1;
+        return true;
+      }
       return false;
     }
     return false;
-  }
-
-  function parseArray() {
+  };
+  const readArray = () => {
     i += 1;
-    skipWs();
-    if (text[i] === ']') { i += 1; return true; }
+    skip();
+    if (text[i] === ']') {
+      i += 1;
+      return true;
+    }
     while (i < n) {
-      const child = parseValue();
+      const child = readValue();
       if (child === 'dup') return 'dup';
       if (child !== true) return false;
-      skipWs();
-      if (text[i] === ',') { i += 1; continue; }
-      if (text[i] === ']') { i += 1; return true; }
+      skip();
+      if (text[i] === ',') {
+        i += 1;
+        continue;
+      }
+      if (text[i] === ']') {
+        i += 1;
+        return true;
+      }
       return false;
     }
     return false;
-  }
-
-  return parseValue() === 'dup';
+  };
+  skip();
+  return readValue() === 'dup';
 }
 
 function isPaymentKey(value) {
@@ -365,20 +360,58 @@ function indexLineageRows(rows) {
   return { byChild, byParent };
 }
 
-function walkAncestors(rows, startHash) {
-  const { byChild } = indexLineageRows(rows);
+function bookRefOwners(opts) {
+  const fsImpl = opts.fs || fs;
+  const dir = resolveLineageSidecarDir(opts);
+  const owners = new Map();
+  let names;
+  try {
+    names = fsImpl.readdirSync(dir);
+  } catch {
+    return owners;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.bookref')) continue;
+    const id = canonicalAgentId(name.slice(0, -'.bookref'.length));
+    if (!id) continue;
+    const ref = readBookrefValue(id, opts);
+    if (ref.corrupt || ref.missing || typeof ref.value !== 'string') continue;
+    owners.set(ref.value, id);
+  }
+  return owners;
+}
+
+function walkAncestors(startHash, startAgentId, opts) {
+  const owners = bookRefOwners(opts);
+  const cache = new Map();
+  const rowsFor = (agentId) => {
+    if (!cache.has(agentId)) cache.set(agentId, readLineageSidecar(agentId, { ...opts, env: envOf(opts) }));
+    return cache.get(agentId);
+  };
   const hashes = new Set([startHash]);
   let cursor = startHash;
+  let agentId = startAgentId;
   let hops = 0;
   while (true) {
+    const loaded = rowsFor(agentId);
+    if (!loaded.ok || loaded.corrupt) return { hops, cycle: false, hashes, overflow: false, corrupt: true };
+    const { byChild } = indexLineageRows(loaded.rows || []);
     const edge = byChild.get(cursor);
-    if (!edge) return { hops, cycle: false, hashes, overflow: false };
+    if (!edge) return { hops, cycle: false, hashes, overflow: false, corrupt: false };
     const parent = edge.parent.receipt_hash;
-    if (hashes.has(parent)) return { hops, cycle: true, hashes, overflow: false };
+    if (hashes.has(parent)) return { hops, cycle: true, hashes, overflow: false, corrupt: false };
     hashes.add(parent);
     cursor = parent;
     hops += 1;
-    if (hops > LINEAGE_WALK_CAP) return { hops, cycle: false, hashes, overflow: true };
+    if (hops > LINEAGE_WALK_CAP) return { hops, cycle: false, hashes, overflow: true, corrupt: false };
+    if (edge.cross_book) {
+      const next = typeof edge.parent.book_ref === 'string' ? owners.get(edge.parent.book_ref) : null;
+      if (!next) {
+        if (edge.parent.book_ref == null) return { hops, cycle: false, hashes, overflow: false, corrupt: false };
+        return { hops, cycle: false, hashes, overflow: false, corrupt: true };
+      }
+      agentId = next;
+    }
   }
 }
 
@@ -1057,8 +1090,15 @@ function presentField(body, key) {
   return Object.prototype.hasOwnProperty.call(body, key) && body[key] != null && body[key] !== '';
 }
 
+const LINK_BODY_KEYS = new Set([
+  'child_task_id', 'parent_task_id', 'parent_agent_id', 'parent_receipt_hash', 'relation',
+]);
+
 export function classifyLinkBody(body, agentId, parentHeadersPresent) {
   if (!plainRow(body)) return { ok: false };
+  for (const key of Object.keys(body)) {
+    if (!LINK_BODY_KEYS.has(key)) return { ok: false };
+  }
   if (presentField(body, 'timing') || presentField(body, 'parent_book_ref')) return { ok: false };
   if (typeof body.child_task_id !== 'string' || body.child_task_id.length === 0) return { ok: false };
   if (typeof body.relation !== 'string' || !RELATIONS.has(body.relation)) return { ok: false };
@@ -1198,15 +1238,16 @@ export async function linkLineageEdge(input) {
     if ((journal.rows || []).length >= LINEAGE_EDGE_CAP) return fail(409, 'lineage_sidecar_cap');
     if ((journal.size || 0) >= LINEAGE_FILE_CAP_BYTES) return fail(409, 'lineage_sidecar_cap');
 
-    let parentRows = rows;
     if (input.form === 'dual_possession') {
       const parentLoaded = readLineageSidecar(parentAgentId, { ...opts, env: envOf(opts) });
       if (parentLoaded.corrupt) return fail(500, 'sidecar_corrupt');
-      parentRows = parentLoaded.rows || [];
     }
-    const parentWalk = walkAncestors(parentRows, parentHash);
+    const parentAgentForWalk = input.form === 'dual_possession' ? parentAgentId : id;
+    const parentWalk = walkAncestors(parentHash, parentAgentForWalk, opts);
+    if (parentWalk.corrupt) return fail(500, 'sidecar_corrupt');
     if (parentWalk.cycle || parentWalk.hashes.has(childHash)) return fail(409, 'lineage_cycle');
-    const childWalk = walkAncestors(rows, childHash);
+    const childWalk = walkAncestors(childHash, id, opts);
+    if (childWalk.corrupt) return fail(500, 'sidecar_corrupt');
     if (childWalk.cycle) return fail(409, 'lineage_cycle');
     const childDown = descendantHops(rows, childHash);
     if (childDown.cycle) return fail(409, 'lineage_cycle');
@@ -1319,15 +1360,17 @@ export async function exportLineageBundle(input) {
 
   const queue = [[startHash, 0]];
   const seenDown = new Set([startHash]);
+  let downHops = 0;
   while (queue.length) {
     const [current, depth] = queue.shift();
     const kids = byParent.get(current) || [];
     for (const edge of kids) {
       if (edge.cross_book) continue;
       if (!edge.child.task_id || !bookTasks.has(edge.child.task_id)) continue;
-      if (depth + 1 > LINEAGE_WALK_CAP) {
+      if (hops + depth + 1 > LINEAGE_WALK_CAP) {
         return { ok: false, status: 409, body: { error: 'lineage_depth_exceeded' } };
       }
+      if (depth + 1 > downHops) downHops = depth + 1;
       if (!includedEdges.includes(edge)) includedEdges.push(edge);
       hashes.add(edge.child.receipt_hash);
       hashes.add(edge.parent.receipt_hash);
@@ -1338,6 +1381,9 @@ export async function exportLineageBundle(input) {
         return { ok: false, status: 409, body: { error: 'lineage_cycle' } };
       }
     }
+  }
+  if (hops + downHops > LINEAGE_WALK_CAP) {
+    return { ok: false, status: 409, body: { error: 'lineage_depth_exceeded' } };
   }
 
   const hashToTask = new Map();

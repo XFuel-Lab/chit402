@@ -30,13 +30,17 @@ process.env.NODE_ENV = 'test';
 process.env.RECEIPT_SIGNING_SECRET = 'test-receipt-secret-lineage-sidecar';
 process.env.X402_ENABLED = 'false';
 process.env.CHIT_LINEAGE_ROWS_ENABLED = 'false';
+process.env.M2M_RATE_MAX_HITS = '10000';
 process.env.CHIT_LINEAGE_ROWS_DIR = sidecarDir;
 process.env.CHIT_IDENTITY_ROWS_ENABLED = 'false';
 fs.mkdirSync(process.env.TASK_STORE_DIR, { recursive: true });
 fs.mkdirSync(process.env.AGENTS_DIR, { recursive: true });
 
 const {
+  FLOCK_BIN,
   LINEAGE_EDGE_CAP,
+  LINEAGE_FILE_CAP_BYTES,
+  LINEAGE_OPAQUE_CAP,
   LINEAGE_SIDECAR_DIR_MODE,
   LINEAGE_SIDECAR_FILE_MODE,
   LINEAGE_SIDECAR_RETENTION_DAYS_FLOOR,
@@ -1479,6 +1483,20 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(await dup.text(), BAD_REQ);
     assert.equal(requestBodyHasDuplicateKeys('{"a":1,"a":2}'), true);
     assert.equal(requestBodyHasDuplicateKeys('{"a":1,"b":2}'), false);
+    const unknown = await postJson(url, {
+      child_task_id: c2.taskId,
+      parent_task_id: root.taskId,
+      relation: 'delegated_spend',
+      note: 'extra',
+    }, headers);
+    assert.equal(unknown.status, 400, unknown.text);
+    assert.equal(unknown.text, BAD_REQ);
+    assert.equal(classifyLinkBody({
+      child_task_id: c2.taskId,
+      parent_task_id: root.taskId,
+      relation: 'delegated_spend',
+      note: 'extra',
+    }, book.agentId, false).ok, false);
 
     const depthWallet = Wallet.createRandom();
     const nodes = [];
@@ -1530,6 +1548,337 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(JSON.parse(over.text).error, 'lineage_depth_exceeded');
   });
 
+  test('same-book link rejects a cross-book three-cycle', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const walletA = Wallet.createRandom();
+    const a0 = await mintTask(walletA, 'xfuel-lineage-cycle-a0');
+    const bookA3 = await registerWallet(walletA, a0);
+    await reseal(a0, bookA3.agentId);
+    const a1 = await mintTask(walletA, 'xfuel-lineage-cycle-a1');
+    await credit(bookA3.agentId, walletA, a1);
+    await reseal(a1, bookA3.agentId);
+    const walletB = Wallet.createRandom();
+    const b1 = await mintTask(walletB, 'xfuel-lineage-cycle-b1');
+    const bookB3 = await registerWallet(walletB, b1);
+    await reseal(b1, bookB3.agentId);
+
+    const bToA = await postJson(`${base}/v1/agents/${bookB3.agentId}/book/lineage/link`, {
+      child_task_id: b1.taskId,
+      parent_task_id: a0.taskId,
+      parent_agent_id: bookA3.agentId,
+      relation: 'a2a_handoff',
+    }, {
+      'x-xfuel-session': bookB3.session,
+      'x-xfuel-parent-session': bookA3.session,
+    });
+    assert.equal(bToA.status, 201, bToA.text);
+    const aToB = await postJson(`${base}/v1/agents/${bookA3.agentId}/book/lineage/link`, {
+      child_task_id: a1.taskId,
+      parent_task_id: b1.taskId,
+      parent_agent_id: bookB3.agentId,
+      relation: 'a2a_handoff',
+    }, {
+      'x-xfuel-session': bookA3.session,
+      'x-xfuel-parent-session': bookB3.session,
+    });
+    assert.equal(aToB.status, 201, aToB.text);
+    const close = await postJson(`${base}/v1/agents/${bookA3.agentId}/book/lineage/link`, {
+      child_task_id: a0.taskId,
+      parent_task_id: a1.taskId,
+      relation: 'delegated_spend',
+    }, { 'x-xfuel-session': bookA3.session });
+    assert.equal(close.status, 409, close.text);
+    assert.equal(JSON.parse(close.text).error, 'lineage_cycle');
+  });
+
+  test('on-disk cycles, interior depth, prepend, and read-only export stay closed', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const { jcsCanonicalize } = await import('../src/offer-receipt.js');
+    const ledger = lateIssueLedger();
+    const seal = (unsigned) => {
+      const canonical = jcsCanonicalize(unsigned);
+      const row_hash = crypto.createHash('sha256').update(canonical).digest('hex');
+      const signed = signJws(unsigned, { typ: 'chit402-lineage-row+jwt', payloadUtf8: canonical });
+      return {
+        ...unsigned,
+        row_hash,
+        signature: { alg: 'ES256', kid: signed.kid, jws: signed.jws },
+      };
+    };
+    const leafOf = (taskId) => receiptLeafHash(taskId, ledger.findByTask(taskId).row_hash);
+
+    const cycleWallet = Wallet.createRandom();
+    const cycleParent = await mintTask(cycleWallet, 'xfuel-lineage-disk-parent');
+    const cycleBook = await registerWallet(cycleWallet, cycleParent);
+    await reseal(cycleParent, cycleBook.agentId);
+    const cycleChild = await mintTask(cycleWallet, 'xfuel-lineage-disk-child');
+    await credit(cycleBook.agentId, cycleWallet, cycleChild);
+    await reseal(cycleChild, cycleBook.agentId);
+    const cycleHeaders = { 'x-xfuel-session': cycleBook.session };
+    const linked = await postJson(`${base}/v1/agents/${cycleBook.agentId}/book/lineage/link`, {
+      child_task_id: cycleChild.taskId,
+      parent_task_id: cycleParent.taskId,
+      relation: 'delegated_spend',
+    }, cycleHeaders);
+    assert.equal(linked.status, 201, linked.text);
+    const forward = JSON.parse(linked.text);
+    const reverse = seal({
+      schema: forward.schema,
+      row_version: forward.row_version,
+      edge_id: crypto.randomBytes(16).toString('hex'),
+      canon: forward.canon,
+      issued_at: forward.issued_at,
+      relation: forward.relation,
+      timing: forward.timing,
+      parent: { ...forward.child },
+      child: { ...forward.parent, task_id: cycleParent.taskId, book_ref: forward.child.book_ref },
+      cross_book: false,
+      parent_consent: 'same_book',
+      anchor_ref: null,
+    });
+    assert.equal(isStoredLineageRow(reverse), true);
+    fs.appendFileSync(fileOf(sidecarDir, cycleBook.agentId, 'jsonl'), `${JSON.stringify(reverse)}\n`);
+    const cycleExport = await grab(
+      `${base}/v1/agents/${cycleBook.agentId}/book/export?format=lineage&task_id=${cycleChild.taskId}`,
+      cycleHeaders,
+    );
+    assert.equal(cycleExport.status, 409, cycleExport.text);
+    assert.equal(JSON.parse(cycleExport.text).error, 'lineage_cycle');
+    const cycleGrand = await mintTask(cycleWallet, 'xfuel-lineage-disk-grand');
+    await credit(cycleBook.agentId, cycleWallet, cycleGrand);
+    await reseal(cycleGrand, cycleBook.agentId);
+    const cycleLink = await postJson(`${base}/v1/agents/${cycleBook.agentId}/book/lineage/link`, {
+      child_task_id: cycleGrand.taskId,
+      parent_task_id: cycleChild.taskId,
+      relation: 'delegated_spend',
+    }, cycleHeaders);
+    assert.equal(cycleLink.status, 409, cycleLink.text);
+    assert.equal(JSON.parse(cycleLink.text).error, 'lineage_cycle');
+
+    const depthWallet = Wallet.createRandom();
+    const depthNodes = [];
+    const depthRoot = await mintTask(depthWallet, 'xfuel-lineage-disk-depth-0');
+    const depthBook = await registerWallet(depthWallet, depthRoot);
+    await reseal(depthRoot, depthBook.agentId);
+    depthNodes.push(depthRoot);
+    for (let i = 1; i <= LINEAGE_WALK_CAP + 1; i += 1) {
+      const node = await mintTask(depthWallet, `xfuel-lineage-disk-depth-${i}`);
+      await credit(depthBook.agentId, depthWallet, node);
+      await reseal(node, depthBook.agentId);
+      depthNodes.push(node);
+    }
+    const depthHeaders = { 'x-xfuel-session': depthBook.session };
+    const depthUrl = `${base}/v1/agents/${depthBook.agentId}/book/lineage/link`;
+    for (let i = 1; i <= LINEAGE_WALK_CAP; i += 1) {
+      const edge = await postJson(depthUrl, {
+        child_task_id: depthNodes[i].taskId,
+        parent_task_id: depthNodes[i - 1].taskId,
+        relation: 'delegated_spend',
+      }, depthHeaders);
+      assert.equal(edge.status, 201, `${i} ${edge.text}`);
+    }
+    const template = JSON.parse(fs.readFileSync(fileOf(sidecarDir, depthBook.agentId, 'jsonl'), 'utf8').trim().split('\n').at(-1));
+    const extra = seal({
+      schema: template.schema,
+      row_version: template.row_version,
+      edge_id: crypto.randomBytes(16).toString('hex'),
+      canon: template.canon,
+      issued_at: template.issued_at,
+      relation: template.relation,
+      timing: template.timing,
+      parent: {
+        ...template.child,
+        receipt_hash: leafOf(depthNodes[LINEAGE_WALK_CAP].taskId),
+        task_id: depthNodes[LINEAGE_WALK_CAP].taskId,
+      },
+      child: {
+        ...template.child,
+        receipt_hash: leafOf(depthNodes[LINEAGE_WALK_CAP + 1].taskId),
+        task_id: depthNodes[LINEAGE_WALK_CAP + 1].taskId,
+      },
+      cross_book: false,
+      parent_consent: 'same_book',
+      anchor_ref: null,
+    });
+    assert.equal(isStoredLineageRow(extra), true);
+    fs.appendFileSync(fileOf(sidecarDir, depthBook.agentId, 'jsonl'), `${JSON.stringify(extra)}\n`);
+    for (const taskId of [
+      depthNodes[LINEAGE_WALK_CAP + 1].taskId,
+      depthNodes[0].taskId,
+      depthNodes[32].taskId,
+    ]) {
+      const exported = await grab(
+        `${base}/v1/agents/${depthBook.agentId}/book/export?format=lineage&task_id=${taskId}`,
+        depthHeaders,
+      );
+      assert.equal(exported.status, 409, `${taskId} ${exported.text}`);
+      assert.equal(JSON.parse(exported.text).error, 'lineage_depth_exceeded');
+    }
+
+    const prependWallet = Wallet.createRandom();
+    const prependParent = await mintTask(prependWallet, 'xfuel-lineage-prepend-parent');
+    const prependBook = await registerWallet(prependWallet, prependParent);
+    await reseal(prependParent, prependBook.agentId);
+    const prependChild = await mintTask(prependWallet, 'xfuel-lineage-prepend-child');
+    await credit(prependBook.agentId, prependWallet, prependChild);
+    await reseal(prependChild, prependBook.agentId);
+    const prependGrand = await mintTask(prependWallet, 'xfuel-lineage-prepend-grand');
+    await credit(prependBook.agentId, prependWallet, prependGrand);
+    await reseal(prependGrand, prependBook.agentId);
+    const prependHeaders = { 'x-xfuel-session': prependBook.session };
+    const prependUrl = `${base}/v1/agents/${prependBook.agentId}/book/lineage/link`;
+    const down = await postJson(prependUrl, {
+      child_task_id: prependGrand.taskId,
+      parent_task_id: prependChild.taskId,
+      relation: 'delegated_spend',
+    }, prependHeaders);
+    assert.equal(down.status, 201, down.text);
+    const up = await postJson(prependUrl, {
+      child_task_id: prependChild.taskId,
+      parent_task_id: prependParent.taskId,
+      relation: 'delegated_spend',
+    }, prependHeaders);
+    assert.equal(up.status, 201, up.text);
+
+    const deepWallet = Wallet.createRandom();
+    const deepNodes = [];
+    const deepRoot = await mintTask(deepWallet, 'xfuel-lineage-prepend-deep-0');
+    const deepBook = await registerWallet(deepWallet, deepRoot);
+    await reseal(deepRoot, deepBook.agentId);
+    deepNodes.push(deepRoot);
+    for (let i = 1; i <= LINEAGE_WALK_CAP; i += 1) {
+      const node = await mintTask(deepWallet, `xfuel-lineage-prepend-deep-${i}`);
+      await credit(deepBook.agentId, deepWallet, node);
+      await reseal(node, deepBook.agentId);
+      deepNodes.push(node);
+    }
+    const deepHeaders = { 'x-xfuel-session': deepBook.session };
+    const deepUrl = `${base}/v1/agents/${deepBook.agentId}/book/lineage/link`;
+    for (let i = 1; i <= LINEAGE_WALK_CAP; i += 1) {
+      const edge = await postJson(deepUrl, {
+        child_task_id: deepNodes[i].taskId,
+        parent_task_id: deepNodes[i - 1].taskId,
+        relation: 'delegated_spend',
+      }, deepHeaders);
+      assert.equal(edge.status, 201, `${i} ${edge.text}`);
+    }
+    const above = await mintTask(deepWallet, 'xfuel-lineage-prepend-deep-above');
+    await credit(deepBook.agentId, deepWallet, above);
+    await reseal(above, deepBook.agentId);
+    const tooDeep = await postJson(deepUrl, {
+      child_task_id: deepNodes[0].taskId,
+      parent_task_id: above.taskId,
+      relation: 'delegated_spend',
+    }, deepHeaders);
+    assert.equal(tooDeep.status, 409, tooDeep.text);
+    assert.equal(JSON.parse(tooDeep.text).error, 'lineage_depth_exceeded');
+
+    const padded = `0${bookA.agentId}`;
+    const unauth = await grab(
+      `${base}/v1/agents/${padded}/book/export?format=lineage&task_id=${childA.taskId}`,
+    );
+    assert.equal(unauth.status, 401, unauth.text);
+    assert.equal(unauth.text, HINT);
+
+    const bare = { taskId: 'xfuel-lineage-no-jws' };
+    const loaded = await loadStoredHolderReceipt(bare.taskId, {
+      findTask: () => bare,
+      ledger: { findByTask: () => null },
+    });
+    assert.equal(loaded, null);
+    assert.equal(bare.issuerSignature, undefined);
+    assert.equal(bare.issuer_signature, undefined);
+
+    const before = mtimesUnder(sidecarDir);
+    fs.chmodSync(sidecarDir, 0o500);
+    const readonlyExport = await grab(
+      `${base}/v1/agents/${prependBook.agentId}/book/export?format=lineage&task_id=${prependGrand.taskId}`,
+      prependHeaders,
+    );
+    fs.chmodSync(sidecarDir, LINEAGE_SIDECAR_DIR_MODE);
+    assert.equal(readonlyExport.status, 200, readonlyExport.text);
+    const after = mtimesUnder(sidecarDir);
+    for (const [file, st] of before) {
+      const next = after.get(file);
+      assert.ok(next, file);
+      assert.equal(next.mtimeMs, st.mtimeMs, file);
+      assert.equal(next.size, st.size, file);
+    }
+
+    const walletA = Wallet.createRandom();
+    const a0 = await mintTask(walletA, 'xfuel-lineage-dual-cycle-a0');
+    const bookDualA = await registerWallet(walletA, a0);
+    await reseal(a0, bookDualA.agentId);
+    const a1 = await mintTask(walletA, 'xfuel-lineage-dual-cycle-a1');
+    await credit(bookDualA.agentId, walletA, a1);
+    await reseal(a1, bookDualA.agentId);
+    const walletB = Wallet.createRandom();
+    const b0 = await mintTask(walletB, 'xfuel-lineage-dual-cycle-b0');
+    const bookDualB = await registerWallet(walletB, b0);
+    await reseal(b0, bookDualB.agentId);
+    const first = await postJson(`${base}/v1/agents/${bookDualA.agentId}/book/lineage/link`, {
+      child_task_id: a0.taskId,
+      parent_task_id: a1.taskId,
+      relation: 'delegated_spend',
+    }, { 'x-xfuel-session': bookDualA.session });
+    assert.equal(first.status, 201, first.text);
+    const second = await postJson(`${base}/v1/agents/${bookDualA.agentId}/book/lineage/link`, {
+      child_task_id: a1.taskId,
+      parent_task_id: b0.taskId,
+      parent_agent_id: bookDualB.agentId,
+      relation: 'a2a_handoff',
+    }, {
+      'x-xfuel-session': bookDualA.session,
+      'x-xfuel-parent-session': bookDualB.session,
+    });
+    assert.equal(second.status, 201, second.text);
+    const third = await postJson(`${base}/v1/agents/${bookDualB.agentId}/book/lineage/link`, {
+      child_task_id: b0.taskId,
+      parent_task_id: a0.taskId,
+      parent_agent_id: bookDualA.agentId,
+      relation: 'a2a_handoff',
+    }, {
+      'x-xfuel-session': bookDualB.session,
+      'x-xfuel-parent-session': bookDualA.session,
+    });
+    assert.equal(third.status, 409, third.text);
+    assert.equal(JSON.parse(third.text).error, 'lineage_cycle');
+
+    const lockWalletC = Wallet.createRandom();
+    const lockC = await mintTask(lockWalletC, 'xfuel-lineage-lock-c');
+    const bookLockC = await registerWallet(lockWalletC, lockC);
+    await reseal(lockC, bookLockC.agentId);
+    const lockWalletD = Wallet.createRandom();
+    const lockD = await mintTask(lockWalletD, 'xfuel-lineage-lock-d');
+    const bookLockD = await registerWallet(lockWalletD, lockD);
+    await reseal(lockD, bookLockD.agentId);
+    const started = Date.now();
+    const [left, right] = await Promise.all([
+      postJson(`${base}/v1/agents/${bookLockC.agentId}/book/lineage/link`, {
+        child_task_id: lockC.taskId,
+        parent_task_id: lockD.taskId,
+        parent_agent_id: bookLockD.agentId,
+        relation: 'a2a_handoff',
+      }, {
+        'x-xfuel-session': bookLockC.session,
+        'x-xfuel-parent-session': bookLockD.session,
+      }),
+      postJson(`${base}/v1/agents/${bookLockD.agentId}/book/lineage/link`, {
+        child_task_id: lockD.taskId,
+        parent_task_id: lockC.taskId,
+        parent_agent_id: bookLockC.agentId,
+        relation: 'a2a_handoff',
+      }, {
+        'x-xfuel-session': bookLockD.session,
+        'x-xfuel-parent-session': bookLockC.session,
+      }),
+    ]);
+    assert.ok(Date.now() - started < 15000);
+    assert.deepEqual([left.status, right.status].sort((a, b) => a - b), [201, 409], `${left.text} ${right.text}`);
+    const rejected = left.status === 409 ? left : right;
+    assert.equal(JSON.parse(rejected.text).error, 'lineage_cycle');
+  });
+
   test('sidecar helpers, duplicate-key parse, read errors, and partial-write rollback', async () => {
     process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
     assert.equal(parseLineageSidecar('').corrupt, false);
@@ -1549,6 +1898,34 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(requestBodyHasDuplicateKeys('{"a":[1,{"b":2,"b":3}]}'), true);
     assert.equal(requestBodyHasDuplicateKeys('{'), false);
     assert.equal(requestBodyHasDuplicateKeys('{"a":1,}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('  { "a" : 1 , "b" : [ true , false , null ] }  '), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\"":1,"\\"":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\\\":1,"\\\\":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\/":1,"/":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\b":1,"\\b":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\f":1,"\\f":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\n":1,"\\n":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\r":1,"\\r":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\t":1,"\\t":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\u0061":1,"a":2}'), true);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\u00zz":1}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"\\q":1}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":"unterminated}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('[]'), false);
+    assert.equal(requestBodyHasDuplicateKeys('[1,2]'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":[]}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a" 1}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('{"a":}'), false);
+    assert.equal(requestBodyHasDuplicateKeys('[1 2]'), false);
+    assert.equal(LINEAGE_SIDECAR_DIR_MODE, 0o700);
+    assert.equal(LINEAGE_SIDECAR_FILE_MODE, 0o600);
+    assert.equal(LINEAGE_EDGE_CAP, 4096);
+    assert.equal(LINEAGE_FILE_CAP_BYTES, 16 * 1024 * 1024);
+    assert.equal(LINEAGE_OPAQUE_CAP, 256);
+    assert.equal(LINEAGE_WALK_CAP, 64);
+    assert.equal(FLOCK_BIN, '/usr/bin/flock');
+    assert.equal(LINEAGE_SIDECAR_RETENTION_DAYS_FLOOR, RETENTION_DAYS_FLOOR);
     assert.equal(isStoredLineageRow(null), false);
     assert.equal(isStoredLineageRow({}), false);
     assert.equal(isStoredLineageRow([]), false);
@@ -1598,6 +1975,77 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     assert.equal(isStoredLineageRow({ ...sample, parent: { ...sample.parent, receipt_hash: sample.child.receipt_hash } }), false);
     assert.equal(isStoredLineageRow({ ...sample, signature: { ...sample.signature, alg: 'ES384' } }), false);
     assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { asset: 'USDC' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: null } }), true);
+    const pay = {
+      asset: `0x${'11'.repeat(20)}`,
+      auth_nonce: null,
+      chain_id: 'eip155:8453',
+      payer: `0x${'22'.repeat(20)}`,
+      tx_ref: `0x${'33'.repeat(32)}`,
+    };
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: pay } }), true);
+    assert.equal(isStoredLineageRow({
+      ...sample,
+      child: { ...sample.child, payment_key: { ...pay, auth_nonce: 'nonce-1' } },
+    }), true);
+    for (const key of ['asset', 'auth_nonce', 'chain_id', 'payer', 'tx_ref']) {
+      const missing = { ...pay };
+      delete missing[key];
+      assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: missing } }), false, key);
+    }
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, extra: 'x' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, asset: '' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, chain_id: '' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, payer: '' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, tx_ref: '' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, auth_nonce: '' } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, payment_key: { ...pay, asset: 1 } } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, parent: { ...sample.parent, task_id: '' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, parent: { ...sample.parent, book_ref: 'zz' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, task_id: '' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, child: { ...sample.child, receipt_hash: 'AB'.repeat(32) } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, signature: { ...sample.signature, kid: '' } }), false);
+    assert.equal(isStoredLineageRow({ ...sample, signature: { ...sample.signature, jws: '' } }), false);
+
+    const evmTx = `0x${'44'.repeat(32)}`;
+    const evmAsset = `0x${'55'.repeat(20)}`;
+    const evmPayer = `0x${'66'.repeat(20)}`;
+    const solTx = '1'.repeat(64);
+    const solAsset = '2'.repeat(32);
+    const solPayer = '3'.repeat(32);
+    const prefixes = [
+      ['eip155:84532:', 'eip155:84532', false],
+      ['eip155:8453:', 'eip155:8453', false],
+      ['eip155:5042002:', 'eip155:5042002', false],
+      ['eip155:5042:', 'eip155:5042', false],
+      ['base-sepolia:', 'eip155:84532', false],
+      ['base:', 'eip155:8453', false],
+      ['solana-devnet:', 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1', true],
+      ['solana:', 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', true],
+      ['arc-testnet:', 'eip155:5042002', false],
+      ['arc:', 'eip155:5042', false],
+    ];
+    for (const [prefix, chainId, solana] of prefixes) {
+      const signed = signJws({
+        payment: {
+          ref: `${prefix}${solana ? solTx : evmTx}`,
+          asset: solana ? solAsset : evmAsset,
+        },
+        caller_binding: { payer_wallet: solana ? solPayer : evmPayer },
+      }).jws;
+      assert.deepEqual(paymentKeyFromReceipt({ issuer_signature: { jws: signed } }), {
+        chain_id: chainId,
+        tx_ref: solana ? solTx : evmTx,
+        asset: solana ? solAsset : evmAsset,
+        payer: solana ? solPayer : evmPayer,
+        auth_nonce: null,
+      }, prefix);
+    }
+    const unknownRef = signJws({
+      payment: { ref: `other:${evmTx}`, asset: evmAsset },
+      caller_binding: { payer_wallet: evmPayer },
+    }).jws;
+    assert.equal(paymentKeyFromReceipt({ issuer_signature: { jws: unknownRef } }), null);
     const missingTiming = { ...sample };
     delete missingTiming.timing;
     assert.equal(isStoredLineageRow(missingTiming), false);

@@ -132,8 +132,8 @@
     {
       "id": "honor-caller-timing",
       "file": "services/gateway/src/lineage-sidecar.js",
-      "find": "  if (presentField(body, 'timing') || presentField(body, 'parent_book_ref')) return { ok: false };",
-      "replace": "  if (presentField(body, 'parent_book_ref')) return { ok: false };"
+      "find": "  'child_task_id', 'parent_task_id', 'parent_agent_id', 'parent_receipt_hash', 'relation',\n]);\n\nexport function classifyLinkBody(body, agentId, parentHeadersPresent) {\n  if (!plainRow(body)) return { ok: false };\n  for (const key of Object.keys(body)) {\n    if (!LINK_BODY_KEYS.has(key)) return { ok: false };\n  }\n  if (presentField(body, 'timing') || presentField(body, 'parent_book_ref')) return { ok: false };",
+      "replace": "  'child_task_id', 'parent_task_id', 'parent_agent_id', 'parent_receipt_hash', 'relation', 'timing',\n]);\n\nexport function classifyLinkBody(body, agentId, parentHeadersPresent) {\n  if (!plainRow(body)) return { ok: false };\n  for (const key of Object.keys(body)) {\n    if (!LINK_BODY_KEYS.has(key)) return { ok: false };\n  }\n  if (presentField(body, 'parent_book_ref')) return { ok: false };"
     },
     {
       "id": "downgrade-failed-dual-possession",
