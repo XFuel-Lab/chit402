@@ -36,7 +36,7 @@ const { url: facUrl, close: closeFac } = await startMockFacilitator();
 process.env.ZAN_X402_GATEWAY_URL = facUrl;
 
 const { createApp } = await import('../src/server.js');
-const { initAIListener } = await import('../src/ai-listener.js');
+const { initAIListener, getAIListener } = await import('../src/ai-listener.js');
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const { setChatInferenceForTests, meteringPaymentFromDecision } = await import('../src/openai-gateway.js');
 const {
@@ -44,6 +44,7 @@ const {
   mergeReceiptView,
   decodeReceiptClaims,
   signedPaymentAuthNonce,
+  storedReceiptJson,
 } = await import('../src/receipt.js');
 const { verifyJws, getIssuerPublicKeyJwk, getIssuerKid, signJws, jwsSigningInput } = await import('../src/issuer-key.js');
 const { paymentKeyFromReceipt } = await import('../src/lineage-sidecar.js');
@@ -326,6 +327,36 @@ test('Solana, Permit2, reported, inherited, v13, and invalid nonces omit payment
   }
 });
 
+test('uppercase lettered settle nonces normalize to lowercase payment.auth_nonce', async () => {
+  const mixed = `0x${'ABcd'.repeat(16)}`;
+  const want = `0x${'abcd'.repeat(16)}`;
+  assert.equal(signedPaymentAuthNonce(mixed), want);
+  assert.equal(signedPaymentAuthNonce(mixed.slice(2)), want);
+  const receipt = await issue(paidTask({ nonce: mixed }));
+  assert.equal(claimsOf(receipt).payment.auth_nonce, want);
+  assert.equal(receipt.payment.auth_nonce, want);
+  assert.equal(verifyJws(receipt.issuer_signature.jws, getIssuerPublicKeyJwk()).valid, true);
+});
+
+test('a payment ref without a network prefix omits payment.auth_nonce', async () => {
+  const receipt = await issue(paidTask({
+    nonce: `0x${'abcd'.repeat(16)}`.slice(2),
+    paymentRef: TX,
+  }));
+  assert.equal(hasAuthNonce(claimsOf(receipt).payment), false);
+  assert.equal(hasAuthNonce(receipt.payment), false);
+});
+
+test('holder storedReceiptJson keeps payment.auth_nonce and the public shell omits it', async () => {
+  const receipt = await issue(paidTask({ nonce: `0x${'abcd'.repeat(16)}`.slice(2) }));
+  const stored = storedReceiptJson(receipt);
+  assert.equal(stored.payment.auth_nonce, `0x${'abcd'.repeat(16)}`);
+  assert.equal(claimsOf(stored).payment.auth_nonce, `0x${'abcd'.repeat(16)}`);
+  const shell = toPublicShell(stored);
+  assert.equal(Object.prototype.hasOwnProperty.call(shell, 'auth_nonce'), false);
+  assert.equal(JSON.stringify(shell).includes('auth_nonce'), false);
+});
+
 test('v11 signed claims omit payment.auth_nonce', () => {
   const view = {
     payment: {
@@ -483,6 +514,10 @@ test('lineage paymentKeyFromReceipt copies only a strict lowercase auth_nonce', 
     lettered.slice(2),
     `0x${'11'.repeat(31)}`,
     `0x${'ab'.repeat(33)}`,
+    `0x${'a'.repeat(63)}`,
+    `0x${'a'.repeat(65)}`,
+    `foo0x${'a'.repeat(64)}`,
+    [`0x${'a'.repeat(64)}`],
     '',
     17,
     null,
@@ -490,6 +525,22 @@ test('lineage paymentKeyFromReceipt copies only a strict lowercase auth_nonce', 
   ]) {
     assert.equal(paymentKeyFromReceipt(signPay(bad)).auth_nonce, null, String(bad));
   }
+});
+
+test('lineage paymentKeyFromReceipt rejects short, long, prefixed, and wrapped nonces', () => {
+  const valid = `0x${'a'.repeat(64)}`;
+  const signPay = (auth_nonce) => {
+    const claims = {
+      payment: { ref: `base:${TX}`, asset: USDC, auth_nonce },
+      caller_binding: { payer_wallet: PAYER },
+    };
+    return { issuer_signature: { jws: signJws(claims).jws } };
+  };
+  assert.equal(paymentKeyFromReceipt(signPay(valid)).auth_nonce, valid);
+  assert.equal(paymentKeyFromReceipt(signPay(`0x${'a'.repeat(63)}`)).auth_nonce, null);
+  assert.equal(paymentKeyFromReceipt(signPay(`0x${'a'.repeat(65)}`)).auth_nonce, null);
+  assert.equal(paymentKeyFromReceipt(signPay(`foo${valid}`)).auth_nonce, null);
+  assert.equal(paymentKeyFromReceipt(signPay([valid])).auth_nonce, null);
 });
 
 test('identity rows keep auth_nonce null even when the receipt carries a signed payment.auth_nonce', async () => {
@@ -596,6 +647,81 @@ async function payOnce(label) {
   assert.equal(res.status, 200, JSON.stringify(body?.error || body));
   return { receipt: body.xfuel, nonce: headerNonce(paymentHeader).toLowerCase() };
 }
+
+function letteredAuthHeader(nonce) {
+  const authorization = {
+    from: PAYER,
+    to: PAY_TO,
+    value: '1000000000000',
+    validAfter: '0',
+    validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+    nonce,
+  };
+  return Buffer.from(JSON.stringify({
+    x402Version: 1,
+    payload: { signature: `0x${'00'.repeat(65)}`, authorization },
+  })).toString('base64');
+}
+
+async function waitForTask(taskId) {
+  let status = null;
+  for (let i = 0; i < 80; i++) {
+    status = await (await fetch(`${base}/task-status?task_id=${taskId}`)).json();
+    if (['completed', 'failed', 'fee_collected'].includes(status.status)) return status;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return status;
+}
+
+test('paid /task-request signs the EIP-3009 header nonce rather than the challenge nonce', async () => {
+  const headerNonceValue = `0x${'abcd'.repeat(16)}`;
+  const paymentHeader = letteredAuthHeader(headerNonceValue);
+  const body = {
+    message_type: 'inference_request',
+    chain_id: 'base',
+    amount: '10000',
+    sender: PAYER,
+    model_id: 'theta/qwen3',
+    input: 'hello',
+  };
+  const challenge = await fetch(`${base}/task-request`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert.equal(challenge.status, 402);
+  const challengeBody = await challenge.json();
+  const challengeNonce = challengeBody.accepts[0].extra.nonce;
+  assert.notEqual(String(challengeNonce).toLowerCase(), headerNonceValue);
+  const paid = await fetch(`${base}/task-request`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-payment': paymentHeader,
+      'x-payment-nonce': challengeNonce,
+    },
+    body: JSON.stringify(body),
+  });
+  const accepted = await paid.json();
+  assert.equal(paid.status, 202, JSON.stringify(accepted?.error || accepted));
+  assert.ok(accepted.task_id, JSON.stringify(accepted));
+  await waitForTask(accepted.task_id);
+  const task = getAIListener().activeTasks.get(accepted.task_id)
+    || [...getAIListener().activeTasks.values()].find((item) => item.taskId === accepted.task_id);
+  assert.ok(task, 'paid /task-request must leave a holder task');
+  const receipt = storedReceiptJson(await buildReceipt(task, {
+    persistSignature: false,
+    payerWallet: task.meta?.payerWallet || PAYER,
+    payTo: PAY_TO,
+  }));
+  const claims = claimsOf(receipt);
+  assert.equal(claims.payment.auth_nonce, headerNonceValue);
+  assert.equal(receipt.payment.auth_nonce, headerNonceValue);
+  assert.notEqual(claims.payment.auth_nonce, String(challengeNonce).toLowerCase());
+  assert.equal(verifyJws(receipt.issuer_signature.jws, getIssuerPublicKeyJwk()).valid, true);
+  const shell = await (await fetch(`${base}/receipt/${accepted.task_id}?format=json`)).json();
+  assert.equal(JSON.stringify(shell).includes('auth_nonce'), false);
+});
 
 test('packages/verify accepts a gateway receipt with payment.auth_nonce and a same-tx lineage bundle', async () => {
   const paid = await payOnce('verify-standalone');
