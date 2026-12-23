@@ -20,10 +20,48 @@ const FIXTURE = JSON.parse(
   readFileSync(new URL('./fixtures/unsettled-closure-vectors.json', import.meta.url), 'utf8'),
 );
 
+function closedForState(state) {
+  return state === 'settled' || state === 'expired_unsettled' || state === 'cancelled';
+}
+
+function expiryAppliesFor(closeMethod) {
+  if (closeMethod === 'solana_durable_nonce') return false;
+  if (
+    closeMethod === 'eip3009'
+    || closeMethod === 'permit2_signature_transfer'
+    || closeMethod === 'solana_recent_blockhash'
+  ) {
+    return true;
+  }
+  return null;
+}
+
+function assertResultMeta(res, { expiry_applies, closed } = {}) {
+  assert.equal(res.closed, closed ?? closedForState(res.state));
+  if (expiry_applies !== undefined) assert.equal(res.expiry_applies, expiry_applies);
+}
+
+function evaluateChecked(input) {
+  const res = evaluateUnsettledClosure(input);
+  const method = input && typeof input === 'object' ? input.close_method : undefined;
+  assertResultMeta(res, {
+    expiry_applies: expiryAppliesFor(method),
+    closed: closedForState(res.state),
+  });
+  if (method !== 'solana_durable_nonce') {
+    assert.equal('nonce_account_value' in res, false);
+  }
+  return res;
+}
+
 function assertExpected(actual, expected, id) {
   for (const [key, value] of Object.entries(expected)) {
     assert.deepEqual(actual[key], value, `${id}: ${key}`);
   }
+  assertResultMeta(actual, {
+    closed: expected.closed,
+    expiry_applies: expected.expiry_applies,
+  });
 }
 
 test('SCHEMA_ID and CLOSURE_STATES are the v1 snake_case set', () => {
@@ -75,7 +113,7 @@ test('worked fixture vectors and contrasts evaluate as specified', () => {
     assert.ok(ids.includes(required), `missing fixture ${required}`);
   }
   for (const vector of FIXTURE.evaluations) {
-    const actual = evaluateUnsettledClosure(vector.input);
+    const actual = evaluateChecked(vector.input);
     assertExpected(actual, vector.expected, vector.id);
   }
 });
@@ -257,7 +295,7 @@ test('summarizeClosureRows folds supersedes chains and settled_after_open', () =
 
 test('range and finality guards run before classification', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-1-eip3009-exact-boundary').input;
-  const lateRange = evaluateUnsettledClosure({
+  const lateRange = evaluateChecked({
     ...base,
     read_from_block: '22000010',
     earliest_required_block: '22000000',
@@ -266,7 +304,7 @@ test('range and finality guards run before classification', () => {
   assert.equal(lateRange.reason, 'range_starts_after_signing');
   assert.equal(lateRange.closed, false);
 
-  const badFinality = evaluateUnsettledClosure({
+  const badFinality = evaluateChecked({
     ...base,
     finalized_block_hash_matches: false,
   });
@@ -285,7 +323,7 @@ test('solana recent blockhash uses the lastValidBlockHeight boundary', () => {
     finalized_block_height: '100',
     blockhash_valid: true,
   };
-  const open = evaluateUnsettledClosure(input);
+  const open = evaluateChecked(input);
   assert.equal(open.state, 'open');
   assert.equal(open.expiry_applies, true);
   assert.deepEqual(open.boundary, {
@@ -293,20 +331,20 @@ test('solana recent blockhash uses the lastValidBlockHeight boundary', () => {
     comparison: 'finalized_block_height > lastValidBlockHeight || !isBlockhashValid',
     value: '100',
   });
-  const expired = evaluateUnsettledClosure({ ...input, finalized_block_height: '101' });
+  const expired = evaluateChecked({ ...input, finalized_block_height: '101' });
   assert.equal(expired.state, 'expired_unsettled');
-  const invalidHash = evaluateUnsettledClosure({ ...input, blockhash_valid: false });
+  const invalidHash = evaluateChecked({ ...input, blockhash_valid: false });
   assert.equal(invalidHash.state, 'expired_unsettled');
 });
 
 test('eip3009 cancel before expiry is cancelled; used state without evidence is unchecked', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-1-contrast-eip3009-still-open').input;
-  const cancelled = evaluateUnsettledClosure({
+  const cancelled = evaluateChecked({
     ...base,
     authorization_canceled_log: { timestamp: 1797338350 },
   });
   assert.equal(cancelled.state, 'cancelled');
-  const used = evaluateUnsettledClosure({
+  const used = evaluateChecked({
     ...base,
     authorizationState: true,
   });
@@ -317,14 +355,14 @@ test('eip3009 cancel before expiry is cancelled; used state without evidence is 
 test('malformed cancel logs do not close an open EIP-3009 row', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-1-contrast-eip3009-still-open').input;
   for (const bad of ['', 0, [], 'canceled']) {
-    const actual = evaluateUnsettledClosure({ ...base, authorization_canceled_log: bad });
+    const actual = evaluateChecked({ ...base, authorization_canceled_log: bad });
     assert.equal(actual.state, 'open', String(bad));
   }
 });
 
 test('late EIP-3009 cancel after expiry stays expired_unsettled', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-1-eip3009-exact-boundary').input;
-  const actual = evaluateUnsettledClosure({
+  const actual = evaluateChecked({
     ...base,
     authorizationState: true,
     authorization_canceled_log: { timestamp: 1797338354 },
@@ -335,7 +373,7 @@ test('late EIP-3009 cancel after expiry stays expired_unsettled', () => {
 
 test('unreadable range bounds fail closed', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-1-eip3009-exact-boundary').input;
-  const actual = evaluateUnsettledClosure({
+  const actual = evaluateChecked({
     ...base,
     read_from_block: 'not-a-block',
     earliest_required_block: '22000000',
@@ -346,13 +384,13 @@ test('unreadable range bounds fail closed', () => {
 
 test('Permit2 unused nonce does not settle, and nonce must be a canonical string', () => {
   const base = FIXTURE.evaluations.find((v) => v.id === 'vector-2-permit2-exact-boundary').input;
-  const unused = evaluateUnsettledClosure({
+  const unused = evaluateChecked({
     ...base,
     matching_transfer: { success: true },
   });
   assert.equal(unused.state, 'could_not_be_checked');
   assert.equal(unused.reason, 'permit2_contradictory_transfer_with_unset_bit');
-  const numeric = evaluateUnsettledClosure({
+  const numeric = evaluateChecked({
     ...base,
     authorization: { ...base.authorization, permit2_nonce: 7 },
   });
@@ -362,7 +400,7 @@ test('Permit2 unused nonce does not settle, and nonce must be a canonical string
 
 test('Permit2 invalidation must bind owner, word, and mask; incomplete consumption stays unchecked', () => {
   const matched = FIXTURE.evaluations.find((v) => v.id === 'vector-5-contrast-consuming-tx-matches').input;
-  const unbound = evaluateUnsettledClosure({
+  const unbound = evaluateChecked({
     ...matched,
     nonce_bit: 1,
     unordered_nonce_invalidation_log: {
@@ -375,14 +413,14 @@ test('Permit2 invalidation must bind owner, word, and mask; incomplete consumpti
   });
   assert.equal(unbound.state, 'settled');
 
-  const emptyTransfers = evaluateUnsettledClosure({
+  const emptyTransfers = evaluateChecked({
     ...matched,
     consuming_tx: { tx_hash: matched.consuming_tx.tx_hash, transfers: [] },
   });
   assert.equal(emptyTransfers.state, 'could_not_be_checked');
   assert.equal(emptyTransfers.reason, 'permit2_consuming_tx_not_found');
 
-  const failed = evaluateUnsettledClosure({
+  const failed = evaluateChecked({
     ...matched,
     consuming_tx: { ...matched.consuming_tx, success: false },
   });
@@ -444,10 +482,10 @@ function durableOpen() {
 }
 
 test('MUST-FIX 1: unreadable EIP-3009 authorizationState does not expire', () => {
-  const missing = evaluateUnsettledClosure({ ...eipExpired(), authorizationState: undefined });
+  const missing = evaluateChecked({ ...eipExpired(), authorizationState: undefined });
   assert.equal(missing.state, 'could_not_be_checked');
   assert.equal(missing.reason, 'authorization_state_unreadable');
-  const nulled = evaluateUnsettledClosure({ ...eipExpired(), authorizationState: null });
+  const nulled = evaluateChecked({ ...eipExpired(), authorizationState: null });
   assert.equal(nulled.state, 'could_not_be_checked');
   assert.equal(nulled.reason, 'authorization_state_unreadable');
 });
@@ -460,20 +498,20 @@ test('MUST-FIX 2: explicit non-finalized finality fails closed even if hash matc
     { finality_established: false },
     { finalized: false },
   ]) {
-    const actual = evaluateUnsettledClosure({ ...base, finalized_block_hash_matches: true, ...patch });
+    const actual = evaluateChecked({ ...base, finalized_block_hash_matches: true, ...patch });
     assert.equal(actual.state, 'could_not_be_checked', JSON.stringify(patch));
     assert.equal(actual.reason, 'finality_not_established');
   }
 });
 
 test('MUST-FIX 3: Permit2 unset nonce bit with matching_transfer is contradictory', () => {
-  const actual = evaluateUnsettledClosure({
+  const actual = evaluateChecked({
     ...permitOpen(),
     matching_transfer: true,
   });
   assert.equal(actual.state, 'could_not_be_checked');
   assert.equal(actual.reason, 'permit2_contradictory_transfer_with_unset_bit');
-  assert.equal(evaluateUnsettledClosure(permitOpen()).state, 'open');
+  assert.equal(evaluateChecked(permitOpen()).state, 'open');
 });
 
 test('MUST-FIX 4: book projection strips identity fields deeply', () => {
@@ -526,7 +564,7 @@ test('MUST-FIX 5: transitions require distinct non-empty closure ids', () => {
 test('Permit2 from_owner and amount boundaries', () => {
   const base = permitMatch();
   const transfer = { ...base.consuming_tx.transfers[0] };
-  const withTransfer = (over) => evaluateUnsettledClosure({
+  const withTransfer = (over) => evaluateChecked({
     ...base,
     consuming_tx: { tx_hash: base.consuming_tx.tx_hash, transfers: [{ ...transfer, ...over }] },
   });
@@ -550,7 +588,7 @@ test('Permit2 from_owner and amount boundaries', () => {
   assert.equal(wrongFrom.state, 'cancelled');
   assert.equal(wrongFrom.reason, 'permit2_nonce_consumed_by_other_transfer');
 
-  const missingFrom = evaluateUnsettledClosure({
+  const missingFrom = evaluateChecked({
     ...base,
     consuming_tx: {
       tx_hash: base.consuming_tx.tx_hash,
@@ -573,30 +611,30 @@ test('Permit2 from_owner and amount boundaries', () => {
 
 test('domain guards cover missing and mismatched EVM/Solana fields', () => {
   const eip = eipExpired();
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eip,
     read_domain: { ...eip.read_domain, token_contract: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
     signed_domain: { ...eip.signed_domain, token_contract: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
   }).reason, 'domain_mismatch');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eip,
     signed_domain: { chain_id: 8453 },
   }).reason, 'domain_mismatch');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eip,
     signed_domain: { verifying_contract: eip.signed_domain.verifying_contract },
   }).reason, 'domain_mismatch');
 
   const sol = durableOpen();
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...sol,
     signed_domain: { cluster: 'mainnet-beta' },
   }).reason, 'domain_mismatch');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...sol,
     signed_domain: { program_id: sol.signed_domain.program_id },
   }).reason, 'domain_mismatch');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...sol,
     read_domain: { ...sol.read_domain, program_id: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' },
   }).reason, 'domain_mismatch');
@@ -675,45 +713,45 @@ test('validateClosureRow rejects remaining invalid combinations', () => {
 
 test('guards, durable nonce unreadability, and remaining classifiers', () => {
   const durable = durableOpen();
-  const blocked = evaluateUnsettledClosure({ ...durable, range_complete: false });
+  const blocked = evaluateChecked({ ...durable, range_complete: false });
   assert.equal(blocked.state, 'could_not_be_checked');
   assert.equal(blocked.expiry_applies, false);
 
-  const late = evaluateUnsettledClosure({
+  const late = evaluateChecked({
     ...eipExpired(),
     read_from_block: '22000010',
     earliest_required_block: '22000000',
   });
   assert.equal(late.reason, 'range_starts_after_signing');
 
-  const hash = evaluateUnsettledClosure({ ...eipExpired(), finalized_block_hash_matches: false });
+  const hash = evaluateChecked({ ...eipExpired(), finalized_block_hash_matches: false });
   assert.equal(hash.reason, 'finality_not_established');
 
-  const unread = evaluateUnsettledClosure({
+  const unread = evaluateChecked({
     ...durable,
     nonce_account_value_at_finalized: '',
   });
   assert.equal(unread.state, 'could_not_be_checked');
   assert.equal(unread.reason, 'durable_nonce_unreadable');
 
-  assert.equal(evaluateUnsettledClosure({ close_method: 'nope' }).reason, 'unknown_close_method');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({ close_method: 'nope' }).reason, 'unknown_close_method');
+  assert.equal(evaluateChecked({
     ...eipOpen(),
     authorization: { ...eipOpen().authorization, permit2_nonce: '1' },
   }).reason, 'eip3009_must_not_have_permit2_nonce');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipOpen(),
     authorization: { ...eipOpen().authorization, auth_nonce: '0xzz' },
   }).reason, 'invalid_auth_nonce');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipOpen(),
     finalized_block_timestamp: 'nope',
   }).reason, 'missing_expiry_fields');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipOpen(),
     matching_transfer: { success: false },
   }).state, 'open');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipOpen(),
     matching_transfer: true,
   }).state, 'settled');
@@ -728,31 +766,31 @@ test('guards, durable nonce unreadability, and remaining classifiers', () => {
     finalized_block_height: '100',
     blockhash_valid: true,
   };
-  assert.equal(evaluateUnsettledClosure({ ...recent, matching_transfer: true }).state, 'settled');
-  assert.equal(evaluateUnsettledClosure({ ...recent, auth_nonce: '0x11' }).reason, 'solana_must_not_have_evm_nonce');
-  assert.equal(evaluateUnsettledClosure({ ...recent, last_valid_block_height: undefined }).reason, 'missing_last_valid_block_height');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({ ...recent, matching_transfer: true }).state, 'settled');
+  assert.equal(evaluateChecked({ ...recent, auth_nonce: '0x11' }).reason, 'solana_must_not_have_evm_nonce');
+  assert.equal(evaluateChecked({ ...recent, last_valid_block_height: undefined }).reason, 'missing_last_valid_block_height');
+  assert.equal(evaluateChecked({
     ...recent,
     blockhash_valid: undefined,
     finalized_block_height: undefined,
   }).reason, 'blockhash_status_unreadable');
 
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...permitOpen(),
     authorization: { ...permitOpen().authorization, auth_nonce: '0x1111111111111111111111111111111111111111111111111111111111111111' },
   }).reason, 'permit2_must_not_have_auth_nonce');
-  assert.equal(evaluateUnsettledClosure({ ...permitOpen(), nonce_bit: 2 }).reason, 'nonce_bit_unreadable');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({ ...permitOpen(), nonce_bit: 2 }).reason, 'nonce_bit_unreadable');
+  assert.equal(evaluateChecked({
     ...permitOpen(),
     signed_domain: { ...permitOpen().signed_domain, token_contract: 'bad' },
     read_domain: { ...permitOpen().read_domain, token_contract: 'bad' },
   }).state, 'could_not_be_checked');
 
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...durable,
     authorization: { permit2_nonce: '1' },
   }).reason, 'solana_must_not_have_evm_nonce');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...durable,
     nonce_account_value: durable.signed_nonce,
     nonce_account_value_at_finalized: undefined,
@@ -771,43 +809,43 @@ test('SF-1 rejects unbound or malformed Permit2 invalidation logs', () => {
       mask: '128',
     },
   };
-  assert.equal(evaluateUnsettledClosure(base).state, 'cancelled');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked(base).state, 'cancelled');
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, tx_hash: '0xABC' },
   }).reason, 'permit2_consuming_tx_not_found');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, log_index: -1 },
   }).reason, 'permit2_consuming_tx_not_found');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, owner: '0x9999999999999999999999999999999999999999' },
   }).reason, 'permit2_consuming_tx_not_found');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, word_pos: '1' },
   }).reason, 'permit2_consuming_tx_not_found');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, mask: '0' },
   }).reason, 'permit2_consuming_tx_not_found');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...base,
     unordered_nonce_invalidation_log: { ...base.unordered_nonce_invalidation_log, mask: '1' },
   }).reason, 'permit2_consuming_tx_not_found');
 });
 
 test('SF-2 rejects negative and unsafe integers in expiry and range fields', () => {
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipExpired(),
     finalized_block_timestamp: -1,
   }).reason, 'missing_expiry_fields');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipExpired(),
     finalized_block_timestamp: Number.MAX_SAFE_INTEGER + 1,
   }).reason, 'missing_expiry_fields');
-  assert.equal(evaluateUnsettledClosure({
+  assert.equal(evaluateChecked({
     ...eipExpired(),
     read_from_block: -5,
     earliest_required_block: '22000000',
@@ -842,21 +880,21 @@ test('SF-3 and NIT-1: summarize dedupes attempt_ref re-checks and survives cycle
 });
 
 test('NIT-2: cancel before expiry cancels; cancel at/after expiry stays expired', () => {
-  const before = evaluateUnsettledClosure({
+  const before = evaluateChecked({
     ...eipOpen(),
     authorizationState: true,
     authorization_canceled_log: { timestamp: 1797338350 },
   });
   assert.equal(before.state, 'cancelled');
 
-  const atExpiry = evaluateUnsettledClosure({
+  const atExpiry = evaluateChecked({
     ...eipExpired(),
     authorizationState: false,
     authorization_canceled_log: { timestamp: 1797338354 },
   });
   assert.equal(atExpiry.state, 'expired_unsettled');
 
-  const after = evaluateUnsettledClosure({
+  const after = evaluateChecked({
     ...eipExpired(),
     authorizationState: true,
     authorization_canceled_log: { timestamp: 1797338400 },
@@ -868,4 +906,358 @@ test('enabled flag rejects non-string truthy values after trim rules', () => {
   assert.equal(unsettledClosureEnabled(null), false);
   assert.equal(unsettledClosureEnabled({ CHIT_UNSETTLED_CLOSURE_ENABLED: true }), true);
   assert.equal(unsettledClosureEnabled({ CHIT_UNSETTLED_CLOSURE_ENABLED: 'TRUE' }), false);
+});
+
+test('domain fallback and missing or malformed EVM/Solana bindings fail closed', () => {
+  const eip = eipExpired();
+  const { signed_domain: signed, read_domain: read, ...eipRest } = eip;
+  const viaDomain = evaluateChecked({ ...eipRest, domain: signed, read_domain: read });
+  assert.equal(viaDomain.state, 'expired_unsettled');
+
+  assert.equal(evaluateChecked({ ...eip, signed_domain: undefined }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({ ...eip, read_domain: undefined }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    signed_domain: { ...signed, verifying_contract: 'not-an-address' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    read_domain: { ...read, verifying_contract: '0x1234' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    signed_domain: { verifying_contract: signed.verifying_contract },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    read_domain: { verifying_contract: read.verifying_contract },
+  }).reason, 'domain_mismatch');
+
+  const token = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  assert.equal(evaluateChecked({
+    ...eip,
+    signed_domain: { ...signed, token_contract: token },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    read_domain: { ...read, token_contract: token },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    signed_domain: { ...signed, token_contract: 'bad-token' },
+    read_domain: { ...read, token_contract: 'bad-token' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...eip,
+    signed_domain: { ...signed, token_contract: token },
+    read_domain: { ...read, token_contract: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+  }).reason, 'domain_mismatch');
+  const bothTokens = evaluateChecked({
+    ...eip,
+    signed_domain: { ...signed, token_contract: token },
+    read_domain: { ...read, token_contract: token },
+  });
+  assert.equal(bothTokens.state, 'expired_unsettled');
+
+  const permit = permitOpen();
+  assert.equal(evaluateChecked({
+    ...permit,
+    read_domain: {
+      ...permit.read_domain,
+      token_contract: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    },
+  }).reason, 'domain_mismatch');
+
+  const sol = durableOpen();
+  assert.equal(evaluateChecked({ ...sol, read_domain: undefined }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    signed_domain: { ...sol.signed_domain, program_id: '' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    read_domain: { ...sol.read_domain, program_id: '' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    signed_domain: { cluster: sol.signed_domain.cluster },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    read_domain: { cluster: sol.read_domain.cluster },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    signed_domain: { ...sol.signed_domain, cluster: '' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    read_domain: { ...sol.read_domain, cluster: '' },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    signed_domain: { program_id: sol.signed_domain.program_id },
+  }).reason, 'domain_mismatch');
+  assert.equal(evaluateChecked({
+    ...sol,
+    read_domain: { program_id: sol.read_domain.program_id },
+  }).reason, 'domain_mismatch');
+});
+
+test('range completeness and alternate finality flags are enforced', () => {
+  const base = eipExpired();
+  const onlyFrom = evaluateChecked({
+    ...base,
+    earliest_required_block: undefined,
+    read_from_block: '22000000',
+  });
+  assert.equal(onlyFrom.state, 'expired_unsettled');
+
+  assert.equal(evaluateChecked({
+    ...base,
+    earliest_required_block: undefined,
+    read_from_block: 'bad',
+  }).reason, 'range_incomplete');
+  assert.equal(evaluateChecked({
+    ...base,
+    read_from_block: undefined,
+    earliest_required_block: 'bad',
+  }).reason, 'range_incomplete');
+  const onlyEarliest = evaluateChecked({
+    ...base,
+    read_from_block: undefined,
+    earliest_required_block: '22000000',
+  });
+  assert.equal(onlyEarliest.state, 'expired_unsettled');
+
+  const { finalized_block_hash_matches: _hash, ...noHash } = base;
+  assert.equal(evaluateChecked({ ...noHash, finality: true }).state, 'expired_unsettled');
+  assert.equal(evaluateChecked({ ...noHash, finality: 'finalized' }).state, 'expired_unsettled');
+  assert.equal(evaluateChecked({ ...noHash, finality_established: true }).state, 'expired_unsettled');
+  assert.equal(evaluateChecked({
+    ...base,
+    finalized_block_hash_matches: false,
+    finality: true,
+  }).reason, 'finality_not_established');
+});
+
+test('Permit2 transfer completeness, invalidation index 0, and consuming tx failures', () => {
+  const matched = permitMatch();
+  const transfer = { ...matched.consuming_tx.transfers[0] };
+
+  assert.equal(evaluateChecked({
+    ...matched,
+    matching_transfer: 'yes',
+    consuming_tx: { tx_hash: matched.consuming_tx.tx_hash, transfers: ['not-an-object'] },
+  }).reason, 'permit2_consuming_tx_not_found');
+
+  assert.equal(evaluateChecked({
+    ...matched,
+    authorization: { ...matched.authorization, payer: undefined },
+    consuming_tx: {
+      tx_hash: matched.consuming_tx.tx_hash,
+      transfers: [{ ...transfer, from_owner: false, from: transfer.from }],
+    },
+  }).reason, 'permit2_consuming_tx_not_found');
+
+  assert.equal(evaluateChecked({
+    ...matched,
+    authorization: { ...matched.authorization, payer: undefined },
+    consuming_tx: {
+      tx_hash: matched.consuming_tx.tx_hash,
+      transfers: [{
+        token_contract: transfer.token_contract,
+        from: transfer.from,
+        to: transfer.to,
+        value: transfer.value,
+      }],
+    },
+  }).reason, 'permit2_consuming_tx_not_found');
+
+  const invalidation = {
+    ...matched,
+    consuming_tx: null,
+    unordered_nonce_invalidation_log: {
+      tx_hash: '0x6666666666666666666666666666666666666666666666666666666666666666',
+      log_index: 0,
+      owner: '0x1111111111111111111111111111111111111111',
+      word_pos: '0',
+      mask: '128',
+    },
+  };
+  const accepted = evaluateChecked(invalidation);
+  assert.equal(accepted.state, 'cancelled');
+  assert.equal(accepted.reason, 'permit2_nonce_invalidated');
+  assert.equal(accepted.consuming_evidence.log_index, 0);
+
+  const { word_pos: _word, ...noWord } = invalidation.unordered_nonce_invalidation_log;
+  assert.equal(evaluateChecked({
+    ...invalidation,
+    unordered_nonce_invalidation_log: noWord,
+  }).reason, 'permit2_consuming_tx_not_found');
+  const { mask: _mask, ...noMask } = invalidation.unordered_nonce_invalidation_log;
+  assert.equal(evaluateChecked({
+    ...invalidation,
+    unordered_nonce_invalidation_log: noMask,
+  }).reason, 'permit2_consuming_tx_not_found');
+
+  for (const patch of [
+    { reverted: true },
+    { status: 0 },
+    { status: '0' },
+    { status: '0x0' },
+    { status: false },
+  ]) {
+    const failed = evaluateChecked({
+      ...matched,
+      consuming_tx: { ...matched.consuming_tx, ...patch },
+    });
+    assert.equal(failed.state, 'could_not_be_checked', JSON.stringify(patch));
+    assert.equal(failed.reason, 'permit2_consuming_tx_not_found');
+  }
+  assert.equal(evaluateChecked({
+    ...matched,
+    consuming_tx: { ...matched.consuming_tx, tx_hash: '' },
+  }).reason, 'permit2_consuming_tx_not_found');
+});
+
+test('boundary integers, cancel flags, schema gaps, and summary tips', () => {
+  const zeroTs = evaluateChecked({
+    ...eipOpen(),
+    finalized_block_timestamp: 0n,
+    authorization: { ...eipOpen().authorization, valid_before: 1n },
+  });
+  assert.equal(zeroTs.state, 'open');
+
+  const zeroHeight = evaluateChecked({
+    close_method: 'solana_recent_blockhash',
+    signed_domain: { program_id: '11111111111111111111111111111111', cluster: 'mainnet-beta' },
+    read_domain: { program_id: '11111111111111111111111111111111', cluster: 'mainnet-beta' },
+    range_complete: true,
+    finalized_block_hash_matches: true,
+    last_valid_block_height: 0n,
+    finalized_block_height: 0n,
+    blockhash_valid: true,
+  });
+  assert.equal(zeroHeight.state, 'open');
+
+  assert.equal(evaluateChecked({
+    ...permitOpen(),
+    authorization: { ...permitOpen().authorization, permit2_nonce: '0' },
+  }).state, 'open');
+  assert.equal(evaluateChecked({
+    ...permitOpen(),
+    authorization: {
+      ...permitOpen().authorization,
+      permit2_nonce: ((1n << 256n) - 1n).toString(),
+    },
+  }).state, 'open');
+
+  assert.equal(evaluateChecked({
+    ...eipOpen(),
+    matching_transfer: { matched: false },
+  }).state, 'open');
+
+  const cancelOpen = evaluateChecked({
+    ...eipOpen(),
+    authorization_canceled_log: true,
+  });
+  assert.equal(cancelOpen.state, 'cancelled');
+  const cancelExpired = evaluateChecked({
+    ...eipExpired(),
+    authorizationState: false,
+    authorization_canceled_log: true,
+  });
+  assert.equal(cancelExpired.state, 'expired_unsettled');
+
+  const missingHeight = evaluateChecked({
+    close_method: 'solana_recent_blockhash',
+    signed_domain: { program_id: '11111111111111111111111111111111', cluster: 'mainnet-beta' },
+    read_domain: { program_id: '11111111111111111111111111111111', cluster: 'mainnet-beta' },
+    range_complete: true,
+    finalized_block_hash_matches: true,
+    last_valid_block_height: '100',
+    blockhash_valid: true,
+  });
+  assert.equal(missingHeight.state, 'could_not_be_checked');
+  assert.equal(missingHeight.reason, 'blockhash_status_unreadable');
+
+  const flatAuth = evaluateChecked({
+    close_method: 'eip3009',
+    signed_domain: eipExpired().signed_domain,
+    read_domain: eipExpired().read_domain,
+    range_complete: true,
+    finalized_block_hash_matches: true,
+    finalized_block_timestamp: 1797338354,
+    authorizationState: false,
+    auth_nonce: '0x1111111111111111111111111111111111111111111111111111111111111111',
+    valid_before: '1797338354',
+  });
+  assert.equal(flatAuth.state, 'expired_unsettled');
+
+  const row = {
+    schema: SCHEMA_ID,
+    closure_id: 'meta-1',
+    close_method: 'eip3009',
+    state: 'open',
+    closed: false,
+    expiry_applies: true,
+    boundary: { field: 'validBefore', comparison: 'finalized_block_timestamp >= validBefore', value: '1' },
+    reason: null,
+    authorization: { auth_nonce: '0x1111111111111111111111111111111111111111111111111111111111111111' },
+  };
+  assert.equal(validateClosureRow({
+    ...row,
+    boundary: { field: 'validBefore', value: '1' },
+  }).ok, false);
+  assert.equal(validateClosureRow({
+    ...row,
+    boundary: { field: 'validBefore', comparison: 'finalized_block_timestamp >= validBefore' },
+  }).ok, false);
+
+  const permitRow = {
+    schema: SCHEMA_ID,
+    closure_id: 'p2-settled',
+    close_method: 'permit2_signature_transfer',
+    state: 'settled',
+    closed: true,
+    expiry_applies: true,
+    boundary: { field: 'deadline', comparison: 'finalized_block_timestamp > deadline', value: '1' },
+    reason: null,
+    nonce_bit: 0,
+    domain: { token_contract: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    authorization: { permit2_nonce: '7' },
+  };
+  assert.equal(validateClosureRow(permitRow).ok, true);
+  assert.equal(validateClosureRow({
+    ...permitRow,
+    nonce_bit: 1,
+    consuming_evidence: { kind: 123 },
+  }).ok, false);
+
+  assert.equal(validateClosureTransition(
+    { closure_id: 'prev', state: 'open' },
+    { state: 'settled' },
+  ).ok, false);
+  assert.equal(validateClosureTransition(
+    { closure_id: 'prev', state: 'open' },
+    { closure_id: '', state: 'settled' },
+  ).ok, false);
+  assert.equal(validateClosureTransition(
+    { closure_id: 'prev', state: 'expired_unsettled' },
+    { closure_id: '   ', state: 'cancelled', supersedes: 'prev', reason: 'fix' },
+  ).ok, false);
+
+  const expiredTip = summarizeClosureRows([
+    { closure_id: 'exp-1', state: 'expired_unsettled' },
+  ]);
+  assert.equal(expiredTip.expired_unsettled, 1);
+  assert.equal(expiredTip.open, 0);
+
+  const byAttemptId = summarizeClosureRows([
+    { closure_id: 'a1', attempt_id: 'att-group', state: 'open' },
+    { closure_id: 'a2', attempt_id: 'att-group', state: 'could_not_be_checked' },
+  ]);
+  assert.equal(byAttemptId.open, 0);
+  assert.equal(byAttemptId.could_not_be_checked, 1);
 });
