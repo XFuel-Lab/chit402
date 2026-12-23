@@ -3115,4 +3115,173 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
       else process.env.ISSUER_HISTORY_EXTRA = previousExtra;
     }
   });
+
+  test('historical extra key with only an expired not_after returns no payment key', () => {
+    const asset = `0x${'d1'.repeat(20)}`;
+    const payer = `0x${'d2'.repeat(20)}`;
+    const txRef = `0x${'d3'.repeat(32)}`;
+    const previous = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const previousJwk = previous.publicKey.export({ format: 'jwk' });
+    const previousKid = computeJwkThumbprint(previousJwk);
+    const payload = {
+      iat: Math.floor(Date.now() / 1000),
+      payment: { ref: `base:${txRef}`, asset },
+      caller_binding: { payer_wallet: payer },
+    };
+    const signingInput = jwsSigningInput(payload, { kid: previousKid });
+    const signature = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), {
+      key: previous.privateKey,
+      dsaEncoding: 'ieee-p1363',
+    });
+    const historicalReceipt = { issuer_signature: { jws: `${signingInput}.${signature.toString('base64url')}` } };
+    const previousExtra = process.env.ISSUER_HISTORY_EXTRA;
+    process.env.ISSUER_HISTORY_EXTRA = JSON.stringify([{
+      kid: previousKid,
+      jwk: { ...previousJwk, kid: previousKid, alg: 'ES256', use: 'sig' },
+      status: 'retired',
+      not_after: '2021-01-01T00:00:00Z',
+    }]);
+    try {
+      assert.equal(paymentKeyFromReceipt(historicalReceipt), null);
+    } finally {
+      if (previousExtra == null) delete process.env.ISSUER_HISTORY_EXTRA;
+      else process.env.ISSUER_HISTORY_EXTRA = previousExtra;
+    }
+  });
+
+  test('historical extra key with only a future not_before returns no payment key', () => {
+    const asset = `0x${'e1'.repeat(20)}`;
+    const payer = `0x${'e2'.repeat(20)}`;
+    const txRef = `0x${'e3'.repeat(32)}`;
+    const previous = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const previousJwk = previous.publicKey.export({ format: 'jwk' });
+    const previousKid = computeJwkThumbprint(previousJwk);
+    const payload = {
+      iat: Math.floor(Date.now() / 1000),
+      payment: { ref: `base:${txRef}`, asset },
+      caller_binding: { payer_wallet: payer },
+    };
+    const signingInput = jwsSigningInput(payload, { kid: previousKid });
+    const signature = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), {
+      key: previous.privateKey,
+      dsaEncoding: 'ieee-p1363',
+    });
+    const historicalReceipt = { issuer_signature: { jws: `${signingInput}.${signature.toString('base64url')}` } };
+    const previousExtra = process.env.ISSUER_HISTORY_EXTRA;
+    process.env.ISSUER_HISTORY_EXTRA = JSON.stringify([{
+      kid: previousKid,
+      jwk: { ...previousJwk, kid: previousKid, alg: 'ES256', use: 'sig' },
+      status: 'retired',
+      not_before: '2030-01-01T00:00:00Z',
+    }]);
+    try {
+      assert.equal(paymentKeyFromReceipt(historicalReceipt), null);
+    } finally {
+      if (previousExtra == null) delete process.env.ISSUER_HISTORY_EXTRA;
+      else process.env.ISSUER_HISTORY_EXTRA = previousExtra;
+    }
+  });
+
+  test('historical extra key with an empty not_before still returns the payment key', () => {
+    const asset = `0x${'f1'.repeat(20)}`;
+    const payer = `0x${'f2'.repeat(20)}`;
+    const txRef = `0x${'f3'.repeat(32)}`;
+    const previous = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const previousJwk = previous.publicKey.export({ format: 'jwk' });
+    const previousKid = computeJwkThumbprint(previousJwk);
+    const payload = {
+      iat: Math.floor(Date.now() / 1000),
+      payment: { ref: `base:${txRef}`, asset },
+      caller_binding: { payer_wallet: payer },
+    };
+    const signingInput = jwsSigningInput(payload, { kid: previousKid });
+    const signature = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), {
+      key: previous.privateKey,
+      dsaEncoding: 'ieee-p1363',
+    });
+    const historicalReceipt = { issuer_signature: { jws: `${signingInput}.${signature.toString('base64url')}` } };
+    const previousExtra = process.env.ISSUER_HISTORY_EXTRA;
+    process.env.ISSUER_HISTORY_EXTRA = JSON.stringify([{
+      kid: previousKid,
+      jwk: { ...previousJwk, kid: previousKid, alg: 'ES256', use: 'sig' },
+      status: 'retired',
+      not_before: '',
+    }]);
+    try {
+      assert.deepEqual(paymentKeyFromReceipt(historicalReceipt), {
+        chain_id: 'eip155:8453',
+        tx_ref: txRef,
+        asset,
+        payer,
+        auth_nonce: null,
+      });
+    } finally {
+      if (previousExtra == null) delete process.env.ISSUER_HISTORY_EXTRA;
+      else process.env.ISSUER_HISTORY_EXTRA = previousExtra;
+    }
+  });
+
+  test('sidecar loader and export leave receipt store files byte-identical', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const wallet = Wallet.createRandom();
+    const parent = await mintTask(wallet, 'xfuel-lineage-store-bytes-parent');
+    const book = await registerWallet(wallet, parent);
+    await reseal(parent, book.agentId);
+    const child = await mintTask(wallet, 'xfuel-lineage-store-bytes-child');
+    await credit(book.agentId, wallet, child);
+    await reseal(child, book.agentId);
+    const headers = { 'x-xfuel-session': book.session };
+    const linked = await postJson(`${base}/v1/agents/${book.agentId}/book/lineage/link`, {
+      child_task_id: child.taskId,
+      parent_task_id: parent.taskId,
+      relation: 'delegated_spend',
+    }, headers);
+    assert.equal(linked.status, 201, linked.text);
+
+    const storeFile = (taskId) => path.join(process.env.TASK_STORE_DIR, `${encodeURIComponent(taskId)}.json`);
+    const signedFile = storeFile(child.taskId);
+    const signedBefore = fs.readFileSync(signedFile);
+    const signedTask = getAIListener().activeTasks.get(child.taskId);
+    const storedJws = signedTask.issuerSignature?.jws || signedTask.issuer_signature?.jws;
+    assert.equal(typeof storedJws, 'string');
+    const loadedSigned = await loadStoredHolderReceipt(child.taskId, {
+      findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      ledger: lateIssueLedger(),
+    });
+    assert.equal(loadedSigned.issuer_signature.jws, storedJws);
+    const signedExport = await grab(
+      `${base}/v1/agents/${book.agentId}/book/export?format=lineage&task_id=${child.taskId}`,
+      headers,
+    );
+    assert.equal(signedExport.status, 200, signedExport.text);
+    assert.deepEqual(fs.readFileSync(signedFile), signedBefore);
+
+    const unsigned = await mintTask(wallet, 'xfuel-lineage-store-bytes-unsigned');
+    await credit(book.agentId, wallet, unsigned);
+    await reseal(unsigned, book.agentId);
+    const unsignedTask = getAIListener().activeTasks.get(unsigned.taskId);
+    delete unsignedTask.issuerSignature;
+    delete unsignedTask.issuer_signature;
+    getAIListener().activeTasks.flushAll();
+    const unsignedFile = storeFile(unsigned.taskId);
+    const unsignedBefore = fs.readFileSync(unsignedFile);
+    const unsignedSnap = JSON.parse(unsignedBefore.toString('utf8'));
+    assert.equal(unsignedSnap.issuerSignature, undefined);
+    assert.equal(unsignedSnap.issuer_signature, undefined);
+    const loadedUnsigned = await loadStoredHolderReceipt(unsigned.taskId, {
+      findTask: (taskId) => getAIListener().activeTasks.get(taskId),
+      ledger: lateIssueLedger(),
+    });
+    assert.equal(loadedUnsigned, null);
+    const unsignedExport = await grab(
+      `${base}/v1/agents/${book.agentId}/book/export?format=lineage&task_id=${unsigned.taskId}`,
+      headers,
+    );
+    assert.equal(unsignedExport.status, 200, unsignedExport.text);
+    assert.deepEqual(fs.readFileSync(unsignedFile), unsignedBefore);
+    assert.deepEqual(fs.readFileSync(signedFile), signedBefore);
+    const unsignedAfter = JSON.parse(fs.readFileSync(unsignedFile, 'utf8'));
+    assert.equal(unsignedAfter.issuerSignature, undefined);
+    assert.equal(unsignedAfter.issuer_signature, undefined);
+  });
 });
