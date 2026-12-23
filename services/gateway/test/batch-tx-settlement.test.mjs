@@ -3250,3 +3250,128 @@ test('late sibling stays free after the other composite is spent', async () => {
     delete process.env.X402_LATE_ISSUE;
   }
 });
+
+test('paired confirmation rejects a wrong-from transfer and skips logs without topics', async () => {
+  await withFlag('true', () => {
+    const wrongFrom = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      transferLog(OTHER, HOUSE, 2000n, '0x1'),
+    ]);
+    const rejected = confirmEvmReceipt(wrongFrom, pairedConfirmOpts());
+    assert.equal(rejected.ok, false);
+    assert.equal(pairedTransferIndex(wrongFrom.logs, wantPair()), null);
+
+    const missingBefore = receiptOf([
+      { address: USDC, data: '0x', logIndex: '0x0' },
+      authLog(PAYER, N1, '0x1'),
+      transferLog(PAYER, HOUSE, 2000n, '0x2'),
+    ]);
+    const skipped = confirmEvmReceipt(missingBefore, pairedConfirmOpts());
+    assert.equal(skipped.ok, true, JSON.stringify(skipped));
+    assert.equal(skipped.localLogIndex, 2);
+
+    const missingPaired = receiptOf([
+      authLog(PAYER, N1, '0x0'),
+      { address: USDC, data: ethers.toBeHex(2000n, 32), logIndex: '0x1' },
+    ]);
+    const unpaired = confirmEvmReceipt(missingPaired, pairedConfirmOpts());
+    assert.equal(unpaired.ok, false);
+    assert.equal(pairedTransferIndex(missingPaired.logs, wantPair()), null);
+  });
+});
+
+test('bare inflight fallback blocks a second bare settle of the same tx', async () => {
+  const inner = new ChallengeStore();
+  const store = storeWithoutReserve(inner);
+  setActiveChallengeStore(store);
+  const fac = await listenFac();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  try {
+    inner.put(`0x${'b1'.repeat(32)}`, {
+      resource: RESOURCE, amount: '2000', payTo: HOUSE, network: 'base', asset: USDC,
+      issuedAt: Date.now(), expiresAt: Date.now() + 120_000,
+    });
+    const firstP = settleBoundPayment({
+      req: { headers: { 'x-payment': header({ nonce: N1 }), 'x-payment-nonce': `0x${'b1'.repeat(32)}` }, method: 'POST', path: '/v1/chat/completions' },
+      taskId: 't-bare-inflight-a',
+      cfg: {
+        enabled: true, payTo: HOUSE, network: 'base', asset: 'USDC',
+        gatewayUrl: fac.url, apiKey: 'k', usdcPriceDefault: '2000',
+        challengeTtlMs: 120000, defaultRail: 'usdc',
+        chainReader: async (args) => {
+          await gate;
+          return chainReaderFor(legacyOrderReceipt())(args);
+        },
+      },
+      priceBody: {}, amount: '2000', baseUrl: 'https://api.chit402.com', resource: RESOURCE,
+      store, paymentHeader: header({ nonce: N1 }), clientVersion: 2, nonce: `0x${'b1'.repeat(32)}`,
+      serveStoredResponse: false, resolveQuote: async () => '2000',
+    });
+    await sleep(80);
+    resetReceiptFailuresForTests();
+    const blocked = await settleOnce({
+      store, fac, challengeNonce: `0x${'b2'.repeat(32)}`,
+      paymentHeader: header({ nonce: N2 }), receipt: legacyOrderReceipt({ nonce: N2 }),
+    });
+    assert.equal(blocked.kind, 'failed');
+    assert.equal(blocked.reason || blocked.code, 'payment_replayed');
+    assert.equal(lastFailureSub(), 'inflight_tx');
+    release();
+    const first = await firstP;
+    assert.equal(first.kind, 'settled', JSON.stringify(first));
+  } finally {
+    await fac.close();
+  }
+});
+
+test('late sibling lease loss stays reserved when the other nonce is spent', async () => {
+  process.env.X402_LATE_ISSUE = '1';
+  try {
+    await withFlag('true', async () => {
+      const store = new ChallengeStore();
+      setActiveChallengeStore(store);
+      const opened = await openPendingLate({
+        store, nonce: `0x${'b3'.repeat(32)}`, authNonce: N2, taskId: 'late-sib-lease',
+      });
+      store.markTxSpent(`base:${TX}|${N1}`);
+      assert.equal(store.reserveSettlement({
+        bare: `base:${TX}`,
+        composite: `base:${TX}|${N2}`,
+        authKey: 'held-n2',
+        owner: 'holder-n2',
+        leaseMs: 60_000,
+      }), true);
+      const leased = await resolveLateRecord(store, opened.row, lateResolveDeps(opened.receipt));
+      assert.ok(leased);
+      assert.equal(leased.state, 'confirmed');
+      assert.notEqual(leased.duplicate, true);
+      const row = store.getLate(opened.row.pending_id);
+      assert.ok(row);
+      assert.equal(row.why, 'tx_reserved');
+      assert.notEqual(row.why, 'tx_already_receipted');
+      assert.equal(store.isTxSpent(`base:${TX}|${N2}`), false);
+    });
+  } finally {
+    delete process.env.X402_LATE_ISSUE;
+  }
+});
+
+test('reserveSettlement rejects a second owner while the auth lease is live', () => {
+  const store = new ChallengeStore();
+  const bare = `base:${TX}`;
+  const composite = `${bare}|${N1}`;
+  const t0 = 1_800_000_000_000;
+  assert.equal(store.reserveSettlement({
+    bare, composite, authKey: 'auth-race', owner: 'owner-a', leaseMs: 5_000,
+  }, t0), true);
+  store.txReserved.delete(composite);
+  const held = store.authReserved.get('auth-race');
+  assert.ok(held);
+  assert.equal(held.owner, 'owner-a');
+  assert.equal(store.reserveSettlement({
+    bare, composite, authKey: 'auth-race', owner: 'owner-b', leaseMs: 5_000,
+  }, t0), false);
+  assert.equal(store.txReserved.has(composite), false);
+  assert.equal(store.authReserved.get('auth-race')?.owner, 'owner-a');
+});
