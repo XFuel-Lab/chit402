@@ -390,27 +390,40 @@ function walkAncestors(startHash, startAgentId, opts) {
     return cache.get(agentId);
   };
   const hashes = new Set([startHash]);
+  const agents = new Set([startAgentId]);
   let cursor = startHash;
   let agentId = startAgentId;
   let hops = 0;
   while (true) {
     const loaded = rowsFor(agentId);
-    if (!loaded.ok || loaded.corrupt) return { hops, cycle: false, hashes, overflow: false, corrupt: true };
+    if (!loaded.ok || loaded.corrupt) return { hops, cycle: false, hashes, agents, overflow: false, corrupt: true };
     const { byChild } = indexLineageRows(loaded.rows || []);
     const edge = byChild.get(cursor);
-    if (!edge) return { hops, cycle: false, hashes, overflow: false, corrupt: false };
+    if (!edge) return { hops, cycle: false, hashes, agents, overflow: false, corrupt: false };
     const parent = edge.parent.receipt_hash;
-    if (hashes.has(parent)) return { hops, cycle: true, hashes, overflow: false, corrupt: false };
+    if (hashes.has(parent)) return { hops, cycle: true, hashes, agents, overflow: false, corrupt: false };
     hashes.add(parent);
     cursor = parent;
     hops += 1;
-    if (hops > LINEAGE_WALK_CAP) return { hops, cycle: false, hashes, overflow: true, corrupt: false };
+    if (hops > LINEAGE_WALK_CAP) return { hops, cycle: false, hashes, agents, overflow: true, corrupt: false };
     if (edge.cross_book && typeof edge.parent.book_ref === 'string') {
       const next = owners.get(edge.parent.book_ref);
-      if (!next) return { hops, cycle: false, hashes, overflow: false, corrupt: true };
+      if (!next) return { hops, cycle: false, hashes, agents, overflow: false, corrupt: true };
       agentId = next;
+      agents.add(agentId);
     }
   }
+}
+
+function lineageWalkLockIds(childId, parentAgentId, parentHash, childHash, form, opts) {
+  const ids = new Set([String(childId)]);
+  if (parentAgentId) ids.add(String(parentAgentId));
+  const parentAgent = form === 'dual_possession' ? parentAgentId : childId;
+  const parentWalk = walkAncestors(parentHash, parentAgent, opts);
+  const childWalk = walkAncestors(childHash, childId, opts);
+  for (const agent of parentWalk.agents) ids.add(String(agent));
+  for (const agent of childWalk.agents) ids.add(String(agent));
+  return [...ids];
 }
 
 function descendantHops(rows, startHash) {
@@ -1242,72 +1255,85 @@ export async function linkLineageEdge(input) {
   if (parentHash === childHash) return fail(400, 'invalid_lineage_request');
 
   const dir = resolveLineageSidecarDir(opts);
-  const lockIds = parentAgentId ? [id, parentAgentId] : [id];
-  return enqueueAgents(dir, lockIds, async () => withLocks(lockIds, opts, async () => {
-    const childRef = resolveBookref(id, { create: true, opts });
-    if (!childRef.ok) return childRef;
-    if (input.form === 'dual_possession') {
-      const pref = resolveBookref(parentAgentId, { create: true, opts });
-      if (!pref.ok) return pref;
-      parentBook = pref.value;
-    } else if (input.form === 'same_book') {
-      parentBook = childRef.value;
-    }
+  let lockIds = lineageWalkLockIds(id, parentAgentId, parentHash, childHash, input.form, opts);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const outcome = await enqueueAgents(dir, lockIds, async () => withLocks(lockIds, opts, async () => {
+      const needed = lineageWalkLockIds(id, parentAgentId, parentHash, childHash, input.form, opts);
+      const held = new Set(lockIds.map(String));
+      if (needed.some((agentId) => !held.has(String(agentId)))) {
+        return { retry: true, lockIds: [...new Set([...lockIds.map(String), ...needed.map(String)])] };
+      }
+      const childRef = resolveBookref(id, { create: true, opts });
+      if (!childRef.ok) return childRef;
+      if (input.form === 'dual_possession') {
+        const pref = resolveBookref(parentAgentId, { create: true, opts });
+        if (!pref.ok) return pref;
+        parentBook = pref.value;
+      } else if (input.form === 'same_book') {
+        parentBook = childRef.value;
+      }
 
-    const loaded = readLineageSidecar(id, { ...opts, env: envOf(opts) });
-    if (loaded.corrupt) return fail(500, 'sidecar_corrupt');
-    const rows = loaded.rows || [];
-    const existing = findIdempotent(rows, childHash, parentHash, input.relation);
-    if (existing) return { ok: true, status: 200, row: existing, idempotent: true };
-    const conflict = conflictFor(rows, childHash, parentHash, input.relation);
-    if (conflict) return fail(409, conflict);
-    const journal = journalState(id, opts);
-    if (journal.corrupt) return fail(500, 'sidecar_corrupt');
-    if ((journal.rows || []).length >= LINEAGE_EDGE_CAP) return fail(409, 'lineage_sidecar_cap');
-    if ((journal.size || 0) >= LINEAGE_FILE_CAP_BYTES) return fail(409, 'lineage_sidecar_cap');
+      const loaded = readLineageSidecar(id, { ...opts, env: envOf(opts) });
+      if (loaded.corrupt) return fail(500, 'sidecar_corrupt');
+      const rows = loaded.rows || [];
+      const existing = findIdempotent(rows, childHash, parentHash, input.relation);
+      if (existing) return { ok: true, status: 200, row: existing, idempotent: true };
+      const conflict = conflictFor(rows, childHash, parentHash, input.relation);
+      if (conflict) return fail(409, conflict);
+      const journal = journalState(id, opts);
+      if (journal.corrupt) return fail(500, 'sidecar_corrupt');
+      if ((journal.rows || []).length >= LINEAGE_EDGE_CAP) return fail(409, 'lineage_sidecar_cap');
+      if ((journal.size || 0) >= LINEAGE_FILE_CAP_BYTES) return fail(409, 'lineage_sidecar_cap');
 
-    if (input.form === 'dual_possession') {
-      const parentLoaded = readLineageSidecar(parentAgentId, { ...opts, env: envOf(opts) });
-      if (parentLoaded.corrupt) return fail(500, 'sidecar_corrupt');
-    }
-    const parentAgentForWalk = input.form === 'dual_possession' ? parentAgentId : id;
-    const parentWalk = walkAncestors(parentHash, parentAgentForWalk, opts);
-    if (parentWalk.corrupt) return fail(500, 'sidecar_corrupt');
-    if (parentWalk.cycle || parentWalk.hashes.has(childHash)) return fail(409, 'lineage_cycle');
-    const childWalk = walkAncestors(childHash, id, opts);
-    if (childWalk.corrupt) return fail(500, 'sidecar_corrupt');
-    if (childWalk.cycle) return fail(409, 'lineage_cycle');
-    const childDown = descendantHops(rows, childHash);
-    if (childDown.cycle) return fail(409, 'lineage_cycle');
-    if (parentWalk.overflow || childDown.overflow || parentWalk.hops + 1 + childDown.hops > LINEAGE_WALK_CAP) {
-      return fail(409, 'lineage_depth_exceeded');
-    }
+      if (input.form === 'dual_possession') {
+        const parentLoaded = readLineageSidecar(parentAgentId, { ...opts, env: envOf(opts) });
+        if (parentLoaded.corrupt) return fail(500, 'sidecar_corrupt');
+      }
+      const parentAgentForWalk = input.form === 'dual_possession' ? parentAgentId : id;
+      const parentWalk = walkAncestors(parentHash, parentAgentForWalk, opts);
+      if (parentWalk.corrupt) return fail(500, 'sidecar_corrupt');
+      if (parentWalk.cycle || parentWalk.hashes.has(childHash)) return fail(409, 'lineage_cycle');
+      const childWalk = walkAncestors(childHash, id, opts);
+      if (childWalk.corrupt) return fail(500, 'sidecar_corrupt');
+      if (childWalk.cycle) return fail(409, 'lineage_cycle');
+      const childDown = descendantHops(rows, childHash);
+      if (childDown.cycle) return fail(409, 'lineage_cycle');
+      if (parentWalk.overflow || childDown.overflow || parentWalk.hops + 1 + childDown.hops > LINEAGE_WALK_CAP) {
+        return fail(409, 'lineage_depth_exceeded');
+      }
 
-    const unsigned = await buildUnsignedRow({
-      relation: input.relation,
-      timing,
-      parent: {
-        receipt_hash: parentHash,
-        task_id: parentTaskId,
-        book_ref: parentBook,
-        payment_key: parentPay,
-      },
-      child: {
-        receipt_hash: childHash,
-        task_id: childEntry.task_id,
-        book_ref: childRef.value,
-        payment_key: childPay,
-      },
-      cross_book: cross,
-      parent_consent: consent,
-    });
-    const row = await signLineageRow(unsigned);
-    if (!isStoredLineageRow(row)) return fail(500, 'sidecar_unavailable');
-    const line = JSON.stringify(row);
-    const appended = appendLine(id, line, opts);
-    if (!appended.ok) return appended;
-    return { ok: true, status: 201, row, idempotent: false };
-  }));
+      const unsigned = await buildUnsignedRow({
+        relation: input.relation,
+        timing,
+        parent: {
+          receipt_hash: parentHash,
+          task_id: parentTaskId,
+          book_ref: parentBook,
+          payment_key: parentPay,
+        },
+        child: {
+          receipt_hash: childHash,
+          task_id: childEntry.task_id,
+          book_ref: childRef.value,
+          payment_key: childPay,
+        },
+        cross_book: cross,
+        parent_consent: consent,
+      });
+      const row = await signLineageRow(unsigned);
+      if (!isStoredLineageRow(row)) return fail(500, 'sidecar_unavailable');
+      const line = JSON.stringify(row);
+      const appended = appendLine(id, line, opts);
+      if (!appended.ok) return appended;
+      return { ok: true, status: 201, row, idempotent: false };
+    }));
+    if (outcome && outcome.retry) {
+      lockIds = outcome.lockIds;
+      continue;
+    }
+    return outcome;
+  }
+  return fail(503, 'sidecar_unavailable');
 }
 
 function sameBookTaskIds(ledger, agentId) {

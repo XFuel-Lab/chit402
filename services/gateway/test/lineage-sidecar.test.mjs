@@ -2121,6 +2121,39 @@ describe('lineage sidecar storage and routes', { concurrency: false }, () => {
     }
   });
 
+  test('concurrent cross-book links with disjoint locks cannot close a cycle', async () => {
+    process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
+    const books = [];
+    for (const name of ['a', 'b', 'c', 'd']) {
+      const wallet = Wallet.createRandom();
+      const task = await mintTask(wallet, `xfuel-lineage-lock-race-${name}`);
+      const book = await registerWallet(wallet, task);
+      await reseal(task, book.agentId);
+      books.push({ wallet, task, book });
+    }
+    const [bookA, bookB, bookC, bookD] = books;
+    const linkDual = (child, parent) => postJson(`${base}/v1/agents/${child.book.agentId}/book/lineage/link`, {
+      child_task_id: child.task.taskId,
+      parent_task_id: parent.task.taskId,
+      parent_agent_id: parent.book.agentId,
+      relation: 'a2a_handoff',
+    }, {
+      'x-xfuel-session': child.book.session,
+      'x-xfuel-parent-session': parent.book.session,
+    });
+    const bFromA = await linkDual(bookB, bookA);
+    assert.equal(bFromA.status, 201, bFromA.text);
+    const dFromC = await linkDual(bookD, bookC);
+    assert.equal(dFromC.status, 201, dFromC.text);
+    const [left, right] = await Promise.all([
+      linkDual(bookC, bookB),
+      linkDual(bookA, bookD),
+    ]);
+    assert.deepEqual([left.status, right.status].sort((a, b) => a - b), [201, 409], `${left.text} ${right.text}`);
+    const rejected = left.status === 409 ? left : right;
+    assert.equal(JSON.parse(rejected.text).error, 'lineage_cycle');
+  });
+
   test('sidecar helpers, duplicate-key parse, read errors, and partial-write rollback', async () => {
     process.env.CHIT_LINEAGE_ROWS_ENABLED = 'true';
     assert.equal(parseLineageSidecar('').corrupt, false);
