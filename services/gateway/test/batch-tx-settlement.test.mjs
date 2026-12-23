@@ -3815,3 +3815,58 @@ test('house anchor confirmation rejects a non-string leaf nonce without throwing
     assert.equal(matched, false);
   });
 });
+
+test('flag-on recordLateIssue stores a bare top-level auth_nonce in canonical form', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger } = await import('../src/usage-settled.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const bare = '33'.repeat(32);
+    const recorded = await ledger.recordLateIssue({
+      task_id: 'late-canon-1',
+      auth_nonce: bare,
+      payment: { ref: `base:${TX}`, settled_amount: '2000' },
+      issuer_signature: { jws: 'jws.late.canon.1' },
+    });
+    assert.equal(recorded.ok, true, JSON.stringify(recorded));
+    assert.equal(recorded.duplicate, false);
+    assert.ok(recorded.entry);
+    assert.equal(recorded.entry.auth_nonce, `0x${bare}`);
+    const stored = ledger.findByTask('late-canon-1');
+    assert.ok(stored);
+    assert.equal(stored.auth_nonce, `0x${bare}`);
+  });
+});
+
+test('house anchor confirmation rejects an uppercase 0X-prefixed leaf nonce', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = {
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce: N1,
+  };
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf), true);
+    assert.equal(sameTransfer(receipt, { ...leaf, nonce: `0X${N1.slice(2)}` }), false);
+  });
+});
+
+test('house anchor confirmation rejects an inner-0x non-hex leaf nonce', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = {
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce: N1,
+  };
+  const malformed = `0x${'ab'.repeat(15)}0x${'cd'.repeat(16)}`;
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf), true);
+    assert.equal(malformed.length, 66);
+    assert.equal(sameTransfer(receipt, { ...leaf, nonce: malformed }), false);
+  });
+});
