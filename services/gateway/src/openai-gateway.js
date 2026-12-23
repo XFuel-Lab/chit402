@@ -62,7 +62,7 @@ import {
   notePaidFulfillment,
   takeServedReceipt,
 } from './paid-response-replay.js';
-import { clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
+import { batchTxSettlementEnabled, clientPaymentCode, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter } from './x402-flags.js';
 import { abortUnfinishedPaidIdempotency, forgetPaidHandle, guardPaidFailure, GUARDED_PAID_CODES, malformedIdempotencyKey, paidHandleStored, paidIdempotencyArmed, rememberPaidHandle, storesPaidOutcome } from './paid-idempotency.js';
 import { loadPendingStatementFlag, pendingStatementEnabled, prepareHousePendingCompletion, replaceStatementDroppingServed } from './pending-statement.js';
 import { openPostSettleHandle, paymentHeaderDigest, settleHoldKey } from './hold-handle.js';
@@ -2657,6 +2657,7 @@ async function writeSettleBookRow({
       issuanceCommitment: issuanceCommitment ?? payment?.issuance_commitment ?? null,
       disputeWindow: disputeWindow ?? payment?.dispute_window ?? null,
       receiptTrack,
+      authNonce: batchTxSettlementEnabled() ? (payment?.nonce || null) : null,
     });
     if (!recorded.ok) {
       logger.warn(

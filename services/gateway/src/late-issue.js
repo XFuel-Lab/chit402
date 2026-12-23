@@ -12,7 +12,7 @@
  */
 import crypto from 'node:crypto';
 import logger from './logger.js';
-import { canonicalAuthNonce, confirmSettlement, evmFinality, findAuthorizationTx, readEvmReceipt } from './x402-chain.js';
+import { canonicalAuthNonce, compositeSettlementKey, confirmSettlement, evmFinality, findAuthorizationTx, noncedBatchAuthNonce, readEvmReceipt } from './x402-chain.js';
 import { samePayee, truncateWallet } from './x402-flags.js';
 import { recordReceiptFailure } from './receipt-failures.js';
 import { canonicalNetwork, normalizePaymentRef, sameNetwork } from './payment-ref.js';
@@ -57,6 +57,22 @@ export function evmAuthKey(network, asset, from, nonce) {
   // releases stored. Anything else keeps its old lowercased form.
   const n = canonicalAuthNonce(nonce) || String(nonce).toLowerCase();
   return `${canonicalNetwork(network)}|${String(asset || '').toLowerCase()}|${String(from).toLowerCase()}|${n}`;
+}
+
+function lateSpentKey(row, txRef) {
+  if (!txRef) return null;
+  const nonce = noncedBatchAuthNonce(row?.network, row?.auth?.nonce);
+  return nonce ? compositeSettlementKey(txRef, nonce) : txRef;
+}
+
+function lateTxSpent(store, row, txRef) {
+  const key = lateSpentKey(row, txRef);
+  if (!key || !store) return false;
+  if (key !== txRef) {
+    return (typeof store.isTxSpent === 'function' && (store.isTxSpent(txRef) || store.isTxSpent(key)));
+  }
+  if (typeof store.isBareTxSpent === 'function') return store.isBareTxSpent(txRef);
+  return typeof store.isTxSpent === 'function' && store.isTxSpent(txRef);
 }
 
 function nowMs(deps, cfg) {
@@ -606,7 +622,7 @@ function claimsFor(record, chain, outputBytes, issuedAt) {
 function publicLateReceipt(record, chain, jws) {
   const txRef = ledgerRef(record, chain);
   const receiptId = record.receipt_id || `late-${record.pending_id}`;
-  return {
+  const receipt = {
     task_id: receiptId,
     receipt_id: receiptId,
     status: 'paid',
@@ -622,6 +638,9 @@ function publicLateReceipt(record, chain, jws) {
     issuer_signature: { jws },
     note: 'payment confirmed late; not served.',
   };
+  const batchNonce = noncedBatchAuthNonce(record.network, record.auth?.nonce);
+  if (batchNonce) receipt.auth_nonce = batchNonce;
+  return receipt;
 }
 
 async function writeLateLedger(receipt, deps) {
@@ -688,7 +707,8 @@ async function publishIssued(store, record, chain, deps, outputBytes) {
       store.markAuthSpent(fresh.auth_key, txRef || fresh.tx_ref);
     }
     if (txRef && typeof store.markTxSpent === 'function') {
-      store.markTxSpent(txRef, {
+      const spentKey = lateSpentKey(fresh, txRef) || txRef;
+      store.markTxSpent(spentKey, {
         amount: chain?.amount != null ? String(chain.amount) : null,
         payer: chain?.payer || null,
         payTo: chain?.payTo || fresh.payee,
@@ -885,10 +905,22 @@ export async function resolveLateRecord(store, record, deps = {}) {
     }
     store.casLate(id, 'issuing', 'issuing', { tx_ref: txRef, tx_hint: tx || row.tx_hint });
     const reserveOwner = `late:${process.pid}:${id}`;
+    const spentKey = txRef ? (lateSpentKey(row, txRef) || txRef) : null;
+    const batchNonce = txRef ? noncedBatchAuthNonce(row.network, row.auth?.nonce) : null;
     let held = false;
-    if (txRef && typeof store.reserveTx === 'function') {
+    if (txRef && (typeof store.reserveSettlement === 'function' || typeof store.reserveTx === 'function')) {
       try {
-        held = store.reserveTx(txRef, row.auth_key || null, reserveOwner, 180_000) === true;
+        if (batchNonce && spentKey && typeof store.reserveSettlement === 'function') {
+          held = store.reserveSettlement({
+            bare: txRef,
+            composite: spentKey,
+            authKey: row.auth_key || null,
+            owner: reserveOwner,
+            leaseMs: 180_000,
+          }) === true;
+        } else if (typeof store.reserveTx === 'function') {
+          held = store.reserveTx(spentKey || txRef, row.auth_key || null, reserveOwner, 180_000) === true;
+        }
       } catch (err) {
         logger.warn({ err: err.message }, 'late-issue reserveTx failed closed');
         store.casLate(id, 'issuing', 'confirmed', {
@@ -899,7 +931,7 @@ export async function resolveLateRecord(store, record, deps = {}) {
         return { pending: true, pendingId: id, state: 'confirmed' };
       }
       if (!held) {
-        if (typeof store.isTxSpent === 'function' && store.isTxSpent(txRef)) {
+        if (lateTxSpent(store, row, txRef)) {
           store.casLate(id, 'issuing', 'issued', {
             why: 'tx_already_receipted',
             tx_ref: txRef,
@@ -919,7 +951,8 @@ export async function resolveLateRecord(store, record, deps = {}) {
     } finally {
       if (held && typeof store.releaseTx === 'function') {
         try {
-          if (!store.isTxSpent(txRef)) store.releaseTx(txRef, row.auth_key || null, reserveOwner);
+          const releaseKey = spentKey || txRef;
+          if (!store.isTxSpent(releaseKey)) store.releaseTx(releaseKey, row.auth_key || null, reserveOwner);
         } catch { /* the lease expires */ }
       }
     }

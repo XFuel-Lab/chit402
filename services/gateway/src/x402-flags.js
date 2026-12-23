@@ -47,6 +47,15 @@ const TESTNET = new Set([
 /** Refusal counters for the first days after the guard is on. */
 const refusalCounts = new Map();
 
+/**
+ * Batch-tx settlement. Off unless the env value is exactly "true" or "1".
+ * Silent on /health.
+ */
+export function batchTxSettlementEnabled(env = process.env) {
+  const value = env?.CHIT_BATCH_TX_SETTLEMENT_ENABLED;
+  return value === 'true' || value === '1';
+}
+
 export function allowUnboundFrom(cfg) {
   if (cfg && Object.prototype.hasOwnProperty.call(cfg, 'allowUnboundPayments')) {
     return cfg.allowUnboundPayments === true;

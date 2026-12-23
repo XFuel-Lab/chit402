@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import logger from './logger.js';
 import { testSwitchesOn } from './test-switch.js';
+import { batchTxSettlementEnabled } from './x402-flags.js';
 import { alertStuckPayment } from './stuck-payment-alert.js';
 import { buildIconUrl } from './xfuel-icon.js';
 import { OFFER_RECEIPT_KEY, buildOfferExtension, buildReceiptExtension } from './offer-receipt.js';
@@ -450,7 +451,16 @@ function nonceVariants(nonce) {
   return [trimmed, '0x' + trimmed.padStart(64, '0')];
 }
 
-/** Same SHA-256 hex the settle path stores. A different header does not match. */
+/**
+ * Flag OFF keeps one late row per tx ref. Flag ON lets sibling authorizations
+ * in the same tx keep distinct rows when their auth keys differ.
+ */
+function sameLateAuthorization(a, b) {
+  if (!batchTxSettlementEnabled()) return true;
+  if (a?.auth_key && b?.auth_key) return a.auth_key === b.auth_key;
+  return true;
+}
+
 function holdPaymentMatches(stored, presented) {
   if (typeof stored !== 'string' || typeof presented !== 'string') return false;
   if (stored.length !== presented.length || stored.length === 0) return false;
@@ -670,6 +680,26 @@ export class ChallengeStore {
     return !!(key && this.txSpent.has(key));
   }
 
+  /** Bare tx is spent, or any composite sibling key for that tx is spent. */
+  isBareTxSpent(bare) {
+    if (!bare) return false;
+    if (this.txSpent.has(bare)) return true;
+    const prefix = `${bare}|`;
+    for (const key of this.txSpent) {
+      if (String(key).startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  hasLiveLeasePrefix(bare, now = Date.now()) {
+    if (!bare) return false;
+    const prefix = `${bare}|`;
+    for (const [key, held] of this.txReserved) {
+      if (String(key).startsWith(prefix) && Number(held?.until) > now) return true;
+    }
+    return false;
+  }
+
   markTxSpent(key, facts = null) {
     if (!key) return;
     this.txSpent.add(key);
@@ -679,13 +709,33 @@ export class ChallengeStore {
     if (facts && typeof facts === 'object') this.txFacts.set(key, facts);
   }
 
+  putTxFacts(key, facts) {
+    if (key && facts && typeof facts === 'object') this.txFacts.set(key, facts);
+  }
+
+  txFactsMatching(bare) {
+    const out = [];
+    if (!bare) return out;
+    const direct = this.txFacts.get(bare);
+    if (direct) out.push({ key: bare, facts: direct });
+    const prefix = `${bare}|`;
+    for (const [key, facts] of this.txFacts) {
+      if (String(key).startsWith(prefix)) out.push({ key, facts });
+    }
+    return out;
+  }
+
   /**
    * One lock covers the spent check and the lease. False when the key is
    * spent or another owner holds a live lease. The same owner may refresh.
+   * A bare key also fails when any composite sibling is spent or leased.
    */
   reserveTx(key, authKey, owner, leaseMs = 180_000, now = Date.now()) {
     if (!key || !owner) return false;
     if (this.isTxSpent(key)) return false;
+    if (!String(key).includes('|') && (this.isBareTxSpent(key) || this.hasLiveLeasePrefix(key, now))) {
+      return false;
+    }
     if (authKey && this.isAuthSpent(authKey)) return false;
     const held = this.txReserved.get(key);
     if (held && Number(held.until) > now && held.owner !== owner) return false;
@@ -697,6 +747,29 @@ export class ChallengeStore {
     const until = now + (Number(leaseMs) > 0 ? Number(leaseMs) : 180_000);
     this.txReserved.set(key, { owner, until, authKey: authKey || null });
     if (authKey) this.authReserved.set(authKey, { owner, until, key });
+    return true;
+  }
+
+  /**
+   * Nonced reservation. The lease is stored under the composite key, with
+   * the bare tx recorded on the lease so a later bare reserve can see it.
+   */
+  reserveSettlement({ bare, composite, authKey, owner, leaseMs } = {}, now = Date.now()) {
+    if (!bare || !composite || !owner) return false;
+    if (this.isTxSpent(bare) || this.isTxSpent(composite)) return false;
+    if (authKey && this.isAuthSpent(authKey)) return false;
+    const bareHeld = this.txReserved.get(bare);
+    if (bareHeld && Number(bareHeld.until) > now) return false;
+    const held = this.txReserved.get(composite);
+    if (held && Number(held.until) > now && held.owner !== owner) return false;
+    if (authKey) {
+      const auth = this.authReserved.get(authKey);
+      if (auth && Number(auth.until) > now && auth.owner !== owner) return false;
+      if (auth && auth.key && auth.key !== composite && Number(auth.until) > now) return false;
+    }
+    const until = now + (Number(leaseMs) > 0 ? Number(leaseMs) : 180_000);
+    this.txReserved.set(composite, { owner, until, authKey: authKey || null, bare });
+    if (authKey) this.authReserved.set(authKey, { owner, until, key: composite });
     return true;
   }
 
@@ -915,7 +988,8 @@ export class ChallengeStore {
 
   /**
    * Compare-and-set. `from` is one state or a list. A tx ref already on
-   * another row loses the CAS.
+   * another row loses the CAS, except sibling authorizations when batch
+   * settlement is on.
    */
   casLate(id, from, to, patch = {}) {
     const rec = this.late.find((r) => r.pending_id === id);
@@ -923,7 +997,7 @@ export class ChallengeStore {
     const allowed = Array.isArray(from) ? from : [from];
     if (!allowed.includes(rec.state)) return null;
     if (patch.tx_ref) {
-      const clash = this.late.find((r) => r !== rec && r.tx_ref === patch.tx_ref);
+      const clash = this.late.find((r) => r !== rec && r.tx_ref === patch.tx_ref && sameLateAuthorization(r, rec));
       if (clash) return null;
     }
     Object.assign(rec, patch, { state: to });
@@ -948,7 +1022,7 @@ export class ChallengeStore {
     if (!row) return { ok: false, reason: 'invalid' };
     const dup = this.lateLedger.find((r) =>
       (row.auth_key && r.auth_key === row.auth_key)
-      || (row.tx_ref && r.tx_ref === row.tx_ref));
+      || (row.tx_ref && r.tx_ref === row.tx_ref && sameLateAuthorization(r, row)));
     if (dup) return { ok: true, row: dup, duplicate: true };
     this.lateLedger.push(row);
     return { ok: true, row, duplicate: false };
