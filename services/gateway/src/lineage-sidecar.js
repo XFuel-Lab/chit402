@@ -972,6 +972,18 @@ export function paymentKeyFromReceipt(receipt) {
     if (listed) {
       const window = issuerKeyWindow(history, kid, claims?.iat);
       if (!window.ok) return null;
+    } else {
+      const extra = issuerHistoryPublicKeys().find((entry) => entry?.kid === kid);
+      const bounded = extra && (
+        (extra.not_before != null && extra.not_before !== '')
+        || (extra.not_after != null && extra.not_after !== '')
+        || (extra.revoked_at != null && extra.revoked_at !== '')
+        || extra.status === 'revoked'
+      );
+      if (bounded) {
+        const window = issuerKeyWindow({ entries: [extra] }, kid, claims?.iat);
+        if (!window.ok) return null;
+      }
     }
   }
   if (!claims || typeof claims !== 'object') return null;
