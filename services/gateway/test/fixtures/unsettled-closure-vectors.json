@@ -1,0 +1,691 @@
+{
+  "schema": "chit402.unsettled_closure.vectors.v1",
+  "note": "Worked offline vectors for evaluateUnsettledClosure. Guards (domain, range, finality) are populated so classification can run.",
+  "evaluations": [
+    {
+      "id": "vector-1-eip3009-exact-boundary",
+      "input": {
+        "close_method": "eip3009",
+        "signed_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "read_domain": {
+          "verifying_contract": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+          "chain_id": 8453
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "authorizationState": false,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "valid_before": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "expired_unsettled",
+        "closed": true,
+        "expiry_applies": true,
+        "boundary": {
+          "field": "validBefore",
+          "comparison": "finalized_block_timestamp >= validBefore",
+          "value": "1797338354"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-1-contrast-eip3009-still-open",
+      "input": {
+        "close_method": "eip3009",
+        "signed_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "read_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338353,
+        "authorizationState": false,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "valid_before": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "open",
+        "closed": false,
+        "expiry_applies": true,
+        "boundary": {
+          "field": "validBefore",
+          "comparison": "finalized_block_timestamp >= validBefore",
+          "value": "1797338354"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-2-permit2-exact-boundary",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022d473030f116ddee9f6b43ac78ba3",
+          "chain_id": 8453,
+          "token_contract": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 0,
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "open",
+        "closed": false,
+        "expiry_applies": true,
+        "boundary": {
+          "field": "deadline",
+          "comparison": "finalized_block_timestamp > deadline",
+          "value": "1797338354"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-2-contrast-permit2-expired",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338355,
+        "nonce_bit": 0,
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "expired_unsettled",
+        "closed": true,
+        "expiry_applies": true,
+        "boundary": {
+          "field": "deadline",
+          "comparison": "finalized_block_timestamp > deadline",
+          "value": "1797338354"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-3-solana-durable-nonce-open",
+      "input": {
+        "close_method": "solana_durable_nonce",
+        "signed_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "read_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "range_complete": true,
+        "read_from_slot": "250000000",
+        "earliest_required_block": "250000000",
+        "finalized_block_hash_matches": true,
+        "signed_nonce": "Nonce1111111111111111111111111111111111111",
+        "nonce_account_value_at_finalized": "Nonce1111111111111111111111111111111111111"
+      },
+      "expected": {
+        "state": "open",
+        "closed": false,
+        "expiry_applies": false,
+        "boundary": {
+          "field": "nonce_account_value",
+          "comparison": "nonce_account_value == signed_nonce",
+          "value": "Nonce1111111111111111111111111111111111111"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-3-contrast-durable-nonce-advanced-no-transfer",
+      "input": {
+        "close_method": "solana_durable_nonce",
+        "signed_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "read_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "range_complete": true,
+        "read_from_slot": "250000000",
+        "earliest_required_block": "250000000",
+        "finalized_block_hash_matches": true,
+        "signed_nonce": "Nonce1111111111111111111111111111111111111",
+        "nonce_account_value_at_finalized": "Nonce2222222222222222222222222222222222222"
+      },
+      "expected": {
+        "state": "cancelled",
+        "closed": true,
+        "expiry_applies": false,
+        "boundary": {
+          "field": "nonce_account_value",
+          "comparison": "nonce_account_value == signed_nonce",
+          "value": "Nonce1111111111111111111111111111111111111"
+        },
+        "reason": "durable_nonce_advanced_without_transfer"
+      }
+    },
+    {
+      "id": "vector-3-contrast-durable-nonce-advanced-with-transfer",
+      "input": {
+        "close_method": "solana_durable_nonce",
+        "signed_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "read_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "range_complete": true,
+        "read_from_slot": "250000000",
+        "earliest_required_block": "250000000",
+        "finalized_block_hash_matches": true,
+        "signed_nonce": "Nonce1111111111111111111111111111111111111",
+        "nonce_account_value_at_finalized": "Nonce2222222222222222222222222222222222222",
+        "matching_transfer": {
+          "signature": "5555555555555555555555555555555555555555555555555555555555555555",
+          "success": true
+        }
+      },
+      "expected": {
+        "state": "settled",
+        "closed": true,
+        "expiry_applies": false,
+        "boundary": {
+          "field": "nonce_account_value",
+          "comparison": "nonce_account_value == signed_nonce",
+          "value": "Nonce1111111111111111111111111111111111111"
+        },
+        "reason": null
+      }
+    },
+    {
+      "id": "vector-4-wrong-domain-verifying-contract",
+      "input": {
+        "close_method": "eip3009",
+        "signed_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "read_domain": {
+          "verifying_contract": "0x0000000000000000000000000000000000000001",
+          "chain_id": 8453
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1897338354,
+        "authorizationState": false,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "valid_before": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "could_not_be_checked",
+        "closed": false,
+        "reason": "domain_mismatch"
+      }
+    },
+    {
+      "id": "vector-4-contrast-chain-id-mismatch",
+      "input": {
+        "close_method": "eip3009",
+        "signed_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "read_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 84532
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "authorizationState": false,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "valid_before": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "could_not_be_checked",
+        "closed": false,
+        "reason": "domain_mismatch"
+      }
+    },
+    {
+      "id": "vector-4-contrast-solana-cluster-mismatch",
+      "input": {
+        "close_method": "solana_durable_nonce",
+        "signed_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "mainnet-beta"
+        },
+        "read_domain": {
+          "program_id": "11111111111111111111111111111111",
+          "cluster": "devnet"
+        },
+        "range_complete": true,
+        "finalized_block_hash_matches": true,
+        "signed_nonce": "Nonce1111111111111111111111111111111111111",
+        "nonce_account_value_at_finalized": "Nonce1111111111111111111111111111111111111"
+      },
+      "expected": {
+        "state": "could_not_be_checked",
+        "closed": false,
+        "reason": "domain_mismatch"
+      }
+    },
+    {
+      "id": "vector-4-contrast-range-incomplete",
+      "input": {
+        "close_method": "eip3009",
+        "signed_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "read_domain": {
+          "verifying_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "chain_id": 8453
+        },
+        "range_complete": false,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "authorizationState": false,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "valid_before": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "could_not_be_checked",
+        "closed": false,
+        "reason": "range_incomplete"
+      }
+    },
+    {
+      "id": "vector-5-permit2-cross-token-nonce-reuse",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "unordered_nonce_invalidation_log": null,
+        "consuming_tx": {
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "transfers": [
+            {
+              "token_contract": "0xcccccccccccccccccccccccccccccccccccccccc",
+              "from": "0x1111111111111111111111111111111111111111",
+              "from_owner": true,
+              "to": "0x2222222222222222222222222222222222222222",
+              "value": "2000"
+            }
+          ]
+        },
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "cancelled",
+        "closed": true,
+        "expiry_applies": true,
+        "reason": "permit2_nonce_consumed_by_other_transfer",
+        "consuming_evidence": {
+          "kind": "consuming_tx",
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
+    },
+    {
+      "id": "vector-5-contrast-consuming-tx-matches",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "read_from_block": "22000000",
+        "earliest_required_block": "22000000",
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "unordered_nonce_invalidation_log": null,
+        "consuming_tx": {
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "transfers": [
+            {
+              "token_contract": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "from": "0x1111111111111111111111111111111111111111",
+              "from_owner": true,
+              "to": "0x2222222222222222222222222222222222222222",
+              "value": "2000"
+            }
+          ]
+        },
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "settled",
+        "closed": true,
+        "expiry_applies": true,
+        "reason": null,
+        "consuming_evidence": {
+          "kind": "consuming_tx",
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
+    },
+    {
+      "id": "vector-5-contrast-smaller-amount",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "consuming_tx": {
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "transfers": [
+            {
+              "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "from_owner": true,
+              "to": "0x2222222222222222222222222222222222222222",
+              "value": "1999"
+            }
+          ]
+        },
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "cancelled",
+        "reason": "permit2_nonce_consumed_by_other_transfer",
+        "consuming_evidence": {
+          "kind": "consuming_tx",
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
+    },
+    {
+      "id": "vector-5-contrast-wrong-recipient",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "consuming_tx": {
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "transfers": [
+            {
+              "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "from_owner": true,
+              "to": "0x3333333333333333333333333333333333333333",
+              "value": "2000"
+            }
+          ]
+        },
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "cancelled",
+        "reason": "permit2_nonce_consumed_by_other_transfer",
+        "consuming_evidence": {
+          "kind": "consuming_tx",
+          "tx_hash": "0x5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
+    },
+    {
+      "id": "vector-5-contrast-unordered-nonce-invalidation",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "unordered_nonce_invalidation_log": {
+          "tx_hash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+          "log_index": 2,
+          "owner": "0x1111111111111111111111111111111111111111",
+          "word_pos": "0",
+          "mask": "128"
+        },
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "cancelled",
+        "reason": "permit2_nonce_invalidated",
+        "consuming_evidence": {
+          "kind": "unordered_nonce_invalidation",
+          "tx_hash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+          "log_index": 2,
+          "owner": "0x1111111111111111111111111111111111111111",
+          "word_pos": "0",
+          "mask": "128"
+        }
+      }
+    },
+    {
+      "id": "vector-5-contrast-nonce-bit-without-evidence",
+      "input": {
+        "close_method": "permit2_signature_transfer",
+        "signed_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "read_domain": {
+          "verifying_contract": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+          "chain_id": 8453,
+          "token_contract": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "range_complete": true,
+        "finalized_block_hash_matches": true,
+        "finalized_block_timestamp": 1797338354,
+        "nonce_bit": 1,
+        "unordered_nonce_invalidation_log": null,
+        "consuming_tx": null,
+        "authorization": {
+          "permit2_nonce": "7",
+          "payer": "0x1111111111111111111111111111111111111111",
+          "expected_recipient": "0x2222222222222222222222222222222222222222",
+          "amount_atomic": "2000",
+          "deadline": "1797338354"
+        }
+      },
+      "expected": {
+        "state": "could_not_be_checked",
+        "closed": false,
+        "reason": "permit2_consuming_tx_not_found",
+        "consuming_evidence": null
+      }
+    }
+  ],
+  "schema_rows": [
+    {
+      "id": "vector-3-contrast-schema-rejects-durable-expired",
+      "row": {
+        "schema": "chit402.unsettled_closure.v1",
+        "closure_id": "close-durable-expired",
+        "close_method": "solana_durable_nonce",
+        "state": "expired_unsettled",
+        "closed": true,
+        "expiry_applies": false,
+        "boundary": {
+          "field": "nonce_account_value",
+          "comparison": "nonce_account_value == signed_nonce",
+          "value": "Nonce1111111111111111111111111111111111111"
+        },
+        "reason": null,
+        "consuming_evidence": null,
+        "authorization": {}
+      },
+      "expected_ok": false
+    },
+    {
+      "id": "schema-accepts-eip3009-expired-row",
+      "row": {
+        "schema": "chit402.unsettled_closure.v1",
+        "closure_id": "close-eip3009-1",
+        "close_method": "eip3009",
+        "state": "expired_unsettled",
+        "closed": true,
+        "expiry_applies": true,
+        "boundary": {
+          "field": "validBefore",
+          "comparison": "finalized_block_timestamp >= validBefore",
+          "value": "1797338354"
+        },
+        "reason": null,
+        "consuming_evidence": null,
+        "authorization": {
+          "auth_nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "payer": "0x1111111111111111111111111111111111111111"
+        }
+      },
+      "expected_ok": true
+    }
+  ]
+}
