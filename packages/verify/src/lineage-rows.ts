@@ -38,6 +38,7 @@ const MAX_DEPTH = 64;
 const EDGE_ID = /^([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
+const AUTH_NONCE = /^0x[0-9a-f]{64}$/;
 const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const EVM_HASH = /^0x[0-9a-fA-F]{64}$/;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
@@ -199,6 +200,8 @@ interface NodeView {
     payer: string | null;
     gross: string | null;
     solana: boolean;
+    authNonce: string | null;
+    authNonceBad: boolean;
   } | null;
   holderTime: string | null;
   shellTime: string | null;
@@ -455,7 +458,7 @@ function normalizePaymentKey(value: unknown): PaymentKey | null | Fail {
   if (typeof value.tx_ref !== 'string' || value.tx_ref.length === 0) return { exit: 1, reason: 'invalid_lineage_schema' };
   if (typeof value.asset !== 'string' || value.asset.length === 0) return { exit: 1, reason: 'invalid_lineage_schema' };
   if (typeof value.payer !== 'string' || value.payer.length === 0) return { exit: 1, reason: 'invalid_lineage_schema' };
-  if (value.auth_nonce !== null && (typeof value.auth_nonce !== 'string' || value.auth_nonce.length === 0)) {
+  if (value.auth_nonce !== null && (typeof value.auth_nonce !== 'string' || !AUTH_NONCE.test(value.auth_nonce))) {
     return { exit: 1, reason: 'invalid_lineage_schema' };
   }
   const solana = value.chain_id.startsWith('solana:');
@@ -471,11 +474,21 @@ function normalizePaymentKey(value: unknown): PaymentKey | null | Fail {
     if (assetNorm) asset = assetNorm;
     if (payerNorm) payer = payerNorm;
   }
-  let auth_nonce = value.auth_nonce as string | null;
-  if (typeof auth_nonce === 'string' && (auth_nonce.startsWith('0x') || auth_nonce.startsWith('0X'))) {
-    auth_nonce = auth_nonce.toLowerCase();
-  }
+  const auth_nonce = value.auth_nonce as string | null;
   return { chain_id, tx_ref, asset, payer, auth_nonce };
+}
+
+function readReceiptAuthNonce(
+  payment: Record<string, unknown>,
+  solana: boolean,
+): { authNonce: string | null; authNonceBad: boolean } {
+  if (!Object.prototype.hasOwnProperty.call(payment, 'auth_nonce') || payment.auth_nonce === null) {
+    return { authNonce: null, authNonceBad: false };
+  }
+  if (solana || typeof payment.auth_nonce !== 'string' || !AUTH_NONCE.test(payment.auth_nonce)) {
+    return { authNonce: null, authNonceBad: true };
+  }
+  return { authNonce: payment.auth_nonce, authNonceBad: false };
 }
 
 function parseEndpoint(value: unknown, child: boolean): Endpoint | Fail {
@@ -748,6 +761,7 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
         let payer: string | null = null;
         if (payerRaw && split && !split.solana) payer = evmAddr(payerRaw);
         else if (payerRaw && split?.solana && solanaWord(payerRaw, 32, 44)) payer = payerRaw;
+        const nonce = readReceiptAuthNonce(payment, split?.solana ?? false);
         return {
           chainId: split?.chainId ?? null,
           txRef,
@@ -755,6 +769,8 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
           payer,
           gross: grossAmount(payment.gross_amount),
           solana: split?.solana ?? false,
+          authNonce: nonce.authNonce,
+          authNonceBad: nonce.authNonceBad,
         };
       }
     }
@@ -771,6 +787,8 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
         payer: null,
         gross: grossAmount(parsed.claims.payment.gross_amount),
         solana: split?.solana ?? false,
+        authNonce: null,
+        authNonceBad: false,
       };
     }
   }
@@ -822,11 +840,46 @@ function paymentCheck(
   if (chain === 'miss' || tx === 'miss' || asset === 'miss' || payer === 'miss') {
     return { exit: 1, reason: 'lineage_payment_key_mismatch' };
   }
-  if (key.auth_nonce != null) return { exit: 2, reason: 'lineage_payment_key_not_checkable' };
+  if (key.auth_nonce != null && derived.authNonce != null && key.auth_nonce !== derived.authNonce) {
+    return { exit: 1, reason: 'lineage_payment_key_mismatch' };
+  }
+  if (key.auth_nonce != null && derived.authNonce == null) {
+    return { exit: 2, reason: 'lineage_payment_key_not_checkable' };
+  }
   if (chain === 'gap' || tx === 'gap' || asset === 'gap' || payer === 'gap' || (shell && derived.payer == null)) {
     return { exit: 2, reason: 'lineage_payment_key_not_checkable' };
   }
   return null;
+}
+
+type SpendPayment = NonNullable<NodeView['payment']>;
+
+function addSpend(
+  spendMap: Map<string, { chain_id: string; asset: string; total: bigint; count: number }>,
+  payment: SpendPayment,
+): void {
+  const key = `${payment.chainId}\n${payment.asset}`;
+  const prior = spendMap.get(key) || { chain_id: payment.chainId!, asset: payment.asset!, total: 0n, count: 0 };
+  prior.total += BigInt(payment.gross!);
+  prior.count += 1;
+  spendMap.set(key, prior);
+}
+
+function inspectSpendMembers(members: SpendPayment[]): { conflict: boolean; payerGap: boolean } {
+  if (members.length === 0) return { conflict: false, payerGap: false };
+  const first = members[0];
+  const payers = new Set<string>();
+  let hasNullPayer = first.payer == null;
+  if (first.payer != null) payers.add(first.payer);
+  let conflict = false;
+  for (let i = 1; i < members.length; i += 1) {
+    const payment = members[i];
+    if (first.asset !== payment.asset || BigInt(first.gross!) !== BigInt(payment.gross!)) conflict = true;
+    if (payment.payer != null) payers.add(payment.payer);
+    else hasNullPayer = true;
+  }
+  if (payers.size > 1) conflict = true;
+  return { conflict, payerGap: !conflict && members.length > 1 && hasNullPayer };
 }
 
 function unsignedParentWarning(receipt: Record<string, unknown>, edges: LineageRow[], hash: string): boolean {
@@ -1363,53 +1416,61 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (anomalies.length && !gap) gap = { exit: 2, reason: 'lineage_order_anomaly' };
 
   const spendMap = new Map<string, { chain_id: string; asset: string; total: bigint; count: number }>();
-  const seenSpend = new Map<string, {
-    asset: string;
-    gross: string;
-    payers: Set<string>;
-    hasNullPayer: boolean;
-    count: number;
-  }>();
+  const spendGroups = new Map<string, SpendPayment[]>();
   for (const hash of reach) {
     const node = nodes.get(hash);
+    if (node?.verified && node.payment?.authNonceBad && !fail) {
+      fail = { exit: 1, reason: 'lineage_payment_nonce_malformed' };
+    }
     if (!node?.verified || !node.payment?.chainId || !node.payment.asset || node.payment.gross == null) continue;
     if (node.payment.txRef) {
       const spendId = `${node.payment.chainId}\n${node.payment.txRef}`;
-      const priorPay = seenSpend.get(spendId);
-      if (priorPay) {
-        const sameAsset = priorPay.asset === node.payment.asset;
-        const sameGross = BigInt(priorPay.gross) === BigInt(node.payment.gross);
-        if (!sameAsset || !sameGross) {
-          if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
-          continue;
-        }
-        if (node.payment.payer != null) priorPay.payers.add(node.payment.payer);
-        else priorPay.hasNullPayer = true;
-        priorPay.count += 1;
-        if (priorPay.payers.size > 1) {
-          if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
-          continue;
-        }
-        if (priorPay.hasNullPayer) {
-          if (!gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
-        }
-        continue;
-      }
-      const payers = new Set<string>();
-      if (node.payment.payer != null) payers.add(node.payment.payer);
-      seenSpend.set(spendId, {
-        asset: node.payment.asset,
-        gross: node.payment.gross,
-        payers,
-        hasNullPayer: node.payment.payer == null,
-        count: 1,
-      });
+      const group = spendGroups.get(spendId) || [];
+      group.push(node.payment);
+      spendGroups.set(spendId, group);
+      continue;
     }
-    const key = `${node.payment.chainId}\n${node.payment.asset}`;
-    const prior = spendMap.get(key) || { chain_id: node.payment.chainId, asset: node.payment.asset, total: 0n, count: 0 };
-    prior.total += BigInt(node.payment.gross);
-    prior.count += 1;
-    spendMap.set(key, prior);
+    addSpend(spendMap, node.payment);
+  }
+  for (const members of spendGroups.values()) {
+    const nonced = members.filter((payment) => payment.authNonce != null);
+    const plain = members.filter((payment) => payment.authNonce == null);
+    if (plain.length === 0) {
+      const buckets = new Map<string, SpendPayment[]>();
+      for (const payment of nonced) {
+        const bucket = buckets.get(payment.authNonce!) || [];
+        bucket.push(payment);
+        buckets.set(payment.authNonce!, bucket);
+      }
+      for (const bucket of buckets.values()) {
+        const seen = inspectSpendMembers(bucket);
+        if (seen.conflict && !fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+        if (seen.payerGap && !gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
+        addSpend(spendMap, bucket[0]);
+      }
+      continue;
+    }
+    if (nonced.length === 0) {
+      const seen = inspectSpendMembers(plain);
+      if (seen.conflict && !fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+      if (seen.payerGap && !gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
+      addSpend(spendMap, plain[0]);
+      continue;
+    }
+    const buckets = new Map<string, SpendPayment[]>();
+    for (const payment of nonced) {
+      const bucket = buckets.get(payment.authNonce!) || [];
+      bucket.push(payment);
+      buckets.set(payment.authNonce!, bucket);
+    }
+    for (const bucket of buckets.values()) {
+      const seen = inspectSpendMembers(bucket);
+      if (seen.conflict && !fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+    }
+    const plainSeen = inspectSpendMembers(plain);
+    if (plainSeen.conflict && !fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
+    addSpend(spendMap, members[0]);
+    if (!gap) gap = { exit: 2, reason: 'lineage_payment_nonce_mixed' };
   }
   const spend_by_asset = [...spendMap.values()]
     .sort((a, b) => a.chain_id.localeCompare(b.chain_id) || a.asset.localeCompare(b.asset))
