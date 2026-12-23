@@ -10,6 +10,7 @@ All notable changes to the Chit402 MCP server are documented here. This project 
 - `get_book_export`: read-only `GET /v1/agents/:agent_id/book/export?format=json`. Same session rule.
 - Reported OpenRouter rows appear only when the OpenRouter book was bound to the `agent_id` at creation. Unbound `orb_` books are not reachable by `agent_id` session in v1.
 - Committed `shared/book-read.mjs` holds the shared projection, strict validators, and `totals_by_trust` with zero MCP SDK or zod runtime imports.
+- Book-read tools reject a `CHIT402_BOOK_TOKEN` that is not a valid header value, never echo unknown input key names, and copy only allowlisted summary, coverage, and totals fields.
 
 ## 0.6.0
 

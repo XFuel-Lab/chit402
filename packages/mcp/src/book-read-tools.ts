@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpConfig } from './config.js';
 import { resolveBookToken } from './config.js';
-import { ok, fail, describeError } from './format.js';
+import { ok, fail } from './format.js';
 import {
   BOOK_ACCESS_REFUSED,
   formatBookExportText,
@@ -20,7 +20,13 @@ import {
   type BookExportInput,
   type WeeklyBookInput,
 } from './book-read-shared.js';
-import { HttpBookSource, bookSessionPresent, type BookSource } from './book-source.js';
+import {
+  BOOK_TOKEN_INVALID,
+  HttpBookSource,
+  bookSessionPresent,
+  bookTokenHeaderSafe,
+  type BookSource,
+} from './book-source.js';
 
 export const BOOK_READ_ANNOTATIONS = {
   readOnlyHint: true,
@@ -115,7 +121,9 @@ type ValidateToolInput = (
  */
 export function installBookReadValidation(server: McpServer): void {
   const host = server as unknown as { validateToolInput?: ValidateToolInput };
-  if (typeof host.validateToolInput !== 'function') return;
+  if (typeof host.validateToolInput !== 'function') {
+    throw new Error('book-read validation hook missing: validateToolInput');
+  }
   const original = host.validateToolInput.bind(server);
   host.validateToolInput = async (tool, args, toolName) => {
     if (toolName === 'get_weekly_book') {
@@ -140,6 +148,7 @@ export async function runWeeklyBook(
   const parsed = validateWeeklyBookInput(args ?? {});
   if (!parsed.ok) return fail(parsed.message);
   if (!bookSessionPresent(session)) return refuse();
+  if (!bookTokenHeaderSafe(session)) return fail(BOOK_TOKEN_INVALID);
   try {
     const result = await source.readWeekly(parsed.value);
     return finishBookRead(
@@ -148,8 +157,8 @@ export async function runWeeklyBook(
       (body) => projectWeeklyBook(body, parsed.value),
       formatWeeklyBookText,
     );
-  } catch (err) {
-    return fail(describeError(err));
+  } catch {
+    return fail('get_weekly_book request failed');
   }
 }
 
@@ -161,6 +170,7 @@ export async function runBookExport(
   const parsed = validateBookExportInput(args ?? {});
   if (!parsed.ok) return fail(parsed.message);
   if (!bookSessionPresent(session)) return refuse();
+  if (!bookTokenHeaderSafe(session)) return fail(BOOK_TOKEN_INVALID);
   try {
     const result = await source.exportJson(parsed.value);
     return finishBookRead(
@@ -169,8 +179,8 @@ export async function runBookExport(
       (body) => projectBookExport(body, parsed.value),
       formatBookExportText,
     );
-  } catch (err) {
-    return fail(describeError(err));
+  } catch {
+    return fail('get_book_export request failed');
   }
 }
 

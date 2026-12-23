@@ -55,6 +55,9 @@ export class HttpBookSource implements BookSource {
 
   async readWeekly(params: WeeklyBookInput): Promise<BookReadResult> {
     const session = this.session();
+    if (!bookTokenHeaderSafe(session)) {
+      throw new Error(BOOK_TOKEN_INVALID);
+    }
     const query = new URLSearchParams({
       view: 'weekly',
       from: params.from,
@@ -75,6 +78,9 @@ export class HttpBookSource implements BookSource {
 
   async exportJson(params: BookExportInput): Promise<BookReadResult> {
     const session = this.session();
+    if (!bookTokenHeaderSafe(session)) {
+      throw new Error(BOOK_TOKEN_INVALID);
+    }
     const query = new URLSearchParams({
       format: 'json',
       from: params.from,
@@ -94,3 +100,21 @@ export class HttpBookSource implements BookSource {
 export function bookSessionPresent(session: string | undefined = ''): boolean {
   return typeof session === 'string' && session.trim() !== '';
 }
+
+/**
+ * Fetch header values must be Latin-1 with no CR, LF, NUL, or other controls.
+ * A token that fails this check must never be passed to Headers or fetch.
+ */
+export function bookTokenHeaderSafe(session: string): boolean {
+  if (typeof session !== 'string' || session === '') return false;
+  for (let i = 0; i < session.length; i++) {
+    const code = session.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+    if (code >= 0x80 && code <= 0x9f) return false;
+    if (code > 0xff) return false;
+  }
+  return true;
+}
+
+export const BOOK_TOKEN_INVALID =
+  'book_token_invalid: CHIT402_BOOK_TOKEN is not a valid header value';

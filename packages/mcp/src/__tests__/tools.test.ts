@@ -94,6 +94,9 @@ function captureTools(
       handlers.set(name, handler);
       defs.set(name, def);
     },
+    async validateToolInput(_tool: unknown, args: unknown) {
+      return args;
+    },
   };
   const fullConfig: McpConfig = {
     apiUrl: 'https://api.chit402.com',

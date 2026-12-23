@@ -155,7 +155,7 @@ function unknownKeyMessage(key: string): string {
   if (key === 'budget') return 'budget is not allowed in tool arguments';
   if (key === 'cap') return 'cap is not allowed in tool arguments';
   if (key === 'Y') return 'Y is not allowed in tool arguments';
-  return `${key} is not an allowed input`;
+  return 'unknown key is not an allowed input';
 }
 
 function rejectUnknownKeys(args: Record<string, unknown>, allowed: readonly string[]): ValidationErr | null {
@@ -465,6 +465,105 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined;
 }
 
+function payeeOf(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+const SUMMARY_KEYS = Object.freeze([
+  'from',
+  'to',
+  'spend_atomic',
+  'payments',
+  'vendors_paid',
+  'receipts',
+  'receipts_verified',
+  'verified_percent',
+  'payees_distinct',
+  'payees_unlabeled',
+  'payees_new',
+  'payees_repeat',
+  'owed_count',
+  'owed_atomic',
+  'owed_amount_unavailable_count',
+  'blocked_count',
+]);
+
+const TOP_PAYEE_KEYS = Object.freeze(['spend_atomic', 'payments', 'nano_payments']);
+
+const COVERAGE_KEYS = Object.freeze([
+  'schema',
+  'payload_version',
+  'book_id',
+  'order',
+  'row_commitment',
+  'enumerated_count',
+  'universe_count',
+  'enumerated_hash',
+  'universe_hash',
+  'hash_covers',
+  'complete',
+  'truncated',
+  'empty_reason',
+  'omitted_by_policy_count',
+  'filtered_out_count',
+  'subject_task_id',
+  'subject_in_universe',
+  'proves',
+  'does_not_prove',
+]);
+
+const COVERAGE_SCOPE_KEYS = Object.freeze(['book_id', 'from', 'to', 'limit']);
+const COVERAGE_FILTER_KEYS = Object.freeze(['evidence', 'intent_id']);
+const TOTALS_KEYS = Object.freeze(['count', 'usdc_sum']);
+const RAIL_TOTAL_KEYS = Object.freeze(['count', 'amount']);
+
+function pickKeys(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(source, key)) out[key] = source[key];
+  }
+  return out;
+}
+
+function projectTopPayees(value: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) continue;
+    const row = pickKeys(item, TOP_PAYEE_KEYS);
+    row.payee = payeeOf(item.payee);
+    out.push(row);
+  }
+  return out;
+}
+
+function projectCoverage(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  const coverage = pickKeys(value, COVERAGE_KEYS);
+  if (isPlainObject(value.scope)) {
+    const scope = pickKeys(value.scope, COVERAGE_SCOPE_KEYS);
+    if (isPlainObject(value.scope.filters)) {
+      scope.filters = pickKeys(value.scope.filters, COVERAGE_FILTER_KEYS);
+    }
+    coverage.scope = scope;
+  }
+  return coverage;
+}
+
+function projectTotals(value: unknown): Record<string, unknown> {
+  if (!isPlainObject(value)) return { count: 0, usdc_sum: '0', by_rail: {} };
+  const totals = pickKeys(value, TOTALS_KEYS);
+  const byRail: Record<string, unknown> = {};
+  if (isPlainObject(value.by_rail)) {
+    for (const [rail, entry] of Object.entries(value.by_rail)) {
+      if (!isPlainObject(entry)) continue;
+      byRail[rail] = pickKeys(entry, RAIL_TOTAL_KEYS);
+    }
+  }
+  totals.by_rail = byRail;
+  return totals;
+}
+
 export function projectWeeklyEntry(row: Record<string, unknown>): Record<string, unknown> {
   const trust = projectTrust(row);
   const payment = paymentOf(row);
@@ -492,7 +591,7 @@ export function projectWeeklyEntry(row: Record<string, unknown>): Record<string,
         ? { model: optionalString(route.model) || optionalString(row.model) }
         : {}),
     },
-    payee: row.payee ?? null,
+    payee: payeeOf(row.payee),
     verify_url: row.verify_url ?? null,
   };
   if (trust.provider_match) projected.provider_match = trust.provider_match;
@@ -546,7 +645,11 @@ function capsOf(body: Record<string, unknown>): Record<string, unknown> {
 }
 
 function summaryOf(body: Record<string, unknown>, from: string, to: string): Record<string, unknown> {
-  const summary = isPlainObject(body.summary) ? { ...body.summary } : {};
+  const source = isPlainObject(body.summary) ? body.summary : {};
+  const summary = pickKeys(source, SUMMARY_KEYS);
+  if (Object.prototype.hasOwnProperty.call(source, 'top_payees')) {
+    summary.top_payees = projectTopPayees(source.top_payees);
+  }
   if (summary.from == null) summary.from = from;
   if (summary.to == null) summary.to = to;
   return summary;
@@ -590,8 +693,8 @@ export function projectBookExport(
     agent_id: input.agent_id,
     exported_at: body.exported_at ?? null,
     row_count: rows.length,
-    coverage,
-    totals: isPlainObject(body.totals) ? body.totals : { count: 0, usdc_sum: '0', by_rail: {} },
+    coverage: projectCoverage(coverage),
+    totals: projectTotals(body.totals),
     totals_by_trust: totalsByTrust(sourceRows, truncated),
     rows,
     rows_truncated: truncated,

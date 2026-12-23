@@ -55,6 +55,9 @@ test('the nine tools are the whole surface; board tools are not registered', () 
     registerTool(name: string) {
       names.add(name);
     },
+    async validateToolInput(_tool: unknown, args: unknown) {
+      return args;
+    },
   } as never, { client: {} as XFuelClient, config });
   assert.deepEqual([...names].sort(), [...CORE_TOOLS].sort());
   assert.equal(names.has('create_board_post'), false);

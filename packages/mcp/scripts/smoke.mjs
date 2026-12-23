@@ -45,6 +45,9 @@ const fakeServer = {
     handlers.set(name, handler);
     defs.set(name, def);
   },
+  async validateToolInput(_tool, args) {
+    return args;
+  },
 };
 
 const { config } = parseArgs([]);
