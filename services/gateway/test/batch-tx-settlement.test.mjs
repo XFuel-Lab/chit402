@@ -3375,3 +3375,69 @@ test('reserveSettlement rejects a second owner while the auth lease is live', ()
   assert.equal(store.txReserved.has(composite), false);
   assert.equal(store.authReserved.get('auth-race')?.owner, 'owner-a');
 });
+
+test('paid sibling receipts close their own settle rows from payment.auth_nonce', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger, recordSettleBookRow, recordCollectedSpend } = await import('../src/usage-settled.js');
+    const { AgentRegistry } = await import('../src/agent-registry.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordSettleBookRow({
+      taskId: 'close-sib-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N1,
+    });
+    const second = await recordSettleBookRow({
+      taskId: 'close-sib-2', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N2,
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.ok(first.entry);
+    assert.ok(second.entry);
+    assert.equal(first.entry.fulfillment_closed === true, false);
+    assert.equal(second.entry.fulfillment_closed === true, false);
+
+    const closeFirst = await recordCollectedSpend({
+      task_id: 'close-sib-1',
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000', auth_nonce: N1 },
+    }, { ledger, registry, agentId: first.agent_id, closeSettle: true });
+    const closeSecond = await recordCollectedSpend({
+      task_id: 'close-sib-2',
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000', auth_nonce: N2 },
+    }, { ledger, registry, agentId: second.agent_id, closeSettle: true });
+    assert.equal(closeFirst.ok, true, JSON.stringify(closeFirst));
+    assert.equal(closeSecond.ok, true, JSON.stringify(closeSecond));
+    assert.equal(closeFirst.idempotent_replay, false);
+    assert.equal(closeSecond.idempotent_replay, false);
+    assert.ok(closeFirst.entry);
+    assert.ok(closeSecond.entry);
+    assert.equal(closeFirst.entry.task_id, 'close-sib-1');
+    assert.equal(closeSecond.entry.task_id, 'close-sib-2');
+    assert.equal(closeFirst.entry.fulfillment_closed, true);
+    assert.equal(closeSecond.entry.fulfillment_closed, true);
+    assert.equal(ledger.findByTask('close-sib-1')?.fulfillment_closed, true);
+    assert.equal(ledger.findByTask('close-sib-2')?.fulfillment_closed, true);
+  });
+});
+
+test('house anchor confirmation pairs identical sibling transfers by authorization nonce', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = (nonce) => ({
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce: String(nonce).replace(/^0x/, ''),
+  });
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf(N1)), true);
+    assert.equal(sameTransfer(receipt, leaf(N2)), true);
+    assert.equal(sameTransfer(receipt, leaf(`0x${'33'.repeat(32)}`)), false);
+    assert.equal(sameTransfer(receipt, { ...leaf(N1), nonce: null }), false);
+  });
+  await withFlag(null, () => {
+    assert.equal(sameTransfer(receipt, leaf(N1)), false);
+    assert.equal(sameTransfer(singleReceipt(), leaf(N1)), true);
+  });
+});

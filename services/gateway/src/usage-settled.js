@@ -638,7 +638,10 @@ function rowBookNonce(row) {
 }
 
 function receiptBookNonce(receipt) {
-  return bookAuthNonce(receipt?.auth_nonce);
+  const paymentNonce = batchTxSettlementEnabled()
+    ? bookAuthNonce(receipt?.payment?.auth_nonce)
+    : null;
+  return paymentNonce || bookAuthNonce(receipt?.auth_nonce);
 }
 
 function paymentRefNonceKey(refKey, nonce) {
