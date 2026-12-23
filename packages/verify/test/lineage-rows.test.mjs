@@ -2129,6 +2129,19 @@ test('standalone --lineage evaluates identity flags and fails closed on an inval
   assert.equal(rowsHuman.status, 0, rowsHuman.stdout + rowsHuman.stderr);
   assert.match(rowsHuman.stdout, /Identity rows: not checked \(no receipt to join\)/);
   assert.doesNotMatch(rowsHuman.stdout, /signatures and bindings checked/);
+
+  const invalidRows = writeTemp('standalone-bad-rows.json', [{ schema: 'x402.identity_row.v1' }]);
+  const invalidRowsHuman = runCli(['--lineage', okFile, '--offline', '--identity-rows', invalidRows]);
+  assert.equal(invalidRowsHuman.status, 1, invalidRowsHuman.stdout + invalidRowsHuman.stderr);
+  assert.match(invalidRowsHuman.stdout, /INVALID/);
+  assert.match(invalidRowsHuman.stdout, /Identity rows: INVALID \(invalid_row_schema\)/);
+  assert.match(invalidRowsHuman.stdout, /Identity row: INVALID \(invalid_row_schema\)/);
+  assert.doesNotMatch(invalidRowsHuman.stdout, /signatures and bindings checked/);
+  assert.doesNotMatch(invalidRowsHuman.stdout, /informational only/);
+
+  assert.match(badPolicyHuman.stdout, /Identity row: INVALID \(invalid_policy\)/);
+  assert.doesNotMatch(badPolicyHuman.stdout, /signatures and bindings checked/);
+  assert.doesNotMatch(badPolicyHuman.stdout, /informational only/);
 });
 
 test('standalone lineage and identity exit and reason precedence', () => {
@@ -2358,6 +2371,177 @@ test('shared payment keys deduplicate or fail closed on conflict', async () => {
   });
   assert.equal(missingPayer.exit_code, 2, JSON.stringify(missingPayer));
   assert.equal(missingPayer.reason, 'lineage_payment_payer_not_checkable');
+});
+
+test('shared payment keys stay order-independent and keep later distinct spend', async () => {
+  const s = scene();
+  const otherPayer = `0x${'22'.repeat(20)}`;
+  const sharedTx = `0x${'aa'.repeat(32)}`;
+  const sharedRef = `base:${sharedTx}`;
+  const thirdTask = 'xfuel-00000000-0000-4000-8000-0000000000a3';
+  const thirdRow = '33'.repeat(32);
+  const thirdHash = receiptLeafHash(thirdTask, thirdRow);
+  const shellClaims = (taskId, leaf, issued, ref = sharedRef, gross = '2000') => ({
+    attested_at: '2024-06-01T00:03:00.000Z',
+    iss: 'chit402',
+    issued_at: issued,
+    log: { epoch: 1, leaf_hash: leaf, leaf_index: 0 },
+    payment: {
+      asset: USDC.toLowerCase(),
+      gross_amount: gross,
+      payee: `0x${'33'.repeat(20)}`,
+      rail: 'usdc',
+      ref,
+      settled_amount: gross,
+    },
+    task_id: taskId,
+  });
+  const shellOf = (taskId, leaf, issued, ref, gross) => ({
+    schema: 'chit402.receipt_shell.v1',
+    task_id: taskId,
+    issued_at: issued,
+    public_attestation: { jws: signBytes(publicReceiptPayload(shellClaims(taskId, leaf, issued, ref, gross)), 'chit402-public-receipt+jwt', s.key) },
+    inclusion: { leaf_hash: leaf },
+  });
+  const holderOf = (taskId, rowHash, payer, ref = sharedRef, gross = '2000') => holder({
+    key: s.key,
+    taskId,
+    rowHash,
+    ref,
+    gross,
+    payer,
+    iat: IAT + 10,
+  });
+  const edgeOf = (id, parentHash, childHash, parentTask, childTask) => sealEdge(edgeBody({
+    edgeId: id,
+    parentHash,
+    childHash,
+    parentTask,
+    childTask,
+    parentPay: null,
+    childPay: null,
+  }), s.key);
+
+  const parentShell = shellOf(s.parentTask, s.parentHash, '2024-06-01T00:01:00.000Z');
+  const childP1 = holderOf(s.childTask, '22'.repeat(32), PAYER);
+  const thirdP2 = holderOf(thirdTask, thirdRow, otherPayer);
+  const parentP1 = holderOf(s.parentTask, '11'.repeat(32), PAYER);
+  const childShell = shellOf(s.childTask, s.childHash, '2024-06-01T00:02:00.000Z');
+
+  const shellThenP1ThenP2 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('0123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('1123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(shellThenP1ThenP2.exit_code, 1, JSON.stringify(shellThenP1ThenP2));
+  assert.equal(shellThenP1ThenP2.reason, 'lineage_payment_conflict');
+
+  const p1ThenShellThenP2 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(childShell, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('2123456789abcdef0123456789abcdef', s.parentHash, thirdHash, s.parentTask, thirdTask),
+        edgeOf('3123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(p1ThenShellThenP2.exit_code, 1, JSON.stringify(p1ThenShellThenP2));
+  assert.equal(p1ThenShellThenP2.reason, 'lineage_payment_conflict');
+
+  const starShellRoot = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash), wrap(thirdP2, thirdHash)],
+      edges: [
+        edgeOf('4123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('5123456789abcdef0123456789abcdef', s.parentHash, thirdHash, s.parentTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(starShellRoot.exit_code, 1, JSON.stringify(starShellRoot));
+  assert.equal(starShellRoot.reason, 'lineage_payment_conflict');
+
+  const shellThenP1 = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentShell, s.parentHash), wrap(childP1, s.childHash)],
+      edges: [edgeOf('6123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(shellThenP1.exit_code, 2, JSON.stringify(shellThenP1));
+  assert.equal(shellThenP1.reason, 'lineage_payment_payer_not_checkable');
+
+  const p1ThenShell = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(childShell, s.childHash)],
+      edges: [edgeOf('7123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(p1ThenShell.exit_code, 2, JSON.stringify(p1ThenShell));
+  assert.equal(p1ThenShell.reason, 'lineage_payment_payer_not_checkable');
+
+  const distinctTx = `0x${'bb'.repeat(32)}`;
+  const dupChild = holderOf(s.childTask, '22'.repeat(32), PAYER);
+  const distinctThird = holderOf(thirdTask, thirdRow, PAYER, `base:${distinctTx}`, '3000');
+  const dupDupDistinct = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(dupChild, s.childHash), wrap(distinctThird, thirdHash)],
+      edges: [
+        edgeOf('8123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask),
+        edgeOf('9123456789abcdef0123456789abcdef', s.childHash, thirdHash, s.childTask, thirdTask),
+      ],
+    }),
+    history: s.history,
+  });
+  assert.equal(dupDupDistinct.exit_code, 0, JSON.stringify(dupDupDistinct));
+  assert.equal(dupDupDistinct.verified_receipt_count, 3);
+  assert.equal(dupDupDistinct.spend_by_asset.length, 1);
+  assert.equal(dupDupDistinct.spend_by_asset[0].total_gross_atomic, '5000');
+  assert.equal(dupDupDistinct.spend_by_asset[0].receipt_count, 2);
+
+  const sepoliaChild = holderOf(s.childTask, '22'.repeat(32), PAYER, `base-sepolia:${sharedTx}`);
+  const twoChains = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(parentP1, s.parentHash), wrap(sepoliaChild, s.childHash)],
+      edges: [edgeOf('a123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(twoChains.exit_code, 0, JSON.stringify(twoChains));
+  assert.equal(twoChains.spend_by_asset.length, 2);
+  assert.deepEqual(twoChains.spend_by_asset.map((row) => row.chain_id), ['eip155:8453', 'eip155:84532']);
+  assert.equal(twoChains.spend_by_asset[0].receipt_count, 1);
+  assert.equal(twoChains.spend_by_asset[1].receipt_count, 1);
+  assert.equal(twoChains.spend_by_asset.reduce((n, row) => n + row.receipt_count, 0), 2);
+
+  const paddedParent = holderOf(s.parentTask, '11'.repeat(32), PAYER, sharedRef, '02000');
+  const plainChild = holderOf(s.childTask, '22'.repeat(32), PAYER, sharedRef, '2000');
+  const paddedGross = await run({
+    bundle: bundle({
+      root: s.parentHash,
+      receipts: [wrap(paddedParent, s.parentHash), wrap(plainChild, s.childHash)],
+      edges: [edgeOf('b123456789abcdef0123456789abcdef', s.parentHash, s.childHash, s.parentTask, s.childTask)],
+    }),
+    history: s.history,
+  });
+  assert.equal(paddedGross.exit_code, 0, JSON.stringify(paddedGross));
+  assert.equal(paddedGross.spend_by_asset.length, 1);
+  assert.equal(paddedGross.spend_by_asset[0].receipt_count, 1);
+  assert.equal(BigInt(paddedGross.spend_by_asset[0].total_gross_atomic), 2000n);
 });
 
 test('lineage branch matrix for schema, trust, payment, and head shapes', async () => {

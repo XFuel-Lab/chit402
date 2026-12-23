@@ -1363,7 +1363,13 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
   if (anomalies.length && !gap) gap = { exit: 2, reason: 'lineage_order_anomaly' };
 
   const spendMap = new Map<string, { chain_id: string; asset: string; total: bigint; count: number }>();
-  const seenSpend = new Map<string, { asset: string; gross: string; payer: string | null }>();
+  const seenSpend = new Map<string, {
+    asset: string;
+    gross: string;
+    payers: Set<string>;
+    hasNullPayer: boolean;
+    count: number;
+  }>();
   for (const hash of reach) {
     const node = nodes.get(hash);
     if (!node?.verified || !node.payment?.chainId || !node.payment.asset || node.payment.gross == null) continue;
@@ -1377,20 +1383,26 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
           if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
           continue;
         }
-        if (priorPay.payer == null || node.payment.payer == null) {
-          if (!gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
-          continue;
-        }
-        if (priorPay.payer !== node.payment.payer) {
+        if (node.payment.payer != null) priorPay.payers.add(node.payment.payer);
+        else priorPay.hasNullPayer = true;
+        priorPay.count += 1;
+        if (priorPay.payers.size > 1) {
           if (!fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
           continue;
         }
+        if (priorPay.hasNullPayer) {
+          if (!gap) gap = { exit: 2, reason: 'lineage_payment_payer_not_checkable' };
+        }
         continue;
       }
+      const payers = new Set<string>();
+      if (node.payment.payer != null) payers.add(node.payment.payer);
       seenSpend.set(spendId, {
         asset: node.payment.asset,
         gross: node.payment.gross,
-        payer: node.payment.payer,
+        payers,
+        hasNullPayer: node.payment.payer == null,
+        count: 1,
       });
     }
     const key = `${node.payment.chainId}\n${node.payment.asset}`;

@@ -540,7 +540,9 @@ async function runStandaloneLineage(input: {
   console.log(headline);
   if (identity) {
     if (identity.mode === 'informational') {
-      if (identity.result === 'not_checked' && identity.receipt_join === 'unavailable') {
+      if (identity.result === 'invalid') {
+        console.log(`Identity rows: INVALID (${identity.reason})`);
+      } else if (identity.result === 'not_checked' && identity.receipt_join === 'unavailable') {
         console.log('Identity rows: not checked (no receipt to join)');
       } else {
         console.log('Identity rows: informational only (signatures and bindings checked; no policy applied)');
