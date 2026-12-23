@@ -3441,3 +3441,225 @@ test('house anchor confirmation pairs identical sibling transfers by authorizati
     assert.equal(sameTransfer(singleReceipt(), leaf(N1)), true);
   });
 });
+
+test('flag-off recordCollectedSpend ignores payment.auth_nonce and replays the bare ref', async () => {
+  await withFlag(null, async () => {
+    const { UsageSettledLedger, recordCollectedSpend } = await import('../src/usage-settled.js');
+    const { AgentRegistry } = await import('../src/agent-registry.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordCollectedSpend({
+      task_id: 'off-nonce-1',
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000', auth_nonce: N1 },
+    }, { ledger, registry, agentId: 1, payer: PAYER });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.ok(first.entry);
+    assert.equal(first.entry.auth_nonce == null, true);
+    const second = await recordCollectedSpend({
+      task_id: 'off-nonce-2',
+      payment: { rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000', auth_nonce: N2 },
+    }, { ledger, registry, agentId: 1, payer: PAYER });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.duplicate, true);
+    assert.equal(second.idempotent_replay, true);
+    assert.ok(second.entry);
+    assert.equal(second.entry.task_id, 'off-nonce-1');
+    assert.equal(ledger.entries.filter((row) => row.payment_ref === `base:${TX}`).length, 1);
+  });
+});
+
+test('flag-on recordCollectedSpend canonicalizes payment.auth_nonce and ignores a malformed nonce', async () => {
+  await withFlag('true', async () => {
+    const { UsageSettledLedger, recordSettleBookRow, recordCollectedSpend } = await import('../src/usage-settled.js');
+    const { AgentRegistry } = await import('../src/agent-registry.js');
+    const ledger = new UsageSettledLedger({ persist: false });
+    const registry = new AgentRegistry();
+    const first = await recordSettleBookRow({
+      taskId: 'canon-1', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N1,
+    });
+    const second = await recordSettleBookRow({
+      taskId: 'canon-2', paymentRef: `base:${TX}`, amount: '2000', payer: PAYER,
+      model: 'xfuel/auto', ledger, registry, authNonce: N2,
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.ok(first.entry);
+    assert.ok(second.entry);
+    assert.equal(first.entry.auth_nonce, N1);
+    assert.equal(second.entry.auth_nonce, N2);
+
+    const upper = await recordCollectedSpend({
+      task_id: 'canon-upper',
+      payment: {
+        rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000',
+        auth_nonce: `0x${N2.slice(2).toUpperCase()}`,
+      },
+    }, { ledger, registry, agentId: second.agent_id, payer: PAYER });
+    assert.equal(upper.ok, true, JSON.stringify(upper));
+    assert.equal(upper.duplicate, true);
+    assert.ok(upper.entry);
+    assert.equal(upper.entry.task_id, 'canon-2');
+    assert.equal(ledger.entries.filter((row) => row.payment_ref === `base:${TX}`).length, 2);
+
+    const malformed = await recordCollectedSpend({
+      task_id: 'canon-bad',
+      auth_nonce: N2,
+      payment: {
+        rail: 'usdc', collected: true, ref: `base:${TX}`, amount: '2000',
+        auth_nonce: '0x1234',
+      },
+    }, { ledger, registry, agentId: second.agent_id, payer: PAYER });
+    assert.equal(malformed.ok, true, JSON.stringify(malformed));
+    assert.equal(malformed.duplicate, true);
+    assert.ok(malformed.entry);
+    assert.equal(malformed.entry.task_id, 'canon-2');
+    assert.equal(ledger.entries.filter((row) => row.payment_ref === `base:${TX}`).length, 2);
+  });
+});
+
+test('house anchor confirmation accepts a 0x-prefixed leaf nonce', async () => {
+  const { sameTransfer } = await import('../src/v13-anchor-scheduler.js');
+  const receipt = batchIdentical();
+  const leaf = (nonce) => ({
+    token: USDC,
+    from: PAYER,
+    to: HOUSE,
+    value: 2000n,
+    nonce,
+  });
+  await withFlag('true', () => {
+    assert.equal(sameTransfer(receipt, leaf(N1)), true);
+    assert.equal(sameTransfer(receipt, leaf(N2)), true);
+    assert.equal(sameTransfer(receipt, leaf(N1.slice(2))), true);
+    assert.equal(sameTransfer(receipt, leaf(`0x${'33'.repeat(32)}`)), false);
+  });
+});
+
+test('reorg restamp resolves identical sibling transfers by leaf nonce', async () => {
+  const { chmodSync, mkdirSync, rmSync } = await import('node:fs');
+  const { LAYOUT, encodeLine } = await import('../../../packages/cs2-core/line/index.mjs');
+  const { SAMPLE } = await import('../../../packages/cs2-core/line/sample.mjs');
+  const { acceptCoreLine } = await import('../../chit-sealer/lines.js');
+  const { bookLeaf, openIntake, readIntakeLeaves, updateLeaf } = await import('../../chit-store/intake.js');
+  const { openStore } = await import('../../chit-store/store.js');
+  const { runAnchorTick } = await import('../src/v13-anchor-scheduler.js');
+  const { resetHouseState, setV13Runtime } = await import('../src/v13-issue.js');
+
+  const root = mkdtempSync(path.join(tmpdir(), 'chit-batch-reorg-'));
+  const book = {
+    id: 'aa'.repeat(32),
+    token: 'test-house-token-1',
+    bookPk: new Uint8Array(32).fill(7),
+    wallets: [PAYER],
+  };
+  const store = openStore(path.join(root, 'store'), { books: [book] });
+  chmodSync(store.dir, 0o700);
+  const caller = { bookId: book.id, token: book.token };
+  const bare = (value) => String(value).toLowerCase().replace(/^0x/, '');
+  const lineFor = (nonce, localLogIndex, salt) => {
+    const encoded = encodeLine({
+      payment: {
+        ...SAMPLE.payment,
+        blockHash: 'ee'.repeat(32),
+        blockNumber: 16,
+        txIndex: 0,
+        localLogIndex,
+        txHash: bare(TX),
+        token: bare(USDC),
+        from: bare(PAYER),
+        to: bare(HOUSE),
+        authorizer: bare(PAYER),
+        nonce: bare(nonce),
+        value: '2000',
+        saltP: salt,
+      },
+      content: { ...SAMPLE.content, sellerKeyId: '00'.repeat(32), saltC: salt.replace(/^../, '63') },
+      sigma: { alg: 1, sigma: `${'00'.repeat(31)}01${'00'.repeat(31)}01` },
+    });
+    assert.equal(encoded.ok, true, encoded.reason);
+    const line = new Uint8Array(encoded.line);
+    line.fill(0, LAYOUT.sigma, LAYOUT.sigma + LAYOUT.sigmaBytes);
+    return line;
+  };
+
+  await withFlag('true', async () => {
+    resetHouseState();
+    setV13Runtime({ store, caller });
+    try {
+      const intake = openIntake(store.dir);
+      const firstRef = 'a1'.repeat(80);
+      const secondRef = 'b2'.repeat(80);
+      const bookedFirst = bookLeaf(intake, {
+        paymentRef: firstRef, line: lineFor(N1, 1, '51'.repeat(32)), caller, txHash: bare(TX),
+      });
+      const bookedSecond = bookLeaf(intake, {
+        paymentRef: secondRef, line: lineFor(N2, 3, '52'.repeat(32)), caller, txHash: bare(TX),
+      });
+      assert.equal(bookedFirst.ok, true, JSON.stringify(bookedFirst));
+      assert.equal(bookedSecond.ok, true, JSON.stringify(bookedSecond));
+      updateLeaf(store.dir, firstRef, (target) => { target.state = 'reorged'; });
+      updateLeaf(store.dir, secondRef, (target) => { target.state = 'reorged'; });
+
+      const receipt = batchIdentical();
+      const newHash = `0x${'cd'.repeat(32)}`;
+      const anchorDir = path.join(root, 'anchor');
+      mkdirSync(anchorDir, { recursive: true, mode: 0o700 });
+      const rpcResult = (result) => {
+        const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result });
+        return { ok: true, text: async () => text, json: async () => JSON.parse(text) };
+      };
+      await runAnchorTick({
+        dir: anchorDir,
+        env: {},
+        log() {},
+        lookup: Object.assign(async () => ({ ok: true }), { testStub: true }),
+        broadcaster: { async prepare() {} },
+        sealer: {
+          clock: () => Date.now(),
+          store: { dir: store.dir },
+          state: { commits: [] },
+        },
+        rpc: {
+          urls: ['http://127.0.0.1:9'],
+          timeoutMs: 2000,
+          fetchImpl: async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            if (body.method === 'eth_getTransactionReceipt') {
+              return rpcResult({
+                ...receipt,
+                blockNumber: '0x13',
+                blockHash: newHash,
+                transactionIndex: '0x2',
+              });
+            }
+            if (body.method === 'eth_getBlockByHash') {
+              return rpcResult({ hash: newHash, timestamp: '0x6553f100' });
+            }
+            return rpcResult(null);
+          },
+        },
+      });
+
+      const leaves = readIntakeLeaves(store.dir).leaves;
+      const first = leaves.find((row) => row && row.paymentRef === firstRef);
+      const second = leaves.find((row) => row && row.paymentRef === secondRef);
+      assert.ok(first);
+      assert.ok(second);
+      assert.equal(first.state, 'pending_anchor');
+      assert.equal(second.state, 'pending_anchor');
+      const firstLine = acceptCoreLine(Uint8Array.from(Buffer.from(first.line, 'hex')));
+      const secondLine = acceptCoreLine(Uint8Array.from(Buffer.from(second.line, 'hex')));
+      assert.equal(firstLine.ok, true);
+      assert.equal(secondLine.ok, true);
+      assert.equal(Number(firstLine.payment.localLogIndex), 1);
+      assert.equal(Number(secondLine.payment.localLogIndex), 3);
+      assert.equal(Buffer.from(firstLine.payment.nonce).toString('hex'), bare(N1));
+      assert.equal(Buffer.from(secondLine.payment.nonce).toString('hex'), bare(N2));
+    } finally {
+      setV13Runtime(null);
+      resetHouseState();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
