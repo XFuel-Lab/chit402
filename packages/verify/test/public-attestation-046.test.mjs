@@ -526,7 +526,7 @@ test('no POST leaves loopback and every GET is a log read', async () => {
   assert.match(process.env.BASE_RPC_URL, /^http:\/\/127\.0\.0\.1:/);
 });
 
-test('Base only: a signed Solana attestation is exit 2, a forged one exit 1', async () => {
+test('a signed Solana attestation is checked on chain; a forged one is exit 1', async () => {
   resetWorld();
   const sol = baseClaims({
     payment: {
@@ -536,7 +536,9 @@ test('Base only: a signed Solana attestation is exit 2, a forged one exit 1', as
     },
   });
   const v = await run({ ...shellFor(attest(key, sol)), chain: 'solana', pay_to: null, payment_tx: null, asset: null });
-  expectExit(v, 2, 'public_rail_unsupported');
+  // This mock speaks Base JSON-RPC, so the Solana getTransaction is unchecked.
+  expectExit(v, 2, 'payer_unchecked');
+  assert.notEqual(v.reason, 'public_rail_unsupported');
   expectExit(await run({ ...shellFor(attest(stranger, sol)) }), 1, 'key untrusted');
 });
 

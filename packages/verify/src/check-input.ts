@@ -93,7 +93,7 @@ import {
   verifyPublicAttestationTrust,
   type PublicReceiptClaims,
 } from './public-attestation.js';
-import { truncateAddress, verifyPublicBasePayment } from './public-payment.js';
+import { truncateAddress, verifyPublicPayment } from './public-payment.js';
 import { keyForKid, verifyFixedHeadEip712 } from './eip712.js';
 
 export const RECEIPT_ID_RE = /^(chit|xfuel)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -588,6 +588,8 @@ export interface PublicShellOptions {
   origin?: string | null;
   publicInput?: boolean;
   rpcUrl?: string;
+  /** Solana JSON-RPC for a `solana:` public shell. Falls back to `rpcUrl`. */
+  solanaRpcUrl?: string;
   trustedKids?: readonly string[];
 }
 
@@ -641,14 +643,21 @@ function shellFieldMismatch(shell: Record<string, unknown>, claims: PublicReceip
   if (!eqId('task_id')) return 'task_id';
   if (!eqId('receipt_id')) return 'receipt_id';
   const pay = claims.payment;
-  const txHash = pay.ref.slice('base:'.length);
+  const solana = pay.ref.startsWith('solana:');
+  const txHash = solana ? pay.ref.slice('solana:'.length) : pay.ref.slice('base:'.length);
   const checks: Array<[string, (value: unknown) => boolean]> = [
     ['amount_gross', (v) => String(v) === pay.gross_amount],
     ['amount_settled', (v) => String(v) === pay.settled_amount],
-    ['pay_to', (v) => typeof v === 'string' && v.toLowerCase() === pay.payee.toLowerCase()],
-    ['payment_tx', (v) => typeof v === 'string' && v.toLowerCase().replace(/^base:/, '') === txHash],
-    ['chain', (v) => typeof v === 'string' && ['base', 'eip155:8453'].includes(v.toLowerCase())],
-    ['asset', (v) => typeof v === 'string' && (v.toLowerCase() === pay.asset.toLowerCase() || v.toUpperCase() === 'USDC')],
+    ['pay_to', (v) => typeof v === 'string' && (solana ? v === pay.payee : v.toLowerCase() === pay.payee.toLowerCase())],
+    ['payment_tx', (v) => typeof v === 'string' && (solana
+      ? v.replace(/^solana:/, '') === txHash
+      : v.toLowerCase().replace(/^base:/, '') === txHash)],
+    ['chain', (v) => typeof v === 'string' && (solana
+      ? (v.toLowerCase() === 'solana' || v.toLowerCase().startsWith('solana:'))
+      : ['base', 'eip155:8453'].includes(v.toLowerCase()))],
+    ['asset', (v) => typeof v === 'string' && (solana
+      ? (v === pay.asset || v.toUpperCase() === 'USDC')
+      : (v.toLowerCase() === pay.asset.toLowerCase() || v.toUpperCase() === 'USDC'))],
     ['issued_at', (v) => v === claims.issued_at],
   ];
   for (const [field, ok] of checks) {
@@ -915,9 +924,6 @@ export async function verifyPublicShell(
   }
   checks.signature = 'pass';
   checks.key_window = 'pass';
-  if (claims.payment.ref.startsWith('solana:')) {
-    return publicVerdict(opts, 'could_not_check', 'public_rail_unsupported', checks, null, null, null);
-  }
 
   // Subject binding: the id asked for, and every outer shell field, must
   // be the signed value. The outer fields are display only.
@@ -1001,12 +1007,14 @@ export async function verifyPublicShell(
   // On chain: the signed settled amount to the signed payee. A signed
   // payment.auth_nonce binds a batched EIP-3009 settlement to that
   // authorization; without it the legacy single-Transfer check applies.
-  const paid = await verifyPublicBasePayment({
+  // Solana public shells use the Solana RPC (`solanaRpcUrl`, then `rpcUrl`).
+  const solanaPay = claims.payment.ref.startsWith('solana:');
+  const paid = await verifyPublicPayment({
     ref: claims.payment.ref,
     asset: claims.payment.asset,
     payee: claims.payment.payee,
     settledAmount: claims.payment.settled_amount,
-    rpcUrl: opts.rpcUrl,
+    rpcUrl: solanaPay ? (opts.solanaRpcUrl || opts.rpcUrl) : opts.rpcUrl,
     authNonce: claims.payment.auth_nonce,
   });
   checks.payment_binding = paid.state;
@@ -1547,6 +1555,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       origin: receiptOrigin,
       publicInput,
       rpcUrl: options.rpcUrl,
+      solanaRpcUrl: options.solanaRpcUrl,
       trustedKids,
     });
     if (publicResult) {

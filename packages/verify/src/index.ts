@@ -3029,7 +3029,7 @@ export {
   sameReceiptId,
   type PublicReceiptClaims,
 } from './public-attestation.js';
-export { verifyPublicBasePayment } from './public-payment.js';
+export { verifyPublicBasePayment, verifyPublicSolanaPayment, verifyPublicPayment } from './public-payment.js';
 export {
   attachIdentityVerdict,
   buildVerifyVerdict,
