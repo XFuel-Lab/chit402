@@ -32,11 +32,24 @@ import { fromCaip2Network } from './x402-facilitator.js';
 import { normalizePaymentRef } from './payment-ref.js';
 import { payerBoundToAgent, verifyOwnerProof } from './owner-proof.js';
 import { sameEvmAddress } from './x402-flags.js';
+import { canonicalAuthNonce, pairedTransferIndex } from './x402-chain.js';
+import { buildSolanaForeignVerify } from './foreign-solana-verify.js';
 import {
   buildFulfillmentEnvelope,
   OutputCommitmentError,
   fulfillmentFieldsFromIngestBody,
 } from './fulfillment-receipt.js';
+
+export function instructionSpendKey(instructionIndex, innerInstructionIndex = null) {
+  if (typeof instructionIndex !== 'number' || !Number.isSafeInteger(instructionIndex) || instructionIndex < 0) {
+    return null;
+  }
+  if (innerInstructionIndex == null || innerInstructionIndex === '') return `ix:${instructionIndex}`;
+  if (typeof innerInstructionIndex !== 'number' || !Number.isSafeInteger(innerInstructionIndex) || innerInstructionIndex < 0) {
+    return null;
+  }
+  return `ix:${instructionIndex}:${innerInstructionIndex}`;
+}
 
 /** ERC-20 Transfer event topic (keccak256 of Transfer(address,address,uint256)) */
 const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
@@ -142,7 +155,119 @@ export function setForeignIngestVerifyForTests(fn) {
 
 export function resolveForeignIngestVerify(provider = null) {
   if (foreignIngestVerifyOverride) return foreignIngestVerifyOverride;
-  return buildOnChainVerify(provider);
+  const evm = buildOnChainVerify(provider);
+  const solana = buildSolanaForeignVerify();
+  if (!evm && !solana) return null;
+  return async function verifyForeignPayment(args) {
+    if (railFromNetwork(args?.network) === 'solana') {
+      if (!solana) throw new Error('Solana transfer verification not yet supported');
+      return solana(args);
+    }
+    if (!evm) throw new Error('EVM transfer verification unavailable');
+    return evm(args);
+  };
+}
+
+const FOREIGN_AUTH_NONCE_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * Canonical foreign EIP-3009 nonce, or a fail-closed parse result.
+ * Absent / empty stays on the un-nonced path.
+ */
+export function parseForeignAuthNonce(value) {
+  if (value == null || value === '') return { ok: true, nonce: null };
+  if (typeof value !== 'string' || !FOREIGN_AUTH_NONCE_RE.test(value)) {
+    return { ok: false, reason: 'malformed auth_nonce' };
+  }
+  return { ok: true, nonce: value.toLowerCase() };
+}
+
+/**
+ * Non-negative safe integer index, or a fail-closed parse result.
+ * Absent / empty is allowed unless `required` is set.
+ */
+export function parseSafeIndex(value, { required = false, field = 'instruction_index' } = {}) {
+  if (value == null || value === '') {
+    return required
+      ? { ok: false, reason: `${field} is required` }
+      : { ok: true, index: null };
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return { ok: false, reason: `malformed ${field}` };
+  }
+  return { ok: true, index: value };
+}
+
+function firstDefined(...values) {
+  for (const value of values) {
+    if (value != null && value !== '') return value;
+  }
+  return null;
+}
+
+/**
+ * Spend disambiguators from the ingest body / payment_response.
+ * Fail closed on malformed nonce or indices, and on inner without outer.
+ */
+export function parseForeignSpend(body = {}, paymentResponse = {}) {
+  const responseBody = body.payment_response || body.paymentResponse || {};
+  const nonceRaw = firstDefined(
+    paymentResponse.auth_nonce,
+    paymentResponse.authNonce,
+    responseBody.auth_nonce,
+    responseBody.authNonce,
+    body.auth_nonce,
+    body.authNonce,
+    body.payment?.auth_nonce,
+  );
+  const nonceParsed = parseForeignAuthNonce(nonceRaw);
+  if (!nonceParsed.ok) return nonceParsed;
+
+  const ixRaw = firstDefined(
+    paymentResponse.instruction_index,
+    paymentResponse.instructionIndex,
+    responseBody.instruction_index,
+    responseBody.instructionIndex,
+    body.instruction_index,
+    body.instructionIndex,
+  );
+  const innerRaw = firstDefined(
+    paymentResponse.inner_instruction_index,
+    paymentResponse.innerInstructionIndex,
+    responseBody.inner_instruction_index,
+    responseBody.innerInstructionIndex,
+    body.inner_instruction_index,
+    body.innerInstructionIndex,
+  );
+  const ixParsed = parseSafeIndex(ixRaw, { field: 'instruction_index' });
+  if (!ixParsed.ok) return ixParsed;
+  const innerParsed = parseSafeIndex(innerRaw, { field: 'inner_instruction_index' });
+  if (!innerParsed.ok) return innerParsed;
+  if (innerParsed.index != null && ixParsed.index == null) {
+    return { ok: false, reason: 'inner_instruction_index requires instruction_index' };
+  }
+  if (nonceParsed.nonce && (ixParsed.index != null || innerParsed.index != null)) {
+    return { ok: false, reason: 'auth_nonce and instruction_index cannot be combined' };
+  }
+  return {
+    ok: true,
+    authNonce: nonceParsed.nonce,
+    instructionIndex: ixParsed.index,
+    innerInstructionIndex: innerParsed.index,
+    spendKey: nonceParsed.nonce || instructionSpendKey(ixParsed.index, innerParsed.index),
+  };
+}
+
+function feePayerFromVerification(verification, claimedPayer) {
+  const raw = verification?.feePayer || verification?.fee_payer || null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.trim();
+}
+
+function sameParty(a, b) {
+  if (a == null || b == null) return false;
+  if (sameEvmAddress(a, b)) return true;
+  return String(a) === String(b);
 }
 
 /**
@@ -188,12 +313,18 @@ export function buildOnChainVerify(provider = null) {
     return null;
   }
 
-  return async function verifyUsdcTransfer({ paymentRef, payer, amount, payTo, network }) {
+  return async function verifyUsdcTransfer({
+    paymentRef, payer, amount, payTo, network, authNonce = null,
+    instructionIndex = null, innerInstructionIndex = null,
+  }) {
     if (!paymentRef) {
       return { valid: false, reason: 'paymentRef required' };
     }
     if (!payer || !payTo || amount == null) {
       return { valid: false, reason: 'payer, payTo, and amount are required' };
+    }
+    if (instructionIndex != null || innerInstructionIndex != null) {
+      return { valid: false, reason: 'instruction_index_not_evm' };
     }
 
     if (!isEvmNetwork(network)) {
@@ -234,6 +365,50 @@ export function buildOnChainVerify(provider = null) {
     const expectedTo = String(payTo).toLowerCase();
     const usdcLower = usdcAddress.toLowerCase();
 
+    let feePayer = null;
+    if (typeof p.getTransaction === 'function') {
+      try {
+        const tx = await p.getTransaction(txHash);
+        if (tx?.from) feePayer = String(tx.from).toLowerCase();
+      } catch {
+        feePayer = null;
+      }
+    }
+
+    if (authNonce != null && authNonce !== '') {
+      const nonce = canonicalAuthNonce(
+        typeof authNonce === 'string' && /^[0-9a-fA-F]{64}$/.test(authNonce)
+          ? `0x${authNonce}`
+          : authNonce,
+      );
+      if (!nonce) return { valid: false, reason: 'malformed_auth_nonce' };
+      const paired = pairedTransferIndex(receipt.logs || [], {
+        authNonce: nonce,
+        token: usdcAddress,
+        from: payer,
+        to: payTo,
+      });
+      if (paired == null) return { valid: false, reason: 'no_matching_transfer' };
+      const log = (receipt.logs || [])[paired];
+      if (!log || log.topics?.length < 3) return { valid: false, reason: 'no_matching_transfer' };
+      let value;
+      try { value = BigInt(log.data || '0'); } catch { return { valid: false, reason: 'no_matching_transfer' }; }
+      if (value < expectedAmount) return { valid: false, reason: 'underpaid' };
+      const from = '0x' + log.topics[1].slice(26).toLowerCase();
+      const to = '0x' + log.topics[2].slice(26).toLowerCase();
+      return {
+        valid: true,
+        txHash,
+        blockNumber: receipt.blockNumber,
+        verifiedAmount: value.toString(),
+        payer: from,
+        payTo: to,
+        logIndex: log.logIndex != null ? Number(log.logIndex) : paired,
+        authNonce: nonce,
+        feePayer,
+      };
+    }
+
     const matches = [];
     let logIndex = 0;
     for (const log of receipt.logs || []) {
@@ -269,6 +444,7 @@ export function buildOnChainVerify(provider = null) {
       payer: matches[0].from,
       payTo: matches[0].to,
       logIndex: matches[0].logIndex,
+      feePayer,
     };
   };
 }
@@ -1033,6 +1209,16 @@ export async function ingestForeignX402(body = {}, {
     };
   }
 
+  const spend = parseForeignSpend(body, paymentResponse);
+  if (!spend.ok) {
+    return {
+      ok: false,
+      status: 400,
+      error: spend.reason?.includes('auth_nonce') ? 'invalid_auth_nonce' : 'invalid_instruction_index',
+      message: spend.reason,
+    };
+  }
+
   // Build payment ref and determine rail. v2 CAIP-2 (`eip155:8453`) becomes `base`
   // so the ref stays `base:0x…` and on-chain verify can read the hash.
   const network = bookNetwork(paymentResponse.network || paymentRequired.network || 'base');
@@ -1048,6 +1234,25 @@ export async function ingestForeignX402(body = {}, {
   }
   const paymentRef = `${network}:${paymentResponse.tx}`;
   const rail = railFromNetwork(network);
+
+  // Spend keys are rail-specific. A Solana nonce or a Base instruction index
+  // would otherwise book the same transfer again under a distinct key.
+  if (rail === 'solana' && spend.authNonce) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_auth_nonce',
+      message: 'auth_nonce is not a Solana spend key',
+    };
+  }
+  if (rail !== 'solana' && (spend.instructionIndex != null || spend.innerInstructionIndex != null)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_instruction_index',
+      message: 'instruction_index is not a Base spend key',
+    };
+  }
 
   // The stamp challenge is the unpaid probe. Verify and payer binding run
   // after it, and nothing is written until the on-chain payer is this agent.
@@ -1071,6 +1276,9 @@ export async function ingestForeignX402(body = {}, {
       amount: needsChainAmount ? '1' : paymentRequired.amount,
       payTo: paymentRequired.payTo,
       network,
+      authNonce: spend.authNonce,
+      instructionIndex: spend.instructionIndex,
+      innerInstructionIndex: spend.innerInstructionIndex,
     });
   } catch (err) {
     logger.warn({ err: err.message }, 'foreign-x402: verification threw — rejecting (fail closed)');
@@ -1078,6 +1286,23 @@ export async function ingestForeignX402(body = {}, {
   }
 
   if (!verification || verification.valid !== true) {
+    return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+  }
+  if (spend.authNonce) {
+    const echoed = verification.authNonce ?? verification.auth_nonce ?? null;
+    if (echoed != null) {
+      const confirmed = parseForeignAuthNonce(echoed);
+      if (!confirmed.ok || confirmed.nonce !== spend.authNonce) {
+        return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+      }
+    }
+  }
+  if (spend.instructionIndex != null && verification.instructionIndex != null
+    && verification.instructionIndex !== spend.instructionIndex) {
+    return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+  }
+  if (spend.innerInstructionIndex != null && verification.innerInstructionIndex != null
+    && verification.innerInstructionIndex !== spend.innerInstructionIndex) {
     return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
   }
 
@@ -1104,11 +1329,13 @@ export async function ingestForeignX402(body = {}, {
     }
   }
 
-  const logKey = verification.logIndex != null ? `${norm.key}#${verification.logIndex}` : null;
+  const logKey = !spend.spendKey && verification.logIndex != null ? `${norm.key}#${verification.logIndex}` : null;
   if (ledger && typeof ledger.findByRef === 'function') {
-    const existing = ledger.findByRef(paymentRef)
-      || ledger.findByRef(norm.key)
-      || (logKey ? ledger.findByRef(logKey) : null);
+    const existing = spend.spendKey
+      ? (ledger.findByRef(paymentRef, spend.spendKey) || ledger.findByRef(norm.key, spend.spendKey))
+      : (ledger.findByRef(paymentRef)
+        || ledger.findByRef(norm.key)
+        || (logKey ? ledger.findByRef(logKey) : null));
     if (existing) {
       return afterStamp(409, 'duplicate_ref', 'duplicate_ref', 'This payment reference is already in the book');
     }
@@ -1129,6 +1356,13 @@ export async function ingestForeignX402(body = {}, {
   const taskId = generateForeignTaskId();
 
   // Build the foreign receipt with correct rail for network
+  const feePayer = feePayerFromVerification(verification, onChainPayer);
+  const paymentExtra = {};
+  if (spend.authNonce) paymentExtra.auth_nonce = spend.authNonce;
+  if (spend.instructionIndex != null) paymentExtra.instruction_index = spend.instructionIndex;
+  if (spend.innerInstructionIndex != null) paymentExtra.inner_instruction_index = spend.innerInstructionIndex;
+  if (feePayer) paymentExtra.fee_payer = feePayer;
+
   const receipt = await buildForeignReceipt({
     taskId,
     paymentRequired,
@@ -1138,7 +1372,9 @@ export async function ingestForeignX402(body = {}, {
     fulfillmentMeta,
     fingerprint,
     agentId: id,
+    paymentExtra: Object.keys(paymentExtra).length > 0 ? paymentExtra : null,
   });
+  if (spend.authNonce) receipt.auth_nonce = spend.authNonce;
   receipt.stamp = stampFields(stamp);
 
   // Append to ledger — this is the nullification; ledger dedupes by payment.ref
@@ -1187,6 +1423,10 @@ export async function ingestForeignX402(body = {}, {
         rail,
         amount: paymentRequired.amount,
         ...(paymentRequired.max_amount ? { max_amount: String(paymentRequired.max_amount) } : {}),
+        ...(spend.authNonce ? { auth_nonce: spend.authNonce } : {}),
+        ...(spend.instructionIndex != null ? { instruction_index: spend.instructionIndex } : {}),
+        ...(spend.innerInstructionIndex != null ? { inner_instruction_index: spend.innerInstructionIndex } : {}),
+        ...(feePayer && !sameParty(feePayer, onChainPayer) ? { fee_payer: feePayer } : {}),
         collected: true,
       },
       route: {
@@ -1517,4 +1757,7 @@ export default {
   resetBaseProvider,
   railFromNetwork,
   isEvmNetwork,
+  parseForeignAuthNonce,
+  parseSafeIndex,
+  parseForeignSpend,
 };

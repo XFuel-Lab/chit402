@@ -370,11 +370,11 @@ test('A-T10 v13 issuance files are unchanged', () => {
     ],
     remember: [
       sliceBetween(settled, '_rememberLoaded(row) {', '_forget(row) {'),
-      '0de49b5dca38bdedf96a28aa00f38c9c370da56183a45b792859da8a5f3d01fa',
+      'e33711afc08bdecb407aefc071d725b8d5c4d9c48f46a0cae7a03bc799656834',
     ],
     append: [
       sliceBetween(settled, 'async append(receipt, {', '_applyArrival(entry, ingressReceipt) {'),
-      '82ceb3aa5cf99406e4a139ae27e4d6418da9cd4192a918eee5198d3bac9a1ce0',
+      '578baabada52d6eb84131346e0fdba7bd61492379e0623a939c8863de21344ce',
     ],
   };
   for (const [name, [text, pin]] of Object.entries(slices)) {

@@ -637,11 +637,54 @@ function rowBookNonce(row) {
   return bookAuthNonce(row?.auth_nonce);
 }
 
+function bookSafeIndex(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** Composite Solana spend suffix `ix:<n>` or `ix:<n>:<inner>`, or null. */
+export function instructionSpendKey(instructionIndex, innerInstructionIndex = null) {
+  const ix = bookSafeIndex(instructionIndex);
+  if (ix == null) return null;
+  if (innerInstructionIndex == null || innerInstructionIndex === '') return `ix:${ix}`;
+  const inner = bookSafeIndex(innerInstructionIndex);
+  if (inner == null) return null;
+  return `ix:${ix}:${inner}`;
+}
+
+function rowInstructionSpend(row) {
+  return instructionSpendKey(row?.instruction_index, row?.inner_instruction_index);
+}
+
+function rowBookSpend(row) {
+  return rowBookNonce(row) || rowInstructionSpend(row);
+}
+
 function receiptBookNonce(receipt) {
   const paymentNonce = batchTxSettlementEnabled()
     ? bookAuthNonce(receipt?.payment?.auth_nonce)
     : null;
   return paymentNonce || bookAuthNonce(receipt?.auth_nonce);
+}
+
+function receiptInstructionSpend(receipt) {
+  const fromPayment = instructionSpendKey(
+    receipt?.payment?.instruction_index,
+    receipt?.payment?.inner_instruction_index,
+  );
+  if (fromPayment) return fromPayment;
+  return instructionSpendKey(receipt?.instruction_index, receipt?.inner_instruction_index);
+}
+
+function receiptBookSpend(receipt) {
+  return receiptBookNonce(receipt) || receiptInstructionSpend(receipt);
+}
+
+function bookSpendKey(value) {
+  if (value == null || value === '') return null;
+  const nonce = bookAuthNonce(value);
+  if (nonce) return nonce;
+  if (typeof value !== 'string') return null;
+  return /^ix:(?:0|[1-9][0-9]*)(?::(?:0|[1-9][0-9]*))?$/.test(value) ? value : null;
 }
 
 function paymentRefNonceKey(refKey, nonce) {
@@ -650,8 +693,8 @@ function paymentRefNonceKey(refKey, nonce) {
 
 function paymentRefConflict(prior, row) {
   if (!prior || prior === row) return false;
-  const a = rowBookNonce(prior);
-  const b = rowBookNonce(row);
+  const a = rowBookSpend(prior);
+  const b = rowBookSpend(row);
   if (a && b && a !== b) return false;
   return true;
 }
@@ -662,7 +705,7 @@ function paymentRefPrior(byRef, key, nonce) {
   if (keyed) return keyed;
   if (!nonce) return byRef.get(key) || null;
   const bare = byRef.get(key);
-  if (bare && !rowBookNonce(bare)) return bare;
+  if (bare && !rowBookSpend(bare)) return bare;
   return null;
 }
 
@@ -682,7 +725,7 @@ function indexRowPaymentRef(ledger, row) {
   const raw = String(row.payment_ref);
   const norm = paymentRefIndexKey(raw);
   const key = norm || raw;
-  const nonce = rowBookNonce(row);
+  const nonce = rowBookSpend(row);
   const indexKey = paymentRefNonceKey(key, nonce);
   const prior = paymentRefPrior(ledger.byRef, key, nonce);
   if (prior && prior !== row && paymentRefConflict(prior, row)) {
@@ -1170,7 +1213,7 @@ export class UsageSettledLedger {
       const raw = String(row.payment_ref);
       const norm = paymentRefIndexKey(raw);
       const key = norm || raw;
-      const nonce = rowBookNonce(row);
+      const nonce = rowBookSpend(row);
       const indexKey = paymentRefNonceKey(key, nonce);
       const prior = paymentRefPrior(this.byRef, key, nonce);
       if (prior && prior !== row && paymentRefConflict(prior, row)) {
@@ -1227,7 +1270,7 @@ export class UsageSettledLedger {
       const raw = String(row.payment_ref);
       const norm = paymentRefIndexKey(raw);
       const key = norm || raw;
-      const nonce = rowBookNonce(row);
+      const nonce = rowBookSpend(row);
       const indexKey = paymentRefNonceKey(key, nonce);
       if (this.byRef.get(indexKey) === row) this.byRef.delete(indexKey);
       if (nonce) {
@@ -1317,13 +1360,13 @@ export class UsageSettledLedger {
 
   findByRef(paymentRef, authNonce = undefined) {
     const raw = String(paymentRef);
-    const nonce = bookAuthNonce(authNonce);
+    const nonce = bookSpendKey(authNonce);
     const lookup = (ref) => {
       if (nonce) {
         const keyed = this.byRef.get(paymentRefNonceKey(ref, nonce));
         if (keyed) return keyed;
         const bare = this.byRef.get(ref);
-        if (bare && !rowBookNonce(bare)) return bare;
+        if (bare && !rowBookSpend(bare)) return bare;
         return null;
       }
       return this.byRef.get(ref) || null;
@@ -1439,8 +1482,9 @@ export class UsageSettledLedger {
 
     const taskId = String(receipt.task_id);
     const paymentRef = String(receipt.payment.ref);
-    const bookNonce = receiptBookNonce(receipt);
-    if (this.findByRef(paymentRef, bookNonce)) {
+    const bookSpend = receiptBookSpend(receipt);
+    const bookNonce = bookAuthNonce(bookSpend);
+    if (this.findByRef(paymentRef, bookSpend)) {
       return { ok: false, reason: 'duplicate payment.ref', code: 'duplicate_ref' };
     }
     if (this.byTask.has(taskId)) {
@@ -1462,6 +1506,15 @@ export class UsageSettledLedger {
       agent_id: id,
       collected: true,
       ...(bookNonce ? { auth_nonce: bookNonce } : {}),
+      ...(bookSafeIndex(receipt.payment?.instruction_index) != null
+        ? { instruction_index: bookSafeIndex(receipt.payment.instruction_index) }
+        : {}),
+      ...(bookSafeIndex(receipt.payment?.inner_instruction_index) != null
+        ? { inner_instruction_index: bookSafeIndex(receipt.payment.inner_instruction_index) }
+        : {}),
+      ...(typeof receipt.payment?.fee_payer === 'string' && receipt.payment.fee_payer.trim()
+        ? { fee_payer: receipt.payment.fee_payer.trim() }
+        : {}),
       evidence: BOOK_EVIDENCE.COLLECTED,
       arrival_status: arrivalConfirmed ? ARRIVAL_STATUS.CONFIRMED : null,
       ingress_receipt: arrivalConfirmed ? ingress : null,
