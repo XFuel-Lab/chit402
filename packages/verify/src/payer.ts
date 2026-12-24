@@ -9,6 +9,15 @@ import {
   type SolanaPayerVerification,
   type SolanaRpcFetcher,
 } from './solana-payer.js';
+import {
+  inspectReceiptTransferIx,
+  transferIxFromPayment,
+  verifySolanaTransferIxOnline,
+  TRANSFER_IX_OFFLINE_LABEL,
+  type SolanaFinalizedFetcher,
+  type SolanaTransferIx,
+} from './solana-transfer-ix.js';
+import { isOffline } from './offline.js';
 
 export type PayerRail = 'base' | 'solana' | 'unknown';
 
@@ -28,9 +37,11 @@ export interface ReceiptPayerClaims {
   payment?: {
     ref?: string | null;
     gross_amount?: string | null;
+    settled_amount?: string | null;
     payee?: string | null;
     asset?: string | null;
     rail?: string | null;
+    transfer_ix?: unknown;
   } | null;
   caller_binding?: {
     payer_wallet?: string | null;
@@ -41,6 +52,7 @@ export interface VerifyPayerBindingOptions {
   rpcUrl?: string;
   solanaRpcUrl?: string;
   fetchSolanaTransaction?: SolanaRpcFetcher;
+  fetchSolanaTransactionFinalized?: SolanaFinalizedFetcher;
   fetchBaseReceipt?: BaseReceiptFetcher;
 }
 
@@ -60,19 +72,26 @@ export function decodeJwsPayload(jws: string): Record<string, unknown> | null {
 interface PaymentClaim {
   ref?: string | null;
   gross_amount?: string | null;
+  settled_amount?: string | null;
   payee?: string | null;
   asset?: string | null;
   rail?: string | null;
+  transfer_ix?: unknown;
 }
 
 function paymentClaims(payment: PaymentClaim | null | undefined): ReceiptPayerClaims['payment'] {
-  return {
+  const claims: NonNullable<ReceiptPayerClaims['payment']> = {
     ref: payment?.ref ?? null,
     gross_amount: payment?.gross_amount != null ? String(payment.gross_amount) : null,
+    settled_amount: payment?.settled_amount != null ? String(payment.settled_amount) : null,
     payee: payment?.payee ?? null,
     asset: payment?.asset ?? null,
     rail: payment?.rail ?? null,
   };
+  if (payment && Object.prototype.hasOwnProperty.call(payment, 'transfer_ix')) {
+    claims.transfer_ix = payment.transfer_ix;
+  }
+  return claims;
 }
 
 /**
@@ -107,7 +126,7 @@ export function receiptPayerClaimsFromEnvelope(receipt: {
   }
 
   return {
-    payment: { ref: null, gross_amount: null, payee: null, asset: null, rail: null },
+    payment: { ref: null, gross_amount: null, settled_amount: null, payee: null, asset: null, rail: null },
     caller_binding: null,
   };
 }
@@ -144,6 +163,54 @@ export async function verifyPayerBinding(
   }
   if (grossAmount == null || grossAmount === '') {
     return { checked: false, valid: false, rail, paymentRef, payerWallet, reason: 'no_gross_amount' };
+  }
+
+  const transferIx = transferIxFromPayment(claims.payment);
+  if (transferIx !== undefined) {
+    const inspected = inspectReceiptTransferIx({
+      paymentRef,
+      asset,
+      signedTransferIx: transferIx,
+      outerTransferIx: undefined,
+    });
+    if (!inspected.ok || !inspected.locator) {
+      return {
+        checked: true,
+        valid: false,
+        rail: rail === 'unknown' && typeof paymentRef === 'string' && paymentRef.startsWith('solana-devnet:') ? 'solana' : rail,
+        payerWallet,
+        paymentRef,
+        expectedAmount: grossAmount,
+        reason: inspected.reason || 'transfer_ix_malformed',
+      };
+    }
+    if (isOffline()) {
+      return {
+        checked: false,
+        valid: false,
+        rail: 'solana',
+        payerWallet,
+        paymentRef,
+        expectedAmount: grossAmount,
+        reason: TRANSFER_IX_OFFLINE_LABEL,
+      };
+    }
+    const chain = await verifySolanaTransferIxOnline({
+      paymentRef: paymentRef!,
+      locator: inspected.locator as SolanaTransferIx,
+      settledAmount: claims.payment?.settled_amount ?? grossAmount,
+      rpcUrl: options.solanaRpcUrl || options.rpcUrl,
+      fetchTransaction: options.fetchSolanaTransactionFinalized,
+    });
+    return {
+      checked: chain.checked,
+      valid: chain.valid,
+      rail: 'solana',
+      payerWallet,
+      paymentRef,
+      expectedAmount: claims.payment?.settled_amount ?? grossAmount,
+      reason: chain.reason ?? undefined,
+    };
   }
 
   if (rail === 'solana') {
@@ -222,6 +289,7 @@ const PAYER_MISMATCH = [
   /^payer_mismatch:/,
   /^transaction_reverted$/,
   /^transaction_failed$/,
+  /^transfer_ix_/,
 ];
 
 export function payerCheckOutcome(input: {
@@ -230,6 +298,9 @@ export function payerCheckOutcome(input: {
 }): PayerCheckOutcome {
   if (input.valid === true) return 'pass';
   const reason = input.reason || '';
+  if (reason === 'transfer_ix_signed_not_chain_checked' || reason === 'transfer_ix_inner_instructions_missing') {
+    return 'unchecked';
+  }
   if (PAYER_MISMATCH.some((pattern) => pattern.test(reason))) return 'fail';
   return 'unchecked';
 }

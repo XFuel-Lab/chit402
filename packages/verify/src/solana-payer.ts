@@ -50,6 +50,24 @@ export interface SolanaRpcGetTransactionResult {
       owner?: string;
       uiTokenAmount?: { amount: string };
     }>;
+    innerInstructions?: Array<{
+      index: number;
+      instructions: Array<{
+        program?: string;
+        programId?: string;
+        programIdIndex?: number;
+        accounts?: Array<string | number>;
+        data?: string;
+        parsed?: {
+          type?: string;
+          info?: Record<string, unknown>;
+        };
+      }>;
+    }> | null;
+    loadedAddresses?: {
+      writable?: string[];
+      readonly?: string[];
+    } | null;
   } | null;
   transaction?: {
     message?: {
@@ -57,6 +75,9 @@ export interface SolanaRpcGetTransactionResult {
       instructions?: Array<{
         program?: string;
         programId?: string;
+        programIdIndex?: number;
+        accounts?: Array<string | number>;
+        data?: string;
         parsed?: {
           type?: string;
           info?: Record<string, unknown>;
@@ -257,6 +278,31 @@ export async function fetchSolanaTransaction(
     const result = await jsonRpc(url, 'getTransaction', [
       signature,
       { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+    ], signal ?? owned?.signal);
+    if (result == null) return null;
+    if (typeof result !== 'object') throw new Error('rpc_error: solana transaction was not an object');
+    return result as SolanaRpcGetTransactionResult;
+  } finally {
+    owned?.cancel();
+  }
+}
+
+/**
+ * Finalized jsonParsed getTransaction for a holder `payment.transfer_ix` check.
+ * Existing payer checks keep `fetchSolanaTransaction` and its RPC options.
+ */
+export async function fetchSolanaTransactionFinalized(
+  signature: string,
+  rpcUrl?: string,
+  signal?: AbortSignal,
+): Promise<SolanaRpcGetTransactionResult | null> {
+  assertOnline('solana-payer');
+  const url = resolveRpcUrl(rpcUrl);
+  const owned = signal ? null : openRpcDeadline(SOLANA_RPC_TIMEOUT_MS);
+  try {
+    const result = await jsonRpc(url, 'getTransaction', [
+      signature,
+      { encoding: 'jsonParsed', commitment: 'finalized', maxSupportedTransactionVersion: 0 },
     ], signal ?? owned?.signal);
     if (result == null) return null;
     if (typeof result !== 'object') throw new Error('rpc_error: solana transaction was not an object');

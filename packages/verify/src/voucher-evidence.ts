@@ -1,0 +1,682 @@
+/**
+ * PayAI / x402 `batch-settlement` voucher-channel evidence.
+ *
+ * Canonical spend key: `(network, "voucher", channel_id, signed_max_claimable)`.
+ * Offline checks never report `VERIFIED_PUBLIC`. An unswept voucher is
+ * `VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED`.
+ */
+
+import { jsonRpc } from './rpc-deadline.js';
+import { assertOnline, isOffline } from './offline.js';
+import { ERC20_TRANSFER_TOPIC, BASE_RPC_URL } from './base-payer.js';
+import { SOLANA_RPC_URL, fetchSolanaTransactionFinalized, type SolanaRpcGetTransactionResult } from './solana-payer.js';
+import { solanaTransferAccountKeys } from './solana-transfer-ix.js';
+import { prepareExternalText } from './v13/json-keys.js';
+
+export const VOUCHER_EVIDENCE_SCHEMA = 'chit402.voucher_evidence.v1';
+export const VOUCHER_OFFLINE_LABEL = 'VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED';
+
+const CANONICAL_AMOUNT = /^(0|[1-9][0-9]*)$/;
+const EVM_CHANNEL = /^0x[0-9a-f]{64}$/;
+const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
+const EVM_TX = /^0x[0-9a-fA-F]{64}$/;
+const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const SOL_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
+const MAX_BYTES = 2 * 1024 * 1024;
+
+export interface CanonicalVoucherKey {
+  network: string;
+  kind: 'voucher';
+  channel_id: string;
+  signed_max_claimable: string;
+}
+
+export interface NormalizedVoucher {
+  ok: true;
+  key: CanonicalVoucherKey;
+  payer: string | null;
+  recipient: string | null;
+  asset: string | null;
+}
+
+export interface NormalizeFailure {
+  ok: false;
+  reason: string;
+}
+
+export type NormalizeResult = NormalizedVoucher | NormalizeFailure;
+
+export interface VoucherEvidenceReport {
+  result: 'verified' | 'invalid' | 'could_not_check';
+  exit_code: 0 | 1 | 2;
+  reason: string | null;
+  label: string | null;
+  voucher_pending_total: string | null;
+  channels: Array<{
+    network: string;
+    channel_id: string;
+    latest_cumulative: string;
+    settled_delta: string;
+    pending: string;
+    payer: string;
+    recipient: string;
+    asset: string;
+  }>;
+}
+
+function plain(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function canonicalAmount(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value !== 'string' || !CANONICAL_AMOUNT.test(value)) return null;
+  return value;
+}
+
+function isEvmNetwork(network: string): boolean {
+  return network.startsWith('eip155:');
+}
+
+function isSvmNetwork(network: string): boolean {
+  return network.startsWith('solana:');
+}
+
+function canonicalChannelId(network: string, value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  if (isEvmNetwork(network)) {
+    const lower = value.toLowerCase();
+    return EVM_CHANNEL.test(lower) ? lower : null;
+  }
+  if (isSvmNetwork(network)) return BASE58.test(value) ? value : null;
+  return null;
+}
+
+function parseCommitment(value: unknown): { channel_id: string; signed_max_claimable: string } | null {
+  if (typeof value !== 'string') return null;
+  const split = value.lastIndexOf(':');
+  if (split <= 0 || split === value.length - 1) return null;
+  const channel_id = value.slice(0, split);
+  const signed_max_claimable = canonicalAmount(value.slice(split + 1));
+  if (!signed_max_claimable) return null;
+  return { channel_id, signed_max_claimable };
+}
+
+function readNetwork(input: Record<string, unknown>): string | null {
+  if (typeof input.network === 'string' && input.network.length > 0) return input.network;
+  return null;
+}
+
+function sourceAgrees(
+  current: { channel_id: string; signed_max_claimable: string } | null,
+  next: { channel_id: string; signed_max_claimable: string },
+): { channel_id: string; signed_max_claimable: string } | null {
+  if (!current) return next;
+  if (current.channel_id !== next.channel_id) return null;
+  if (current.signed_max_claimable !== next.signed_max_claimable) return null;
+  return current;
+}
+
+/**
+ * Normalize SVM `extra.commitmentId`, EVM `channelState` + `signedMaxClaimable`,
+ * a `voucher_commitment` reference, or a holder-supplied signed voucher.
+ * Every supplied source must agree after canonical formatting.
+ */
+export function normalizeVoucherClaim(input: unknown): NormalizeResult {
+  if (!plain(input)) return { ok: false, reason: 'voucher_malformed' };
+  if (plain(input.payment)) {
+    if (Object.prototype.hasOwnProperty.call(input.payment, 'ref') && input.payment.ref != null && input.payment.ref !== '') {
+      return { ok: false, reason: 'voucher_payment_ref_forbidden' };
+    }
+    if (Object.prototype.hasOwnProperty.call(input.payment, 'auth_nonce') && input.payment.auth_nonce != null && input.payment.auth_nonce !== '') {
+      return { ok: false, reason: 'voucher_auth_nonce_forbidden' };
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'ref') && input.ref != null && input.ref !== '') {
+    return { ok: false, reason: 'voucher_payment_ref_forbidden' };
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'auth_nonce') && input.auth_nonce != null && input.auth_nonce !== '') {
+    return { ok: false, reason: 'voucher_auth_nonce_forbidden' };
+  }
+
+  const extra = plain(input.extra) ? input.extra : null;
+  const channelState = plain(input.channelState)
+    ? input.channelState
+    : (extra && plain(extra.channelState) ? extra.channelState : null);
+  const voucherState = plain(input.voucherState)
+    ? input.voucherState
+    : (extra && plain(extra.voucherState) ? extra.voucherState : null);
+  const voucher = plain(input.voucher)
+    ? input.voucher
+    : (extra && plain(extra.voucher) ? extra.voucher : null);
+
+  const charged = input.chargedCumulativeAmount
+    ?? input.charged_cumulative_amount
+    ?? channelState?.chargedCumulativeAmount
+    ?? extra?.chargedCumulativeAmount;
+  const signedDirect = input.signedMaxClaimable
+    ?? input.signed_max_claimable
+    ?? channelState?.signedMaxClaimable
+    ?? voucherState?.signedMaxClaimable
+    ?? voucher?.maxClaimableAmount
+    ?? voucher?.signedMaxClaimable;
+
+  if (charged != null && signedDirect == null && extra?.commitmentId == null && input.commitmentId == null && input.reference == null && input.channel_id == null) {
+    return { ok: false, reason: 'voucher_charged_without_signed_max' };
+  }
+
+  const network = readNetwork(input);
+  if (!network || (!isEvmNetwork(network) && !isSvmNetwork(network))) {
+    return { ok: false, reason: 'voucher_network_invalid' };
+  }
+
+  let agreed: { channel_id: string; signed_max_claimable: string } | null = null;
+
+  const commitmentRaw = extra?.commitmentId ?? input.commitmentId ?? input.extra_commitmentId;
+  if (commitmentRaw != null) {
+    const parsed = parseCommitment(commitmentRaw);
+    if (!parsed) return { ok: false, reason: 'voucher_commitment_malformed' };
+    const channel = canonicalChannelId(network, parsed.channel_id);
+    if (!channel) return { ok: false, reason: 'voucher_channel_invalid' };
+    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: parsed.signed_max_claimable });
+    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+  }
+
+  const evmChannel = channelState?.channelId ?? input.channelId ?? input.channel_id;
+  const evmSigned = signedDirect;
+  if (evmChannel != null || evmSigned != null) {
+    if (evmChannel == null || evmSigned == null) {
+      if (charged != null && evmSigned == null) return { ok: false, reason: 'voucher_charged_without_signed_max' };
+      return { ok: false, reason: 'voucher_incomplete' };
+    }
+    const channel = canonicalChannelId(network, evmChannel);
+    const amount = canonicalAmount(evmSigned);
+    if (!channel || !amount) return { ok: false, reason: 'voucher_channel_invalid' };
+    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: amount });
+    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+  }
+
+  if (input.reference != null) {
+    if (!plain(input.reference)) return { ok: false, reason: 'voucher_reference_malformed' };
+    if (input.reference.type !== 'voucher_commitment') return { ok: false, reason: 'voucher_reference_malformed' };
+    if (input.reference.scheme != null && input.reference.scheme !== 'batch-settlement') {
+      return { ok: false, reason: 'voucher_reference_malformed' };
+    }
+    const parsed = parseCommitment(input.reference.value);
+    if (!parsed) return { ok: false, reason: 'voucher_commitment_malformed' };
+    const channel = canonicalChannelId(network, parsed.channel_id);
+    if (!channel) return { ok: false, reason: 'voucher_channel_invalid' };
+    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: parsed.signed_max_claimable });
+    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+  }
+
+  if (!agreed) {
+    if (charged != null) return { ok: false, reason: 'voucher_charged_without_signed_max' };
+    return { ok: false, reason: 'voucher_incomplete' };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(input, 'transaction')) {
+    const tx = input.transaction;
+    if (tx === '') {
+      // Empty transaction is the voucher-acceptance form; the commitment is required.
+    } else if (typeof tx === 'string' && tx.length > 0) {
+      return { ok: false, reason: 'voucher_transaction_forbidden' };
+    } else if (tx != null) {
+      return { ok: false, reason: 'voucher_transaction_forbidden' };
+    }
+  }
+
+  const payer = typeof input.payer === 'string' ? input.payer : null;
+  const recipient = typeof input.recipient === 'string'
+    ? input.recipient
+    : (typeof input.payee === 'string' ? input.payee : null);
+  const asset = typeof input.asset === 'string' ? input.asset : null;
+
+  return {
+    ok: true,
+    key: {
+      network,
+      kind: 'voucher',
+      channel_id: agreed.channel_id,
+      signed_max_claimable: agreed.signed_max_claimable,
+    },
+    payer,
+    recipient,
+    asset,
+  };
+}
+
+function rowKind(row: Record<string, unknown>): string | null {
+  if (typeof row.kind === 'string') return row.kind;
+  if (typeof row.type === 'string') return row.type;
+  return null;
+}
+
+function party(value: unknown, network: string): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  if (isEvmNetwork(network)) return EVM_ADDR.test(value) ? value.toLowerCase() : null;
+  return BASE58.test(value) ? value : null;
+}
+
+interface ChannelState {
+  network: string;
+  channel_id: string;
+  latest: bigint;
+  settled: bigint;
+  payer: string;
+  recipient: string;
+  asset: string;
+  lastWatermark: bigint;
+}
+
+export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEvidenceReport {
+  const fail = (reason: string): VoucherEvidenceReport => ({
+    result: 'invalid',
+    exit_code: 1,
+    reason,
+    label: null,
+    voucher_pending_total: null,
+    channels: [],
+  });
+  if (!plain(document) || document.schema !== VOUCHER_EVIDENCE_SCHEMA) return fail('voucher_schema_invalid');
+  if (!Array.isArray(document.rows)) return fail('voucher_schema_invalid');
+
+  const channels = new Map<string, ChannelState>();
+  const seenClaims = new Map<string, string>();
+
+  for (const raw of document.rows) {
+    if (!plain(raw)) return fail('voucher_row_malformed');
+    const kind = rowKind(raw);
+    if (kind === 'voucher_claim') {
+      if (typeof raw.transaction === 'string' && raw.transaction.length > 0) {
+        return fail('voucher_transaction_forbidden');
+      }
+      const normalized = normalizeVoucherClaim(raw);
+      if (!normalized.ok) return fail(normalized.reason);
+      const network = normalized.key.network;
+      const payer = party(normalized.payer ?? raw.payer, network);
+      const recipient = party(normalized.recipient ?? raw.recipient ?? raw.payee, network);
+      const asset = party(normalized.asset ?? raw.asset, network);
+      if (!payer || !recipient || !asset) return fail('voucher_party_invalid');
+      const channelKey = `${network}\n${normalized.key.channel_id}`;
+      const claimKey = `${network}\nvoucher\n${normalized.key.channel_id}\n${normalized.key.signed_max_claimable}`;
+      const fingerprint = JSON.stringify({
+        payer,
+        recipient,
+        asset,
+        signed_max_claimable: normalized.key.signed_max_claimable,
+        charged: canonicalAmount(raw.chargedCumulativeAmount ?? raw.charged_cumulative_amount) ?? null,
+      });
+      const priorClaim = seenClaims.get(claimKey);
+      if (priorClaim != null) {
+        if (priorClaim !== fingerprint) return fail('voucher_duplicate_conflict');
+        continue;
+      }
+      seenClaims.set(claimKey, fingerprint);
+
+      const amount = BigInt(normalized.key.signed_max_claimable);
+      const existing = channels.get(channelKey);
+      if (!existing) {
+        channels.set(channelKey, {
+          network,
+          channel_id: normalized.key.channel_id,
+          latest: amount,
+          settled: 0n,
+          payer,
+          recipient,
+          asset,
+          lastWatermark: 0n,
+        });
+        continue;
+      }
+      if (existing.payer !== payer || existing.recipient !== recipient || existing.asset !== asset) {
+        return fail('voucher_channel_party_conflict');
+      }
+      if (amount < existing.latest) return fail('voucher_cumulative_decreased');
+      existing.latest = amount;
+      continue;
+    }
+
+    if (kind === 'channel_sweep') {
+      const network = typeof raw.network === 'string' ? raw.network : '';
+      const channel = canonicalChannelId(network, raw.channel_id ?? raw.channelId);
+      if (!network || !channel) return fail('voucher_sweep_malformed');
+      const delta = canonicalAmount(raw.settled_delta ?? raw.settledDelta);
+      const before = canonicalAmount(raw.claimed_watermark_before ?? raw.claimedWatermarkBefore);
+      const after = canonicalAmount(raw.claimed_watermark_after ?? raw.claimedWatermarkAfter);
+      if (delta == null || before == null || after == null) return fail('voucher_sweep_malformed');
+      if (BigInt(after) - BigInt(before) !== BigInt(delta)) return fail('voucher_sweep_watermark_mismatch');
+      const channelKey = `${network}\n${channel}`;
+      const existing = channels.get(channelKey);
+      if (!existing) return fail('voucher_sweep_unknown_channel');
+      const payer = raw.payer != null ? party(raw.payer, network) : existing.payer;
+      const recipient = raw.recipient != null || raw.payee != null
+        ? party(raw.recipient ?? raw.payee, network)
+        : existing.recipient;
+      const asset = raw.asset != null ? party(raw.asset, network) : existing.asset;
+      if (!payer || !recipient || !asset) return fail('voucher_party_invalid');
+      if (existing.payer !== payer || existing.recipient !== recipient || existing.asset !== asset) {
+        return fail('voucher_channel_party_conflict');
+      }
+      if (BigInt(before) !== existing.lastWatermark && existing.settled !== 0n) {
+        return fail('voucher_sweep_watermark_mismatch');
+      }
+      if (BigInt(before) < existing.lastWatermark) return fail('voucher_sweep_watermark_mismatch');
+      existing.settled += BigInt(delta);
+      existing.lastWatermark = BigInt(after);
+      if (existing.settled > existing.latest) return fail('voucher_sweep_exceeds_claim');
+      continue;
+    }
+
+    return fail('voucher_row_kind_invalid');
+  }
+
+  let pendingTotal = 0n;
+  const out = [...channels.values()]
+    .sort((a, b) => a.network.localeCompare(b.network) || a.channel_id.localeCompare(b.channel_id))
+    .map((channel) => {
+      const pending = channel.latest - channel.settled;
+      pendingTotal += pending;
+      return {
+        network: channel.network,
+        channel_id: channel.channel_id,
+        latest_cumulative: channel.latest.toString(),
+        settled_delta: channel.settled.toString(),
+        pending: pending.toString(),
+        payer: channel.payer,
+        recipient: channel.recipient,
+        asset: channel.asset,
+      };
+    });
+
+  return {
+    result: 'verified',
+    exit_code: 0,
+    reason: null,
+    label: VOUCHER_OFFLINE_LABEL,
+    voucher_pending_total: pendingTotal.toString(),
+    channels: out,
+  };
+}
+
+export function parseVoucherEvidenceText(text: string): { ok: true; document: unknown } | { ok: false; reason: string } {
+  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) return { ok: false, reason: 'voucher_input_limit_exceeded' };
+  const prepared = prepareExternalText(text);
+  if (prepared.scan.duplicate || prepared.scan.loneSurrogate || prepared.scan.unscannable) {
+    return { ok: false, reason: 'voucher_unreadable' };
+  }
+  try {
+    return { ok: true, document: JSON.parse(prepared.text) as unknown };
+  } catch {
+    return { ok: false, reason: 'voucher_unreadable' };
+  }
+}
+
+function hexToBigInt(value: unknown): bigint | null {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) return null;
+  try {
+    return BigInt(value);
+  } catch {
+    return null;
+  }
+}
+
+function topicAddress(topic: unknown): string | null {
+  if (typeof topic !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(topic)) return null;
+  return `0x${topic.slice(26).toLowerCase()}`;
+}
+
+/** `settle(address,address)` — sweeps claimed funds. Claim-only calls are refused. */
+const EVM_SETTLE_SELECTOR = '0x9db32a8f';
+/** `claimWithSignature((bytes32,uint256)[],bytes)` — accounting only, no payout. */
+const EVM_CLAIM_SELECTOR = '0xeeb9dbea';
+
+function calldataAddress(input: string, index: number): string | null {
+  const start = 10 + index * 64;
+  if (input.length < start + 64) return null;
+  const word = input.slice(start, start + 64);
+  if (!/^[0-9a-fA-F]{64}$/.test(word)) return null;
+  return `0x${word.slice(24).toLowerCase()}`;
+}
+
+function evmCallKind(input: unknown): 'settle' | 'claim' | 'other' | 'missing' {
+  if (typeof input !== 'string' || input.length < 10) return 'missing';
+  const selector = input.slice(0, 10).toLowerCase();
+  if (selector === EVM_SETTLE_SELECTOR) return 'settle';
+  if (selector === EVM_CLAIM_SELECTOR) return 'claim';
+  return 'other';
+}
+
+function svmHasNamedInstruction(tx: SolanaRpcGetTransactionResult, name: string): boolean {
+  const needle = name.toLowerCase();
+  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
+  if (Array.isArray(logs) && logs.some((line) => typeof line === 'string' && line.toLowerCase().includes(`instruction: ${needle}`))) {
+    return true;
+  }
+  const tops = tx.transaction?.message?.instructions;
+  const groups = (tx.meta as { innerInstructions?: Array<{ instructions?: Array<{ parsed?: { type?: string } }> }> } | null)?.innerInstructions;
+  const lists = [
+    Array.isArray(tops) ? tops : [],
+    ...(Array.isArray(groups) ? groups.map((group) => group.instructions || []) : []),
+  ];
+  for (const list of lists) {
+    for (const ix of list) {
+      const parsed = ix && typeof ix === 'object' ? (ix as { parsed?: { type?: string } }).parsed : null;
+      if (parsed && typeof parsed.type === 'string' && parsed.type.toLowerCase() === needle) return true;
+    }
+  }
+  return false;
+}
+
+async function evmSweepPaid(input: {
+  tx: string;
+  asset: string;
+  recipient: string;
+  needed: bigint;
+  rpcUrl?: string;
+  fetchReceipt?: (tx: string, rpcUrl: string) => Promise<unknown>;
+  fetchTransaction?: (tx: string, rpcUrl: string) => Promise<unknown>;
+  fetchFinalizedBlock?: (rpcUrl: string) => Promise<unknown>;
+}): Promise<{ ok: true } | { ok: false; exit: 1 | 2; reason: string }> {
+  const url = input.rpcUrl || process.env.BASE_RPC_URL || BASE_RPC_URL;
+  let receipt: unknown;
+  let transaction: unknown;
+  let finalized: unknown;
+  try {
+    assertOnline('voucher-sweep');
+    const receiptFetch = input.fetchReceipt || ((tx, rpcUrl) => jsonRpc(rpcUrl, 'eth_getTransactionReceipt', [tx]));
+    const txFetch = input.fetchTransaction || ((tx, rpcUrl) => jsonRpc(rpcUrl, 'eth_getTransactionByHash', [tx]));
+    const blockFetch = input.fetchFinalizedBlock || ((rpcUrl) => jsonRpc(rpcUrl, 'eth_getBlockByNumber', ['finalized', false]));
+    receipt = await receiptFetch(input.tx, url);
+    transaction = await txFetch(input.tx, url);
+    finalized = await blockFetch(url);
+  } catch {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
+  }
+  if (receipt == null || typeof receipt !== 'object' || transaction == null || typeof transaction !== 'object') {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  if (finalized == null || typeof finalized !== 'object') {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  const row = receipt as { status?: unknown; logs?: unknown; blockNumber?: unknown };
+  const txRow = transaction as { input?: unknown };
+  const finalizedNumber = hexToBigInt((finalized as { number?: unknown }).number);
+  const receiptNumber = hexToBigInt(row.blockNumber);
+  if (finalizedNumber == null || receiptNumber == null) {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  if (receiptNumber > finalizedNumber) {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  if (row.status !== '0x1' && row.status !== 1 && row.status !== '1') {
+    return { ok: false, exit: 1, reason: 'voucher_sweep_tx_failed' };
+  }
+  const kind = evmCallKind(txRow.input);
+  if (kind === 'missing') return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  if (kind === 'claim') return { ok: false, exit: 1, reason: 'voucher_sweep_claim_only' };
+  if (kind !== 'settle') return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
+  const settleInput = String(txRow.input);
+  const settleRecipient = calldataAddress(settleInput, 0);
+  const settleAsset = calldataAddress(settleInput, 1);
+  if (settleRecipient !== input.recipient.toLowerCase() || settleAsset !== input.asset.toLowerCase()) {
+    return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+  }
+  if (!Array.isArray(row.logs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  let paid = 0n;
+  const asset = input.asset.toLowerCase();
+  const recipient = input.recipient.toLowerCase();
+  for (const log of row.logs) {
+    if (!plain(log) || typeof log.address !== 'string') continue;
+    if (log.address.toLowerCase() !== asset) continue;
+    const topics = Array.isArray(log.topics) ? log.topics : [];
+    if (String(topics[0] || '').toLowerCase() !== ERC20_TRANSFER_TOPIC) continue;
+    if (topicAddress(topics[2]) !== recipient) continue;
+    const amount = hexToBigInt(log.data);
+    if (amount == null) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    paid += amount;
+  }
+  if (paid < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+  return { ok: true };
+}
+
+function svmCredited(tx: SolanaRpcGetTransactionResult, recipient: string, mint: string): bigint {
+  const keys = solanaTransferAccountKeys(tx);
+  const pre = tx.meta?.preTokenBalances || [];
+  const post = tx.meta?.postTokenBalances || [];
+  let credited = 0n;
+  const indexes = new Set<number>();
+  for (const row of [...pre, ...post]) {
+    if (row.mint !== mint) continue;
+    if (row.owner === recipient || keys[row.accountIndex] === recipient) indexes.add(row.accountIndex);
+  }
+  for (const index of indexes) {
+    const before = pre.find((row) => row.accountIndex === index && row.mint === mint);
+    const after = post.find((row) => row.accountIndex === index && row.mint === mint);
+    const was = before?.uiTokenAmount?.amount && CANONICAL_AMOUNT.test(before.uiTokenAmount.amount)
+      ? BigInt(before.uiTokenAmount.amount) : 0n;
+    const now = after?.uiTokenAmount?.amount && CANONICAL_AMOUNT.test(after.uiTokenAmount.amount)
+      ? BigInt(after.uiTokenAmount.amount) : 0n;
+    if (now > was) credited += now - was;
+  }
+  return credited;
+}
+
+async function svmSweepPaid(input: {
+  tx: string;
+  asset: string;
+  recipient: string;
+  needed: bigint;
+  rpcUrl?: string;
+  fetchTransaction?: (signature: string, rpcUrl: string) => Promise<SolanaRpcGetTransactionResult | null>;
+}): Promise<{ ok: true } | { ok: false; exit: 1 | 2; reason: string }> {
+  const url = input.rpcUrl || process.env.SOLANA_RPC_URL || SOLANA_RPC_URL;
+  let tx: SolanaRpcGetTransactionResult | null;
+  try {
+    const fetcher = input.fetchTransaction || ((signature, rpcUrl) => fetchSolanaTransactionFinalized(signature, rpcUrl));
+    tx = await fetcher(input.tx, url);
+  } catch {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
+  }
+  if (!tx) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  if (tx.meta?.err != null) return { ok: false, exit: 1, reason: 'voucher_sweep_tx_failed' };
+  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
+  if (!Array.isArray(logs) && !svmHasNamedInstruction(tx, 'distribute')) {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  if (svmHasNamedInstruction(tx, 'claim') && !svmHasNamedInstruction(tx, 'distribute')) {
+    return { ok: false, exit: 1, reason: 'voucher_sweep_claim_only' };
+  }
+  if (!svmHasNamedInstruction(tx, 'distribute')) {
+    return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
+  }
+  const credited = svmCredited(tx, input.recipient, input.asset);
+  if (credited < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+  return { ok: true };
+}
+
+export async function evaluateVoucherEvidence(input: {
+  document: unknown;
+  offline?: boolean;
+  rpcUrl?: string;
+  solanaRpcUrl?: string;
+  fetchSolanaTransaction?: (signature: string, rpcUrl: string) => Promise<SolanaRpcGetTransactionResult | null>;
+  fetchEvmReceipt?: (tx: string, rpcUrl: string) => Promise<unknown>;
+  fetchEvmTransaction?: (tx: string, rpcUrl: string) => Promise<unknown>;
+  fetchFinalizedBlock?: (rpcUrl: string) => Promise<unknown>;
+}): Promise<VoucherEvidenceReport> {
+  const offline = evaluateVoucherEvidenceOffline(input.document);
+  if (offline.exit_code !== 0) return offline;
+  if (input.offline || isOffline()) {
+    return { ...offline, exit_code: 0, result: 'verified', label: VOUCHER_OFFLINE_LABEL };
+  }
+
+  const document = input.document as { rows: Array<Record<string, unknown>> };
+  const sweeps = document.rows.filter((row) => plain(row) && rowKind(row) === 'channel_sweep');
+  if (sweeps.length === 0) {
+    return { ...offline, label: VOUCHER_OFFLINE_LABEL };
+  }
+
+  const byTx = new Map<string, { network: string; recipient: string; asset: string; needed: bigint }>();
+  for (const sweep of sweeps) {
+    const network = String(sweep.network || '');
+    const tx = typeof sweep.payout_tx === 'string' ? sweep.payout_tx : (typeof sweep.transaction === 'string' ? sweep.transaction : '');
+    if (!tx) {
+      return { ...offline, result: 'could_not_check', exit_code: 2, reason: 'voucher_sweep_tx_missing', label: null };
+    }
+    if (isEvmNetwork(network) && !EVM_TX.test(tx)) {
+      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_tx_invalid', label: null };
+    }
+    if (isSvmNetwork(network) && !SOL_SIG.test(tx)) {
+      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_tx_invalid', label: null };
+    }
+    const delta = BigInt(canonicalAmount(sweep.settled_delta ?? sweep.settledDelta) || '0');
+    const recipientParty = party(sweep.recipient ?? sweep.payee, network)
+      || offline.channels.find((channel) => channel.network === network && channel.channel_id === canonicalChannelId(network, sweep.channel_id ?? sweep.channelId))?.recipient;
+    const assetParty = party(sweep.asset, network)
+      || offline.channels.find((channel) => channel.network === network && channel.channel_id === canonicalChannelId(network, sweep.channel_id ?? sweep.channelId))?.asset;
+    if (!recipientParty || !assetParty) {
+      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_party_invalid', label: null };
+    }
+    const key = `${network}\n${tx}`;
+    const prior = byTx.get(key) || { network, recipient: recipientParty, asset: assetParty, needed: 0n };
+    if (prior.recipient !== recipientParty || prior.asset !== assetParty) {
+      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_mismatch', label: null };
+    }
+    prior.needed += delta;
+    byTx.set(key, prior);
+  }
+
+  for (const group of byTx.values()) {
+    const checked = isEvmNetwork(group.network)
+      ? await evmSweepPaid({
+        tx: [...byTx.entries()].find(([, value]) => value === group)![0].split('\n')[1],
+        asset: group.asset,
+        recipient: group.recipient,
+        needed: group.needed,
+        rpcUrl: input.rpcUrl,
+        fetchReceipt: input.fetchEvmReceipt,
+        fetchTransaction: input.fetchEvmTransaction,
+        fetchFinalizedBlock: input.fetchFinalizedBlock,
+      })
+      : await svmSweepPaid({
+        tx: [...byTx.entries()].find(([, value]) => value === group)![0].split('\n')[1],
+        asset: group.asset,
+        recipient: group.recipient,
+        needed: group.needed,
+        rpcUrl: input.solanaRpcUrl,
+        fetchTransaction: input.fetchSolanaTransaction,
+      });
+    if (!checked.ok) {
+      return {
+        ...offline,
+        result: checked.exit === 1 ? 'invalid' : 'could_not_check',
+        exit_code: checked.exit,
+        reason: checked.reason,
+        label: null,
+      };
+    }
+  }
+
+  return { ...offline, result: 'verified', exit_code: 0, reason: null, label: null };
+}
