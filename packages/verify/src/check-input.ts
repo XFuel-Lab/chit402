@@ -653,7 +653,7 @@ function shellFieldMismatch(shell: Record<string, unknown>, claims: PublicReceip
       ? v.replace(/^solana:/, '') === txHash
       : v.toLowerCase().replace(/^base:/, '') === txHash)],
     ['chain', (v) => typeof v === 'string' && (solana
-      ? (v.toLowerCase() === 'solana' || v.toLowerCase().startsWith('solana:'))
+      ? (v === 'solana' || v === 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp')
       : ['base', 'eip155:8453'].includes(v.toLowerCase()))],
     ['asset', (v) => typeof v === 'string' && (solana
       ? (v === pay.asset || v.toUpperCase() === 'USDC')

@@ -207,6 +207,7 @@ type SolanaTokenBalance = {
 type SolanaParsedIx = {
   program?: unknown;
   programId?: unknown;
+  accounts?: unknown;
   parsed?: { type?: unknown; info?: Record<string, unknown> } | string;
 };
 type SolanaTx = {
@@ -267,12 +268,14 @@ function accountPubkey(key: SolanaAccountKey | undefined): string | null {
 
 function loadedKeys(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  // Keep holes so v0 address-lookup indices stay aligned with token balances.
+  return value.map((item) => (typeof item === 'string' ? item : ''));
 }
 
 /** Static keys, then v0 loaded writable, then loaded readonly. */
 function solanaAccountKeys(tx: SolanaTx): string[] {
-  const keys = (tx.transaction?.message?.accountKeys || []).map((key) => accountPubkey(key) || '');
+  const raw = tx.transaction?.message?.accountKeys;
+  const keys = Array.isArray(raw) ? raw.map((key) => accountPubkey(key) || '') : [];
   const loaded = tx.meta?.loadedAddresses;
   keys.push(...loadedKeys(loaded?.writable), ...loadedKeys(loaded?.readonly));
   return keys;
@@ -282,10 +285,12 @@ function isTokenProgram(ix: SolanaParsedIx | undefined): boolean {
   if (!ix || typeof ix !== 'object') return false;
   const program = typeof ix.program === 'string' ? ix.program : '';
   const programId = typeof ix.programId === 'string' ? ix.programId : '';
-  return program === 'spl-token'
-    || program === 'spl-token-2022'
-    || programId === SPL_TOKEN_PROGRAM_ID
-    || programId === SPL_TOKEN_2022_PROGRAM_ID;
+  // A present program id is authoritative: a spoofed non-token id is not a
+  // token instruction even when `program` claims spl-token.
+  if (programId) {
+    return programId === SPL_TOKEN_PROGRAM_ID || programId === SPL_TOKEN_2022_PROGRAM_ID;
+  }
+  return program === 'spl-token' || program === 'spl-token-2022';
 }
 
 function parsedInfo(ix: SolanaParsedIx): { type: string; info: Record<string, unknown> } | null {
@@ -313,9 +318,9 @@ function rowIndex(row: SolanaTokenBalance): number | null {
     : null;
 }
 
-function rowAmount(row: SolanaTokenBalance | undefined): bigint {
-  if (!row) return 0n;
-  return parseTokenAmount(row.uiTokenAmount?.amount) ?? 0n;
+function rowAmount(row: SolanaTokenBalance | undefined | null): bigint | null {
+  if (row == null) return 0n;
+  return parseTokenAmount(row.uiTokenAmount?.amount);
 }
 
 function findBalance(
@@ -359,11 +364,30 @@ function spoofedTokenAccounts(tx: SolanaTx, keys: string[]): Set<string> {
   for (const ix of allInstructions(tx)) {
     if (!isTokenProgram(ix)) continue;
     const parsed = parsedInfo(ix);
-    if (!parsed || parsed.type !== 'setAuthority') continue;
+    if (!parsed) {
+      // Unparsed Token / Token-2022 bytes can hide SetAuthority. Treat every
+      // named account as spoofed rather than trusting a later parsed transfer.
+      markInstructionAccounts(ix, keys, spoofed);
+      continue;
+    }
+    if (parsed.type !== 'setAuthority') continue;
     const account = parsed.info.account;
     if (typeof account === 'string' && account.length > 0) spoofed.add(account);
   }
   return spoofed;
+}
+
+function markInstructionAccounts(ix: SolanaParsedIx, keys: string[], spoofed: Set<string>): void {
+  if (!Array.isArray(ix.accounts)) return;
+  for (const item of ix.accounts) {
+    if (typeof item === 'string' && item.length > 0) {
+      spoofed.add(item);
+      continue;
+    }
+    if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && keys[item]) {
+      spoofed.add(keys[item]);
+    }
+  }
 }
 
 function instructionAmount(info: Record<string, unknown>): bigint | null {
@@ -376,7 +400,6 @@ function instructionAmount(info: Record<string, unknown>): bigint | null {
 
 function resolveSender(
   source: string,
-  authority: string | null,
   keys: string[],
   pre: SolanaTokenBalance[],
   post: SolanaTokenBalance[],
@@ -388,9 +411,6 @@ function resolveSender(
   if (typeof preOwner === 'string' && isSolanaPubkey(preOwner)) return preOwner;
   const postOwner = findBalance(post, index, mint)?.owner;
   if (typeof postOwner === 'string' && isSolanaPubkey(postOwner)) return postOwner;
-  if (authority && isSolanaPubkey(authority) && typeof preOwner === 'string' && authority === preOwner) {
-    return authority;
-  }
   return null;
 }
 
@@ -418,15 +438,16 @@ export async function verifyPublicSolanaPayment(input: PublicPaymentInput): Prom
   }
   if (tx.meta.err != null) return mismatch();
   const signatures = tx.transaction.signatures;
-  if (Array.isArray(signatures) && typeof signatures[0] === 'string' && signatures[0] !== signature) {
-    return mismatch();
+  if (!Array.isArray(signatures) || typeof signatures[0] !== 'string' || signatures[0].length === 0) {
+    return uncheckedPayment();
   }
+  if (signatures[0] !== signature) return mismatch();
 
   const keys = solanaAccountKeys(tx);
   const pre = tokenRows(tx.meta.preTokenBalances);
   const post = tokenRows(tx.meta.postTokenBalances);
   const spoofed = spoofedTokenAccounts(tx, keys);
-  const matches: Array<{ source: string; destination: string; authority: string | null }> = [];
+  const matches: Array<{ source: string; destination: string }> = [];
 
   for (const ix of allInstructions(tx)) {
     if (!isTokenProgram(ix)) continue;
@@ -459,14 +480,7 @@ export async function verifyPublicSolanaPayment(input: PublicPaymentInput): Prom
 
     const amount = instructionAmount(info);
     if (amount == null || amount !== expectedAmount) continue;
-    const authority = typeof info.authority === 'string'
-      ? info.authority
-      : typeof info.multisigAuthority === 'string'
-        ? info.multisigAuthority
-        : typeof info.sourceOwner === 'string'
-          ? info.sourceOwner
-          : null;
-    matches.push({ source, destination, authority });
+    matches.push({ source, destination });
   }
 
   if (matches.length !== 1) return mismatch();
@@ -475,9 +489,10 @@ export async function verifyPublicSolanaPayment(input: PublicPaymentInput): Prom
   if (destIndex < 0) return mismatch();
   const destPreAmount = rowAmount(findBalance(pre, destIndex, input.asset));
   const destPostAmount = rowAmount(findBalance(post, destIndex, input.asset));
+  if (destPreAmount == null || destPostAmount == null) return mismatch();
   if (destPostAmount - destPreAmount < expectedAmount) return mismatch();
 
-  const from = resolveSender(matched.source, matched.authority, keys, pre, post, input.asset);
+  const from = resolveSender(matched.source, keys, pre, post, input.asset);
   if (!from) return mismatch();
   return { state: 'pass', reason: null, from };
 }
