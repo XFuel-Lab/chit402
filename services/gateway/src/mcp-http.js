@@ -498,23 +498,18 @@ export async function runVerifyReceipt(args, deps) {
   if (!target.ok) return failTool(target.reason);
   const deadlineMs = Number(deps.deadlineMs) > 0 ? Number(deps.deadlineMs) : MCP_VERIFY_DEADLINE_MS;
   try {
-    const loaded = await withDeadline(
-      Promise.resolve().then(() => deps.loadPublicReceiptJson(target.id)),
-      deadlineMs,
-      deps.signal,
-    );
-    if (loaded == null) {
+    const outcome = await withDeadline((async () => {
+      const loaded = await deps.loadPublicReceiptJson(target.id);
+      if (loaded == null) return { unavailable: true };
+      const json = typeof loaded === 'string' ? loaded : JSON.stringify(loaded);
+      const check = deps.checkReceiptInput || checkReceiptInput;
+      return { unavailable: false, outcome: await check(json, { publicInput: true }) };
+    })(), deadlineMs, deps.signal);
+    if (outcome.unavailable) {
       const structured = couldNotCheck(target, 'receipt_unavailable', 'The receipt could not be loaded.');
       return okTool(structured, `verify_receipt(${target.id}): COULD_NOT_CHECK (exit 2), reason receipt_unavailable`);
     }
-    const json = typeof loaded === 'string' ? loaded : JSON.stringify(loaded);
-    const check = deps.checkReceiptInput || checkReceiptInput;
-    const outcome = await withDeadline(
-      check(json, { publicInput: true }),
-      deadlineMs,
-      deps.signal,
-    );
-    const structured = mapVerifyOutcome(outcome, target);
+    const structured = mapVerifyOutcome(outcome.outcome, target);
     const summary =
       `verify_receipt(${target.id}): ${structured.result} (exit ${structured.exit_code})` +
       (structured.reason ? `, reason ${structured.reason}` : '') +

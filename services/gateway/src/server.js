@@ -6687,6 +6687,11 @@ export async function createApp() {
     return withVerifierAdvisory(withPreLogNote(shell, { attestationWithheld }));
   }
 
+  function looksLikeReceipt(body) {
+    return !!(body && typeof body === 'object' && !Array.isArray(body)
+      && (body.issuer_signature || typeof body.task_id === 'string'));
+  }
+
   async function loadPublicReceiptJson(rawId) {
     let rawTaskId = String(rawId || '');
     if (rawTaskId.endsWith('.json')) rawTaskId = rawTaskId.slice(0, -5);
@@ -6702,11 +6707,11 @@ export async function createApp() {
       paymentHeader: null,
     });
     if (housePending) {
-      return housePending.status === 200 ? housePending.body : null;
+      return housePending.status === 200 && looksLikeReceipt(housePending.body) ? housePending.body : null;
     }
     const solanaHold = serveSolanaHold(rawTaskId, null, null);
     if (solanaHold) {
-      return solanaHold.status === 200 ? solanaHold.body : null;
+      return solanaHold.status === 200 && looksLikeReceipt(solanaHold.body) ? solanaHold.body : null;
     }
     const baseUrl = baseUrlFromReq(fakeReq, config.service.publicBaseUrl, config.service.publicHosts);
     const taskId = normalizeTaskIdForLookup(rawTaskId);
@@ -6764,13 +6769,21 @@ export async function createApp() {
         if (linked) return publicReceiptJsonBody(linked, linked?.task_id || taskId, false);
         lookupId = holdPage.taskId;
       } else if (holdPage) {
-        return holdPagePayload(holdPage.page)?.json ?? null;
+        // Pending and refund-owed pages are not receipts. verify_receipt must
+        // not run the verifier on that status JSON.
+        return null;
       }
     }
 
     let aiListener = null;
-    try { aiListener = getAIListener(); } catch { aiListener = null; }
-    const task = aiListener ? _findTask(aiListener, lookupId) : null;
+    try {
+      aiListener = getAIListener();
+    } catch {
+      // GET /receipt fails this lookup. Do not fall through to a spend-hold
+      // receipt for the same id while the listener is unavailable.
+      return null;
+    }
+    const task = _findTask(aiListener, lookupId);
     const getAction = receiptGetAction(task, baseUrl);
     if (getAction.kind === 'orphan' || getAction.kind === 'redirect') return null;
     if (!task) {

@@ -28,7 +28,10 @@ const {
   receiptTarget,
   validateVerifyReceiptInput,
   mcpHttpLiveCount,
+  runVerifyReceipt,
 } = await import('../src/mcp-http.js');
+const { ChallengeStore } = await import('../src/x402-adapter.js');
+const { getActiveChallengeStore, setActiveChallengeStore } = await import('../src/x402-durable-store.js');
 const { LOG_REDACT } = await import('../src/logger.js');
 
 const REFUSAL = 'book_access_refused: possession required or not valid for this agent_id';
@@ -158,6 +161,32 @@ test('receiptTarget host-locks issuer URLs and rejects foreign hosts', () => {
   assert.equal(receiptTarget({ verify_url: `http://api.chit402.com/receipt/${id}` }).ok, false);
   assert.equal(receiptTarget({ verify_url: `https://127.0.0.1/receipt/${id}` }).ok, false);
   assert.equal(receiptTarget({ task_id: '../admin' }).ok, false);
+});
+
+test('verify deadline covers load and check together', async () => {
+  let loadTimer;
+  let checkTimer;
+  const started = Date.now();
+  const result = await runVerifyReceipt(
+    { task_id: 'chit-deadline-both-0001' },
+    {
+      deadlineMs: 50,
+      loadPublicReceiptJson: async () => {
+        await new Promise((resolve) => { loadTimer = setTimeout(resolve, 35); });
+        return '{"task_id":"chit-deadline-both-0001"}';
+      },
+      checkReceiptInput: async () => {
+        await new Promise((resolve) => { checkTimer = setTimeout(resolve, 35); });
+        return { verdict: { exit_code: 0, reason: null, message: 'late', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
+      },
+    },
+  );
+  clearTimeout(loadTimer);
+  clearTimeout(checkTimer);
+  assert.equal(result.structuredContent.result, 'COULD_NOT_CHECK');
+  assert.equal(result.structuredContent.exit_code, 2);
+  assert.equal(result.structuredContent.reason, 'timeout');
+  assert.ok(Date.now() - started < 120);
 });
 
 test('verify_receipt validation never echoes raw values or unknown key names', () => {
@@ -664,6 +693,46 @@ test('the 16th verify_receipt call in a minute is 429 with Retry-After', async (
   assert.equal(last.status, 429);
   assert.ok(last.headers.get('retry-after'));
   assertPrivateNoStore(last.headers);
+});
+
+test('a pending late hold is unavailable and is not checked as a receipt', async () => {
+  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  const previous = getActiveChallengeStore();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const pending = store.ensureHoldHandle({ key: 'settle:base:mcp-hold', holdClass: 'resolvable' });
+  let checked = false;
+  onApp.locals.__test.mcpCheckReceiptInput = async () => {
+    checked = true;
+    return { verdict: { exit_code: 0, reason: null, message: 'should not run', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
+  };
+  try {
+    const res = await rpc(onBase, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'verify_receipt', arguments: { task_id: `late-${pending.pending_id}` } },
+    });
+    const body = toolResult(res).structuredContent;
+    assert.equal(checked, false);
+    assert.equal(body.result, 'COULD_NOT_CHECK');
+    assert.equal(body.exit_code, 2);
+    assert.equal(body.reason, 'receipt_unavailable');
+  } finally {
+    delete onApp.locals.__test.mcpCheckReceiptInput;
+    setActiveChallengeStore(previous);
+  }
+});
+
+test('listener lookup failure does not fall through to a spend-hold receipt', () => {
+  const src = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
+  const start = src.indexOf('async function loadPublicReceiptJson');
+  const end = src.indexOf('mountMcpHttp(app', start);
+  const loader = src.slice(start, end);
+  const listenerCatch = loader.indexOf('aiListener = getAIListener()');
+  const spendLookup = loader.indexOf('spendHoldService?.lookup');
+  assert.ok(listenerCatch > 0);
+  assert.ok(spendLookup > listenerCatch);
+  assert.match(loader.slice(listenerCatch, spendLookup), /return null/);
 });
 
 test('a forced slow verify hits the deadline and returns COULD_NOT_CHECK', async () => {
