@@ -373,6 +373,190 @@ test('unauth GET/POST {} /v1/chat/completions is 402, amount 2000, both rails', 
   assert.ok(nets.some((n) => String(n).startsWith('solana')));
 });
 
+test('book rows surface fee_payer / gas_sponsor only when distinct from the USDC payer', async () => {
+  const registry = new AgentRegistry();
+  const ledger = new UsageSettledLedger();
+  const identity = registry.allocate({ taskId: 'sponsor' });
+  registry.bindWallet(identity.agent_id, { agentWallet: WALLET_A });
+  const feePayer = 'SoLFeePayer11111111111111111111111111111111';
+  await ledger.append({
+    schema: 'xfuel.receipt.v3',
+    task_id: 'foreign-sponsor-1',
+    status: 'completed',
+    proof_outcome: 'signed',
+    foreign_x402: true,
+    source: 'foreign_ingest',
+    payment: {
+      rail: 'solana',
+      ref: 'solana:sponsorsig111',
+      collected: true,
+      gross_amount: '5000',
+      net_amount: '5000',
+      fee_amount: '0',
+      payer: WALLET_A,
+      fee_payer: feePayer,
+    },
+    route: { model: '/infer', hub: 'sol.example' },
+  }, { agentId: identity.agent_id, payer: WALLET_A });
+
+  await ledger.append({
+    schema: 'xfuel.receipt.v3',
+    task_id: 'foreign-same-payer',
+    status: 'completed',
+    proof_outcome: 'signed',
+    foreign_x402: true,
+    source: 'foreign_ingest',
+    payment: {
+      rail: 'usdc',
+      ref: 'base:0xsamepayer',
+      collected: true,
+      gross_amount: '2000',
+      payer: WALLET_A,
+      fee_payer: WALLET_A,
+    },
+    route: { model: '/infer', hub: 'shop.example' },
+  }, { agentId: identity.agent_id, payer: WALLET_A });
+
+  const book = await readAgentBook(identity.agent_id, { session: identity.session }, {
+    ledger,
+    verify: bindBookVerifier(registry),
+    weekly: true,
+  });
+  assert.equal(book.status, 200);
+  const sponsored = book.body.entries.find((row) => row.task_id === 'foreign-sponsor-1');
+  const same = book.body.entries.find((row) => row.task_id === 'foreign-same-payer');
+  assert.equal(sponsored.payer_wallet, WALLET_A);
+  assert.equal(sponsored.fee_payer, feePayer);
+  assert.equal(sponsored.gas_sponsor, feePayer);
+  assert.equal(sponsored.payee != null, true);
+  assert.equal(same.payer_wallet, WALLET_A);
+  assert.equal(same.fee_payer, undefined);
+  assert.equal(same.gas_sponsor, undefined);
+  assert.equal(JSON.stringify(book.body).includes(identity.session), false);
+  const weeklySponsored = (book.body.weekly?.entries || book.body.entries)
+    .find((row) => row.task_id === 'foreign-sponsor-1');
+  assert.equal(weeklySponsored.fee_payer, feePayer);
+  assert.equal(weeklySponsored.payer_wallet, WALLET_A);
+});
+
+test('book reads fee_payer from the receipt snapshot and ignores a matching EVM sponsor', async () => {
+  const registry = new AgentRegistry();
+  const ledger = new UsageSettledLedger();
+  const identity = registry.allocate({ taskId: 'snap-sponsor' });
+  const feePayer = '0x3333333333333333333333333333333333333333';
+  ledger.entries.push({
+    task_id: 'snap-1',
+    agent_id: identity.agent_id,
+    collected: true,
+    evidence: 'foreign_ingest',
+    foreign_x402: true,
+    rail: 'usdc',
+    amount: '2000',
+    payment_ref: 'base:0xsnap',
+    payer: WALLET_A,
+    receipt_snapshot: { payment: { fee_payer: feePayer } },
+    recorded_at: new Date().toISOString(),
+  });
+  ledger.entries.push({
+    task_id: 'snap-2',
+    agent_id: identity.agent_id,
+    collected: true,
+    evidence: 'foreign_ingest',
+    foreign_x402: true,
+    rail: 'usdc',
+    amount: '2000',
+    payment_ref: 'base:0xsnap2',
+    payer: WALLET_A,
+    fee_payer: WALLET_A.toUpperCase(),
+    recorded_at: new Date().toISOString(),
+  });
+  const book = await readAgentBook(identity.agent_id, { session: identity.session }, {
+    ledger,
+    verify: bindBookVerifier(registry),
+  });
+  const snap = book.body.entries.find((row) => row.task_id === 'snap-1');
+  const same = book.body.entries.find((row) => row.task_id === 'snap-2');
+  assert.equal(snap.fee_payer, feePayer);
+  assert.equal(snap.gas_sponsor, feePayer);
+  assert.equal(snap.payer_wallet, WALLET_A);
+  assert.equal(same.fee_payer, undefined);
+});
+
+test('JSON audit pack keeps sponsor metadata beside payer_wallet', async () => {
+  const { buildBookAuditPack } = await import('../src/agent-book.js');
+  const feePayer = '0x3333333333333333333333333333333333333333';
+  const pack = await buildBookAuditPack([{
+    task_id: 'audit-sponsor',
+    evidence: 'foreign_ingest',
+    collected: true,
+    rail: 'usdc',
+    amount: '2000',
+    payment_ref: 'base:0xaudit',
+    payer: WALLET_A,
+    fee_payer: feePayer,
+    hub: 'shop.example',
+    model: '/x',
+  }], 1, 'https://api.chit402.com');
+  assert.equal(pack.rows[0].payer_wallet, WALLET_A);
+  assert.equal(pack.rows[0].fee_payer, feePayer);
+  assert.equal(pack.rows[0].gas_sponsor, feePayer);
+});
+
+test('book hides blank sponsor metadata and does not treat a missing party as the payer', async () => {
+  const registry = new AgentRegistry();
+  const ledger = new UsageSettledLedger();
+  const identity = registry.allocate({ taskId: 'blank-sponsor' });
+  ledger.entries.push({
+    task_id: 'blank-1',
+    agent_id: identity.agent_id,
+    collected: true,
+    evidence: 'foreign_ingest',
+    foreign_x402: true,
+    rail: 'usdc',
+    amount: '2000',
+    payment_ref: 'base:0xblank',
+    payer: WALLET_A,
+    fee_payer: '   ',
+    recorded_at: new Date().toISOString(),
+  });
+  ledger.entries.push({
+    task_id: 'null-party',
+    agent_id: identity.agent_id,
+    collected: true,
+    evidence: 'foreign_ingest',
+    foreign_x402: true,
+    rail: 'solana',
+    amount: '2000',
+    payment_ref: 'solana:nullparty',
+    payer: 'null',
+    fee_payer: null,
+    recorded_at: new Date().toISOString(),
+  });
+  ledger.entries.push({
+    task_id: 'mixed-party',
+    agent_id: identity.agent_id,
+    collected: true,
+    evidence: 'foreign_ingest',
+    foreign_x402: true,
+    rail: 'usdc',
+    amount: '2000',
+    payment_ref: 'base:0xmixed',
+    payer: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    fee_payer: '0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa',
+    recorded_at: new Date().toISOString(),
+  });
+  const book = await readAgentBook(identity.agent_id, { session: identity.session }, {
+    ledger,
+    verify: bindBookVerifier(registry),
+  });
+  const blank = book.body.entries.find((row) => row.task_id === 'blank-1');
+  const missing = book.body.entries.find((row) => row.task_id === 'null-party');
+  const mixed = book.body.entries.find((row) => row.task_id === 'mixed-party');
+  assert.equal(blank.fee_payer, undefined);
+  assert.equal(missing.fee_payer, undefined);
+  assert.equal(mixed.fee_payer, undefined);
+});
+
 test('GET /llms.txt names the book as possession-gated; paid door stays chat', async () => {
   const llms = await (await fetch(`${base}/llms.txt`)).text();
   assert.match(llms, /possession-gated/);

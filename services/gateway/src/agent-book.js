@@ -83,6 +83,28 @@ export function verifyAllowanceHmac(claim, session) {
   return { checked: true, valid, expected: String(sig), recomputed };
 }
 
+const BOOK_EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/i;
+
+function sameBookParty(a, b) {
+  if (a == null || b == null) return false;
+  const left = String(a).trim();
+  const right = String(b).trim();
+  if (!left || !right) return false;
+  if (BOOK_EVM_ADDRESS.test(left) && BOOK_EVM_ADDRESS.test(right)) {
+    return left.toLowerCase() === right.toLowerCase();
+  }
+  return left === right;
+}
+
+function feePayerOf(entry) {
+  const raw = entry?.fee_payer
+    || entry?.receipt_snapshot?.payment?.fee_payer
+    || null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
 function addAmount(acc, v) {
   try {
     return acc + BigInt(String(v ?? '0').trim() || '0');
@@ -148,6 +170,11 @@ async function rowOf(entry, { weekly = false } = {}) {
   if (entry.dispute_window) row.dispute_window = entry.dispute_window;
   if (entry.payer) {
     row.payer_wallet = entry.payer;
+  }
+  const feePayer = feePayerOf(entry);
+  if (feePayer && entry.payer && !sameBookParty(feePayer, entry.payer)) {
+    row.fee_payer = feePayer;
+    row.gas_sponsor = feePayer;
   }
   if (evidence === BOOK_EVIDENCE.REFUND_OWED || entry.refund_status === 'owed') {
     row.refund_status = 'owed';
@@ -1044,6 +1071,7 @@ export async function buildBookAuditPack(entries, agentId, baseUrl, { policy = n
       rail: row.payment.rail,
       bucket: row.bucket || null,
       payer_wallet: row.payer_wallet || null,
+      ...(row.fee_payer ? { fee_payer: row.fee_payer, gas_sponsor: row.gas_sponsor || row.fee_payer } : {}),
       intent_id: row.intent_id || null,
       attempt_index: row.attempt_index ?? null,
       replay_count: row.replay_count ?? null,
