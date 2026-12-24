@@ -365,8 +365,8 @@ function balanceMint(tx: SolanaRpcGetTransactionResult, keys: string[], account:
   return rows.every((row) => row.mint === expectedMint);
 }
 
-function destOwner(tx: SolanaRpcGetTransactionResult, keys: string[], destAccount: string, mint: string): string | null {
-  const index = keys.indexOf(destAccount);
+function accountOwner(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): string | null {
+  const index = keys.indexOf(account);
   if (index < 0) return null;
   const rows = [
     ...(((tx.meta as { preTokenBalances?: TokenBalance[] } | null)?.preTokenBalances) || []),
@@ -374,6 +374,10 @@ function destOwner(tx: SolanaRpcGetTransactionResult, keys: string[], destAccoun
   ].filter((row) => row && row.accountIndex === index && row.mint === mint && typeof row.owner === 'string');
   const owners = new Set(rows.map((row) => String(row.owner)));
   return owners.size === 1 ? [...owners][0] : null;
+}
+
+function destOwner(tx: SolanaRpcGetTransactionResult, keys: string[], destAccount: string, mint: string): string | null {
+  return accountOwner(tx, keys, destAccount, mint);
 }
 
 function creditedDelta(tx: SolanaRpcGetTransactionResult, keys: string[], dest: string, mint: string): bigint | null {
@@ -405,6 +409,16 @@ export interface LocatedTransfer {
   mint: string;
   dest: string;
   amount: string;
+  source: string | null;
+  authority: string | null;
+}
+
+function namedAuthority(info: Record<string, unknown>): string | null {
+  for (const key of ['authority', 'multisigAuthority', 'sourceOwner']) {
+    const value = info[key];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return null;
 }
 
 export function locateTransferInstruction(
@@ -442,7 +456,8 @@ export function locateTransferInstruction(
       if (balanceMint(tx, keys, source, locator.mint) && balanceMint(tx, keys, dest, locator.mint)) mint = locator.mint;
     }
     if (!dest || !amount || !mint) return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
-    return { ok: true, transfer: { mint, dest, amount } };
+    const source = typeof info.source === 'string' && info.source.length > 0 ? info.source : null;
+    return { ok: true, transfer: { mint, dest, amount, source, authority: namedAuthority(info) } };
   }
 
   if (typeof ix.data !== 'string') return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
@@ -456,14 +471,17 @@ export function locateTransferInstruction(
     if (!balanceMint(tx, keys, source, locator.mint) || !balanceMint(tx, keys, dest, locator.mint)) {
       return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
     }
-    return { ok: true, transfer: { mint: locator.mint, dest, amount: amount.toString() } };
+    const authority = resolveAccount(ix, keys, 2);
+    return { ok: true, transfer: { mint: locator.mint, dest, amount: amount.toString(), source, authority } };
   }
   if (data[0] === 12) {
     const amount = readU64le(data, 1);
     const mint = resolveAccount(ix, keys, 1);
     const dest = resolveAccount(ix, keys, 2);
+    const source = resolveAccount(ix, keys, 0);
+    const authority = resolveAccount(ix, keys, 3);
     if (amount == null || !mint || !dest) return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
-    return { ok: true, transfer: { mint, dest, amount: amount.toString() } };
+    return { ok: true, transfer: { mint, dest, amount: amount.toString(), source, authority } };
   }
   return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
 }
@@ -474,10 +492,38 @@ function destMatches(tx: SolanaRpcGetTransactionResult, locator: SolanaTransferI
   return destOwner(tx, keys, instructionDest, locator.mint) === locator.dest;
 }
 
+function payerControlsTransfer(
+  tx: SolanaRpcGetTransactionResult,
+  transfer: LocatedTransfer,
+  payerWallet: string,
+): 'match' | 'mismatch' | 'unknown' {
+  if (transfer.authority) return transfer.authority === payerWallet ? 'match' : 'mismatch';
+  if (!transfer.source) return 'unknown';
+  const owner = accountOwner(tx, solanaTransferAccountKeys(tx), transfer.source, transfer.mint);
+  if (!owner) return 'unknown';
+  return owner === payerWallet ? 'match' : 'mismatch';
+}
+
+function payeeOwnsDestination(
+  tx: SolanaRpcGetTransactionResult,
+  locator: SolanaTransferIx,
+  instructionDest: string,
+  payee: string,
+): 'match' | 'mismatch' | 'unknown' {
+  if (instructionDest === payee || locator.dest === payee) return 'match';
+  const keys = solanaTransferAccountKeys(tx);
+  const owner = destOwner(tx, keys, instructionDest, locator.mint)
+    ?? destOwner(tx, keys, locator.dest, locator.mint);
+  if (!owner) return 'unknown';
+  return owner === payee ? 'match' : 'mismatch';
+}
+
 export async function verifySolanaTransferIxOnline(input: {
   paymentRef: string;
   locator: SolanaTransferIx;
   settledAmount?: string | null;
+  payerWallet?: string | null;
+  payee?: string | null;
   rpcUrl?: string;
   fetchTransaction?: SolanaFinalizedFetcher;
 }): Promise<TransferIxChainResult> {
@@ -509,6 +555,20 @@ export async function verifySolanaTransferIxOnline(input: {
   }
   if (!destMatches(tx, input.locator, located.transfer.dest)) {
     return { checked: true, valid: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
+  }
+  if (input.payerWallet) {
+    const payer = payerControlsTransfer(tx, located.transfer, input.payerWallet);
+    if (payer === 'unknown') return { checked: false, valid: false, exit: 2, reason: 'payer_unchecked' };
+    if (payer === 'mismatch') {
+      return { checked: true, valid: false, exit: 1, reason: `payer_mismatch: authority !== ${input.payerWallet}` };
+    }
+  }
+  if (input.payee) {
+    const payee = payeeOwnsDestination(tx, input.locator, located.transfer.dest, input.payee);
+    if (payee === 'unknown') return { checked: false, valid: false, exit: 2, reason: 'payer_unchecked' };
+    if (payee === 'mismatch') {
+      return { checked: true, valid: false, exit: 1, reason: `payee_mismatch: destination owner !== ${input.payee}` };
+    }
   }
 
   const keys = solanaTransferAccountKeys(tx);

@@ -195,10 +195,15 @@ export async function verifyPayerBinding(
         reason: TRANSFER_IX_OFFLINE_LABEL,
       };
     }
+    if (!payee) {
+      return { checked: false, valid: false, rail: 'solana', paymentRef, payerWallet, expectedAmount: grossAmount, reason: 'no_payee' };
+    }
     const chain = await verifySolanaTransferIxOnline({
       paymentRef: paymentRef!,
       locator: inspected.locator as SolanaTransferIx,
       settledAmount: claims.payment?.settled_amount ?? grossAmount,
+      payerWallet,
+      payee,
       rpcUrl: options.solanaRpcUrl || options.rpcUrl,
       fetchTransaction: options.fetchSolanaTransactionFinalized,
     });

@@ -6,10 +6,10 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 ## Unreleased
 
 ### Added: Solana holder transfer locator
-- Holder receipts may carry a signed `payment.transfer_ix` locator (`genesis`, `top`, `inner`, `mint`, `dest`, `amount`). Offline checks validate the locator and label `transfer_ix_signed_not_chain_checked`. Online checks resolve the named instruction, including v0 ALT keys and inner CPI. Lineage deduplicates located Solana transfers by a derived nullifier that is never a public field. Receipts without `payment.transfer_ix` keep the 0.5.3 verdicts.
+- Holder receipts may carry a signed `payment.transfer_ix` locator (`genesis`, `top`, `inner`, `mint`, `dest`, `amount`). Offline checks validate the locator and label `transfer_ix_signed_not_chain_checked`. Online checks resolve the named instruction, including v0 ALT keys and inner CPI, and bind `caller_binding.payer_wallet` and `payment.payee`. Lineage deduplicates located Solana transfers by a derived nullifier that is never a public field. Receipts without `payment.transfer_ix` keep the 0.5.3 verdicts.
 
 ### Added: voucher-channel evidence
-- `--voucher-evidence <file>` checks a `chit402.voucher_evidence.v1` document for PayAI / x402 `batch-settlement` claims. The flag is opt-in. Offline results use `VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED` and never `VERIFIED_PUBLIC`.
+- `--voucher-evidence <file>` checks a `chit402.voucher_evidence.v1` document for PayAI / x402 `batch-settlement` claims. The flag is opt-in. Offline results use `VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED` and never `VERIFIED_PUBLIC`. Online sweep checks bind the payout transaction to each sweep `channel_id`.
 
 ## 0.5.3 — 2026-12-24
 

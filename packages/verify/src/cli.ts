@@ -397,6 +397,38 @@ export async function runCli(): Promise<number> {
     const voucher = await runVoucherEvidence({ json: args.json, offline: args.offline, voucherText });
     return voucher.exit_code;
   }
+  if (args.positionals.length === 0 && voucherText != null && lineageText != null) {
+    const voucher = await runVoucherEvidence({
+      json: args.json,
+      offline: args.offline,
+      voucherText,
+      silent: true,
+    });
+    if (voucher.exit_code !== 0) {
+      if (args.json) {
+        console.log(JSON.stringify({
+          exit_code: voucher.report.exit_code,
+          result: voucher.report.result,
+          reason: voucher.report.reason,
+          label: voucher.report.label,
+          voucher_pending_total: voucher.report.voucher_pending_total,
+          voucher_evidence: voucher.report,
+        }, null, 2));
+      } else {
+        printVoucherReport(voucher.report);
+      }
+      return voucher.exit_code;
+    }
+    return runStandaloneLineage({
+      json: args.json,
+      offline: args.offline,
+      lineageText,
+      signedHeadText,
+      issuerHistoryBytes,
+      rowsText,
+      policyText,
+    });
+  }
   if (args.positionals.length === 0 && lineageText != null) {
     return runStandaloneLineage({
       json: args.json,
@@ -502,7 +534,7 @@ function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 's
     return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : 'lineage_input_limit_exceeded';
+    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : 'lineage_input_limit_exceeded';
     const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : 'The identity input is too large.';
     return { ok: false, reason, message };
   }

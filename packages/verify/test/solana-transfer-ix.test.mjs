@@ -21,6 +21,7 @@ const {
   TRANSFER_IX_OFFLINE_LABEL,
 } = await import('../dist/solana-transfer-ix.js');
 const { verifyPayerBinding, payerCheckOutcome } = await import('../dist/payer.js');
+const { verifyReceipt } = await import('../dist/index.js');
 const { withOffline } = await import('../dist/offline.js');
 const { jcsCanonicalize } = await import('../dist/jcs.js');
 
@@ -599,6 +600,113 @@ test('non-Solana receipt carrying transfer_ix exits 1', () => {
   assert.equal(inspected.ok, false);
   assert.equal(inspected.exit, 1);
   assert.equal(inspected.reason, 'transfer_ix_not_solana');
+});
+
+test('unchecked issuer signature does not treat an outer locator as unsigned', async () => {
+  const key = syntheticIssuerKey('sn1-unchecked');
+  const receipt = holder({
+    key,
+    taskId: 'xfuel-00000000-0000-4000-8000-0000000000f1',
+    rowHash: 'f1'.repeat(32),
+    loc: locator(),
+  });
+  receipt.issuer_signature = { alg: 'ES256', kid: key.kid };
+  const result = await verifyReceipt(receipt);
+  assert.equal(result.issuer_signature.checked, false);
+  assert.equal(result.issuer_signature.valid, false);
+  assert.equal((result.errors || []).some((err) => String(err).startsWith('transfer_ix_')), false);
+  assert.notEqual(result.overall, 'failed');
+});
+
+test('valid signature with an outer-only locator stays transfer_ix_unsigned', async () => {
+  const key = syntheticIssuerKey('sn1-unsigned');
+  const receipt = holder({
+    key,
+    taskId: 'xfuel-00000000-0000-4000-8000-0000000000f2',
+    rowHash: 'f2'.repeat(32),
+    loc: null,
+  });
+  receipt.payment = { ...receipt.payment, transfer_ix: locator() };
+  const result = await verifyReceipt(receipt, {
+    jwks: { keys: [{ ...key.publicJwk, kid: key.kid, alg: 'ES256' }] },
+    trustedKids: [key.kid],
+  });
+  assert.equal(result.issuer_signature.valid, true);
+  assert.equal(result.overall, 'failed');
+  assert.equal((result.errors || []).includes('transfer_ix_unsigned'), true);
+});
+
+test('locator payer check binds authority and payee owner', async () => {
+  const tx = txWith([transferIx(MINT, DEST, 2000)]);
+  const pass = await verifyPayerBinding({
+    payment: {
+      ref: `solana:${SIG}`,
+      gross_amount: '2000',
+      asset: MINT,
+      payee: OWNER,
+      transfer_ix: locator(),
+    },
+    caller_binding: { payer_wallet: PAYER },
+  }, { fetchSolanaTransactionFinalized: async () => tx });
+  assert.equal(pass.valid, true, pass.reason);
+
+  const other = '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM';
+  const wrongPayer = await verifyPayerBinding({
+    payment: {
+      ref: `solana:${SIG}`,
+      gross_amount: '2000',
+      asset: MINT,
+      payee: OWNER,
+      transfer_ix: locator(),
+    },
+    caller_binding: { payer_wallet: other },
+  }, { fetchSolanaTransactionFinalized: async () => tx });
+  assert.equal(wrongPayer.valid, false);
+  assert.match(String(wrongPayer.reason), /^payer_mismatch:/);
+  assert.equal(payerCheckOutcome(wrongPayer), 'fail');
+
+  const wrongPayeeTx = txWith([transferIx(MINT, DEST, 2000)], {
+    pre: [
+      { accountIndex: 1, mint: MINT, owner: PAYER, uiTokenAmount: { amount: '10000' } },
+      { accountIndex: 2, mint: MINT, owner: other, uiTokenAmount: { amount: '0' } },
+    ],
+    post: [
+      { accountIndex: 1, mint: MINT, owner: PAYER, uiTokenAmount: { amount: '8000' } },
+      { accountIndex: 2, mint: MINT, owner: other, uiTokenAmount: { amount: '2000' } },
+    ],
+  });
+  const wrongPayee = await verifyPayerBinding({
+    payment: {
+      ref: `solana:${SIG}`,
+      gross_amount: '2000',
+      asset: MINT,
+      payee: OWNER,
+      transfer_ix: locator(),
+    },
+    caller_binding: { payer_wallet: PAYER },
+  }, { fetchSolanaTransactionFinalized: async () => wrongPayeeTx });
+  assert.equal(wrongPayee.valid, false);
+  assert.match(String(wrongPayee.reason), /^payee_mismatch:/);
+
+  const foreignAuthority = txWith([{
+    ...transferIx(MINT, DEST, 2000),
+    parsed: {
+      type: 'transferChecked',
+      info: { mint: MINT, destination: DEST, source: SOURCE, authority: other, tokenAmount: { amount: '2000' } },
+    },
+  }]);
+  const authorityMismatch = await verifyPayerBinding({
+    payment: {
+      ref: `solana:${SIG}`,
+      gross_amount: '2000',
+      asset: MINT,
+      payee: OWNER,
+      transfer_ix: locator(),
+    },
+    caller_binding: { payer_wallet: PAYER },
+  }, { fetchSolanaTransactionFinalized: async () => foreignAuthority });
+  assert.equal(authorityMismatch.valid, false);
+  assert.match(String(authorityMismatch.reason), /^payer_mismatch:/);
 });
 
 test('offline holder locator is labeled and not chain-checked', async () => {

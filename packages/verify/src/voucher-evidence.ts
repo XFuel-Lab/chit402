@@ -468,11 +468,26 @@ function svmHasNamedInstruction(tx: SolanaRpcGetTransactionResult, name: string)
   return false;
 }
 
+function evmNamesChannel(txInput: string, logs: unknown[], channelId: string): boolean {
+  const needle = channelId.slice(2).toLowerCase();
+  if (txInput.toLowerCase().includes(needle)) return true;
+  for (const log of logs) {
+    if (!plain(log)) continue;
+    const topics = Array.isArray(log.topics) ? log.topics : [];
+    for (const topic of topics) {
+      if (typeof topic === 'string' && topic.toLowerCase().includes(needle)) return true;
+    }
+    if (typeof log.data === 'string' && log.data.toLowerCase().includes(needle)) return true;
+  }
+  return false;
+}
+
 async function evmSweepPaid(input: {
   tx: string;
   asset: string;
   recipient: string;
   needed: bigint;
+  channelIds: string[];
   rpcUrl?: string;
   fetchReceipt?: (tx: string, rpcUrl: string) => Promise<unknown>;
   fetchTransaction?: (tx: string, rpcUrl: string) => Promise<unknown>;
@@ -500,7 +515,7 @@ async function evmSweepPaid(input: {
     return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   }
   const row = receipt as { status?: unknown; logs?: unknown; blockNumber?: unknown };
-  const txRow = transaction as { input?: unknown };
+  const txRow = transaction as { input?: unknown; to?: unknown };
   const finalizedNumber = hexToBigInt((finalized as { number?: unknown }).number);
   const receiptNumber = hexToBigInt(row.blockNumber);
   if (finalizedNumber == null || receiptNumber == null) {
@@ -523,6 +538,16 @@ async function evmSweepPaid(input: {
     return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   }
   if (!Array.isArray(row.logs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  const settleInputText = String(txRow.input);
+  for (const channelId of input.channelIds) {
+    if (!evmNamesChannel(settleInputText, row.logs, channelId)) {
+      return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
+    }
+  }
+  if (typeof txRow.to !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(txRow.to)) {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  const settlement = txRow.to.toLowerCase();
   let paid = 0n;
   const asset = input.asset.toLowerCase();
   const recipient = input.recipient.toLowerCase();
@@ -531,6 +556,7 @@ async function evmSweepPaid(input: {
     if (log.address.toLowerCase() !== asset) continue;
     const topics = Array.isArray(log.topics) ? log.topics : [];
     if (String(topics[0] || '').toLowerCase() !== ERC20_TRANSFER_TOPIC) continue;
+    if (topicAddress(topics[1]) !== settlement) continue;
     if (topicAddress(topics[2]) !== recipient) continue;
     const amount = hexToBigInt(log.data);
     if (amount == null) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
@@ -562,11 +588,18 @@ function svmCredited(tx: SolanaRpcGetTransactionResult, recipient: string, mint:
   return credited;
 }
 
+function svmNamesChannel(tx: SolanaRpcGetTransactionResult, channelId: string): boolean {
+  if (solanaTransferAccountKeys(tx).includes(channelId)) return true;
+  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
+  return Array.isArray(logs) && logs.some((line) => typeof line === 'string' && line.includes(channelId));
+}
+
 async function svmSweepPaid(input: {
   tx: string;
   asset: string;
   recipient: string;
   needed: bigint;
+  channelIds: string[];
   rpcUrl?: string;
   fetchTransaction?: (signature: string, rpcUrl: string) => Promise<SolanaRpcGetTransactionResult | null>;
 }): Promise<{ ok: true } | { ok: false; exit: 1 | 2; reason: string }> {
@@ -589,6 +622,13 @@ async function svmSweepPaid(input: {
   }
   if (!svmHasNamedInstruction(tx, 'distribute')) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
+  }
+  const keys = solanaTransferAccountKeys(tx);
+  if (keys.length === 0) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  for (const channelId of input.channelIds) {
+    if (!svmNamesChannel(tx, channelId)) {
+      return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
+    }
   }
   const credited = svmCredited(tx, input.recipient, input.asset);
   if (credited < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
@@ -617,7 +657,7 @@ export async function evaluateVoucherEvidence(input: {
     return { ...offline, label: VOUCHER_OFFLINE_LABEL };
   }
 
-  const byTx = new Map<string, { network: string; recipient: string; asset: string; needed: bigint }>();
+  const byTx = new Map<string, { network: string; recipient: string; asset: string; needed: bigint; channelIds: string[] }>();
   for (const sweep of sweeps) {
     const network = String(sweep.network || '');
     const tx = typeof sweep.payout_tx === 'string' ? sweep.payout_tx : (typeof sweep.transaction === 'string' ? sweep.transaction : '');
@@ -638,12 +678,17 @@ export async function evaluateVoucherEvidence(input: {
     if (!recipientParty || !assetParty) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_party_invalid', label: null };
     }
+    const channelId = canonicalChannelId(network, sweep.channel_id ?? sweep.channelId);
+    if (!channelId) {
+      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_malformed', label: null };
+    }
     const key = `${network}\n${tx}`;
-    const prior = byTx.get(key) || { network, recipient: recipientParty, asset: assetParty, needed: 0n };
+    const prior = byTx.get(key) || { network, recipient: recipientParty, asset: assetParty, needed: 0n, channelIds: [] };
     if (prior.recipient !== recipientParty || prior.asset !== assetParty) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_mismatch', label: null };
     }
     prior.needed += delta;
+    if (!prior.channelIds.includes(channelId)) prior.channelIds.push(channelId);
     byTx.set(key, prior);
   }
 
@@ -654,6 +699,7 @@ export async function evaluateVoucherEvidence(input: {
         asset: group.asset,
         recipient: group.recipient,
         needed: group.needed,
+        channelIds: group.channelIds,
         rpcUrl: input.rpcUrl,
         fetchReceipt: input.fetchEvmReceipt,
         fetchTransaction: input.fetchEvmTransaction,
@@ -664,6 +710,7 @@ export async function evaluateVoucherEvidence(input: {
         asset: group.asset,
         recipient: group.recipient,
         needed: group.needed,
+        channelIds: group.channelIds,
         rpcUrl: input.solanaRpcUrl,
         fetchTransaction: input.fetchSolanaTransaction,
       });

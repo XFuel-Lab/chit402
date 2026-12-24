@@ -2341,16 +2341,20 @@ async function verifyReceiptChecks(
 
   const signedPayForIx = verifiedClaims ? asRecord(verifiedClaims.payment) : null;
   const outerPayment = asRecord((receipt as { payment?: unknown }).payment);
-  const transferIxInspect = inspectReceiptTransferIx({
-    paymentRef: claimString(signedPayForIx?.ref) ?? claimString(outerPayment?.ref),
-    asset: claimString(signedPayForIx?.asset) ?? claimString(outerPayment?.asset),
-    signedTransferIx: signedPayForIx && Object.prototype.hasOwnProperty.call(signedPayForIx, 'transfer_ix')
-      ? signedPayForIx.transfer_ix
-      : undefined,
-    outerTransferIx: outerPayment && Object.prototype.hasOwnProperty.call(outerPayment, 'transfer_ix')
-      ? outerPayment.transfer_ix
-      : undefined,
-  });
+  // Signed locator claims are readable only after the issuer signature
+  // verifies. An unchecked signature is not an unsigned locator.
+  const transferIxInspect = issuer_signature.valid
+    ? inspectReceiptTransferIx({
+      paymentRef: claimString(signedPayForIx?.ref) ?? claimString(outerPayment?.ref),
+      asset: claimString(signedPayForIx?.asset) ?? claimString(outerPayment?.asset),
+      signedTransferIx: signedPayForIx && Object.prototype.hasOwnProperty.call(signedPayForIx, 'transfer_ix')
+        ? signedPayForIx.transfer_ix
+        : undefined,
+      outerTransferIx: outerPayment && Object.prototype.hasOwnProperty.call(outerPayment, 'transfer_ix')
+        ? outerPayment.transfer_ix
+        : undefined,
+    })
+    : { present: false, ok: true, exit: 0 as const, reason: null, locator: null, signature: null, cluster: null };
   if (transferIxInspect.present && !transferIxInspect.ok) {
     errors.push(transferIxInspect.reason || 'transfer_ix_malformed');
   }

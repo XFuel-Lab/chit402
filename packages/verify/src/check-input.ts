@@ -1681,7 +1681,9 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     anchor: anchorState,
     logReason,
     log,
-    failureReason: (result.errors || []).find((err) => typeof err === 'string' && err.startsWith('transfer_ix_'))
+    failureReason: (result.issuer_signature.valid === true
+      ? (result.errors || []).find((err) => typeof err === 'string' && err.startsWith('transfer_ix_'))
+      : null)
       || (result.payer_binding?.checked === true && result.payer_binding.valid === false
         ? 'payer_binding_invalid'
         : (fixedHeadInvalid ? 'fixed_head_invalid' : null)),
