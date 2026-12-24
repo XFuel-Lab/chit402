@@ -39,6 +39,7 @@ export const TRANSFER_IX_INNER_NULL = 0xffff;
 const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 const CANONICAL_AMOUNT = /^(0|[1-9][0-9]*)$/;
+const SOLANA_SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 export interface SolanaTransferIx {
@@ -119,15 +120,15 @@ export function paymentRefCluster(ref: string | null | undefined): {
   signature: string;
   genesis: string;
 } | null {
-  if (typeof ref !== 'string' || ref.length === 0) return null;
+  if (typeof ref !== 'string' || ref.length === 0 || ref !== ref.trim() || /\s/.test(ref)) return null;
   if (ref.startsWith('solana-devnet:')) {
-    const signature = ref.slice('solana-devnet:'.length).trim();
-    if (!signature) return null;
+    const signature = ref.slice('solana-devnet:'.length);
+    if (!SOLANA_SIGNATURE.test(signature)) return null;
     return { cluster: 'devnet', signature, genesis: SOLANA_GENESIS.devnet };
   }
   if (ref.startsWith('solana:')) {
-    const signature = ref.slice('solana:'.length).trim();
-    if (!signature) return null;
+    const signature = ref.slice('solana:'.length);
+    if (!SOLANA_SIGNATURE.test(signature)) return null;
     return { cluster: 'mainnet-beta', signature, genesis: SOLANA_GENESIS['mainnet-beta'] };
   }
   return null;
@@ -325,10 +326,14 @@ function readU64le(buf: Buffer, offset: number): bigint | null {
 }
 
 function tokenProgram(ix: ParsedIx, keys: string[]): boolean {
-  const programId = typeof ix.programId === 'string' && ix.programId.length > 0
-    ? ix.programId
-    : (typeof ix.programIdIndex === 'number' ? keys[ix.programIdIndex] : '');
-  if (programId) return programId === TOKEN_PROGRAM_ID || programId === TOKEN_2022_PROGRAM_ID;
+  if (typeof ix.programId === 'string' && ix.programId.length > 0) {
+    return ix.programId === TOKEN_PROGRAM_ID || ix.programId === TOKEN_2022_PROGRAM_ID;
+  }
+  if (typeof ix.programIdIndex === 'number') {
+    if (!Number.isInteger(ix.programIdIndex) || ix.programIdIndex < 0 || ix.programIdIndex >= keys.length) return false;
+    const programId = keys[ix.programIdIndex];
+    return programId === TOKEN_PROGRAM_ID || programId === TOKEN_2022_PROGRAM_ID;
+  }
   return ix.program === 'spl-token' || ix.program === 'spl-token-2022';
 }
 
@@ -365,44 +370,77 @@ function balanceMint(tx: SolanaRpcGetTransactionResult, keys: string[], account:
   return rows.every((row) => row.mint === expectedMint);
 }
 
-function accountOwner(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): string | null {
+function preAccountOwner(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): string | null {
   const index = keys.indexOf(account);
-  if (index < 0) return null;
-  const rows = [
-    ...(((tx.meta as { preTokenBalances?: TokenBalance[] } | null)?.preTokenBalances) || []),
-    ...(((tx.meta as { postTokenBalances?: TokenBalance[] } | null)?.postTokenBalances) || []),
-  ].filter((row) => row && row.accountIndex === index && row.mint === mint && typeof row.owner === 'string');
+  if (index < 0 || tx.meta == null) return null;
+  const rows = (tx.meta.preTokenBalances || []).filter((row) => (
+    row && row.accountIndex === index && row.mint === mint && typeof row.owner === 'string' && row.owner.length > 0
+  ));
   const owners = new Set(rows.map((row) => String(row.owner)));
   return owners.size === 1 ? [...owners][0] : null;
+}
+
+function accountOwner(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): string | null {
+  return preAccountOwner(tx, keys, account, mint);
+}
+
+function tokenAccountOwnerChanged(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): boolean {
+  const index = keys.indexOf(account);
+  if (index < 0 || tx.meta == null) return false;
+  const pre = (tx.meta.preTokenBalances || []).find((row) => row && row.accountIndex === index && row.mint === mint);
+  const post = (tx.meta.postTokenBalances || []).find((row) => row && row.accountIndex === index && row.mint === mint);
+  if (!pre || !post || typeof pre.owner !== 'string' || typeof post.owner !== 'string') return false;
+  return pre.owner !== post.owner;
+}
+
+function instructionLists(tx: SolanaRpcGetTransactionResult): ParsedIx[] {
+  const tops = Array.isArray(tx.transaction?.message?.instructions) ? tx.transaction!.message!.instructions as ParsedIx[] : [];
+  const groups = tx.meta?.innerInstructions;
+  const inner = Array.isArray(groups) ? groups.flatMap((group) => Array.isArray(group.instructions) ? group.instructions as ParsedIx[] : []) : [];
+  return [...tops, ...inner];
+}
+
+function setsAuthority(ix: ParsedIx, keys: string[], account: string): boolean {
+  const parsed = ix.parsed && typeof ix.parsed === 'object' ? ix.parsed : null;
+  if (parsed && parsed.type === 'setAuthority') {
+    const info = parsed.info && typeof parsed.info === 'object' ? parsed.info : {};
+    return info.account === account || info.source === account;
+  }
+  if (typeof ix.data !== 'string') return false;
+  const data = decodeBase58(ix.data);
+  if (!data || data[0] !== 6) return false;
+  return resolveAccount(ix, keys, 0) === account;
+}
+
+function sameTxAuthorityChange(tx: SolanaRpcGetTransactionResult, keys: string[], accounts: string[]): boolean {
+  return instructionLists(tx).some((ix) => accounts.some((account) => setsAuthority(ix, keys, account)));
 }
 
 function destOwner(tx: SolanaRpcGetTransactionResult, keys: string[], destAccount: string, mint: string): string | null {
   return accountOwner(tx, keys, destAccount, mint);
 }
 
-function creditedDelta(tx: SolanaRpcGetTransactionResult, keys: string[], dest: string, mint: string): bigint | null {
-  const pre = ((tx.meta as { preTokenBalances?: TokenBalance[] } | null)?.preTokenBalances) || [];
-  const post = ((tx.meta as { postTokenBalances?: TokenBalance[] } | null)?.postTokenBalances) || [];
-  const destIndex = keys.indexOf(dest);
-  const indexes = new Set<number>();
-  if (destIndex >= 0) indexes.add(destIndex);
-  for (const row of [...pre, ...post]) {
-    if (!row || row.mint !== mint) continue;
-    if (row.owner === dest && typeof row.accountIndex === 'number') indexes.add(row.accountIndex);
+/** Credit only the located instruction's destination token account. */
+function creditedDelta(tx: SolanaRpcGetTransactionResult, keys: string[], destAccount: string, mint: string): bigint | null {
+  if (tx.meta == null) return null;
+  const index = keys.indexOf(destAccount);
+  if (index < 0) return null;
+  const pre = tx.meta.preTokenBalances;
+  const post = tx.meta.postTokenBalances;
+  if (!Array.isArray(pre) || !Array.isArray(post)) return null;
+  const beforeRow = pre.find((row) => row && row.accountIndex === index && row.mint === mint);
+  const afterRow = post.find((row) => row && row.accountIndex === index && row.mint === mint);
+  if (!afterRow) return null;
+  const after = afterRow.uiTokenAmount?.amount;
+  if (typeof after !== 'string' || !CANONICAL_AMOUNT.test(after)) return null;
+  let was = 0n;
+  if (beforeRow) {
+    const before = beforeRow.uiTokenAmount?.amount;
+    if (typeof before !== 'string' || !CANONICAL_AMOUNT.test(before)) return null;
+    was = BigInt(before);
   }
-  if (indexes.size === 0) return 0n;
-  let credited = 0n;
-  for (const index of indexes) {
-    const beforeRow = pre.find((row) => row.accountIndex === index && row.mint === mint);
-    const afterRow = post.find((row) => row.accountIndex === index && row.mint === mint);
-    const before = beforeRow?.uiTokenAmount?.amount;
-    const after = afterRow?.uiTokenAmount?.amount;
-    if (after == null || !CANONICAL_AMOUNT.test(after)) continue;
-    const was = before != null && CANONICAL_AMOUNT.test(before) ? BigInt(before) : 0n;
-    const now = BigInt(after);
-    if (now > was) credited += now - was;
-  }
-  return credited;
+  const now = BigInt(after);
+  return now > was ? now - was : 0n;
 }
 
 export interface LocatedTransfer {
@@ -475,6 +513,7 @@ export function locateTransferInstruction(
     return { ok: true, transfer: { mint: locator.mint, dest, amount: amount.toString(), source, authority } };
   }
   if (data[0] === 12) {
+    if (data.length < 10) return { ok: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
     const amount = readU64le(data, 1);
     const mint = resolveAccount(ix, keys, 1);
     const dest = resolveAccount(ix, keys, 2);
@@ -541,7 +580,12 @@ export async function verifySolanaTransferIxOnline(input: {
     return { checked: false, valid: false, exit: 2, reason: 'payer_unchecked' };
   }
   if (!tx) return { checked: false, valid: false, exit: 2, reason: 'transaction_not_found' };
-  if (tx.meta?.err != null) return { checked: true, valid: false, exit: 1, reason: 'transaction_failed' };
+  if (tx.meta == null) return { checked: false, valid: false, exit: 2, reason: 'payer_unchecked' };
+  const signatures = tx.transaction?.signatures;
+  if (!Array.isArray(signatures) || signatures[0] !== cluster.signature) {
+    return { checked: true, valid: false, exit: 1, reason: 'transfer_ix_signature_mismatch' };
+  }
+  if (tx.meta.err != null) return { checked: true, valid: false, exit: 1, reason: 'transaction_failed' };
 
   const located = locateTransferInstruction(tx, input.locator);
   if (!located.ok) {
@@ -555,6 +599,12 @@ export async function verifySolanaTransferIxOnline(input: {
   }
   if (!destMatches(tx, input.locator, located.transfer.dest)) {
     return { checked: true, valid: false, exit: 1, reason: 'transfer_ix_instruction_mismatch' };
+  }
+  const guardKeys = solanaTransferAccountKeys(tx);
+  const guarded = [located.transfer.dest, located.transfer.source].filter((account): account is string => typeof account === 'string');
+  if (guarded.some((account) => tokenAccountOwnerChanged(tx, guardKeys, account, input.locator.mint))
+    || sameTxAuthorityChange(tx, guardKeys, guarded)) {
+    return { checked: true, valid: false, exit: 1, reason: 'transfer_ix_owner_changed' };
   }
   if (input.payerWallet) {
     const payer = payerControlsTransfer(tx, located.transfer, input.payerWallet);
@@ -572,9 +622,11 @@ export async function verifySolanaTransferIxOnline(input: {
   }
 
   const keys = solanaTransferAccountKeys(tx);
-  const credited = creditedDelta(tx, keys, input.locator.dest, input.locator.mint)
-    ?? creditedDelta(tx, keys, located.transfer.dest, input.locator.mint);
-  const claimed = input.settledAmount && CANONICAL_AMOUNT.test(input.settledAmount)
+  const credited = creditedDelta(tx, keys, located.transfer.dest, input.locator.mint);
+  if (input.settledAmount != null && input.settledAmount !== '' && !CANONICAL_AMOUNT.test(input.settledAmount)) {
+    return { checked: true, valid: false, exit: 1, reason: 'transfer_ix_settled_amount_malformed' };
+  }
+  const claimed = input.settledAmount != null && input.settledAmount !== ''
     ? input.settledAmount
     : input.locator.amount;
   if (credited == null) {

@@ -397,19 +397,21 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
       asset: SVM_ASSET,
     },
   ]);
+  const payeeToken = '6nrw46LjwSVeyCTRQYJ4KBaCsZqjM4ZqajsPhdWcG97C';
   const paidTx = {
     meta: {
       err: null,
       logMessages: ['Program log: Instruction: Distribute'],
-      preTokenBalances: [{ accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } }],
-      postTokenBalances: [{ accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } }],
+      preTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } }],
+      postTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } }],
     },
     transaction: {
+      signatures: [sig],
       message: {
-        accountKeys: [SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL],
+        accountKeys: [payeeToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET],
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
-          accounts: [SVM_CHANNEL, SVM_PAYER],
+          accounts: [SVM_CHANNEL, SVM_PAYER, SVM_PAYER, payeeToken, SVM_PAYER, payeeToken, payeeToken, SVM_ASSET],
           data: '8',
         }],
       },
@@ -425,11 +427,12 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
   const otherChannelTx = {
     ...paidTx,
     transaction: {
+      signatures: [sig],
       message: {
-        accountKeys: [SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL],
+        accountKeys: [payeeToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET],
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
-          accounts: [SVM_RECIPIENT, SVM_PAYER],
+          accounts: [SVM_RECIPIENT, SVM_PAYER, SVM_PAYER, payeeToken, SVM_PAYER, payeeToken, payeeToken, SVM_ASSET],
           data: '8',
         }],
       },
@@ -445,7 +448,18 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
 
   const claimTx = {
     ...paidTx,
-    meta: { ...paidTx.meta, logMessages: ['Program log: Instruction: Claim'] },
+    meta: { ...paidTx.meta, logMessages: ['Program log: Instruction: Distribute'] },
+    transaction: {
+      signatures: [sig],
+      message: {
+        accountKeys: paidTx.transaction.message.accountKeys,
+        instructions: [{
+          programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+          accounts: [SVM_CHANNEL, SVM_PAYER],
+          data: '3',
+        }],
+      },
+    },
   };
   const claimOnly = await evaluateVoucherEvidence({
     document: doc,

@@ -35,6 +35,7 @@ export interface CanonicalVoucherKey {
 export interface NormalizedVoucher {
   ok: true;
   key: CanonicalVoucherKey;
+  charged_cumulative_amount: string | null;
   payer: string | null;
   recipient: string | null;
   asset: string | null;
@@ -75,12 +76,27 @@ function canonicalAmount(value: unknown): string | null {
   return value;
 }
 
+const EVM_CAIP2 = /^eip155:[1-9][0-9]*$/;
+const SVM_CAIP2 = /^solana:[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const EVM_TX_CANON = /^0x[0-9a-fA-F]{64}$/;
+
 function isEvmNetwork(network: string): boolean {
-  return network.startsWith('eip155:');
+  return EVM_CAIP2.test(network);
 }
 
 function isSvmNetwork(network: string): boolean {
-  return network.startsWith('solana:');
+  return SVM_CAIP2.test(network);
+}
+
+function canonicalPayoutTx(network: string, value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) return null;
+  if (isEvmNetwork(network)) return EVM_TX_CANON.test(value) ? value.toLowerCase() : null;
+  if (isSvmNetwork(network)) return SOL_SIG.test(value) ? value : null;
+  return null;
+}
+
+function own(record: Record<string, unknown> | null, key: string): boolean {
+  return !!record && Object.prototype.hasOwnProperty.call(record, key);
 }
 
 function canonicalChannelId(network: string, value: unknown): string | null {
@@ -125,46 +141,26 @@ function sourceAgrees(
  */
 export function normalizeVoucherClaim(input: unknown): NormalizeResult {
   if (!plain(input)) return { ok: false, reason: 'voucher_malformed' };
-  if (plain(input.payment)) {
-    if (Object.prototype.hasOwnProperty.call(input.payment, 'ref') && input.payment.ref != null && input.payment.ref !== '') {
-      return { ok: false, reason: 'voucher_payment_ref_forbidden' };
-    }
-    if (Object.prototype.hasOwnProperty.call(input.payment, 'auth_nonce') && input.payment.auth_nonce != null && input.payment.auth_nonce !== '') {
-      return { ok: false, reason: 'voucher_auth_nonce_forbidden' };
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(input, 'ref') && input.ref != null && input.ref !== '') {
+  if (plain(input.payment) && Object.prototype.hasOwnProperty.call(input.payment, 'ref')) {
     return { ok: false, reason: 'voucher_payment_ref_forbidden' };
   }
-  if (Object.prototype.hasOwnProperty.call(input, 'auth_nonce') && input.auth_nonce != null && input.auth_nonce !== '') {
+  if (plain(input.payment) && Object.prototype.hasOwnProperty.call(input.payment, 'auth_nonce')) {
+    return { ok: false, reason: 'voucher_auth_nonce_forbidden' };
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'ref')) {
+    return { ok: false, reason: 'voucher_payment_ref_forbidden' };
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'auth_nonce')) {
     return { ok: false, reason: 'voucher_auth_nonce_forbidden' };
   }
 
   const extra = plain(input.extra) ? input.extra : null;
-  const channelState = plain(input.channelState)
-    ? input.channelState
-    : (extra && plain(extra.channelState) ? extra.channelState : null);
-  const voucherState = plain(input.voucherState)
-    ? input.voucherState
-    : (extra && plain(extra.voucherState) ? extra.voucherState : null);
-  const voucher = plain(input.voucher)
-    ? input.voucher
-    : (extra && plain(extra.voucher) ? extra.voucher : null);
-
-  const charged = input.chargedCumulativeAmount
-    ?? input.charged_cumulative_amount
-    ?? channelState?.chargedCumulativeAmount
-    ?? extra?.chargedCumulativeAmount;
-  const signedDirect = input.signedMaxClaimable
-    ?? input.signed_max_claimable
-    ?? channelState?.signedMaxClaimable
-    ?? voucherState?.signedMaxClaimable
-    ?? voucher?.maxClaimableAmount
-    ?? voucher?.signedMaxClaimable;
-
-  if (charged != null && signedDirect == null && extra?.commitmentId == null && input.commitmentId == null && input.reference == null && input.channel_id == null) {
-    return { ok: false, reason: 'voucher_charged_without_signed_max' };
-  }
+  const channelState = plain(input.channelState) ? input.channelState : null;
+  const extraChannelState = extra && plain(extra.channelState) ? extra.channelState : null;
+  const voucherState = plain(input.voucherState) ? input.voucherState : null;
+  const extraVoucherState = extra && plain(extra.voucherState) ? extra.voucherState : null;
+  const voucher = plain(input.voucher) ? input.voucher : null;
+  const extraVoucher = extra && plain(extra.voucher) ? extra.voucher : null;
 
   const network = readNetwork(input);
   if (!network || (!isEvmNetwork(network) && !isSvmNetwork(network))) {
@@ -172,29 +168,59 @@ export function normalizeVoucherClaim(input: unknown): NormalizeResult {
   }
 
   let agreed: { channel_id: string; signed_max_claimable: string } | null = null;
+  const take = (channelRaw: unknown, amountRaw: unknown): NormalizeFailure | null => {
+    const channel = canonicalChannelId(network, channelRaw);
+    const amount = canonicalAmount(amountRaw);
+    if (!channel || !amount) return { ok: false, reason: 'voucher_channel_invalid' };
+    const next = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: amount });
+    if (!next) return { ok: false, reason: 'voucher_source_disagreement' };
+    agreed = next;
+    return null;
+  };
 
-  const commitmentRaw = extra?.commitmentId ?? input.commitmentId ?? input.extra_commitmentId;
-  if (commitmentRaw != null) {
+  const commitments = [
+    own(extra, 'commitmentId') ? extra!.commitmentId : undefined,
+    own(input, 'commitmentId') ? input.commitmentId : undefined,
+    own(input, 'extra_commitmentId') ? input.extra_commitmentId : undefined,
+  ].filter((value) => value !== undefined);
+  for (const commitmentRaw of commitments) {
     const parsed = parseCommitment(commitmentRaw);
     if (!parsed) return { ok: false, reason: 'voucher_commitment_malformed' };
-    const channel = canonicalChannelId(network, parsed.channel_id);
-    if (!channel) return { ok: false, reason: 'voucher_channel_invalid' };
-    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: parsed.signed_max_claimable });
-    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+    const failed = take(parsed.channel_id, parsed.signed_max_claimable);
+    if (failed) return failed;
   }
 
-  const evmChannel = channelState?.channelId ?? input.channelId ?? input.channel_id;
-  const evmSigned = signedDirect;
-  if (evmChannel != null || evmSigned != null) {
-    if (evmChannel == null || evmSigned == null) {
-      if (charged != null && evmSigned == null) return { ok: false, reason: 'voucher_charged_without_signed_max' };
+  const channelIds = [
+    own(input, 'channel_id') ? input.channel_id : undefined,
+    own(input, 'channelId') ? input.channelId : undefined,
+    own(channelState, 'channelId') ? channelState!.channelId : undefined,
+    own(extraChannelState, 'channelId') ? extraChannelState!.channelId : undefined,
+  ].filter((value) => value !== undefined);
+  const signedAmounts = [
+    own(input, 'signedMaxClaimable') ? input.signedMaxClaimable : undefined,
+    own(input, 'signed_max_claimable') ? input.signed_max_claimable : undefined,
+    own(channelState, 'signedMaxClaimable') ? channelState!.signedMaxClaimable : undefined,
+    own(extraChannelState, 'signedMaxClaimable') ? extraChannelState!.signedMaxClaimable : undefined,
+    own(voucherState, 'signedMaxClaimable') ? voucherState!.signedMaxClaimable : undefined,
+    own(extraVoucherState, 'signedMaxClaimable') ? extraVoucherState!.signedMaxClaimable : undefined,
+    own(voucher, 'maxClaimableAmount') ? voucher!.maxClaimableAmount : undefined,
+    own(voucher, 'signedMaxClaimable') ? voucher!.signedMaxClaimable : undefined,
+    own(extraVoucher, 'maxClaimableAmount') ? extraVoucher!.maxClaimableAmount : undefined,
+    own(extraVoucher, 'signedMaxClaimable') ? extraVoucher!.signedMaxClaimable : undefined,
+  ].filter((value) => value !== undefined);
+
+  if (channelIds.length > 0 || signedAmounts.length > 0) {
+    if (channelIds.length === 0 || signedAmounts.length === 0) {
+      const chargedPresent = own(input, 'chargedCumulativeAmount') || own(input, 'charged_cumulative_amount');
+      if (chargedPresent && signedAmounts.length === 0) return { ok: false, reason: 'voucher_charged_without_signed_max' };
       return { ok: false, reason: 'voucher_incomplete' };
     }
-    const channel = canonicalChannelId(network, evmChannel);
-    const amount = canonicalAmount(evmSigned);
-    if (!channel || !amount) return { ok: false, reason: 'voucher_channel_invalid' };
-    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: amount });
-    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+    for (const channelRaw of channelIds) {
+      for (const amountRaw of signedAmounts) {
+        const failed = take(channelRaw, amountRaw);
+        if (failed) return failed;
+      }
+    }
   }
 
   if (input.reference != null) {
@@ -205,15 +231,33 @@ export function normalizeVoucherClaim(input: unknown): NormalizeResult {
     }
     const parsed = parseCommitment(input.reference.value);
     if (!parsed) return { ok: false, reason: 'voucher_commitment_malformed' };
-    const channel = canonicalChannelId(network, parsed.channel_id);
-    if (!channel) return { ok: false, reason: 'voucher_channel_invalid' };
-    agreed = sourceAgrees(agreed, { channel_id: channel, signed_max_claimable: parsed.signed_max_claimable });
-    if (!agreed) return { ok: false, reason: 'voucher_source_disagreement' };
+    const failed = take(parsed.channel_id, parsed.signed_max_claimable);
+    if (failed) return failed;
+  }
+
+  const chargedValues = [
+    own(input, 'chargedCumulativeAmount') ? input.chargedCumulativeAmount : undefined,
+    own(input, 'charged_cumulative_amount') ? input.charged_cumulative_amount : undefined,
+    own(channelState, 'chargedCumulativeAmount') ? channelState!.chargedCumulativeAmount : undefined,
+    own(extraChannelState, 'chargedCumulativeAmount') ? extraChannelState!.chargedCumulativeAmount : undefined,
+    own(extra, 'chargedCumulativeAmount') ? extra!.chargedCumulativeAmount : undefined,
+  ].filter((value) => value !== undefined);
+  let charged: string | null = null;
+  for (const value of chargedValues) {
+    if (typeof value !== 'string' || !CANONICAL_AMOUNT.test(value)) {
+      return { ok: false, reason: 'voucher_charged_malformed' };
+    }
+    if (charged != null && charged !== value) return { ok: false, reason: 'voucher_source_disagreement' };
+    charged = value;
   }
 
   if (!agreed) {
     if (charged != null) return { ok: false, reason: 'voucher_charged_without_signed_max' };
     return { ok: false, reason: 'voucher_incomplete' };
+  }
+  const canonical = agreed as { channel_id: string; signed_max_claimable: string };
+  if (charged != null && BigInt(charged) > BigInt(canonical.signed_max_claimable)) {
+    return { ok: false, reason: 'voucher_charged_exceeds_signed_max' };
   }
 
   if (Object.prototype.hasOwnProperty.call(input, 'transaction')) {
@@ -238,9 +282,10 @@ export function normalizeVoucherClaim(input: unknown): NormalizeResult {
     key: {
       network,
       kind: 'voucher',
-      channel_id: agreed.channel_id,
-      signed_max_claimable: agreed.signed_max_claimable,
+      channel_id: canonical.channel_id,
+      signed_max_claimable: canonical.signed_max_claimable,
     },
+    charged_cumulative_amount: charged,
     payer,
     recipient,
     asset,
@@ -284,6 +329,7 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
 
   const channels = new Map<string, ChannelState>();
   const seenClaims = new Map<string, string>();
+  const seenSweeps = new Map<string, string>();
 
   for (const raw of document.rows) {
     if (!plain(raw)) return fail('voucher_row_malformed');
@@ -306,7 +352,7 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
         recipient,
         asset,
         signed_max_claimable: normalized.key.signed_max_claimable,
-        charged: canonicalAmount(raw.chargedCumulativeAmount ?? raw.charged_cumulative_amount) ?? null,
+        charged: normalized.charged_cumulative_amount,
       });
       const priorClaim = seenClaims.get(claimKey);
       if (priorClaim != null) {
@@ -315,7 +361,10 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
       }
       seenClaims.set(claimKey, fingerprint);
 
-      const amount = BigInt(normalized.key.signed_max_claimable);
+      const ceiling = BigInt(normalized.key.signed_max_claimable);
+      const amount = normalized.charged_cumulative_amount != null
+        ? BigInt(normalized.charged_cumulative_amount)
+        : ceiling;
       const existing = channels.get(channelKey);
       if (!existing) {
         channels.set(channelKey, {
@@ -358,6 +407,26 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
       if (!payer || !recipient || !asset) return fail('voucher_party_invalid');
       if (existing.payer !== payer || existing.recipient !== recipient || existing.asset !== asset) {
         return fail('voucher_channel_party_conflict');
+      }
+      const payoutRaw = raw.payout_tx ?? raw.transaction;
+      if (payoutRaw != null && payoutRaw !== '') {
+        const payout = canonicalPayoutTx(network, payoutRaw);
+        if (!payout) return fail('voucher_sweep_tx_invalid');
+        const sweepKey = `${network}\n${channel}\n${payout}`;
+        const fingerprint = JSON.stringify({
+          delta,
+          before,
+          after,
+          payer,
+          recipient,
+          asset,
+        });
+        const priorSweep = seenSweeps.get(sweepKey);
+        if (priorSweep != null) {
+          if (priorSweep !== fingerprint) return fail('voucher_duplicate_conflict');
+          continue;
+        }
+        seenSweeps.set(sweepKey, fingerprint);
       }
       if (BigInt(before) !== existing.lastWatermark && existing.settled !== 0n) {
         return fail('voucher_sweep_watermark_mismatch');
@@ -446,27 +515,6 @@ function evmCallKind(input: unknown): 'settle' | 'claim' | 'other' | 'missing' {
   if (selector === EVM_SETTLE_SELECTOR) return 'settle';
   if (selector === EVM_CLAIM_SELECTOR) return 'claim';
   return 'other';
-}
-
-function svmHasNamedInstruction(tx: SolanaRpcGetTransactionResult, name: string): boolean {
-  const needle = name.toLowerCase();
-  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
-  if (Array.isArray(logs) && logs.some((line) => typeof line === 'string' && line.toLowerCase().includes(`instruction: ${needle}`))) {
-    return true;
-  }
-  const tops = tx.transaction?.message?.instructions;
-  const groups = (tx.meta as { innerInstructions?: Array<{ instructions?: Array<{ parsed?: { type?: string } }> }> } | null)?.innerInstructions;
-  const lists = [
-    Array.isArray(tops) ? tops : [],
-    ...(Array.isArray(groups) ? groups.map((group) => group.instructions || []) : []),
-  ];
-  for (const list of lists) {
-    for (const ix of list) {
-      const parsed = ix && typeof ix === 'object' ? (ix as { parsed?: { type?: string } }).parsed : null;
-      if (parsed && typeof parsed.type === 'string' && parsed.type.toLowerCase() === needle) return true;
-    }
-  }
-  return false;
 }
 
 /** `Claimed(bytes32,address,uint128,uint128)` — indexed channel id is topic 1. */
@@ -565,6 +613,9 @@ async function evmSweepPaid(input: {
     return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   }
   if (!Array.isArray(row.logs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  if (row.logs.some((log) => plain(log) && log.removed === true)) {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_log_removed' };
+  }
   if (typeof txRow.to !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(txRow.to)) {
     return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   }
@@ -587,6 +638,9 @@ async function evmSweepPaid(input: {
       return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
     }
     if (!Array.isArray(claimLogs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+    if (claimLogs.some((log) => plain(log) && log.removed === true)) {
+      return { ok: false, exit: 2, reason: 'voucher_sweep_log_removed' };
+    }
     if (!channelClaimedBeforeSettle(
       claimLogs,
       settlement,
@@ -616,29 +670,37 @@ async function evmSweepPaid(input: {
   return { ok: true };
 }
 
-function svmCredited(tx: SolanaRpcGetTransactionResult, recipient: string, mint: string): bigint {
+function svmAccountCredit(
+  tx: SolanaRpcGetTransactionResult,
+  account: string,
+  mint: string,
+  recipient: string,
+): bigint | null {
+  if (tx.meta == null) return null;
   const keys = solanaTransferAccountKeys(tx);
-  const pre = tx.meta?.preTokenBalances || [];
-  const post = tx.meta?.postTokenBalances || [];
-  let credited = 0n;
-  const indexes = new Set<number>();
-  for (const row of [...pre, ...post]) {
-    if (row.mint !== mint) continue;
-    if (row.owner === recipient || keys[row.accountIndex] === recipient) indexes.add(row.accountIndex);
+  const index = keys.indexOf(account);
+  if (index < 0) return null;
+  const pre = tx.meta.preTokenBalances;
+  const post = tx.meta.postTokenBalances;
+  if (!Array.isArray(pre) || !Array.isArray(post)) return null;
+  const beforeRow = pre.find((row) => row && row.accountIndex === index && row.mint === mint);
+  const afterRow = post.find((row) => row && row.accountIndex === index && row.mint === mint);
+  if (!afterRow || typeof afterRow.uiTokenAmount?.amount !== 'string' || !CANONICAL_AMOUNT.test(afterRow.uiTokenAmount.amount)) {
+    return null;
   }
-  for (const index of indexes) {
-    const before = pre.find((row) => row.accountIndex === index && row.mint === mint);
-    const after = post.find((row) => row.accountIndex === index && row.mint === mint);
-    const was = before?.uiTokenAmount?.amount && CANONICAL_AMOUNT.test(before.uiTokenAmount.amount)
-      ? BigInt(before.uiTokenAmount.amount) : 0n;
-    const now = after?.uiTokenAmount?.amount && CANONICAL_AMOUNT.test(after.uiTokenAmount.amount)
-      ? BigInt(after.uiTokenAmount.amount) : 0n;
-    if (now > was) credited += now - was;
+  if (typeof afterRow.owner === 'string' && afterRow.owner !== recipient && account !== recipient) return null;
+  let was = 0n;
+  if (beforeRow) {
+    if (typeof beforeRow.uiTokenAmount?.amount !== 'string' || !CANONICAL_AMOUNT.test(beforeRow.uiTokenAmount.amount)) return null;
+    was = BigInt(beforeRow.uiTokenAmount.amount);
   }
-  return credited;
+  const now = BigInt(afterRow.uiTokenAmount.amount);
+  return now > was ? now - was : 0n;
 }
 
 const PAYMENT_CHANNELS_PROGRAM = 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX';
+const SETTLE_DISCRIMINATOR = 2;
+const SETTLE_AND_SEAL_DISCRIMINATOR = 4;
 const DISTRIBUTE_DISCRIMINATOR = 7;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -668,7 +730,9 @@ function decodeBase58(value: string): Buffer | null {
 
 function instructionProgramId(ix: { programId?: string; programIdIndex?: number }, keys: string[]): string {
   if (typeof ix.programId === 'string' && ix.programId.length > 0) return ix.programId;
-  if (typeof ix.programIdIndex === 'number' && keys[ix.programIdIndex]) return keys[ix.programIdIndex];
+  if (typeof ix.programIdIndex === 'number' && Number.isInteger(ix.programIdIndex) && ix.programIdIndex >= 0 && ix.programIdIndex < keys.length) {
+    return keys[ix.programIdIndex] || '';
+  }
   return '';
 }
 
@@ -679,17 +743,24 @@ function instructionAccount(ix: { accounts?: Array<string | number> }, keys: str
   return null;
 }
 
-/** Channel PDA is account 0 of a payment-channels `distribute` instruction. */
-function svmDistributeChannels(tx: SolanaRpcGetTransactionResult): string[] | null {
+interface SvmChannelIx {
+  channel: string;
+  payeeToken: string | null;
+  mint: string | null;
+  kind: 'distribute' | 'settle';
+}
+
+/** Bind payment-channels instructions by program id and discriminator, never by log text. */
+function svmChannelInstructions(tx: SolanaRpcGetTransactionResult): SvmChannelIx[] | null {
   const keys = solanaTransferAccountKeys(tx);
   const tops = tx.transaction?.message?.instructions;
-  const groups = (tx.meta as { innerInstructions?: Array<{ instructions?: unknown[] }> } | null)?.innerInstructions;
+  const groups = tx.meta?.innerInstructions;
   if (!Array.isArray(tops) && !Array.isArray(groups)) return null;
   const lists: unknown[][] = [
     Array.isArray(tops) ? tops : [],
     ...(Array.isArray(groups) ? groups.map((group) => Array.isArray(group.instructions) ? group.instructions : []) : []),
   ];
-  const channels: string[] = [];
+  const found: SvmChannelIx[] = [];
   let sawInstruction = false;
   for (const list of lists) {
     for (const raw of list) {
@@ -699,13 +770,23 @@ function svmDistributeChannels(tx: SolanaRpcGetTransactionResult): string[] | nu
       if (instructionProgramId(ix, keys) !== PAYMENT_CHANNELS_PROGRAM) continue;
       if (typeof ix.data !== 'string') continue;
       const data = decodeBase58(ix.data);
-      if (!data || data.length < 1 || data[0] !== DISTRIBUTE_DISCRIMINATOR) continue;
+      if (!data || data.length < 1) continue;
       const channel = instructionAccount(ix, keys, 0);
-      if (channel) channels.push(channel);
+      if (!channel) continue;
+      if (data[0] === DISTRIBUTE_DISCRIMINATOR) {
+        found.push({
+          channel,
+          payeeToken: instructionAccount(ix, keys, 5),
+          mint: instructionAccount(ix, keys, 7),
+          kind: 'distribute',
+        });
+      } else if (data[0] === SETTLE_DISCRIMINATOR || data[0] === SETTLE_AND_SEAL_DISCRIMINATOR) {
+        found.push({ channel, payeeToken: null, mint: null, kind: 'settle' });
+      }
     }
   }
   if (!sawInstruction) return null;
-  return channels;
+  return found;
 }
 
 async function svmSweepPaid(input: {
@@ -713,7 +794,7 @@ async function svmSweepPaid(input: {
   asset: string;
   recipient: string;
   needed: bigint;
-  channelIds: string[];
+  channels: Array<{ channelId: string; watermarkAfter: bigint; delta: bigint }>;
   rpcUrl?: string;
   fetchTransaction?: (signature: string, rpcUrl: string) => Promise<SolanaRpcGetTransactionResult | null>;
 }): Promise<{ ok: true } | { ok: false; exit: 1 | 2; reason: string }> {
@@ -726,26 +807,36 @@ async function svmSweepPaid(input: {
     return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
   }
   if (!tx) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-  if (tx.meta?.err != null) return { ok: false, exit: 1, reason: 'voucher_sweep_tx_failed' };
-  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
-  if (!Array.isArray(logs) && !svmHasNamedInstruction(tx, 'distribute')) {
-    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  if (tx.meta == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  const signatures = tx.transaction?.signatures;
+  if (!Array.isArray(signatures) || signatures[0] !== input.tx) {
+    return { ok: false, exit: 1, reason: 'voucher_sweep_signature_mismatch' };
   }
-  if (svmHasNamedInstruction(tx, 'claim') && !svmHasNamedInstruction(tx, 'distribute')) {
+  if (tx.meta.err != null) return { ok: false, exit: 1, reason: 'voucher_sweep_tx_failed' };
+  const instructions = svmChannelInstructions(tx);
+  if (instructions == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  const distributes = instructions.filter((row) => row.kind === 'distribute');
+  const settles = instructions.filter((row) => row.kind === 'settle');
+  if (settles.length > 0 && distributes.length === 0) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_claim_only' };
   }
-  if (!svmHasNamedInstruction(tx, 'distribute')) {
+  if (distributes.length === 0) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
   }
-  const distributed = svmDistributeChannels(tx);
-  if (distributed == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-  for (const channelId of input.channelIds) {
-    if (!distributed.includes(channelId)) {
+  for (const channel of input.channels) {
+    const bound = distributes.find((row) => row.channel === channel.channelId);
+    if (!bound || !bound.payeeToken) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
     }
+    if (bound.mint && bound.mint !== input.asset) {
+      return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    }
+    const credited = svmAccountCredit(tx, bound.payeeToken, input.asset, input.recipient);
+    if (credited == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+    if (credited < channel.delta || channel.watermarkAfter < channel.delta) {
+      return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    }
   }
-  const credited = svmCredited(tx, input.recipient, input.asset);
-  if (credited < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   return { ok: true };
 }
 
@@ -778,18 +869,17 @@ export async function evaluateVoucherEvidence(input: {
     asset: string;
     needed: bigint;
     channelIds: string[];
-    channels: Array<{ channelId: string; watermarkAfter: bigint }>;
+    channels: Array<{ channelId: string; watermarkAfter: bigint; delta: bigint }>;
   }>();
+  const seenOnline = new Set<string>();
   for (const sweep of sweeps) {
     const network = String(sweep.network || '');
-    const tx = typeof sweep.payout_tx === 'string' ? sweep.payout_tx : (typeof sweep.transaction === 'string' ? sweep.transaction : '');
-    if (!tx) {
+    const rawTx = typeof sweep.payout_tx === 'string' ? sweep.payout_tx : (typeof sweep.transaction === 'string' ? sweep.transaction : '');
+    if (!rawTx) {
       return { ...offline, result: 'could_not_check', exit_code: 2, reason: 'voucher_sweep_tx_missing', label: null };
     }
-    if (isEvmNetwork(network) && !EVM_TX.test(tx)) {
-      return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_tx_invalid', label: null };
-    }
-    if (isSvmNetwork(network) && !SOL_SIG.test(tx)) {
+    const tx = canonicalPayoutTx(network, rawTx);
+    if (!tx || (isEvmNetwork(network) && !EVM_TX.test(tx)) || (isSvmNetwork(network) && !SOL_SIG.test(tx))) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_tx_invalid', label: null };
     }
     const delta = BigInt(canonicalAmount(sweep.settled_delta ?? sweep.settledDelta) || '0');
@@ -816,14 +906,21 @@ export async function evaluateVoucherEvidence(input: {
     if (prior.recipient !== recipientParty || prior.asset !== assetParty) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_mismatch', label: null };
     }
+    const onlineKey = `${network}\n${channelId}\n${tx}`;
+    if (seenOnline.has(onlineKey)) {
+      byTx.set(key, prior);
+      continue;
+    }
+    seenOnline.add(onlineKey);
     prior.needed += delta;
     if (!prior.channelIds.includes(channelId)) prior.channelIds.push(channelId);
     const watermarkAfter = BigInt(canonicalAmount(sweep.claimed_watermark_after ?? sweep.claimedWatermarkAfter) || '0');
     const seen = prior.channels.find((channel) => channel.channelId === channelId);
     if (seen) {
       if (watermarkAfter > seen.watermarkAfter) seen.watermarkAfter = watermarkAfter;
+      seen.delta += delta;
     } else {
-      prior.channels.push({ channelId, watermarkAfter });
+      prior.channels.push({ channelId, watermarkAfter, delta });
     }
     byTx.set(key, prior);
   }
@@ -847,7 +944,7 @@ export async function evaluateVoucherEvidence(input: {
         asset: group.asset,
         recipient: group.recipient,
         needed: group.needed,
-        channelIds: group.channelIds,
+        channels: group.channels,
         rpcUrl: input.solanaRpcUrl,
         fetchTransaction: input.fetchSolanaTransaction,
       });
