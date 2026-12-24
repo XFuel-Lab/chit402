@@ -1387,7 +1387,7 @@ export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWa
   return held;
 }
 
-export async function createApp() {
+export async function createApp(options = {}) {
   const saltStore = bootSaltStore(process.env, process.env.ISSUER_PRIVATE_KEY);
   setSaltStore(saltStore);
   assertV11IssuanceAllowed(saltStore, process.env);
@@ -6687,6 +6687,8 @@ export async function createApp() {
     return withVerifierAdvisory(withPreLogNote(shell, { attestationWithheld }));
   }
 
+  const receiptHooks = { buildReceipt };
+
   function looksLikeReceipt(body) {
     return !!(body && typeof body === 'object' && !Array.isArray(body)
       && (body.issuer_signature || typeof body.task_id === 'string'));
@@ -6791,7 +6793,7 @@ export async function createApp() {
       if (spendReceipt) return publicReceiptJsonBody(spendReceipt, spendReceipt?.task_id || taskId, false);
       return null;
     }
-    const receipt = await buildReceipt(task, {
+    const receipt = await receiptHooks.buildReceipt(task, {
       baseUrl,
       signingSecret: config.receipts?.signingSecret,
       coSignerSecret: config.receipts?.coSignerSecret,
@@ -6804,11 +6806,16 @@ export async function createApp() {
     return publicReceiptJsonBody(await withBookCoverage(receipt), receipt?.task_id || taskId, true);
   }
 
+  const mcpHttp = options.mcpHttp && typeof options.mcpHttp === 'object' ? options.mcpHttp : {};
   mountMcpHttp(app, {
     RateLimiter,
     publicHosts: config.service.publicHosts,
     publicBaseUrl: config.service.publicBaseUrl,
-    loadPublicReceiptJson,
+    loadPublicReceiptJson: typeof mcpHttp.loadPublicReceiptJson === 'function'
+      ? mcpHttp.loadPublicReceiptJson
+      : loadPublicReceiptJson,
+    checkReceiptInput: mcpHttp.checkReceiptInput,
+    deadlineMs: mcpHttp.deadlineMs,
     book: {
       ledger: usageSettled,
       verify: verifyBook,
@@ -6825,6 +6832,9 @@ export async function createApp() {
       }),
     },
   });
+  if (app.locals.mcpHttp) {
+    app.locals.mcpHttp.loadPublicReceiptJson = loadPublicReceiptJson;
+  }
 
   // ── 404 fallback ────────────────────────────────────────────────────────
 
@@ -6851,6 +6861,7 @@ export async function createApp() {
     publicAttestationWorker,
     payerBindingStore,
     payerBindingWorker,
+    receiptHooks,
   };
 
   return app;

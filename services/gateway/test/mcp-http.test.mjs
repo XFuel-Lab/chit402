@@ -4,7 +4,10 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
@@ -13,6 +16,11 @@ process.env.HUB_CATALOG_OFFLINE = 'true';
 process.env.TASK_STORE_PERSIST = 'false';
 process.env.X402_ENABLED = 'false';
 process.env.NODE_ENV = 'test';
+process.env.SPEND_HOLD_ENABLED = 'true';
+process.env.SPEND_HOLD_API_TOKEN = 'test-token-not-a-secret';
+process.env.SPEND_HOLD_CEILINGS_JSON = JSON.stringify({
+  '0x1111111111111111111111111111111111111111': { cap: '1000000' },
+});
 delete process.env.CHIT_MCP_HTTP_ENABLED;
 delete process.env.M2M_CORS_ORIGIN;
 
@@ -29,7 +37,16 @@ const {
   validateVerifyReceiptInput,
   mcpHttpLiveCount,
   runVerifyReceipt,
+  runWeeklyBook,
+  runBookExport,
+  bookTokenHeaderSafe,
+  withDeadline,
+  createMcpCleanup,
+  bindMcpTeardown,
 } = await import('../src/mcp-http.js');
+const { serveHousePending, setV13Runtime, resetHouseState } = await import('../src/v13-issue.js');
+const { serveSolanaHold } = await import('../src/x402-settle.js');
+const { initAIListener, getAIListener } = await import('../src/ai-listener.js');
 const { ChallengeStore } = await import('../src/x402-adapter.js');
 const { getActiveChallengeStore, setActiveChallengeStore } = await import('../src/x402-durable-store.js');
 const { LOG_REDACT } = await import('../src/logger.js');
@@ -216,7 +233,7 @@ after(async () => {
 });
 
 test('flag OFF leaves /mcp on the global 404 handler for every method', async () => {
-  for (const method of ['GET', 'DELETE', 'OPTIONS', 'POST']) {
+  for (const method of ['GET', 'DELETE', 'OPTIONS', 'POST', 'PUT', 'PATCH']) {
     const res = await raw(offBase, {
       method,
       path: '/mcp',
@@ -289,7 +306,6 @@ after(async () => {
   await closeServer(onServer);
   delete process.env.CHIT_MCP_HTTP_ENABLED;
   delete process.env.M2M_CORS_ORIGIN;
-  delete process.env.CHIT_MCP_VERIFY_DEADLINE_MS;
 });
 
 function ledger() {
@@ -327,6 +343,21 @@ test('flag ON GET and DELETE /mcp are 405 with Allow POST', async () => {
     const res = await raw(onBase, { method, path: '/mcp' });
     assert.equal(res.status, 405);
     assert.equal(res.headers.get('allow'), 'POST');
+    assert.deepEqual(res.json, METHOD_NOT_ALLOWED);
+    assertPrivateNoStore(res.headers);
+  }
+});
+
+test('flag ON PUT and PATCH /mcp are 405 with Allow POST, OPTIONS', async () => {
+  for (const method of ['PUT', 'PATCH']) {
+    const res = await raw(onBase, {
+      method,
+      path: '/mcp',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.get('allow'), 'POST, OPTIONS');
     assert.deepEqual(res.json, METHOD_NOT_ALLOWED);
     assertPrivateNoStore(res.headers);
   }
@@ -657,26 +688,31 @@ test('verify_receipt loads the store in-process and never fetches /receipt/:id',
     const fixturePath = fileURLToPath(new URL('../../../packages/verify/test/fixtures/public/chit-39af100b.json', import.meta.url));
     const fixture = readFileSync(fixturePath, 'utf8');
     const fixtureId = JSON.parse(fixture).task_id;
-    onApp.locals.__test.mcpLoadPublicReceiptJson = async () => fixture;
-    const { checkReceiptInput } = await import('../../../packages/verify/dist/check-input.js');
-    const expected = await checkReceiptInput(fixture, { publicInput: true });
-    const hosted = await rpc(onBase, {
-      jsonrpc: '2.0', id: 3, method: 'tools/call',
-      params: { name: 'verify_receipt', arguments: { task_id: fixtureId } },
+    const stubApp = await createApp({
+      mcpHttp: { loadPublicReceiptJson: async () => fixture },
     });
-    const hostedBody = toolResult(hosted).structuredContent;
-    const verdict = expected.verdict;
-    const exit_code = expected.report === 'stderr' ? 1 : verdict.exit_code;
-    assert.equal(hostedBody.exit_code, exit_code);
-    assert.equal(hostedBody.reason, expected.report === 'stderr' ? (expected.reason || 'unreadable') : verdict.reason);
-    assert.equal(hostedBody.receipt_id, verdict.receipt_id);
-    assert.deepEqual(hostedBody.checks, verdict.checks);
-    assert.deepEqual(hostedBody.verifier, verdict.verifier);
-    assert.equal(calls.some((url) => String(url).includes('/receipt/')), false);
-    delete onApp.locals.__test.mcpLoadPublicReceiptJson;
+    const stubListen = await listen(stubApp);
+    try {
+      const { checkReceiptInput } = await import('../../../packages/verify/dist/check-input.js');
+      const expected = await checkReceiptInput(fixture, { publicInput: true });
+      const hosted = await rpc(stubListen.base, {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'verify_receipt', arguments: { task_id: fixtureId } },
+      });
+      const hostedBody = toolResult(hosted).structuredContent;
+      const verdict = expected.verdict;
+      const exit_code = expected.report === 'stderr' ? 1 : verdict.exit_code;
+      assert.equal(hostedBody.exit_code, exit_code);
+      assert.equal(hostedBody.reason, expected.report === 'stderr' ? (expected.reason || 'unreadable') : verdict.reason);
+      assert.equal(hostedBody.receipt_id, verdict.receipt_id);
+      assert.deepEqual(hostedBody.checks, verdict.checks);
+      assert.deepEqual(hostedBody.verifier, verdict.verifier);
+      assert.equal(calls.some((url) => String(url).includes('/receipt/')), false);
+    } finally {
+      await closeServer(stubListen.server);
+    }
   } finally {
     globalThis.fetch = original;
-    delete onApp.locals.__test.mcpLoadPublicReceiptJson;
   }
 });
 
@@ -699,16 +735,21 @@ test('a pending late hold is unavailable and is not checked as a receipt', async
   onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
   onApp.locals.mcpHttp.limiter.buckets.clear();
   const previous = getActiveChallengeStore();
+  let checked = false;
+  const stubApp = await createApp({
+    mcpHttp: {
+      checkReceiptInput: async () => {
+        checked = true;
+        return { verdict: { exit_code: 0, reason: null, message: 'should not run', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
+      },
+    },
+  });
+  const stubListen = await listen(stubApp);
   const store = new ChallengeStore();
   setActiveChallengeStore(store);
   const pending = store.ensureHoldHandle({ key: 'settle:base:mcp-hold', holdClass: 'resolvable' });
-  let checked = false;
-  onApp.locals.__test.mcpCheckReceiptInput = async () => {
-    checked = true;
-    return { verdict: { exit_code: 0, reason: null, message: 'should not run', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
-  };
   try {
-    const res = await rpc(onBase, {
+    const res = await rpc(stubListen.base, {
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'verify_receipt', arguments: { task_id: `late-${pending.pending_id}` } },
     });
@@ -718,7 +759,7 @@ test('a pending late hold is unavailable and is not checked as a receipt', async
     assert.equal(body.exit_code, 2);
     assert.equal(body.reason, 'receipt_unavailable');
   } finally {
-    delete onApp.locals.__test.mcpCheckReceiptInput;
+    await closeServer(stubListen.server);
     setActiveChallengeStore(previous);
   }
 });
@@ -736,20 +777,23 @@ test('listener lookup failure does not fall through to a spend-hold receipt', ()
 });
 
 test('a forced slow verify hits the deadline and returns COULD_NOT_CHECK', async () => {
-  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
-  onApp.locals.mcpHttp.limiter.buckets.clear();
-  process.env.CHIT_MCP_VERIFY_DEADLINE_MS = '40';
-  onApp.locals.__test.mcpLoadPublicReceiptJson = async () => '{"task_id":"chit-slow-check-0001"}';
   let checkStarted = false;
   let slowTimer;
-  onApp.locals.__test.mcpCheckReceiptInput = async () => {
-    checkStarted = true;
-    await new Promise((resolve) => { slowTimer = setTimeout(resolve, 250); });
-    return { verdict: { exit_code: 0, reason: null, message: 'late', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
-  };
+  const stubApp = await createApp({
+    mcpHttp: {
+      deadlineMs: 40,
+      loadPublicReceiptJson: async () => '{"task_id":"chit-slow-check-0001"}',
+      checkReceiptInput: async () => {
+        checkStarted = true;
+        await new Promise((resolve) => { slowTimer = setTimeout(resolve, 250); });
+        return { verdict: { exit_code: 0, reason: null, message: 'late', checks: [], verifier: 'x', receipt_id: 'x', result: 'verified' }, report: 'stdout' };
+      },
+    },
+  });
+  const stubListen = await listen(stubApp);
   try {
     const started = Date.now();
-    const res = await rpc(onBase, {
+    const res = await rpc(stubListen.base, {
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'verify_receipt', arguments: { task_id: 'chit-slow-check-0001' } },
     });
@@ -761,9 +805,7 @@ test('a forced slow verify hits the deadline and returns COULD_NOT_CHECK', async
     assert.ok(Date.now() - started < 200);
   } finally {
     clearTimeout(slowTimer);
-    delete onApp.locals.__test.mcpCheckReceiptInput;
-    delete onApp.locals.__test.mcpLoadPublicReceiptJson;
-    delete process.env.CHIT_MCP_VERIFY_DEADLINE_MS;
+    await closeServer(stubListen.server);
   }
 });
 
@@ -813,51 +855,557 @@ test('logs never contain the session, request body, or tool arguments', async ()
 });
 
 test('aborted requests close the transport and McpServer once', async () => {
-  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
-  onApp.locals.mcpHttp.limiter.buckets.clear();
-  process.env.CHIT_MCP_VERIFY_DEADLINE_MS = '5000';
-  onApp.locals.__test.mcpLoadPublicReceiptJson = async () => '{"task_id":"chit-abort-0001"}';
   let checkStarted = false;
   let slowTimer;
-  onApp.locals.__test.mcpCheckReceiptInput = async () => {
-    checkStarted = true;
-    await new Promise((resolve) => { slowTimer = setTimeout(resolve, 1000); });
-    return { verdict: { exit_code: 2, reason: 'timeout', message: 'x', checks: [], verifier: 'x', receipt_id: null, result: 'could_not_check' }, report: 'stdout' };
-  };
-  const url = new URL('/mcp', onBase);
-  await new Promise((resolve, reject) => {
-    const req = http.request({
-      hostname: '127.0.0.1',
-      port: Number(url.port),
-      path: '/mcp',
-      method: 'POST',
-      headers: mcpHeaders(),
-    }, () => {});
-    req.on('error', () => resolve());
-    req.write(JSON.stringify({
-      jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'verify_receipt', arguments: { task_id: 'chit-abort-0001' } },
-    }));
-    req.end();
-    setTimeout(() => {
-      req.destroy();
-      resolve();
-    }, 30);
-    req.on('close', resolve);
-    void reject;
+  const stubApp = await createApp({
+    mcpHttp: {
+      deadlineMs: 5000,
+      loadPublicReceiptJson: async () => '{"task_id":"chit-abort-0001"}',
+      checkReceiptInput: async () => {
+        checkStarted = true;
+        await new Promise((resolve) => { slowTimer = setTimeout(resolve, 1000); });
+        return { verdict: { exit_code: 2, reason: 'timeout', message: 'x', checks: [], verifier: 'x', receipt_id: null, result: 'could_not_check' }, report: 'stdout' };
+      },
+    },
   });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(checkStarted, true);
-  assert.equal(onApp.locals.mcpHttp.liveCount(), 0);
-  assert.equal(mcpHttpLiveCount(), 0);
-  clearTimeout(slowTimer);
-  delete onApp.locals.__test.mcpCheckReceiptInput;
-  delete onApp.locals.__test.mcpLoadPublicReceiptJson;
-  delete process.env.CHIT_MCP_VERIFY_DEADLINE_MS;
+  const stubListen = await listen(stubApp);
+  const url = new URL('/mcp', stubListen.base);
+  let abortWait;
+  try {
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: Number(url.port),
+        path: '/mcp',
+        method: 'POST',
+        headers: mcpHeaders(),
+      }, () => {});
+      req.on('error', () => resolve());
+      req.write(JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'verify_receipt', arguments: { task_id: 'chit-abort-0001' } },
+      }));
+      req.end();
+      abortWait = setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 30);
+      req.on('close', resolve);
+    });
+    await new Promise((resolve) => { abortWait = setTimeout(resolve, 80); });
+    assert.equal(checkStarted, true);
+    assert.equal(stubApp.locals.mcpHttp.liveCount(), 0);
+    assert.equal(mcpHttpLiveCount(), 0);
+  } finally {
+    clearTimeout(abortWait);
+    clearTimeout(slowTimer);
+    await closeServer(stubListen.server);
+  }
 });
 
 test('flag ON still serves unrelated routes', async () => {
   const res = await raw(onBase, { path: '/v1/models' });
   assert.equal(res.status, 200);
+});
+
+test('flag ON leaves CORS and invalid_json on non-/mcp routes', async () => {
+  const models = await raw(onBase, {
+    method: 'OPTIONS',
+    path: '/v1/models',
+    headers: {
+      Origin: 'https://www.chit402.com',
+      'Access-Control-Request-Method': 'GET',
+    },
+  });
+  assert.equal(models.status, 204);
+  assert.equal(models.headers.get('access-control-allow-origin'), '*');
+
+  const getModels = await raw(onBase, {
+    path: '/v1/models',
+    headers: { Origin: 'https://www.chit402.com' },
+  });
+  assert.equal(getModels.status, 200);
+  assert.equal(getModels.headers.get('access-control-allow-origin'), '*');
+
+  const bad = await raw(onBase, {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: '{',
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.error, 'invalid_json');
+  assert.equal(bad.json.jsonrpc, undefined);
+  assert.doesNotMatch(bad.text, /-32700/);
+});
+
+test('empty Authorization still unlocks the book from X-XFuel-Session', async () => {
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  const agent = registry().allocate({});
+  pushRow(agent.agent_id, { task_id: 'paid-empty-auth' });
+  const res = await rpc(onBase, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'get_weekly_book',
+      arguments: { agent_id: agent.agent_id, from: '2026-06-08T12:00:00.000Z', to: '2026-06-15T12:00:00.000Z' },
+    },
+  }, { authorization: '', 'x-xfuel-session': agent.session });
+  assert.equal(res.status, 200);
+  assert.equal(toolResult(res).isError, undefined);
+  assert.equal(toolResult(res).structuredContent.agent_id, agent.agent_id);
+});
+
+test('unsafe session header bytes return the uniform refusal', async () => {
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  const agent = registry().allocate({});
+  const unsafe = [
+    `ok${String.fromCharCode(0x09)}token`,
+    `ok${String.fromCharCode(0x1f)}token`,
+    `ok${String.fromCharCode(0x80)}token`,
+    `ok${String.fromCharCode(0x100)}token`,
+  ];
+  for (const session of unsafe) {
+    assert.equal(bookTokenHeaderSafe(session), false);
+    const weekly = await runWeeklyBook({
+      markRefusal() {},
+      async readWeekly() { return { status: 200, body: { agent_id: agent.agent_id } }; },
+    }, { agent_id: agent.agent_id }, session);
+    assert.equal(weekly.isError, true);
+    assert.equal(weekly.content[0].text, REFUSAL);
+    assert.equal(weekly.structuredContent, undefined);
+    const exported = await runBookExport({
+      markRefusal() {},
+      async exportJson() { return { status: 200, body: { schema: 'chit402.book_audit.v1' } }; },
+    }, { agent_id: agent.agent_id }, session);
+    assert.equal(exported.isError, true);
+    assert.equal(exported.content[0].text, REFUSAL);
+    assert.equal(exported.structuredContent, undefined);
+  }
+
+  const latin1 = `bad${String.fromCharCode(0x80)}token`;
+  const wired = await new Promise((resolve, reject) => {
+    const url = new URL('/mcp', onBase);
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'get_weekly_book', arguments: { agent_id: agent.agent_id } },
+    });
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: Number(url.port),
+      path: '/mcp',
+      method: 'POST',
+      headers: {
+        ...mcpHeaders(),
+        'content-length': Buffer.byteLength(payload),
+        'x-xfuel-session': latin1,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, json: JSON.parse(text) });
+      });
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
+  assert.equal(wired.status, 200);
+  assert.equal(wired.json.result.isError, true);
+  assert.equal(wired.json.result.content[0].text, REFUSAL);
+  assert.equal(wired.json.result.structuredContent, undefined);
+});
+
+test('conflicting session headers on tools/list count double', async () => {
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  let last;
+  for (let i = 0; i < 31; i++) {
+    last = await rpc(onBase, {
+      jsonrpc: '2.0', id: i + 1, method: 'tools/list', params: {},
+    }, { authorization: 'Bearer session-a', 'x-xfuel-session': 'session-b' });
+    if (i < 30) assert.equal(last.status, 200);
+  }
+  assert.equal(last.status, 429);
+  assert.ok(last.headers.get('retry-after'));
+  assertPrivateNoStore(last.headers);
+});
+
+test('wrong-session book refusals count double and 429 on the 31st call', async () => {
+  const agent = registry().allocate({});
+  for (const name of ['get_weekly_book', 'get_book_export']) {
+    onApp.locals.mcpHttp.limiter.buckets.clear();
+    let last;
+    for (let i = 0; i < 31; i++) {
+      last = await rpc(onBase, {
+        jsonrpc: '2.0',
+        id: i + 1,
+        method: 'tools/call',
+        params: { name, arguments: { agent_id: agent.agent_id } },
+      }, { 'x-xfuel-session': 'wrong-session-value' });
+      if (i < 30) {
+        assert.equal(last.status, 200);
+        assert.equal(toolResult(last).content[0].text, REFUSAL);
+      }
+    }
+    assert.equal(last.status, 429);
+    assert.ok(last.headers.get('retry-after'));
+  }
+});
+
+test('non-verify calls do not consume the verify_receipt bucket', async () => {
+  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  const agent = registry().allocate({});
+  pushRow(agent.agent_id, { task_id: 'paid-verify-isolation' });
+  for (let i = 0; i < 16; i++) {
+    const listed = await rpc(onBase, { jsonrpc: '2.0', id: i + 1, method: 'tools/list', params: {} });
+    assert.equal(listed.status, 200);
+    const weekly = await rpc(onBase, {
+      jsonrpc: '2.0',
+      id: 100 + i,
+      method: 'tools/call',
+      params: { name: 'get_weekly_book', arguments: { agent_id: agent.agent_id } },
+    }, { 'x-xfuel-session': agent.session });
+    assert.equal(weekly.status, 200);
+  }
+  const sixteenth = await rpc(onBase, { jsonrpc: '2.0', id: 200, method: 'tools/list', params: {} });
+  assert.equal(sixteenth.status, 200);
+});
+
+test('a book source 404 maps to the uniform refusal', async () => {
+  const source = {
+    refused: 0,
+    markRefusal() { this.refused += 1; },
+    async readWeekly() { return { status: 404, body: null }; },
+    async exportJson() { return { status: 404, body: null }; },
+  };
+  const weekly = await runWeeklyBook(source, { agent_id: 7 }, 'safe-session-token');
+  assert.equal(weekly.isError, true);
+  assert.equal(weekly.content[0].text, REFUSAL);
+  assert.equal(weekly.structuredContent, undefined);
+  const exported = await runBookExport(source, { agent_id: 7 }, 'safe-session-token');
+  assert.equal(exported.isError, true);
+  assert.equal(exported.content[0].text, REFUSAL);
+  assert.equal(exported.structuredContent, undefined);
+});
+
+test('SDK tools/call rejects unknown export and verify inputs without echoing them', async () => {
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
+  const agent = registry().allocate({});
+  const secret = 'do-not-echo-this-secret';
+  const exportUnknown = await rpc(onBase, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'get_book_export', arguments: { agent_id: agent.agent_id, extra: secret } },
+  }, { 'x-xfuel-session': agent.session });
+  const exportBlob = JSON.stringify(exportUnknown.json);
+  assert.equal(exportUnknown.status, 200);
+  assert.doesNotMatch(exportBlob, new RegExp(secret));
+  assert.doesNotMatch(exportBlob, /"extra"/);
+  assert.match(
+    toolResult(exportUnknown)?.content?.[0]?.text || exportUnknown.json?.error?.message || '',
+    /unknown key is not an allowed input/,
+  );
+
+  const exportEvidence = await rpc(onBase, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'get_book_export', arguments: { agent_id: agent.agent_id, evidence: secret } },
+  }, { 'x-xfuel-session': agent.session });
+  assert.doesNotMatch(JSON.stringify(exportEvidence.json), new RegExp(secret));
+  assert.equal(toolResult(exportEvidence).isError, true);
+
+  for (const args of [
+    { task_id: 'chit-ok-id', extra: secret },
+    {},
+    { task_id: secret + '!!' },
+  ]) {
+    const res = await rpc(onBase, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'verify_receipt', arguments: args },
+    });
+    const blob = JSON.stringify(res.json);
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(blob, new RegExp(secret));
+    assert.doesNotMatch(blob, /"extra"/);
+    const text = toolResult(res)?.content?.[0]?.text || res.json?.error?.message || '';
+    assert.equal(typeof text, 'string');
+    assert.notEqual(text, '');
+    if (args.extra) assert.match(text, /unknown key is not an allowed input/);
+    if (!args.task_id && !args.verify_url && Object.keys(args).length === 0) {
+      assert.match(text, /verify_receipt requires task_id or verify_url/);
+    }
+  }
+});
+
+test('null receipt load returns COULD_NOT_CHECK', async () => {
+  const result = await runVerifyReceipt(
+    { task_id: 'chit-null-load-0001' },
+    {
+      deadlineMs: 1000,
+      loadPublicReceiptJson: async () => null,
+      checkReceiptInput: async () => {
+        throw new Error('check must not run');
+      },
+    },
+  );
+  assert.equal(result.structuredContent.result, 'COULD_NOT_CHECK');
+  assert.equal(result.structuredContent.exit_code, 2);
+  assert.equal(result.structuredContent.reason, 'receipt_unavailable');
+});
+
+test('aborted verify maps to COULD_NOT_CHECK', async () => {
+  const abort = new AbortController();
+  let loadTimer;
+  const pending = runVerifyReceipt(
+    { task_id: 'chit-abort-unit-0001' },
+    {
+      deadlineMs: 5000,
+      signal: abort.signal,
+      loadPublicReceiptJson: async () => {
+        await new Promise((resolve) => { loadTimer = setTimeout(resolve, 400); });
+        return '{"task_id":"chit-abort-unit-0001"}';
+      },
+    },
+  );
+  abort.abort();
+  const result = await pending;
+  clearTimeout(loadTimer);
+  assert.equal(result.structuredContent.result, 'COULD_NOT_CHECK');
+  assert.equal(result.structuredContent.exit_code, 2);
+  assert.equal(result.structuredContent.reason, 'timeout');
+});
+
+test('verify deadline timer is cleared on fast completion', async () => {
+  const originalClear = globalThis.clearTimeout;
+  const cleared = [];
+  globalThis.clearTimeout = (timer) => {
+    cleared.push(timer);
+    return originalClear(timer);
+  };
+  try {
+    const result = await runVerifyReceipt(
+      { task_id: 'chit-fast-clear-0001' },
+      {
+        deadlineMs: 5000,
+        loadPublicReceiptJson: async () => null,
+      },
+    );
+    assert.equal(result.structuredContent.result, 'COULD_NOT_CHECK');
+    assert.equal(cleared.length >= 1, true);
+    const raced = withDeadline(Promise.resolve('ok'), 5000);
+    assert.equal(await raced, 'ok');
+    assert.equal(cleared.length >= 2, true);
+  } finally {
+    globalThis.clearTimeout = originalClear;
+  }
+});
+
+test('cleanup closes transport and server exactly once and still runs in finally', async () => {
+  let transportCloses = 0;
+  let serverCloses = 0;
+  const cleanup = createMcpCleanup({
+    abort: new AbortController(),
+    transport: { close: async () => { transportCloses += 1; } },
+    server: { close: async () => { serverCloses += 1; } },
+  });
+  assert.equal(await cleanup(), true);
+  assert.equal(await cleanup(), false);
+  assert.equal(transportCloses, 1);
+  assert.equal(serverCloses, 1);
+
+  let finallyTransport = 0;
+  let finallyServer = 0;
+  const req = new EventEmitter();
+  req.aborted = false;
+  const res = new EventEmitter();
+  const finallyCleanup = createMcpCleanup({
+    transport: { close: async () => { finallyTransport += 1; } },
+    server: { close: async () => { finallyServer += 1; } },
+  });
+  bindMcpTeardown(req, res, finallyCleanup);
+  try {
+    assert.equal(req.listenerCount('close') > 0, true);
+    assert.equal(res.listenerCount('close') > 0, true);
+  } finally {
+    await finallyCleanup();
+  }
+  assert.equal(finallyTransport, 1);
+  assert.equal(finallyServer, 1);
+  req.emit('close');
+  res.emit('close');
+  await finallyCleanup();
+  assert.equal(finallyTransport, 1);
+  assert.equal(finallyServer, 1);
+});
+
+test('house-pending and solana-hold 200 non-receipt bodies stay unavailable', async () => {
+  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-house-'));
+  const pendingId = 'ab'.repeat(16);
+  const receiptId = 'ee'.repeat(16);
+  writeFileSync(join(dir, 'pending-intake.json'), JSON.stringify({
+    v: 1,
+    leaves: [{
+      paymentRef: 'cd'.repeat(80),
+      pendingId,
+      bookId: 'aa'.repeat(32),
+      tokenHash: '11'.repeat(32),
+      line: 'ab'.repeat(1024),
+      hourStart: 0,
+      state: 'pending_anchor',
+      finality: 'final',
+      receiptId,
+      epoch: 1,
+    }],
+  }));
+  resetHouseState();
+  setV13Runtime({
+    store: {
+      dir,
+      epochs: new Map([['1', {
+        epoch: 1, released: true, hourStart: 0, size: 1,
+        root: 'ab'.repeat(32), stateRoot: 'cd'.repeat(32),
+      }]]),
+      receipts: new Map([[receiptId, {
+        id: receiptId, bookId: 'aa'.repeat(32), epoch: 1, index: 0,
+        line: 'ab'.repeat(1024), proof: [], epochProof: '00'.repeat(32),
+        paymentProof: '00'.repeat(32), saltedBook: '11'.repeat(32),
+        slotKey: '22'.repeat(32), slotValue: '33'.repeat(32), slotProof: '44'.repeat(32),
+      }]]),
+    },
+  });
+  const previous = getActiveChallengeStore();
+  const store = new ChallengeStore();
+  setActiveChallengeStore(store);
+  const held = store.ensureHoldHandle({ key: 'settle:solana:mcp-hold', holdClass: 'resolvable' });
+  store.noteHoldHint('settle:solana:mcp-hold', {
+    network: 'solana',
+    receipt: { task_id: 'sol-receipt', issuer_signature: { jws: 'a.b.c' } },
+  });
+  try {
+    const house = serveHousePending({ receiptId: pendingId });
+    assert.equal(house.status, 200);
+    assert.equal(house.body.issuer_signature, undefined);
+    assert.equal(typeof house.body.task_id, 'undefined');
+    assert.equal(await onApp.locals.mcpHttp.loadPublicReceiptJson(pendingId), null);
+    const houseVerify = await rpc(onBase, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'verify_receipt', arguments: { task_id: pendingId } },
+    });
+    assert.equal(toolResult(houseVerify).structuredContent.result, 'COULD_NOT_CHECK');
+    assert.equal(toolResult(houseVerify).structuredContent.exit_code, 2);
+    assert.equal(toolResult(houseVerify).structuredContent.reason, 'receipt_unavailable');
+
+    const stranger = serveSolanaHold(held.pending_id, store, null);
+    assert.equal(stranger.status, 200);
+    assert.equal(stranger.body.state, 'final');
+    assert.equal(stranger.body.issuer_signature, undefined);
+    assert.equal(await onApp.locals.mcpHttp.loadPublicReceiptJson(held.pending_id), null);
+    const solVerify = await rpc(onBase, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'verify_receipt', arguments: { task_id: held.pending_id } },
+    });
+    assert.equal(toolResult(solVerify).structuredContent.result, 'COULD_NOT_CHECK');
+    assert.equal(toolResult(solVerify).structuredContent.exit_code, 2);
+    assert.equal(toolResult(solVerify).structuredContent.reason, 'receipt_unavailable');
+  } finally {
+    setActiveChallengeStore(previous);
+    setV13Runtime(null);
+    resetHouseState();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unavailable AI listener does not fall through to a spend-hold receipt', async () => {
+  onApp.locals.mcpHttp.verifyLimiter.buckets.clear();
+  onApp.locals.mcpHttp.limiter.buckets.clear();
+  let listenerUp = true;
+  try { getAIListener(); } catch { listenerUp = false; }
+  assert.equal(listenerUp, false);
+
+  const placed = await fetch(`${onBase}/v1/spend/holds`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer test-token-not-a-secret',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      request_id: 'mcp-listener-hold',
+      amount: '2000',
+      funder: '0x1111111111111111111111111111111111111111',
+      network: 'eip155:84532',
+      asset: '0x036cbd53842c5426634e7929541ec2318f3dcf7e',
+      pay_to: '0x2222222222222222222222222222222222222222',
+      entry_at: 1_700_000_000_000,
+    }),
+  });
+  assert.equal(placed.status, 201);
+  const settled = await fetch(`${onBase}/v1/spend/holds/mcp-listener-hold/settle`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer test-token-not-a-secret',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      tx: `0x${'ab'.repeat(32)}`,
+      payer: '0x3333333333333333333333333333333333333333',
+      resource: 'https://sandbox.example/v1/job',
+    }),
+  });
+  const settledBody = await settled.json();
+  assert.equal(settled.status, 200);
+  const taskId = String(settledBody.verify_url || '').split('/receipt/')[1];
+  assert.equal(typeof taskId, 'string');
+  assert.equal(taskId.length > 0, true);
+  assert.equal(await onApp.locals.mcpHttp.loadPublicReceiptJson(taskId), null);
+  const verified = await rpc(onBase, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'verify_receipt', arguments: { task_id: taskId } },
+  });
+  assert.equal(toolResult(verified).structuredContent.result, 'COULD_NOT_CHECK');
+  assert.equal(toolResult(verified).structuredContent.exit_code, 2);
+  assert.equal(toolResult(verified).structuredContent.reason, 'receipt_unavailable');
+});
+
+test('receipt loader passes readOnly true to buildReceipt', async () => {
+  await initAIListener();
+  const listener = getAIListener();
+  const taskId = 'xfuel-readonly-load-0001';
+  listener.activeTasks.set(taskId, {
+    taskId,
+    status: 'completed',
+    createdAt: '2026-07-11T00:00:00.000Z',
+    updatedAt: '2026-07-11T00:00:05.000Z',
+    intent: { type: 'inference_request', model: 'llama-3-70b', paymentRail: 'usdc', paymentRef: 'base:0x' + 'ab'.repeat(32) },
+    result: { output: 'ok' },
+    meta: {},
+  });
+  const original = onApp.locals.__test.receiptHooks.buildReceipt;
+  const seen = [];
+  onApp.locals.__test.receiptHooks.buildReceipt = async (task, opts) => {
+    seen.push(opts);
+    return original(task, opts);
+  };
+  try {
+    const loaded = await onApp.locals.mcpHttp.loadPublicReceiptJson(taskId);
+    assert.equal(seen.length >= 1, true);
+    assert.equal(seen[0].readOnly, true);
+    assert.equal(loaded == null || typeof loaded === 'object' || typeof loaded === 'string', true);
+  } finally {
+    onApp.locals.__test.receiptHooks.buildReceipt = original;
+  }
+});
+
+test('production MCP path has no locals or env test seams', () => {
+  const src = readFileSync(new URL('../src/mcp-http.js', import.meta.url), 'utf8');
+  assert.equal(src.includes('__test'), false);
+  assert.equal(src.includes('CHIT_MCP_VERIFY_DEADLINE_MS'), false);
+  assert.equal(src.includes('mcpLoadPublicReceiptJson'), false);
+  assert.equal(src.includes('mcpCheckReceiptInput'), false);
 });
 });

@@ -344,11 +344,10 @@ export async function runWeeklyBook(source, args, session) {
     }
     return failTool(parsed.message);
   }
-  if (!bookSessionPresent(session)) {
+  if (!bookSessionPresent(session) || !bookTokenHeaderSafe(session)) {
     source.markRefusal?.();
     return refuseBook();
   }
-  if (!bookTokenHeaderSafe(session)) return failTool('book_token_invalid: session is not a valid header value');
   try {
     const result = await source.readWeekly(parsed.value);
     return finishBookRead(
@@ -374,11 +373,10 @@ export async function runBookExport(source, args, session) {
     }
     return failTool(parsed.message);
   }
-  if (!bookSessionPresent(session)) {
+  if (!bookSessionPresent(session) || !bookTokenHeaderSafe(session)) {
     source.markRefusal?.();
     return refuseBook();
   }
-  if (!bookTokenHeaderSafe(session)) return failTool('book_token_invalid: session is not a valid header value');
   try {
     const result = await source.exportJson(parsed.value);
     return finishBookRead(
@@ -466,7 +464,7 @@ function mapVerifyOutcome(outcome, target) {
   };
 }
 
-function withDeadline(promise, ms, signal) {
+export function withDeadline(promise, ms, signal) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -658,6 +656,30 @@ export function buildHostedServer(ctx) {
   return server;
 }
 
+export function createMcpCleanup({ abort, transport, server, onClosed } = {}) {
+  let closed = false;
+  const cleanup = async () => {
+    if (closed) return false;
+    closed = true;
+    try { abort?.abort(); } catch { /* already aborted */ }
+    try { await transport?.close(); } catch { /* already closed */ }
+    try { await server?.close(); } catch { /* already closed */ }
+    if (typeof onClosed === 'function') onClosed();
+    return true;
+  };
+  cleanup.closed = () => closed;
+  return cleanup;
+}
+
+export function bindMcpTeardown(req, res, cleanup) {
+  const abortIfOpen = () => {
+    if (req?.aborted) void cleanup();
+  };
+  req?.on?.('aborted', abortIfOpen);
+  req?.on?.('close', abortIfOpen);
+  res?.on?.('close', () => { void cleanup(); });
+}
+
 function clientIp(req) {
   return req.ip || req.socket?.remoteAddress || 'anon';
 }
@@ -763,6 +785,11 @@ export function mountMcpHttp(app, options = {}) {
   chain.post('/', (req, res) => {
     void handleMcpPost(req, res);
   });
+  const methodNotAllowed = (_req, res) => jsonRpcError(res, 405, -32000, MCP_METHOD_NOT_ALLOWED, {
+    Allow: 'POST, OPTIONS',
+  });
+  chain.all('/mcp', methodNotAllowed);
+  chain.all('/', methodNotAllowed);
 
   async function handleMcpPost(req, res) {
     if (Array.isArray(req.body)) {
@@ -785,18 +812,15 @@ export function mountMcpHttp(app, options = {}) {
     req.mcpPossessionFailed = sessionState.conflict === true;
 
     const abort = new AbortController();
-    const liveDeadline = Number(process.env.CHIT_MCP_VERIFY_DEADLINE_MS) > 0
-      ? Number(process.env.CHIT_MCP_VERIFY_DEADLINE_MS)
-      : deadlineMs;
     const server = buildHostedServer({
       getSession: () => req.mcpSession || '',
       onPossessionFailure: () => {
         req.mcpPossessionFailed = true;
       },
       book: options.book,
-      loadPublicReceiptJson: req.app?.locals?.__test?.mcpLoadPublicReceiptJson || options.loadPublicReceiptJson,
-      checkReceiptInput: req.app?.locals?.__test?.mcpCheckReceiptInput || options.checkReceiptInput,
-      deadlineMs: liveDeadline,
+      loadPublicReceiptJson: options.loadPublicReceiptJson,
+      checkReceiptInput: options.checkReceiptInput,
+      deadlineMs,
       signal: abort.signal,
     });
     const transport = new StreamableHTTPServerTransport({
@@ -804,21 +828,15 @@ export function mountMcpHttp(app, options = {}) {
       enableJsonResponse: true,
     });
     liveMcpInstances += 1;
-    let closed = false;
-    const cleanup = async () => {
-      if (closed) return;
-      closed = true;
-      try { abort.abort(); } catch { /* already aborted */ }
-      try { await transport.close(); } catch { /* already closed */ }
-      try { await server.close(); } catch { /* already closed */ }
-      liveMcpInstances = Math.max(0, liveMcpInstances - 1);
-    };
-    const abortIfOpen = () => {
-      if (req.aborted) void cleanup();
-    };
-    req.on('aborted', abortIfOpen);
-    req.on('close', abortIfOpen);
-    res.on('close', () => { void cleanup(); });
+    const cleanup = createMcpCleanup({
+      abort,
+      transport,
+      server,
+      onClosed: () => {
+        liveMcpInstances = Math.max(0, liveMcpInstances - 1);
+      },
+    });
+    bindMcpTeardown(req, res, cleanup);
     try {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
