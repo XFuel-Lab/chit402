@@ -190,6 +190,7 @@ import {
 import { scheduleIdentityReads } from './identity-runner.js';
 import { privateNoStore } from './private-read.js';
 import { coverageForLedger } from './export-coverage.js';
+import { isMcpHttpPath, mcpHttpEnabled, mountMcpHttp } from './mcp-http.js';
 import {
   BookWebhookRegistry,
   getBookWebhookRegistry,
@@ -1386,7 +1387,7 @@ export function registerRefundPersistHold(err, baseUrl, { ledger = null, agentWa
   return held;
 }
 
-export async function createApp() {
+export async function createApp(options = {}) {
   const saltStore = bootSaltStore(process.env, process.env.ISSUER_PRIVATE_KEY);
   setSaltStore(saltStore);
   assertV11IssuanceAllowed(saltStore, process.env);
@@ -2110,7 +2111,10 @@ export async function createApp() {
     return DEFAULT_CORS_ORIGINS.has(origin) ? origin : null;
   }
 
+  const mcpHttpOn = mcpHttpEnabled();
+
   app.use((req, res, next) => {
+    if (mcpHttpOn && isMcpHttpPath(req)) return next();
     const allowOrigin = resolveCorsAllowOrigin(req);
     if (!allowOrigin) return next();
     res.header('Access-Control-Allow-Origin', allowOrigin);
@@ -2123,11 +2127,16 @@ export async function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '1mb', verify: captureRawRequestBody }));
+  const parseGlobalJson = express.json({ limit: '1mb', verify: captureRawRequestBody });
+  app.use((req, res, next) => {
+    if (mcpHttpOn && isMcpHttpPath(req)) return next();
+    return parseGlobalJson(req, res, next);
+  });
 
   // JSON body-parse errors → clean 4xx (otherwise they hit the 500 handler).
   // Malformed JSON = 400; oversized body (> 1mb limit above) = 413.
-  app.use((err, _req, res, next) => {
+  app.use((err, req, res, next) => {
+    if (mcpHttpOn && isMcpHttpPath(req)) return next(err);
     if (!err) return next();
     if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
       return res.status(400).json({ error: 'invalid_json', message: 'Request body is not valid JSON.' });
@@ -6662,6 +6671,171 @@ export async function createApp() {
 
   app.use(bookPostOnlyMethodGuard);
 
+  async function publicReceiptJsonBody(receipt, taskId, attestation) {
+    const { shell } = await shellFor(receipt, taskId);
+    let attestationWithheld = false;
+    if (attestation && publicAttestationServeEnabled()) {
+      const served = await publicAttestations.servedAttestation(shell.task_id || taskId);
+      const drift = served?.jws ? attestationShellDrift(served.jws, shell) : null;
+      if (drift) {
+        logger.error({ taskId: shell.task_id, field: drift }, 'public attestation withheld: shell differs from signed claims');
+        attestationWithheld = true;
+      } else if (served) {
+        shell.public_attestation = served;
+      }
+    }
+    return withVerifierAdvisory(withPreLogNote(shell, { attestationWithheld }));
+  }
+
+  const receiptHooks = { buildReceipt };
+
+  function looksLikeReceipt(body) {
+    return !!(body && typeof body === 'object' && !Array.isArray(body)
+      && (body.issuer_signature || typeof body.task_id === 'string'));
+  }
+
+  async function loadPublicReceiptJson(rawId) {
+    let rawTaskId = String(rawId || '');
+    if (rawTaskId.endsWith('.json')) rawTaskId = rawTaskId.slice(0, -5);
+    const reqHost = 'api.chit402.com';
+    const fakeReq = {
+      headers: { host: reqHost },
+      get(name) {
+        return String(name).toLowerCase() === 'host' ? reqHost : undefined;
+      },
+    };
+    const housePending = serveHousePending({
+      receiptId: rawTaskId,
+      paymentHeader: null,
+    });
+    if (housePending) {
+      return housePending.status === 200 && looksLikeReceipt(housePending.body) ? housePending.body : null;
+    }
+    const solanaHold = serveSolanaHold(rawTaskId, null, null);
+    if (solanaHold) {
+      return solanaHold.status === 200 && looksLikeReceipt(solanaHold.body) ? solanaHold.body : null;
+    }
+    const baseUrl = baseUrlFromReq(fakeReq, config.service.publicBaseUrl, config.service.publicHosts);
+    const taskId = normalizeTaskIdForLookup(rawTaskId);
+    const ledgerRow = usageSettled.findByTask(taskId) || usageSettled.findByTask(rawTaskId);
+    const openRouterReceipt = findOpenRouterPublicReceipt(taskId, { baseUrl, reqHost, ledgerRow })
+      || findOpenRouterPublicReceipt(rawTaskId, { baseUrl, reqHost, ledgerRow });
+    const lateSnapshot = ledgerRow?.source === 'late_issue' && ledgerRow.receipt_snapshot?.issuer_signature?.jws
+      ? ledgerRow.receipt_snapshot
+      : null;
+    const withBookCoverage = async (receipt) => {
+      if (!receipt || !ledgerRow?.agent_id) return receipt;
+      try {
+        const coverage = await coverageForLedger(usageSettled, ledgerRow.agent_id, {
+          subjectTaskId: ledgerRow.task_id || receipt.task_id,
+        });
+        const supersession = typeof usageSettled.supersessionOf === 'function'
+          ? usageSettled.supersessionOf(ledgerRow.task_id)
+          : null;
+        return {
+          ...receipt,
+          coverage,
+          ...(supersession ? { supersession } : {}),
+          ...(ledgerRow.book_chain ? { book_chain: ledgerRow.book_chain } : {}),
+          ...(ledgerRow.seq != null ? { book_seq: ledgerRow.seq } : {}),
+          receipt_lane: await receiptLaneForEntry(ledgerRow, { tree: getReceiptMerkleTree() }),
+          ...await publicLogWitness(getReceiptMerkleTree(), ledgerRow.task_id),
+        };
+      } catch (err) {
+        logger.warn({ err: err.message, taskId }, 'receipt coverage omitted');
+        return receipt;
+      }
+    };
+
+    if (openRouterReceipt) {
+      return publicReceiptJsonBody(await withBookCoverage(openRouterReceipt), openRouterReceipt?.task_id || taskId, false);
+    }
+    if (lateSnapshot) {
+      return publicReceiptJsonBody(lateSnapshot, lateSnapshot?.task_id || taskId, false);
+    }
+    const foreignReceipt = ledgerRow?.receipt_snapshot && ledgerRow.source !== 'openrouter_broadcast'
+      ? buildPublicForeignIngestReceipt(ledgerRow.receipt_snapshot, { baseUrl, reqHost })
+      : null;
+    if (foreignReceipt) {
+      return publicReceiptJsonBody(await withBookCoverage(foreignReceipt), foreignReceipt?.task_id || taskId, false);
+    }
+
+    let lookupId = taskId;
+    const lateReceiptId = String(taskId || '').startsWith('late-') || String(rawTaskId || '').startsWith('late-');
+    if (lateReceiptId) {
+      const latePublic = findLatePublicReceipt(taskId) || findLatePublicReceipt(rawTaskId);
+      if (latePublic) return publicReceiptJsonBody(latePublic, latePublic?.task_id || taskId, false);
+      const holdPage = holdPageForReceiptId(taskId) || holdPageForReceiptId(rawTaskId);
+      if (holdPage?.page === 'receipt' && holdPage.taskId) {
+        const linked = findLatePublicReceipt(holdPage.taskId);
+        if (linked) return publicReceiptJsonBody(linked, linked?.task_id || taskId, false);
+        lookupId = holdPage.taskId;
+      } else if (holdPage) {
+        // Pending and refund-owed pages are not receipts. verify_receipt must
+        // not run the verifier on that status JSON.
+        return null;
+      }
+    }
+
+    let aiListener = null;
+    try {
+      aiListener = getAIListener();
+    } catch {
+      // GET /receipt fails this lookup. Do not fall through to a spend-hold
+      // receipt for the same id while the listener is unavailable.
+      return null;
+    }
+    const task = _findTask(aiListener, lookupId);
+    const getAction = receiptGetAction(task, baseUrl);
+    if (getAction.kind === 'orphan' || getAction.kind === 'redirect') return null;
+    if (!task) {
+      const spendReceipt = spendHoldService?.lookup(taskId) || spendHoldService?.lookup(rawTaskId);
+      if (spendReceipt) return publicReceiptJsonBody(spendReceipt, spendReceipt?.task_id || taskId, false);
+      return null;
+    }
+    const receipt = await receiptHooks.buildReceipt(task, {
+      baseUrl,
+      signingSecret: config.receipts?.signingSecret,
+      coSignerSecret: config.receipts?.coSignerSecret,
+      viPolicy: config.verifiedInference,
+      reqHost,
+      agentId: ledgerRow?.agent_id ?? task.meta?.agentId ?? task.meta?.agent_id ?? null,
+      persistSignature: receiptGetAction(task, baseUrl).persistSignature,
+      readOnly: true,
+    });
+    return publicReceiptJsonBody(await withBookCoverage(receipt), receipt?.task_id || taskId, true);
+  }
+
+  const mcpHttp = options.mcpHttp && typeof options.mcpHttp === 'object' ? options.mcpHttp : {};
+  mountMcpHttp(app, {
+    RateLimiter,
+    publicHosts: config.service.publicHosts,
+    publicBaseUrl: config.service.publicBaseUrl,
+    loadPublicReceiptJson: typeof mcpHttp.loadPublicReceiptJson === 'function'
+      ? mcpHttp.loadPublicReceiptJson
+      : loadPublicReceiptJson,
+    checkReceiptInput: mcpHttp.checkReceiptInput,
+    deadlineMs: mcpHttp.deadlineMs,
+    book: {
+      ledger: usageSettled,
+      verify: verifyBook,
+      gateBookRead,
+      readAgentBook,
+      exportAgentBook,
+      bookReadDeps,
+      exportDeps: () => ({
+        ledger: usageSettled,
+        verify: verifyBook,
+        registry: agentRegistry,
+        policyStore: bookPolicy,
+        baseUrl: config.service.publicBaseUrl || 'https://api.chit402.com',
+      }),
+    },
+  });
+  if (app.locals.mcpHttp) {
+    app.locals.mcpHttp.loadPublicReceiptJson = loadPublicReceiptJson;
+  }
+
   // ── 404 fallback ────────────────────────────────────────────────────────
 
   app.use((_req, res) => {
@@ -6687,6 +6861,7 @@ export async function createApp() {
     publicAttestationWorker,
     payerBindingStore,
     payerBindingWorker,
+    receiptHooks,
   };
 
   return app;
