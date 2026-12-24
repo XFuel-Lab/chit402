@@ -3,6 +3,17 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.3 — 2026-12-24
+
+### Changed: online Base payment binding
+- Online public Base payment checks bind to a signed EIP-3009 `payment.auth_nonce` when present, so batched settlements can pass. Receipts without `auth_nonce` keep the existing single-transfer rule. (#792)
+
+### Added: Solana public-shell payment verification
+- Public `solana:` receipt attestations verify the settled mainnet USDC transfer on chain against `preTokenBalances`/`postTokenBalances`. Same-tx `SetAuthority` spoofing is refused. `--offline` still makes no network calls and leaves `payment_binding` as `could_not_check`. (#795)
+
+### Compatibility
+- Existing `0.5.2` receipts stay backward-compatible.
+
 ## 0.5.2 — 2026-12-23
 
 ### Added: holder-private identity rows and policy
