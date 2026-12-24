@@ -62,7 +62,9 @@ const SOLANA_NONCE_BOUNDARY = 'nonce_account_value == signed_nonce';
  */
 export function unsettledClosureEnabled(env = process.env) {
   const value = String(env?.CHIT_UNSETTLED_CLOSURE_ENABLED || '').trim();
-  return value === 'true' || value === '1';
+  if (value === 'true' || value === '1') return true;
+  const alias = env?.UNSETTLED_CLOSURE_ENABLED;
+  return alias === 'true' || alias === '1';
 }
 
 function isPlainObject(value) {

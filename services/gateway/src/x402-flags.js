@@ -56,6 +56,27 @@ export function batchTxSettlementEnabled(env = process.env) {
   return value === 'true' || value === '1';
 }
 
+/**
+ * Voucher-channel evidence. Off unless the env value is exactly "true" or "1".
+ * Silent on /health.
+ */
+export function voucherChannelEvidenceEnabled(env = process.env) {
+  const value = env?.CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED;
+  return value === 'true' || value === '1';
+}
+
+/**
+ * Unsettled-row closure persistence. Off unless a locked env value is on.
+ * Accepts `CHIT_UNSETTLED_CLOSURE_ENABLED` (PR 1) and `UNSETTLED_CLOSURE_ENABLED`.
+ * Silent on /health. PR 1 trims; `"true"` / `"1"` after trim turn it on.
+ */
+export function unsettledClosureEnabled(env = process.env) {
+  const primary = String(env?.CHIT_UNSETTLED_CLOSURE_ENABLED || '').trim();
+  if (primary === 'true' || primary === '1') return true;
+  const alias = env?.UNSETTLED_CLOSURE_ENABLED;
+  return alias === 'true' || alias === '1';
+}
+
 export function allowUnboundFrom(cfg) {
   if (cfg && Object.prototype.hasOwnProperty.call(cfg, 'allowUnboundPayments')) {
     return cfg.allowUnboundPayments === true;

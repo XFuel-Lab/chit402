@@ -193,6 +193,35 @@ test('trust-tier projection covers collected, foreign, openrouter, provider_matc
   for (const evidence of ['UNVERIFIED', 'policy_blocked', 'refund_owed', 'board_stamp', 'inflow_claimed']) {
     assert.deepEqual(projectTrust({ evidence }), { trust_tier: 'not_spend', label: evidence });
   }
+  assert.deepEqual(projectTrust({ evidence: 'voucher_channel_unsettled' }), {
+    trust_tier: 'voucher_unsettled',
+    label: 'Voucher channel unsettled',
+  });
+  assert.deepEqual(projectTrust({ evidence: 'voucher_channel_swept' }), {
+    trust_tier: 'voucher_swept',
+    label: 'Voucher channel swept',
+  });
+});
+
+test('voucher pending total stays separate from signed_x402_total and voucher rows do not qualify as signed spend', () => {
+  const totals = totalsByTrust([
+    { evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } },
+    { evidence: 'voucher_channel_unsettled', collected: true, payment: { rail: 'usdc', amount: '6000' } },
+    { evidence: 'voucher_channel_swept', collected: true, payment: { rail: 'usdc', amount: '6000' } },
+  ], false);
+  assert.deepEqual(totals.signed_x402_total, { usdc_atomic: '2000', count: 1 });
+  const projected = projectWeeklyBook({
+    entries: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    voucher_pending_total: '6000',
+    voucher_rows: [{ evidence: 'voucher_channel_unsettled', amount: '6000' }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 20,
+  });
+  assert.equal(projected.voucher_pending_total, '6000');
+  assert.equal((projected.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
 });
 
 test('totals_by_trust never blends USDC atomic with USD micro and matches signed spend', () => {

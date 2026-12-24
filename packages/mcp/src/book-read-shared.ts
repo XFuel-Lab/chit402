@@ -40,6 +40,8 @@ export const ALLOWED_EVIDENCE = Object.freeze([
   'refund_owed',
   'ingest_stamp',
   'openrouter_reported',
+  'voucher_channel_unsettled',
+  'voucher_channel_swept',
 ]);
 
 const ALLOWED_EVIDENCE_SET = new Set(ALLOWED_EVIDENCE);
@@ -130,7 +132,7 @@ export interface BookExportInput {
 }
 
 export interface TrustProjection {
-  trust_tier: 'issuer_signed' | 'reported_unverified' | 'not_spend';
+  trust_tier: 'issuer_signed' | 'reported_unverified' | 'not_spend' | 'voucher_unsettled' | 'voucher_swept';
   label: string;
   provider_match?: 'openrouter_generation_api';
 }
@@ -375,6 +377,12 @@ export function projectTrust(row: Record<string, unknown> | null | undefined): T
     }
     return projected;
   }
+  if (evidence === 'voucher_channel_unsettled') {
+    return { trust_tier: 'voucher_unsettled', label: 'Voucher channel unsettled' };
+  }
+  if (evidence === 'voucher_channel_swept') {
+    return { trust_tier: 'voucher_swept', label: 'Voucher channel swept' };
+  }
   return { trust_tier: 'not_spend', label: evidence };
 }
 
@@ -459,6 +467,16 @@ export function totalsByTrust(
     other_rows_count: other,
     scope: truncated ? 'returned_entries' : 'window',
   };
+}
+
+function voucherPendingOf(body: Record<string, unknown>): string | undefined {
+  if (typeof body.voucher_pending_total === 'string' && body.voucher_pending_total !== '') {
+    return body.voucher_pending_total;
+  }
+  if (typeof body.voucher_pending_total === 'number' && Number.isFinite(body.voucher_pending_total)) {
+    return String(body.voucher_pending_total);
+  }
+  return undefined;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -678,7 +696,7 @@ export function projectWeeklyBook(
   const summary = summaryOf(body, input.from, input.to);
   const receipts = typeof summary.receipts === 'number' ? summary.receipts : null;
   const truncated = coverageTruncated(body.coverage, entries.length, receipts);
-  return {
+  const projected: Record<string, unknown> = {
     agent_id: input.agent_id,
     view: 'weekly',
     window: { from: input.from, to: input.to },
@@ -689,6 +707,12 @@ export function projectWeeklyBook(
     entries_truncated: truncated,
     caps: capsOf(body),
   };
+  const pending = voucherPendingOf(body);
+  if (pending !== undefined) projected.voucher_pending_total = pending;
+  if (Array.isArray(body.voucher_rows)) {
+    projected.voucher_rows = asRows(body.voucher_rows).map(projectWeeklyEntry);
+  }
+  return projected;
 }
 
 export function projectBookExport(
@@ -702,7 +726,7 @@ export function projectBookExport(
     ? coverage.universe_count
     : null;
   const truncated = coverageTruncated(coverage, rows.length, universe);
-  return {
+  const projected: Record<string, unknown> = {
     schema: 'chit402.book_audit.v1',
     agent_id: input.agent_id,
     exported_at: body.exported_at ?? null,
@@ -713,6 +737,12 @@ export function projectBookExport(
     rows,
     rows_truncated: truncated,
   };
+  const pending = voucherPendingOf(body);
+  if (pending !== undefined) projected.voucher_pending_total = pending;
+  if (Array.isArray(body.voucher_rows)) {
+    projected.voucher_rows = asRows(body.voucher_rows).map(projectExportRow);
+  }
+  return projected;
 }
 
 export function formatWeeklyBookText(projected: Record<string, unknown>): string {
