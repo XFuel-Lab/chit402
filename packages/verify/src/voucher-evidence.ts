@@ -542,6 +542,10 @@ function claimPrecedesSettle(log: Record<string, unknown>, settleBlock: bigint, 
 
 /** Public Base RPC rejects `eth_getLogs` spans wider than this. */
 const EVM_LOG_SPAN = 500n;
+/** Claim search stops this many blocks before the settle block. */
+const EVM_CLAIM_LOOKBACK = 50_000n;
+/** One channel's claim search cannot run longer than this. */
+const EVM_CLAIM_SCAN_MS = 30_000;
 
 function hexBlock(value: bigint): string {
   return `0x${value.toString(16)}`;
@@ -643,8 +647,15 @@ async function evmSweepPaid(input: {
     const claimLogs: unknown[] = [];
     let bound = false;
     let windowEnd = receiptNumber;
-    while (windowEnd >= 0n) {
-      const windowStart = windowEnd >= EVM_LOG_SPAN - 1n ? windowEnd - (EVM_LOG_SPAN - 1n) : 0n;
+    const earliest = receiptNumber > EVM_CLAIM_LOOKBACK ? receiptNumber - EVM_CLAIM_LOOKBACK : 0n;
+    const scanStarted = Date.now();
+    while (windowEnd >= earliest) {
+      if (Date.now() - scanStarted > EVM_CLAIM_SCAN_MS) {
+        return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+      }
+      const windowStart = windowEnd >= earliest + EVM_LOG_SPAN - 1n
+        ? windowEnd - (EVM_LOG_SPAN - 1n)
+        : earliest;
       let page: unknown;
       try {
         page = await logFetch({
@@ -672,9 +683,10 @@ async function evmSweepPaid(input: {
         bound = true;
         break;
       }
-      if (windowStart === 0n) break;
+      if (windowStart === earliest) break;
       windowEnd = windowStart - 1n;
     }
+    if (!bound && earliest > 0n) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
     if (!bound) return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
   }
   let paid = 0n;

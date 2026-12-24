@@ -672,6 +672,31 @@ test('EVM claim lookup walks eth_getLogs in spans of at most 500 blocks', async 
   assert.equal(calls.some((call) => call.from === 0n && call.to === 2000n), false);
 });
 
+test('EVM claim lookup stops after the lookback instead of scanning to genesis', async () => {
+  const calls = [];
+  const settleBlock = 1_000_000n;
+  const got = await evaluateVoucherEvidence({
+    document: sweepDocument(),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)], `0x${settleBlock.toString(16)}`),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: `0x${settleBlock.toString(16)}` }),
+    fetchEvmLogs: async (filter) => {
+      const from = BigInt(filter.fromBlock);
+      const to = BigInt(filter.toBlock);
+      calls.push({ from, to });
+      if (to - from + 1n > 500n) throw new Error('eth_getLogs range too wide');
+      return [];
+    },
+  });
+  assert.equal(got.exit_code, 2);
+  assert.equal(got.reason, 'voucher_sweep_not_finalized');
+  assert.equal(calls.length > 0 && calls.length <= 101, true);
+  assert.equal(calls.every((call) => call.to - call.from + 1n <= 500n), true);
+  assert.equal(calls.some((call) => call.from === 0n), false);
+  assert.equal(calls.at(-1).from >= settleBlock - 50_000n, true);
+});
+
 test('watermark mismatch on a sweep exits 1', () => {
   const got = evaluateVoucherEvidenceOffline(evidence([
     evmClaim({ signed_max_claimable: '2000' }),
