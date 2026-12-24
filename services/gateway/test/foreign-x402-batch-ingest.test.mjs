@@ -1525,3 +1525,393 @@ test('mutation guards reject tampered Solana accounts, amounts, indexes, and RPC
   assert.equal(ledger.findByRef('base:0xabc', 'ix:01'), null);
   assert.equal(ledger.findByRef('base:0xabc', 1), null);
 });
+
+test('cross-rail spend keys cannot rebook one foreign transfer', async () => {
+  const sol = setupDeps(SOL_PAYER);
+  const solVerify = async (args) => ({ valid: true, payer: args.payer, verifiedAmount: '5000' });
+  const solNonce = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: { tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', auth_nonce: N1 },
+  }, {
+    ledger: sol.ledger, registry: sol.registry, agentId: sol.identity.agent_id,
+    session: sol.identity.session, verify: solVerify,
+  });
+  assert.equal(solNonce.ok, false);
+  assert.equal(solNonce.status, 400);
+  assert.equal(solNonce.error, 'invalid_auth_nonce');
+  assert.equal(sol.ledger.entries.length, 0);
+
+  const solSecond = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: { tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', auth_nonce: N2 },
+  }, {
+    ledger: sol.ledger, registry: sol.registry, agentId: sol.identity.agent_id,
+    session: sol.identity.session, verify: solVerify,
+  });
+  assert.equal(solSecond.status, 400);
+  assert.equal(sol.ledger.entries.length, 0);
+
+  const base = setupDeps();
+  const baseVerify = async (args) => ({ valid: true, payer: args.payer, verifiedAmount: '10000' });
+  const baseIndex = await ingestForeignX402(ingestBody({
+    session: base.identity.session, instruction_index: 0,
+  }), {
+    ledger: base.ledger, registry: base.registry, agentId: base.identity.agent_id,
+    session: base.identity.session, verify: baseVerify,
+  });
+  assert.equal(baseIndex.ok, false);
+  assert.equal(baseIndex.status, 400);
+  assert.equal(baseIndex.error, 'invalid_instruction_index');
+  assert.equal(base.ledger.entries.length, 0);
+
+  const baseInner = await ingestForeignX402({
+    ...ingestBody({ session: base.identity.session }),
+    payment_response: {
+      tx: TX, payer: WALLET_A, network: 'base', instruction_index: 0, inner_instruction_index: 0,
+    },
+  }, {
+    ledger: base.ledger, registry: base.registry, agentId: base.identity.agent_id,
+    session: base.identity.session, verify: baseVerify,
+  });
+  assert.equal(baseInner.status, 400);
+  assert.equal(baseInner.error, 'invalid_instruction_index');
+  assert.equal(base.ledger.entries.length, 0);
+
+  const eipIndex = await ingestForeignX402({
+    ...ingestBody({ session: base.identity.session }),
+    payment_response: {
+      tx: TX, payer: WALLET_A, network: 'eip155:8453', instruction_index: 0,
+    },
+  }, {
+    ledger: base.ledger, registry: base.registry, agentId: base.identity.agent_id,
+    session: base.identity.session, verify: baseVerify,
+  });
+  assert.equal(eipIndex.status, 400);
+  assert.equal(eipIndex.error, 'invalid_instruction_index');
+  assert.equal(base.ledger.entries.length, 0);
+
+  const baseIndexOne = await ingestForeignX402(ingestBody({
+    session: base.identity.session, instruction_index: 1,
+  }), {
+    ledger: base.ledger, registry: base.registry, agentId: base.identity.agent_id,
+    session: base.identity.session, verify: baseVerify,
+  });
+  assert.equal(baseIndexOne.status, 400);
+  assert.equal(baseIndexOne.error, 'invalid_instruction_index');
+  assert.equal(base.ledger.entries.length, 0);
+
+  const indexedThenNonce = setupDeps(SOL_PAYER);
+  const single = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [transferIx(SOL_SRC, SOL_DST, 5000)],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 4000), tokenBalance(2, SOL_PAYEE, 5000)],
+  });
+  const indexed = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: {
+      tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', instruction_index: 0,
+    },
+  }, {
+    ledger: indexedThenNonce.ledger, registry: indexedThenNonce.registry,
+    agentId: indexedThenNonce.identity.agent_id, session: indexedThenNonce.identity.session,
+    verify: buildSolanaForeignVerify({ rpcCall: async () => single }),
+  });
+  assert.equal(indexed.ok, true, indexed.message);
+  assert.equal(indexed.status, 201);
+  const nonceAfterIndex = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: { tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', auth_nonce: N1 },
+  }, {
+    ledger: indexedThenNonce.ledger, registry: indexedThenNonce.registry,
+    agentId: indexedThenNonce.identity.agent_id, session: indexedThenNonce.identity.session,
+    verify: async (args) => ({ valid: true, payer: args.payer, verifiedAmount: '5000' }),
+  });
+  assert.equal(nonceAfterIndex.ok, false);
+  assert.equal(nonceAfterIndex.status, 400);
+  assert.equal(nonceAfterIndex.error, 'invalid_auth_nonce');
+  assert.equal(indexedThenNonce.ledger.entries.length, 1);
+});
+
+test('verifiers reject the other rail spend key and ingest rejects a mismatched echo', async () => {
+  const provider = {
+    async getTransactionReceipt() {
+      return { status: 1, blockNumber: 1, logs: [transferLog(WALLET_A, PAY_TO, 10000n, 0)] };
+    },
+  };
+  const evm = buildOnChainVerify(provider);
+  const indexed = await evm({
+    paymentRef: `base:${TX}`, payer: WALLET_A, payTo: PAY_TO, amount: '10000', network: 'base',
+    instructionIndex: 0,
+  });
+  assert.equal(indexed.valid, false);
+  assert.equal(indexed.reason, 'instruction_index_not_evm');
+  const innerOnly = await evm({
+    paymentRef: `base:${TX}`, payer: WALLET_A, payTo: PAY_TO, amount: '10000', network: 'base',
+    innerInstructionIndex: 0,
+  });
+  assert.equal(innerOnly.valid, false);
+  assert.equal(innerOnly.reason, 'instruction_index_not_evm');
+
+  const tx = twoTransferSolTx();
+  const sol = buildSolanaForeignVerify({ rpcCall: async () => tx });
+  const nonced = await sol({
+    paymentRef: `solana:${SOL_SIG}`, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000',
+    network: 'solana', instructionIndex: 0, authNonce: N1,
+  });
+  assert.equal(nonced.valid, false);
+  assert.equal(nonced.reason, 'auth_nonce_not_solana');
+  const confirmedNonce = confirmForeignSolanaTransfer(tx, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000',
+    instructionIndex: 0, authNonce: N1,
+  });
+  assert.equal(confirmedNonce.valid, false);
+  assert.equal(confirmedNonce.reason, 'auth_nonce_not_solana');
+  const emptyNonce = await sol({
+    paymentRef: `solana:${SOL_SIG}`, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000',
+    network: 'solana', instructionIndex: 0, authNonce: '',
+  });
+  assert.equal(emptyNonce.valid, true, emptyNonce.reason);
+
+  const { registry, ledger, identity } = setupDeps();
+  const mismatch = await ingestForeignX402(ingestBody({ session: identity.session, auth_nonce: N1 }), {
+    ledger, registry, agentId: identity.agent_id, session: identity.session,
+    verify: async (args) => ({ valid: true, payer: args.payer, authNonce: N2 }),
+  });
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.error, 'payment_invalid');
+  assert.equal(ledger.entries.length, 0);
+
+  const snake = await ingestForeignX402(ingestBody({ session: identity.session, auth_nonce: N1 }), {
+    ledger, registry, agentId: identity.agent_id, session: identity.session,
+    verify: async (args) => ({ valid: true, payer: args.payer, auth_nonce: '0xdead' }),
+  });
+  assert.equal(snake.status, 400);
+  assert.equal(ledger.entries.length, 0);
+
+  const solDeps = setupDeps(SOL_PAYER);
+  const ixMismatch = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: {
+      tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', instruction_index: 0,
+    },
+  }, {
+    ledger: solDeps.ledger, registry: solDeps.registry, agentId: solDeps.identity.agent_id,
+    session: solDeps.identity.session,
+    verify: async (args) => ({ valid: true, payer: args.payer, instructionIndex: 1 }),
+  });
+  assert.equal(ixMismatch.status, 400);
+  assert.equal(solDeps.ledger.entries.length, 0);
+
+  const innerMismatch = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: {
+      tx: SOL_SIG, payer: SOL_PAYER, network: 'solana',
+      instruction_index: 0, inner_instruction_index: 0,
+    },
+  }, {
+    ledger: solDeps.ledger, registry: solDeps.registry, agentId: solDeps.identity.agent_id,
+    session: solDeps.identity.session,
+    verify: async (args) => ({
+      valid: true, payer: args.payer, instructionIndex: 0, innerInstructionIndex: 1,
+    }),
+  });
+  assert.equal(innerMismatch.status, 400);
+  assert.equal(solDeps.ledger.entries.length, 0);
+});
+
+test('indexed Solana ingest accepts a payee credit that a later instruction partly debits', async () => {
+  const tx = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [
+      transferIx(SOL_SRC, SOL_DST, 5000),
+      transferIx(SOL_DST, SOL_SRC, 4000),
+    ],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 8000), tokenBalance(2, SOL_PAYEE, 1000)],
+  });
+  const indexed = confirmForeignSolanaTransfer(tx, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000',
+    instructionIndex: 0, network: 'solana',
+  });
+  assert.equal(indexed.valid, true, indexed.reason);
+  assert.equal(indexed.verifiedAmount, '5000');
+
+  const bare = confirmForeignSolanaTransfer(tx, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', network: 'solana',
+  });
+  assert.equal(bare.valid, false);
+
+  const { registry, ledger, identity } = setupDeps(SOL_PAYER);
+  const ingested = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: {
+      tx: SOL_SIG, payer: SOL_PAYER, network: 'solana', instruction_index: 0,
+    },
+  }, {
+    ledger, registry, agentId: identity.agent_id, session: identity.session,
+    verify: buildSolanaForeignVerify({ rpcCall: async () => tx }),
+  });
+  assert.equal(ingested.ok, true, ingested.message);
+  assert.equal(ingested.status, 201);
+  assert.equal(ledger.entries.length, 1);
+
+  const reverted = confirmForeignSolanaTransfer({ ...tx, meta: { ...tx.meta, err: { InstructionError: [1, 'Custom'] } } }, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', instructionIndex: 0,
+  });
+  assert.equal(reverted.valid, false);
+  assert.equal(reverted.reason, 'transaction reverted');
+
+  const wrongAmount = confirmForeignSolanaTransfer(tx, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '6000', instructionIndex: 0,
+  });
+  assert.equal(wrongAmount.valid, false);
+  assert.equal(wrongAmount.reason, 'underpaid');
+
+  const wrongDest = confirmForeignSolanaTransfer(tx, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_FEE, amount: '5000', instructionIndex: 0,
+  });
+  assert.equal(wrongDest.valid, false);
+  assert.equal(wrongDest.reason, 'no_matching_transfer');
+
+  const wrongMint = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [
+      transferIx(SOL_SRC, SOL_DST, 5000, 'WrongMint111111111111111111111111111111111'),
+      transferIx(SOL_DST, SOL_SRC, 4000),
+    ],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 8000), tokenBalance(2, SOL_PAYEE, 1000)],
+  });
+  assert.equal(confirmForeignSolanaTransfer(wrongMint, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', instructionIndex: 0,
+  }).reason, 'no_matching_transfer');
+
+  const spoofed = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [
+      {
+        program: 'spl-token',
+        programId: TOKEN_PROGRAM,
+        parsed: { type: 'setAuthority', info: { account: SOL_DST, authority: SOL_PAYER } },
+      },
+      transferIx(SOL_SRC, SOL_DST, 5000),
+      transferIx(SOL_DST, SOL_SRC, 4000),
+    ],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 8000), tokenBalance(2, SOL_PAYEE, 1000)],
+  });
+  const spoofedResult = confirmForeignSolanaTransfer(spoofed, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', instructionIndex: 1,
+  });
+  assert.equal(spoofedResult.valid, false);
+  assert.equal(spoofedResult.reason, 'spoofed_token_account');
+});
+
+test('spoofed source or destination returns spoofed_token_account', () => {
+  const destSpoof = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [
+      {
+        program: 'spl-token',
+        programId: TOKEN_PROGRAM,
+        parsed: { type: 'setAuthority', info: { account: SOL_DST, authority: SOL_PAYEE } },
+      },
+      transferIx(SOL_SRC, SOL_DST, 5000),
+    ],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 4000), tokenBalance(2, SOL_PAYEE, 5000)],
+  });
+  const destResult = confirmForeignSolanaTransfer(destSpoof, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', instructionIndex: 1,
+  });
+  assert.equal(destResult.valid, false);
+  assert.equal(destResult.reason, 'spoofed_token_account');
+
+  const sourceSpoof = solTx({
+    keys: [SOL_FEE, SOL_SRC, SOL_DST],
+    instructions: [
+      {
+        program: 'spl-token',
+        programId: TOKEN_PROGRAM,
+        parsed: { type: 'setAuthority', info: { account: SOL_SRC, authority: SOL_PAYER } },
+      },
+      transferIx(SOL_SRC, SOL_DST, 5000),
+    ],
+    pre: [tokenBalance(1, SOL_PAYER, 9000), tokenBalance(2, SOL_PAYEE, 0)],
+    post: [tokenBalance(1, SOL_PAYER, 4000), tokenBalance(2, SOL_PAYEE, 5000)],
+  });
+  const sourceResult = confirmForeignSolanaTransfer(sourceSpoof, {
+    signature: SOL_SIG, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', instructionIndex: 1,
+  });
+  assert.equal(sourceResult.valid, false);
+  assert.equal(sourceResult.reason, 'spoofed_token_account');
+});
+
+test('Solana RPC HTTP 500 throws and foreign ingest returns 502', async () => {
+  const verify = buildSolanaForeignVerify({
+    rpcUrl: 'http://solana.example',
+    fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  });
+  await assert.rejects(
+    () => verify({
+      paymentRef: `solana:${SOL_SIG}`, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', network: 'solana',
+    }),
+    /failed to fetch solana transaction/,
+  );
+
+  const { registry, ledger, identity } = setupDeps(SOL_PAYER);
+  const result = await ingestForeignX402({
+    payment_required: { resource: 'https://sol.example/a', amount: '5000', payTo: SOL_PAYEE },
+    payment_response: { tx: SOL_SIG, payer: SOL_PAYER, network: 'solana' },
+  }, {
+    ledger, registry, agentId: identity.agent_id, session: identity.session, verify,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 502);
+  assert.equal(result.error, 'verify_failed');
+  assert.equal(ledger.entries.length, 0);
+});
+
+test('resolveForeignIngestVerify fail-closes missing rail verifiers', async () => {
+  setForeignIngestVerifyForTests(null);
+  const prevSol = process.env.SOLANA_RPC_URL;
+  const prevBase = process.env.BASE_RPC_URL;
+  delete process.env.SOLANA_RPC_URL;
+  try {
+    const provider = {
+      async getTransactionReceipt() {
+        return { status: 1, blockNumber: 1, logs: [transferLog(WALLET_A, PAY_TO, 10000n, 0)] };
+      },
+    };
+    const evmOnly = resolveForeignIngestVerify(provider);
+    assert.equal(typeof evmOnly, 'function');
+    await assert.rejects(
+      () => evmOnly({
+        paymentRef: `solana:${SOL_SIG}`, payer: SOL_PAYER, payTo: SOL_PAYEE, amount: '5000', network: 'solana',
+      }),
+      /Solana transfer verification not yet supported/,
+    );
+    const evmOk = await evmOnly({
+      paymentRef: `base:${TX}`, payer: WALLET_A, payTo: PAY_TO, amount: '10000', network: 'base',
+    });
+    assert.equal(evmOk.valid, true);
+
+    process.env.SOLANA_RPC_URL = 'http://solana.example';
+    const solOnly = resolveForeignIngestVerify({ getTransactionReceipt: null });
+    if (solOnly) {
+      await assert.rejects(
+        () => solOnly({
+          paymentRef: `base:${TX}`, payer: WALLET_A, payTo: PAY_TO, amount: '10000', network: 'base',
+        }),
+        /EVM transfer verification unavailable/,
+      );
+    }
+  } finally {
+    if (prevSol == null) delete process.env.SOLANA_RPC_URL;
+    else process.env.SOLANA_RPC_URL = prevSol;
+    if (prevBase == null) delete process.env.BASE_RPC_URL;
+    else process.env.BASE_RPC_URL = prevBase;
+    setForeignIngestVerifyForTests(null);
+  }
+});

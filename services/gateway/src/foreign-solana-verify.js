@@ -207,7 +207,7 @@ function targetedInstruction(tx, instructionIndex, innerInstructionIndex) {
 }
 
 function transferMatch(ix, {
-  keys, pre, post, mint, payer, payTo, amount, spoofed,
+  keys, pre, post, mint, payer, payTo, amount, spoofed, requireNetDelta = true,
 }) {
   if (!isTokenProgram(ix)) return null;
   const parsed = parsedInfo(ix);
@@ -250,7 +250,10 @@ function transferMatch(ix, {
   const preAmt = parseTokenAmount(destPre?.uiTokenAmount?.amount) ?? 0n;
   const postAmt = parseTokenAmount(destPost?.uiTokenAmount?.amount);
   if (postAmt == null) return null;
-  if (postAmt - preAmt < moved) return null;
+  // Bare lookups still require the payee's whole-tx credit. An indexed lookup
+  // already matched one successful instruction, so a later debit in the same
+  // signature must not hide that credit.
+  if (requireNetDelta && postAmt - preAmt < moved) return null;
 
   return {
     source,
@@ -273,7 +276,11 @@ export function confirmForeignSolanaTransfer(tx, {
   network,
   instructionIndex = null,
   innerInstructionIndex = null,
+  authNonce = null,
 } = {}) {
+  if (authNonce != null && authNonce !== '') {
+    return { valid: false, reason: 'auth_nonce_not_solana' };
+  }
   if (!tx || typeof tx !== 'object') return { valid: false, reason: 'transaction not found on-chain' };
   if (tx.meta == null || typeof tx.meta !== 'object') return { valid: false, reason: 'transaction not found on-chain' };
   if (tx.meta.err != null) return { valid: false, reason: 'transaction reverted' };
@@ -307,7 +314,7 @@ export function confirmForeignSolanaTransfer(tx, {
     }
     const targeted = targetedInstruction(tx, instructionIndex, innerInstructionIndex);
     if (!targeted.ok) return { valid: false, reason: targeted.reason };
-    const matched = transferMatch(targeted.ix, want);
+    const matched = transferMatch(targeted.ix, { ...want, requireNetDelta: false });
     if (matched?.spoofed) return { valid: false, reason: 'spoofed_token_account' };
     if (!matched) return { valid: false, reason: 'no_matching_transfer' };
     if (matched.underpaid) return { valid: false, reason: 'underpaid' };
@@ -390,12 +397,16 @@ export function buildSolanaForeignVerify({
     network,
     instructionIndex = null,
     innerInstructionIndex = null,
+    authNonce = null,
   }) {
     const raw = String(paymentRef || '');
     const signature = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw;
     if (!signature) return { valid: false, reason: 'paymentRef required' };
     if (!payer || !payTo || amount == null) {
       return { valid: false, reason: 'payer, payTo, and amount are required' };
+    }
+    if (authNonce != null && authNonce !== '') {
+      return { valid: false, reason: 'auth_nonce_not_solana' };
     }
     let tx;
     try {

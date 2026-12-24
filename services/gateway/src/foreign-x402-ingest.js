@@ -315,12 +315,16 @@ export function buildOnChainVerify(provider = null) {
 
   return async function verifyUsdcTransfer({
     paymentRef, payer, amount, payTo, network, authNonce = null,
+    instructionIndex = null, innerInstructionIndex = null,
   }) {
     if (!paymentRef) {
       return { valid: false, reason: 'paymentRef required' };
     }
     if (!payer || !payTo || amount == null) {
       return { valid: false, reason: 'payer, payTo, and amount are required' };
+    }
+    if (instructionIndex != null || innerInstructionIndex != null) {
+      return { valid: false, reason: 'instruction_index_not_evm' };
     }
 
     if (!isEvmNetwork(network)) {
@@ -1231,6 +1235,25 @@ export async function ingestForeignX402(body = {}, {
   const paymentRef = `${network}:${paymentResponse.tx}`;
   const rail = railFromNetwork(network);
 
+  // Spend keys are rail-specific. A Solana nonce or a Base instruction index
+  // would otherwise book the same transfer again under a distinct key.
+  if (rail === 'solana' && spend.authNonce) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_auth_nonce',
+      message: 'auth_nonce is not a Solana spend key',
+    };
+  }
+  if (rail !== 'solana' && (spend.instructionIndex != null || spend.innerInstructionIndex != null)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_instruction_index',
+      message: 'instruction_index is not a Base spend key',
+    };
+  }
+
   // The stamp challenge is the unpaid probe. Verify and payer binding run
   // after it, and nothing is written until the on-chain payer is this agent.
   const stamp = await collectIngestStamp(ensureStamp);
@@ -1263,6 +1286,23 @@ export async function ingestForeignX402(body = {}, {
   }
 
   if (!verification || verification.valid !== true) {
+    return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+  }
+  if (spend.authNonce) {
+    const echoed = verification.authNonce ?? verification.auth_nonce ?? null;
+    if (echoed != null) {
+      const confirmed = parseForeignAuthNonce(echoed);
+      if (!confirmed.ok || confirmed.nonce !== spend.authNonce) {
+        return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+      }
+    }
+  }
+  if (spend.instructionIndex != null && verification.instructionIndex != null
+    && verification.instructionIndex !== spend.instructionIndex) {
+    return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
+  }
+  if (spend.innerInstructionIndex != null && verification.innerInstructionIndex != null
+    && verification.innerInstructionIndex !== spend.innerInstructionIndex) {
     return afterStamp(400, 'payment_invalid', 'verify_failed', 'Payment verification did not confirm');
   }
 

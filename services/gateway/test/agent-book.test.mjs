@@ -557,6 +557,53 @@ test('book hides blank sponsor metadata and does not treat a missing party as th
   assert.equal(mixed.fee_payer, undefined);
 });
 
+test('book sponsor guards hide blank, missing, and case-matched parties', async () => {
+  const registry = new AgentRegistry();
+  const ledger = new UsageSettledLedger();
+  const identity = registry.allocate({ taskId: 'sponsor-guards' });
+  const rows = [
+    { task_id: 'guard-missing-payer', payer: null, fee_payer: 'SoLFeePayer11111111111111111111111111111111' },
+    { task_id: 'guard-blank-payer', payer: '   ', fee_payer: 'SoLFeePayer11111111111111111111111111111111' },
+    { task_id: 'guard-blank-sponsor', payer: WALLET_A, fee_payer: '   ' },
+    { task_id: 'guard-evm-case', payer: WALLET_A, fee_payer: WALLET_A.toUpperCase() },
+    { task_id: 'guard-sol-case', payer: 'SoLPayer1111111111111111111111111111111111', fee_payer: 'solpayer1111111111111111111111111111111111' },
+  ];
+  for (const row of rows) {
+    ledger.entries.push({
+      task_id: row.task_id,
+      agent_id: identity.agent_id,
+      collected: true,
+      evidence: 'foreign_ingest',
+      foreign_x402: true,
+      rail: 'usdc',
+      amount: '2000',
+      payment_ref: `base:0x${row.task_id}`,
+      payer: row.payer,
+      fee_payer: row.fee_payer,
+      recorded_at: new Date().toISOString(),
+    });
+  }
+  const book = await readAgentBook(identity.agent_id, { session: identity.session }, {
+    ledger,
+    verify: bindBookVerifier(registry),
+  });
+  assert.equal(book.status, 200);
+  const byId = Object.fromEntries(book.body.entries.map((row) => [row.task_id, row]));
+  assert.equal(byId['guard-missing-payer'].fee_payer, undefined);
+  assert.equal(byId['guard-missing-payer'].gas_sponsor, undefined);
+  assert.equal(byId['guard-missing-payer'].payer_wallet, undefined);
+  // A whitespace payer is not the same party as the sponsor, so the sponsor stays visible.
+  assert.equal(byId['guard-blank-payer'].fee_payer, 'SoLFeePayer11111111111111111111111111111111');
+  assert.equal(byId['guard-blank-payer'].gas_sponsor, 'SoLFeePayer11111111111111111111111111111111');
+  assert.equal(byId['guard-blank-sponsor'].fee_payer, undefined);
+  assert.equal(byId['guard-blank-sponsor'].gas_sponsor, undefined);
+  assert.equal(byId['guard-evm-case'].fee_payer, undefined);
+  assert.equal(byId['guard-evm-case'].gas_sponsor, undefined);
+  assert.equal(byId['guard-sol-case'].fee_payer, 'solpayer1111111111111111111111111111111111');
+  assert.equal(byId['guard-sol-case'].gas_sponsor, 'solpayer1111111111111111111111111111111111');
+  assert.equal(byId['guard-sol-case'].payer_wallet, 'SoLPayer1111111111111111111111111111111111');
+});
+
 test('GET /llms.txt names the book as possession-gated; paid door stays chat', async () => {
   const llms = await (await fetch(`${base}/llms.txt`)).text();
   assert.match(llms, /possession-gated/);
