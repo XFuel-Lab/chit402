@@ -308,6 +308,7 @@ interface ChannelState {
   network: string;
   channel_id: string;
   latest: bigint;
+  charged: bigint | null;
   settled: bigint;
   payer: string;
   recipient: string;
@@ -362,15 +363,16 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
       seenClaims.set(claimKey, fingerprint);
 
       const ceiling = BigInt(normalized.key.signed_max_claimable);
-      const amount = normalized.charged_cumulative_amount != null
+      const charged = normalized.charged_cumulative_amount != null
         ? BigInt(normalized.charged_cumulative_amount)
-        : ceiling;
+        : null;
       const existing = channels.get(channelKey);
       if (!existing) {
         channels.set(channelKey, {
           network,
           channel_id: normalized.key.channel_id,
-          latest: amount,
+          latest: ceiling,
+          charged,
           settled: 0n,
           payer,
           recipient,
@@ -382,8 +384,12 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
       if (existing.payer !== payer || existing.recipient !== recipient || existing.asset !== asset) {
         return fail('voucher_channel_party_conflict');
       }
-      if (amount < existing.latest) return fail('voucher_cumulative_decreased');
-      existing.latest = amount;
+      if (ceiling < existing.latest) return fail('voucher_cumulative_decreased');
+      if (charged != null && existing.charged != null && charged < existing.charged) {
+        return fail('voucher_cumulative_decreased');
+      }
+      existing.latest = ceiling;
+      if (charged != null) existing.charged = charged;
       continue;
     }
 
@@ -445,7 +451,8 @@ export function evaluateVoucherEvidenceOffline(document: unknown): VoucherEviden
   const out = [...channels.values()]
     .sort((a, b) => a.network.localeCompare(b.network) || a.channel_id.localeCompare(b.channel_id))
     .map((channel) => {
-      const pending = channel.latest - channel.settled;
+      const accounted = channel.charged ?? channel.latest;
+      const pending = accounted > channel.settled ? accounted - channel.settled : 0n;
       pendingTotal += pending;
       return {
         network: channel.network,
@@ -706,7 +713,7 @@ function svmAccountCredit(
   if (!afterRow || typeof afterRow.uiTokenAmount?.amount !== 'string' || !CANONICAL_AMOUNT.test(afterRow.uiTokenAmount.amount)) {
     return null;
   }
-  if (typeof afterRow.owner === 'string' && afterRow.owner !== recipient && account !== recipient) return null;
+  if (typeof afterRow.owner === 'string' && afterRow.owner !== recipient && account !== recipient) return -1n;
   let was = 0n;
   if (beforeRow) {
     if (typeof beforeRow.uiTokenAmount?.amount !== 'string' || !CANONICAL_AMOUNT.test(beforeRow.uiTokenAmount.amount)) return null;
@@ -763,10 +770,12 @@ function instructionAccount(ix: { accounts?: Array<string | number> }, keys: str
 
 interface SvmChannelIx {
   channel: string;
-  payeeToken: string | null;
+  recipients: string[];
   mint: string | null;
   kind: 'distribute' | 'settle';
 }
+
+const DISTRIBUTE_FIXED_ACCOUNTS = 11;
 
 /** Bind payment-channels instructions by program id and discriminator, never by log text. */
 function svmChannelInstructions(tx: SolanaRpcGetTransactionResult): SvmChannelIx[] | null {
@@ -792,14 +801,20 @@ function svmChannelInstructions(tx: SolanaRpcGetTransactionResult): SvmChannelIx
       const channel = instructionAccount(ix, keys, 0);
       if (!channel) continue;
       if (data[0] === DISTRIBUTE_DISCRIMINATOR) {
+        const recipients: string[] = [];
+        const accounts = Array.isArray(ix.accounts) ? ix.accounts : [];
+        for (let position = DISTRIBUTE_FIXED_ACCOUNTS; position < accounts.length; position += 1) {
+          const recipientAccount = instructionAccount(ix, keys, position);
+          if (recipientAccount) recipients.push(recipientAccount);
+        }
         found.push({
           channel,
-          payeeToken: instructionAccount(ix, keys, 5),
+          recipients,
           mint: instructionAccount(ix, keys, 7),
           kind: 'distribute',
         });
       } else if (data[0] === SETTLE_DISCRIMINATOR || data[0] === SETTLE_AND_SEAL_DISCRIMINATOR) {
-        found.push({ channel, payeeToken: null, mint: null, kind: 'settle' });
+        found.push({ channel, recipients: [], mint: null, kind: 'settle' });
       }
     }
   }
@@ -841,20 +856,49 @@ async function svmSweepPaid(input: {
   if (distributes.length === 0) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
   }
+  const creditedByAccount = new Map<string, bigint>();
+  const claimedByAccount = new Map<string, bigint>();
   for (const channel of input.channels) {
     const bound = distributes.find((row) => row.channel === channel.channelId);
-    if (!bound || !bound.payeeToken) {
+    if (!bound || bound.recipients.length === 0) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
     }
     if (bound.mint && bound.mint !== input.asset) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
     }
-    const credited = svmAccountCredit(tx, bound.payeeToken, input.asset, input.recipient);
-    if (credited == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-    if (credited < channel.delta || channel.watermarkAfter < channel.delta) {
+    if (channel.watermarkAfter < channel.delta) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
     }
+    const payouts: string[] = [];
+    let sawOwnerMismatch = false;
+    for (const account of bound.recipients) {
+      const credited = svmAccountCredit(tx, account, input.asset, input.recipient);
+      if (credited === -1n) {
+        sawOwnerMismatch = true;
+        continue;
+      }
+      if (credited == null) continue;
+      payouts.push(account);
+      if (!creditedByAccount.has(account)) creditedByAccount.set(account, credited);
+    }
+    if (payouts.length === 0) {
+      if (sawOwnerMismatch) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+      return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+    }
+    let channelCredit = 0n;
+    for (const account of payouts) channelCredit += creditedByAccount.get(account) || 0n;
+    if (channelCredit < channel.delta) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    for (const account of payouts) {
+      claimedByAccount.set(account, (claimedByAccount.get(account) || 0n) + channel.delta);
+    }
   }
+  let paid = 0n;
+  for (const [account, claimed] of claimedByAccount) {
+    const credited = creditedByAccount.get(account) || 0n;
+    if (credited < claimed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    paid += credited;
+  }
+  if (paid < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   return { ok: true };
 }
 

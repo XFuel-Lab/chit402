@@ -398,20 +398,31 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
     },
   ]);
   const payeeToken = '6nrw46LjwSVeyCTRQYJ4KBaCsZqjM4ZqajsPhdWcG97C';
+  const recipientToken = 'AG7Fkh8zhsrEM8FZdeEz25d4ehCsyifSZRVg778MFBxF';
+  const distributeAccounts = [
+    SVM_CHANNEL, SVM_PAYER, SVM_PAYER, payeeToken, SVM_PAYER, payeeToken, payeeToken, SVM_ASSET,
+    SVM_ASSET, SVM_ASSET, SVM_ASSET, recipientToken,
+  ];
   const paidTx = {
     meta: {
       err: null,
       logMessages: ['Program log: Instruction: Distribute'],
-      preTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } }],
-      postTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } }],
+      preTokenBalances: [
+        { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } },
+        { accountIndex: 5, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
+      ],
+      postTokenBalances: [
+        { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } },
+        { accountIndex: 5, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
+      ],
     },
     transaction: {
       signatures: [sig],
       message: {
-        accountKeys: [payeeToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET],
+        accountKeys: [recipientToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET, payeeToken],
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
-          accounts: [SVM_CHANNEL, SVM_PAYER, SVM_PAYER, payeeToken, SVM_PAYER, payeeToken, payeeToken, SVM_ASSET],
+          accounts: distributeAccounts,
           data: '8',
         }],
       },
@@ -429,10 +440,10 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
     transaction: {
       signatures: [sig],
       message: {
-        accountKeys: [payeeToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET],
+        accountKeys: [recipientToken, SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL, SVM_ASSET, payeeToken],
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
-          accounts: [SVM_RECIPIENT, SVM_PAYER, SVM_PAYER, payeeToken, SVM_PAYER, payeeToken, payeeToken, SVM_ASSET],
+          accounts: [SVM_RECIPIENT, ...distributeAccounts.slice(1)],
           data: '8',
         }],
       },

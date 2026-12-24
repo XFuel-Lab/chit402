@@ -416,8 +416,24 @@ function sameTxAuthorityChange(tx: SolanaRpcGetTransactionResult, keys: string[]
   return instructionLists(tx).some((ix) => accounts.some((account) => setsAuthority(ix, keys, account)));
 }
 
+function postAccountOwner(tx: SolanaRpcGetTransactionResult, keys: string[], account: string, mint: string): string | null {
+  const index = keys.indexOf(account);
+  if (index < 0 || tx.meta == null) return null;
+  const rows = (tx.meta.postTokenBalances || []).filter((row) => (
+    row && row.accountIndex === index && row.mint === mint && typeof row.owner === 'string' && row.owner.length > 0
+  ));
+  const owners = new Set(rows.map((row) => String(row.owner)));
+  return owners.size === 1 ? [...owners][0] : null;
+}
+
 function destOwner(tx: SolanaRpcGetTransactionResult, keys: string[], destAccount: string, mint: string): string | null {
-  return accountOwner(tx, keys, destAccount, mint);
+  const pre = preAccountOwner(tx, keys, destAccount, mint);
+  if (pre) return pre;
+  const index = keys.indexOf(destAccount);
+  if (index < 0 || tx.meta == null) return null;
+  const existed = (tx.meta.preTokenBalances || []).some((row) => row && row.accountIndex === index && row.mint === mint);
+  if (existed) return null;
+  return postAccountOwner(tx, keys, destAccount, mint);
 }
 
 /** Credit only the located instruction's destination token account. */

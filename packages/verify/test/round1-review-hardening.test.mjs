@@ -741,10 +741,13 @@ test('online voucher sweep guards removed logs, SVM signature, and meta', async 
     transaction: {
       signatures: [sig],
       message: {
-        accountKeys: [PAYEE_TOKEN, SVM_ASSET],
+        accountKeys: [DEST2, SVM_ASSET, PAYEE_TOKEN],
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
-          accounts: [SVM_CHANNEL, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET],
+          accounts: [
+            SVM_CHANNEL, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET,
+            SVM_ASSET, SVM_ASSET, SVM_ASSET, DEST2,
+          ],
           data: '8',
         }],
       },
@@ -822,4 +825,119 @@ test('CLI voucher paths cover missing arg, invalid JSON, oversized file, and exi
   const combined = runCli(['--offline', '--json', '--voucher-evidence', good, '--lineage', lineage]);
   assert.equal(combined.status, 1);
   assert.equal(JSON.parse(combined.stdout).voucher_evidence.label, 'VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED');
+});
+
+test('newly created destination ATA is owned from the post balance', async () => {
+  const created = txWith([transferIx(MINT, DEST, 2000)], {
+    pre: [{ accountIndex: 1, mint: MINT, owner: PAYER, uiTokenAmount: { amount: '10000' } }],
+    post: [
+      { accountIndex: 1, mint: MINT, owner: PAYER, uiTokenAmount: { amount: '8000' } },
+      { accountIndex: 2, mint: MINT, owner: OWNER, uiTokenAmount: { amount: '2000' } },
+    ],
+  });
+  const got = await verifySolanaTransferIxOnline({
+    paymentRef: `solana:${SIG}`,
+    locator: locator({ dest: OWNER }),
+    settledAmount: '2000',
+    payerWallet: PAYER,
+    payeeWallet: OWNER,
+    fetchTransaction: async () => created,
+  });
+  assert.equal(got.exit, 0, got.reason);
+  assert.equal(got.credited, '2000');
+});
+
+test('charged amount stays off the signed settlement ceiling', () => {
+  const later = evaluateVoucherEvidenceOffline(evidence([
+    evmClaim({ signed_max_claimable: '5000', charged_cumulative_amount: '3000' }),
+    evmClaim({ signed_max_claimable: '6000' }),
+    sweep({ settled_delta: '4000', claimed_watermark_after: '4000' }),
+  ]));
+  assert.equal(later.exit_code, 0, later.reason);
+  assert.equal(later.channels[0].latest_cumulative, '6000');
+  assert.equal(later.channels[0].settled_delta, '4000');
+  assert.equal(later.voucher_pending_total, '0');
+});
+
+test('SVM distribute credits the recipient account and does not reuse one credit', async () => {
+  const sig = SIG;
+  const otherChannel = DEST2;
+  const recipientToken = 'AG7Fkh8zhsrEM8FZdeEz25d4ehCsyifSZRVg778MFBxF';
+  const accounts = (channel) => [
+    channel, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET,
+    SVM_ASSET, SVM_ASSET, SVM_ASSET, recipientToken,
+  ];
+  const claim = (channel, amount) => ({
+    kind: 'voucher_claim',
+    network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+    extra: { commitmentId: `${channel}:${amount}` },
+    payer: SVM_PAYER,
+    recipient: SVM_RECIPIENT,
+    asset: SVM_ASSET,
+    transaction: '',
+  });
+  const sweepRow = (channel, amount) => ({
+    kind: 'channel_sweep',
+    network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+    channel_id: channel,
+    settled_delta: amount,
+    claimed_watermark_before: '0',
+    claimed_watermark_after: amount,
+    payout_tx: sig,
+    recipient: SVM_RECIPIENT,
+    asset: SVM_ASSET,
+  });
+  const tx = (instructions, owner = SVM_RECIPIENT, credited = '2000') => ({
+    meta: {
+      err: null,
+      preTokenBalances: [
+        { accountIndex: 0, mint: SVM_ASSET, owner, uiTokenAmount: { amount: '0' } },
+        { accountIndex: 2, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
+      ],
+      postTokenBalances: [
+        { accountIndex: 0, mint: SVM_ASSET, owner, uiTokenAmount: { amount: credited } },
+        { accountIndex: 2, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
+      ],
+    },
+    transaction: {
+      signatures: [sig],
+      message: {
+        accountKeys: [recipientToken, SVM_ASSET, PAYEE_TOKEN],
+        instructions,
+      },
+    },
+  });
+  const distribute = (channel) => ({
+    programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+    accounts: accounts(channel),
+    data: '8',
+  });
+
+  const paid = await evaluateVoucherEvidence({
+    document: evidence([claim(SVM_CHANNEL, '2000'), sweepRow(SVM_CHANNEL, '2000')]),
+    offline: false,
+    fetchSolanaTransaction: async () => tx([distribute(SVM_CHANNEL)]),
+  });
+  assert.equal(paid.exit_code, 0, paid.reason);
+
+  const wrongOwner = await evaluateVoucherEvidence({
+    document: evidence([claim(SVM_CHANNEL, '2000'), sweepRow(SVM_CHANNEL, '2000')]),
+    offline: false,
+    fetchSolanaTransaction: async () => tx([distribute(SVM_CHANNEL)], SVM_PAYER),
+  });
+  assert.equal(wrongOwner.exit_code, 1);
+  assert.equal(wrongOwner.reason, 'voucher_sweep_mismatch');
+
+  const shared = await evaluateVoucherEvidence({
+    document: evidence([
+      claim(SVM_CHANNEL, '2000'),
+      claim(otherChannel, '2000'),
+      sweepRow(SVM_CHANNEL, '2000'),
+      sweepRow(otherChannel, '2000'),
+    ]),
+    offline: false,
+    fetchSolanaTransaction: async () => tx([distribute(SVM_CHANNEL), distribute(otherChannel)]),
+  });
+  assert.equal(shared.exit_code, 1);
+  assert.equal(shared.reason, 'voucher_sweep_mismatch');
 });
