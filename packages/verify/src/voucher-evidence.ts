@@ -533,6 +533,13 @@ function claimPrecedesSettle(log: Record<string, unknown>, settleBlock: bigint, 
   return block === settleBlock && index < settleIndex;
 }
 
+/** Public Base RPC rejects `eth_getLogs` spans wider than this. */
+const EVM_LOG_SPAN = 500n;
+
+function hexBlock(value: bigint): string {
+  return `0x${value.toString(16)}`;
+}
+
 /** `claim` records `Claimed`; `settle` pays the receiver and does not name the channel. */
 function channelClaimedBeforeSettle(
   logs: unknown[],
@@ -626,31 +633,42 @@ async function evmSweepPaid(input: {
   }
   const logFetch = input.fetchLogs || ((filter, rpcUrl) => jsonRpc(rpcUrl, 'eth_getLogs', [filter]));
   for (const channel of input.channels) {
-    let claimLogs: unknown;
-    try {
-      claimLogs = await logFetch({
-        address: settlement,
-        fromBlock: '0x0',
-        toBlock: row.blockNumber,
-        topics: [EVM_CLAIMED_TOPIC, channel.channelId],
-      }, url);
-    } catch {
-      return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
+    const claimLogs: unknown[] = [];
+    let bound = false;
+    let windowEnd = receiptNumber;
+    while (windowEnd >= 0n) {
+      const windowStart = windowEnd >= EVM_LOG_SPAN - 1n ? windowEnd - (EVM_LOG_SPAN - 1n) : 0n;
+      let page: unknown;
+      try {
+        page = await logFetch({
+          address: settlement,
+          fromBlock: hexBlock(windowStart),
+          toBlock: hexBlock(windowEnd),
+          topics: [EVM_CLAIMED_TOPIC, channel.channelId],
+        }, url);
+      } catch {
+        return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
+      }
+      if (!Array.isArray(page)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+      if (page.some((log) => plain(log) && log.removed === true)) {
+        return { ok: false, exit: 2, reason: 'voucher_sweep_log_removed' };
+      }
+      claimLogs.push(...page);
+      if (channelClaimedBeforeSettle(
+        claimLogs,
+        settlement,
+        channel.channelId,
+        channel.watermarkAfter,
+        receiptNumber,
+        settleIndex,
+      )) {
+        bound = true;
+        break;
+      }
+      if (windowStart === 0n) break;
+      windowEnd = windowStart - 1n;
     }
-    if (!Array.isArray(claimLogs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-    if (claimLogs.some((log) => plain(log) && log.removed === true)) {
-      return { ok: false, exit: 2, reason: 'voucher_sweep_log_removed' };
-    }
-    if (!channelClaimedBeforeSettle(
-      claimLogs,
-      settlement,
-      channel.channelId,
-      channel.watermarkAfter,
-      receiptNumber,
-      settleIndex,
-    )) {
-      return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
-    }
+    if (!bound) return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
   }
   let paid = 0n;
   const asset = input.asset.toLowerCase();

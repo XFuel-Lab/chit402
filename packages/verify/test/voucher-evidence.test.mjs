@@ -625,6 +625,42 @@ test('standalone lineage still checks an invalid voucher file', () => {
   assert.equal(body.reason, 'voucher_schema_invalid');
 });
 
+test('EVM claim lookup walks eth_getLogs in spans of at most 500 blocks', async () => {
+  const calls = [];
+  const got = await evaluateVoucherEvidence({
+    document: evidence([
+      evmClaim({ signed_max_claimable: '2000' }),
+      {
+        kind: 'channel_sweep',
+        network: 'eip155:8453',
+        channel_id: EVM_CHANNEL,
+        settled_delta: '2000',
+        claimed_watermark_before: '0',
+        claimed_watermark_after: '2000',
+        payout_tx: `0x${'22'.repeat(32)}`,
+        recipient: EVM_RECIPIENT,
+        asset: EVM_ASSET,
+      },
+    ]),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)], '0x7d0'),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: '0x7d0' }),
+    fetchEvmLogs: async (filter) => {
+      const from = BigInt(filter.fromBlock);
+      const to = BigInt(filter.toBlock);
+      calls.push({ from, to });
+      if (to - from + 1n > 500n) throw new Error('eth_getLogs range too wide');
+      if (from <= 100n && to >= 100n) return [channelLog(EVM_CHANNEL, 2000, '0x64', '0x0')];
+      return [];
+    },
+  });
+  assert.equal(got.exit_code, 0, got.reason);
+  assert.equal(calls.length > 1, true);
+  assert.equal(calls.every((call) => call.to - call.from + 1n <= 500n), true);
+  assert.equal(calls.some((call) => call.from === 0n && call.to === 2000n), false);
+});
+
 test('watermark mismatch on a sweep exits 1', () => {
   const got = evaluateVoucherEvidenceOffline(evidence([
     evmClaim({ signed_max_claimable: '2000' }),
