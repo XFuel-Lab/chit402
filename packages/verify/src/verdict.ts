@@ -212,7 +212,7 @@ export function verdictCopy(reason: string | null, result: VerdictResult): { mes
   }
   if (reason === 'public_rail_unsupported') {
     return {
-      message: 'This verifier checks public attestations on Base only.',
+      message: 'This verifier checks public attestations on Base and Solana only.',
       next_step: null,
     };
   }

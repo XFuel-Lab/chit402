@@ -117,8 +117,7 @@ export function checkPublicReceiptClaims(claims: unknown): { ok: boolean; detail
   if (!plainObject(payment) || !exactKeys(payment, PUBLIC_RECEIPT_PAYMENT_KEYS)) return { ok: false, detail: 'payment keys' };
   if (payment.rail !== 'usdc') return { ok: false, detail: 'payment.rail' };
   if (typeof payment.ref === 'string' && SOLANA_REF.test(payment.ref)) {
-    // Shape only. 0.4.6 does not check Solana; the caller reports exit 2
-    // after the signature verifies.
+    // Shape only. The payment check reads the finalized Solana transaction.
     if (typeof payment.asset !== 'string' || !BASE58.test(payment.asset)) return { ok: false, detail: 'payment.asset' };
     if (typeof payment.payee !== 'string' || !BASE58.test(payment.payee)) return { ok: false, detail: 'payment.payee' };
   } else {
