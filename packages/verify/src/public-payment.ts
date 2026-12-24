@@ -241,23 +241,12 @@ function isSolanaPubkey(value: unknown): value is string {
 
 function parsePositiveAmount(value: unknown): bigint | null {
   if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
-  try {
-    const amount = BigInt(value);
-    return amount > 0n ? amount : null;
-  } catch {
-    return null;
-  }
+  return BigInt(value);
 }
 
 function parseTokenAmount(value: unknown): bigint | null {
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) return null;
-  try {
-    return BigInt(value);
-  } catch {
-    return null;
-  }
+  return BigInt(value);
 }
 
 function accountPubkey(key: SolanaAccountKey | undefined): string | null {
@@ -309,7 +298,8 @@ function allInstructions(tx: SolanaTx): SolanaParsedIx[] {
 }
 
 function tokenRows(rows: SolanaTokenBalance[] | undefined): SolanaTokenBalance[] {
-  return Array.isArray(rows) ? rows : [];
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((row) => row != null && typeof row === 'object');
 }
 
 function rowIndex(row: SolanaTokenBalance): number | null {
@@ -408,9 +398,9 @@ function resolveSender(
   const index = keys.indexOf(source);
   if (index < 0) return null;
   const preOwner = findBalance(pre, index, mint)?.owner;
-  if (typeof preOwner === 'string' && isSolanaPubkey(preOwner)) return preOwner;
+  if (isSolanaPubkey(preOwner)) return preOwner;
   const postOwner = findBalance(post, index, mint)?.owner;
-  if (typeof postOwner === 'string' && isSolanaPubkey(postOwner)) return postOwner;
+  if (isSolanaPubkey(postOwner)) return postOwner;
   return null;
 }
 

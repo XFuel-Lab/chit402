@@ -238,6 +238,7 @@ const world = {
   shell: null,
   lastRpc: null,
   rpcCalls: [],
+  rpcResult: null,
 };
 
 function resetWorld() {
@@ -247,6 +248,7 @@ function resetWorld() {
   world.gets = [];
   world.lastRpc = null;
   world.rpcCalls = [];
+  world.rpcResult = null;
 }
 
 let server;
@@ -288,6 +290,7 @@ before(async () => {
           if (world.rpcMode === 'null') result = null;
           else if (world.rpcMode === 'noMeta') result = { transaction: world.tx.transaction };
           else if (world.rpcMode === 'noTx') result = { meta: world.tx.meta };
+          else if (world.rpcMode === 'custom') result = world.rpcResult;
           else result = world.tx;
         }
         send(200, { jsonrpc: '2.0', id: msg.id, result });
@@ -946,4 +949,626 @@ test('Round 2: Solana shell field mismatch and RPC routing', async () => {
   assert.equal(base.checks.payment_binding, 'pass');
   assert.equal(world.rpcCalls.some((call) => call.method === 'eth_getTransactionReceipt' && call.params?.[0] === PAY_TX), true);
   assert.equal(world.rpcCalls.some((call) => call.method === 'getTransaction'), false);
+});
+
+function ixWithoutProgramId(program, parsed) {
+  return { program, parsed };
+}
+
+test('Round 3: token-program fallback, unparsed indices, and input validation', async () => {
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [ixWithoutProgramId('spl-token', transferCheckedIx().parsed)] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [ixWithoutProgramId('spl-token-2022', transferCheckedIx().parsed)] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [ixWithoutProgramId('memo', transferCheckedIx().parsed)] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        instructions: [{
+          program: 'spl-token',
+          programId: SPOOF_PROGRAM,
+          parsed: transferCheckedIx().parsed,
+        }],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 2000), tokenBalance(3, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        instructions: [
+          transferCheckedIx(),
+          { programId: TOKEN_PROGRAM, accounts: [2, 3], data: 'Bg==' },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        instructions: [
+          transferCheckedIx(),
+          { programId: TOKEN_2022, accounts: [-1, 1.5, 99], data: 'Bg==' },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ asset: 'not-a-mint', payee: PAYEE })), fail);
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ asset: MINT, payee: '0xabc' })), fail);
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ settledAmount: '0' })), fail);
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ settledAmount: '-1' })), fail);
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ settledAmount: 'abc' })), fail);
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ settledAmount: '02000' })), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, PAYEE, 948000, 'not-a-mint'), tokenBalance(3, SENDER, 100000, 'not-a-mint')],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000, 'not-a-mint'), tokenBalance(3, SENDER, 98000, 'not-a-mint')],
+    },
+    transaction: { message: { instructions: [transferCheckedIx({ mint: 'not-a-mint' })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ asset: 'not-a-mint', payee: PAYEE })), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, '0xabc', 948000), tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, '0xabc', 950000), tokenBalance(3, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment({ asset: MINT, payee: '0xabc' })), fail);
+});
+
+test('Round 3: malformed RPC payloads and transfer matching edges', async () => {
+  resetWorld();
+  world.rpcMode = 'custom';
+  world.rpcResult = 'bad';
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), unchecked);
+
+  resetWorld();
+  world.rpcMode = 'custom';
+  world.rpcResult = { meta: 'bad', transaction: {} };
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), unchecked);
+
+  resetWorld();
+  world.rpcMode = 'custom';
+  world.rpcResult = { meta: {}, transaction: 'bad' };
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), unchecked);
+
+  resetWorld();
+  world.rpcMode = 'custom';
+  world.rpcResult = { meta: null, transaction: honestTx().transaction };
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), unchecked);
+
+  resetWorld();
+  world.rpcMode = 'custom';
+  world.rpcResult = { meta: honestTx().meta, transaction: null };
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), unchecked);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, PAYEE, 948000, OTHER_MINT), tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000, OTHER_MINT), tokenBalance(3, SENDER, 98000)],
+    },
+    transaction: { message: { instructions: [transferIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, PAYEE, 948000), tokenBalance(3, SENDER, 100000, OTHER_MINT)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000), tokenBalance(3, SENDER, 98000, OTHER_MINT)],
+    },
+    transaction: { message: { instructions: [transferIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 2000)],
+    },
+    transaction: { message: { instructions: [transferIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx({ destination: '' })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx({ destination: undefined })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx({ source: '' })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferIx({ amount: undefined })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferIx({ amount: 'nope' })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx({ tokenAmount: { amount: 'nope', decimals: 6 } })] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+});
+
+test('Round 3: token rows, account keys, spoofing, and sender resolution', async () => {
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [
+        null,
+        'skip',
+        tokenBalance(2, PAYEE, 948000),
+        tokenBalance(3, SENDER, 100000),
+      ],
+      postTokenBalances: [
+        12,
+        tokenBalance(2, PAYEE, 950000),
+        tokenBalance(3, SENDER, 98000),
+      ],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      postTokenBalances: [
+        { accountIndex: 2, mint: MINT, uiTokenAmount: { amount: '950000' } },
+        tokenBalance(3, SENDER, 98000),
+      ],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      postTokenBalances: [
+        { accountIndex: 2, mint: MINT, owner: 12, uiTokenAmount: { amount: '950000' } },
+        tokenBalance(3, SENDER, 98000),
+      ],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      postTokenBalances: [
+        { accountIndex: 2.5, mint: MINT, owner: PAYEE, uiTokenAmount: { amount: '950000' } },
+        tokenBalance(3, SENDER, 98000),
+      ],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      postTokenBalances: [
+        { accountIndex: -1, mint: MINT, owner: PAYEE, uiTokenAmount: { amount: '950000' } },
+        tokenBalance(3, SENDER, 98000),
+      ],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        accountKeys: [
+          FEE_PAYER,
+          { pubkey: SENDER, signer: true },
+          null,
+          7,
+          { pubkey: DEST_ATA },
+          { notAKey: true },
+          SOURCE_ATA,
+        ],
+      },
+    },
+    meta: {
+      preTokenBalances: [tokenBalance(4, PAYEE, 948000), tokenBalance(6, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(4, PAYEE, 950000), tokenBalance(6, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx(), setAuthorityIx('')] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [transferCheckedIx(), setAuthorityIx(12)] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      innerInstructions: [{
+        index: 0,
+        instructions: [{ programId: TOKEN_PROGRAM, accounts: [DEST_ATA], data: 'Bg==' }],
+      }],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: { innerInstructions: [{ index: 0, instructions: [setAuthorityIx(DEST_ATA)] }] },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, OTHER_OWNER, 948000), tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000), tokenBalance(3, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [
+        tokenBalance(2, PAYEE, 948000),
+        { accountIndex: 3, mint: MINT, uiTokenAmount: { amount: '100000' } },
+      ],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000), tokenBalance(3, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(2, PAYEE, 948000), tokenBalance(3, 'not-a-key', 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000), tokenBalance(3, 'not-a-key', 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        accountKeys: 'not-an-array',
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        accountKeys: [
+          '',
+          { pubkey: '' },
+          { pubkey: DEST_ATA },
+          SOURCE_ATA,
+        ],
+        instructions: [transferCheckedIx()],
+      },
+    },
+    meta: {
+      preTokenBalances: [tokenBalance(2, PAYEE, 948000), tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(2, PAYEE, 950000), tokenBalance(3, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: {
+      message: {
+        accountKeys: [SOURCE_ATA, DEST_ATA, FEE_PAYER, SENDER],
+        instructions: [transferCheckedIx()],
+      },
+    },
+    meta: {
+      preTokenBalances: [tokenBalance(1, PAYEE, 948000), tokenBalance(0, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(1, PAYEE, 950000), tokenBalance(0, SENDER, 98000)],
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [
+        tokenBalance(2, PAYEE, 948000),
+        tokenBalance(3, SENDER, 100000),
+        tokenBalance(4, OTHER_OWNER, 50),
+      ],
+      postTokenBalances: [
+        tokenBalance(2, PAYEE, 950000),
+        tokenBalance(3, SENDER, 98000),
+        tokenBalance(4, OTHER_OWNER, 50),
+      ],
+    },
+    transaction: {
+      message: {
+        accountKeys: [
+          { pubkey: FEE_PAYER, signer: true },
+          { pubkey: SENDER, signer: true },
+          { pubkey: DEST_ATA, signer: false },
+          { pubkey: SOURCE_ATA, signer: false },
+          { pubkey: OTHER_OWNER, signer: false },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    transaction: { message: { instructions: [null, transferCheckedIx()] } },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(3, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(3, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: [DEST_ATA, SENDER, FEE_PAYER, SOURCE_ATA],
+        instructions: [
+          transferCheckedIx(),
+          { programId: TOKEN_PROGRAM, accounts: [0], data: 'Bg==' },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(1, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(1, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: [DEST_ATA, SOURCE_ATA, FEE_PAYER, SENDER],
+        instructions: [transferCheckedIx()],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(1, PAYEE, 948000), tokenBalance(0, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(1, PAYEE, 950000), tokenBalance(0, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: [SOURCE_ATA, DEST_ATA, FEE_PAYER, SENDER],
+        instructions: [transferIx()],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(1, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(1, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: [{ pubkey: 'D' }, { pubkey: 'S' }, FEE_PAYER, SENDER],
+        instructions: [transferCheckedIx({ destination: 'D', source: 'S' })],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(1, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(1, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: ['D', 'S', FEE_PAYER, SENDER],
+        instructions: [transferIx({ destination: 'D', source: 'S' })],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), { state: 'pass', reason: null, from: SENDER });
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(1, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(1, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: ['D', 'S', FEE_PAYER, SENDER],
+        instructions: [transferCheckedIx({ destination: 'D', source: 'S' }), setAuthorityIx('D')],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+
+  resetWorld();
+  world.tx = honestTx({
+    meta: {
+      preTokenBalances: [tokenBalance(0, PAYEE, 948000), tokenBalance(1, SENDER, 100000)],
+      postTokenBalances: [tokenBalance(0, PAYEE, 950000), tokenBalance(1, SENDER, 98000)],
+    },
+    transaction: {
+      message: {
+        accountKeys: ['D', 'S', FEE_PAYER, SENDER],
+        instructions: [
+          transferCheckedIx({ destination: 'D', source: 'S' }),
+          { programId: TOKEN_PROGRAM, accounts: ['D'], data: 'Bg==' },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(await verifyPublicSolanaPayment(payment()), fail);
+});
+
+test('Round 3: shell asset/chain/tx binding and Solana RPC body', async () => {
+  resetWorld();
+  const jws = attest(key, solClaims());
+  const usdc = await verifyPublicShell(solShell(jws, { asset: 'USDC' }), shellOpts());
+  assert.equal(usdc.exit_code, 0, JSON.stringify(usdc));
+  assert.equal(usdc.checks.payment_binding, 'pass');
+
+  const usdt = await verifyPublicShell(solShell(jws, { asset: 'USDT' }), shellOpts());
+  assert.equal(usdt.exit_code, 1, JSON.stringify(usdt));
+  assert.equal(usdt.result, 'invalid');
+  assert.equal(usdt.reason, 'claim_mismatch');
+
+  const chainName = await verifyPublicShell(solShell(jws, { chain: 'solana' }), shellOpts());
+  assert.equal(chainName.exit_code, 0, JSON.stringify(chainName));
+  const chainCaip = await verifyPublicShell(solShell(jws, { chain: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' }), shellOpts());
+  assert.equal(chainCaip.exit_code, 0, JSON.stringify(chainCaip));
+  const chainDevnet = await verifyPublicShell(solShell(jws, { chain: 'solana:devnet' }), shellOpts());
+  assert.equal(chainDevnet.exit_code, 1, JSON.stringify(chainDevnet));
+  assert.equal(chainDevnet.reason, 'claim_mismatch');
+
+  const prefixed = await verifyPublicShell(solShell(jws, { payment_tx: `solana:${SIG}` }), shellOpts());
+  assert.equal(prefixed.exit_code, 0, JSON.stringify(prefixed));
+  const raw = await verifyPublicShell(solShell(jws, { payment_tx: SIG }), shellOpts());
+  assert.equal(raw.exit_code, 0, JSON.stringify(raw));
+  const badTx = await verifyPublicShell(solShell(jws, { payment_tx: OTHER_SIG }), shellOpts());
+  assert.equal(badTx.exit_code, 1, JSON.stringify(badTx));
+  assert.equal(badTx.reason, 'claim_mismatch');
+
+  resetWorld();
+  const dead = 'http://127.0.0.1:1/rpc';
+  const override = await verifyPublicShell(solShell(jws), shellOpts({ rpcUrl: dead, solanaRpcUrl: rpcUrl }));
+  assert.equal(override.exit_code, 0, JSON.stringify(override));
+  assert.equal(world.lastRpc.method, 'getTransaction');
+  assert.equal(world.lastRpc.params[0], SIG);
+  assert.equal(world.lastRpc.params[1].commitment, 'finalized');
+  assert.equal(world.lastRpc.params[1].encoding, 'jsonParsed');
+  assert.equal(world.lastRpc.params[1].maxSupportedTransactionVersion, 0);
+
+  resetWorld();
+  const fallback = await verifyPublicShell(solShell(jws), shellOpts({ rpcUrl, solanaRpcUrl: undefined }));
+  assert.equal(fallback.exit_code, 0, JSON.stringify(fallback));
+  assert.equal(world.lastRpc.params[1].commitment, 'finalized');
+  assert.equal(world.lastRpc.params[1].maxSupportedTransactionVersion, 0);
+
+  resetWorld();
+  const baseJws = attest(key, {
+    attested_at: '2026-10-17T18:30:00.000Z',
+    iss: 'chit402',
+    issued_at: '2026-10-17T18:29:00.000Z',
+    log: { epoch: 1, leaf_hash: leaf.toString('hex'), leaf_index: 1 },
+    payment: {
+      asset: USDC, gross_amount: AMOUNT, payee: BASE_PAYEE, rail: 'usdc',
+      ref: `base:${PAY_TX}`, settled_amount: AMOUNT,
+    },
+    task_id: TASK,
+  });
+  const baseShell = (over = {}) => ({
+    schema: 'chit402.receipt_shell.v1',
+    unsigned: true,
+    receipt_id: TASK,
+    task_id: TASK,
+    payload_version: 11,
+    asset: USDC,
+    chain: 'base',
+    pay_to: BASE_PAYEE,
+    amount_gross: AMOUNT,
+    amount_settled: AMOUNT,
+    payment_tx: PAY_TX,
+    issued_at: '2026-10-17T18:29:00.000Z',
+    inclusion: {
+      leaf_hash: leaf.toString('hex'),
+      proof,
+      signed_head: { root, tree_size: 2, epoch: 1, signature: embeddedHeadJws },
+    },
+    public_attestation: { jws: baseJws },
+    ...over,
+  });
+  const baseUsdc = await verifyPublicShell(baseShell({ asset: 'USDC' }), shellOpts({ rpcUrl, solanaRpcUrl: dead }));
+  assert.equal(baseUsdc.exit_code, 0, JSON.stringify(baseUsdc));
+  const baseUsdt = await verifyPublicShell(baseShell({ asset: 'USDT' }), shellOpts({ rpcUrl, solanaRpcUrl: dead }));
+  assert.equal(baseUsdt.exit_code, 1, JSON.stringify(baseUsdt));
+  assert.equal(baseUsdt.result, 'invalid');
+  assert.equal(baseUsdt.reason, 'claim_mismatch');
+  const baseCaip = await verifyPublicShell(baseShell({ chain: 'eip155:8453' }), shellOpts({ rpcUrl, solanaRpcUrl: dead }));
+  assert.equal(baseCaip.exit_code, 0, JSON.stringify(baseCaip));
 });
