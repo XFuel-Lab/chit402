@@ -472,14 +472,38 @@ function svmHasNamedInstruction(tx: SolanaRpcGetTransactionResult, name: string)
 /** `Claimed(bytes32,address,uint128,uint128)` — indexed channel id is topic 1. */
 const EVM_CLAIMED_TOPIC = keccak256(toUtf8Bytes('Claimed(bytes32,address,uint128,uint128)')).toLowerCase();
 
-function evmNamesChannel(logs: unknown[], settlement: string, channelId: string): boolean {
+function claimedTotal(data: unknown): bigint | null {
+  if (typeof data !== 'string' || !/^0x[0-9a-fA-F]{128}$/.test(data)) return null;
+  return BigInt(`0x${data.slice(66)}`);
+}
+
+function claimPrecedesSettle(log: Record<string, unknown>, settleBlock: bigint, settleIndex: bigint): boolean {
+  const block = hexToBigInt(log.blockNumber);
+  const index = hexToBigInt(log.transactionIndex);
+  if (block == null || index == null) return false;
+  if (block < settleBlock) return true;
+  return block === settleBlock && index < settleIndex;
+}
+
+/** `claim` records `Claimed`; `settle` pays the receiver and does not name the channel. */
+function channelClaimedBeforeSettle(
+  logs: unknown[],
+  settlement: string,
+  channelId: string,
+  watermarkAfter: bigint,
+  settleBlock: bigint,
+  settleIndex: bigint,
+): boolean {
   const want = channelId.toLowerCase();
   for (const log of logs) {
     if (!plain(log) || typeof log.address !== 'string') continue;
     if (log.address.toLowerCase() !== settlement) continue;
     const topics = Array.isArray(log.topics) ? log.topics : [];
     if (String(topics[0] || '').toLowerCase() !== EVM_CLAIMED_TOPIC) continue;
-    if (typeof topics[1] === 'string' && topics[1].toLowerCase() === want) return true;
+    if (typeof topics[1] !== 'string' || topics[1].toLowerCase() !== want) continue;
+    if (!claimPrecedesSettle(log, settleBlock, settleIndex)) continue;
+    const total = claimedTotal(log.data);
+    if (total != null && total >= watermarkAfter) return true;
   }
   return false;
 }
@@ -489,11 +513,12 @@ async function evmSweepPaid(input: {
   asset: string;
   recipient: string;
   needed: bigint;
-  channelIds: string[];
+  channels: Array<{ channelId: string; watermarkAfter: bigint }>;
   rpcUrl?: string;
   fetchReceipt?: (tx: string, rpcUrl: string) => Promise<unknown>;
   fetchTransaction?: (tx: string, rpcUrl: string) => Promise<unknown>;
   fetchFinalizedBlock?: (rpcUrl: string) => Promise<unknown>;
+  fetchLogs?: (filter: Record<string, unknown>, rpcUrl: string) => Promise<unknown>;
 }): Promise<{ ok: true } | { ok: false; exit: 1 | 2; reason: string }> {
   const url = input.rpcUrl || process.env.BASE_RPC_URL || BASE_RPC_URL;
   let receipt: unknown;
@@ -516,7 +541,7 @@ async function evmSweepPaid(input: {
   if (finalized == null || typeof finalized !== 'object') {
     return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   }
-  const row = receipt as { status?: unknown; logs?: unknown; blockNumber?: unknown };
+  const row = receipt as { status?: unknown; logs?: unknown; blockNumber?: unknown; transactionIndex?: unknown };
   const txRow = transaction as { input?: unknown; to?: unknown };
   const finalizedNumber = hexToBigInt((finalized as { number?: unknown }).number);
   const receiptNumber = hexToBigInt(row.blockNumber);
@@ -544,8 +569,32 @@ async function evmSweepPaid(input: {
     return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   }
   const settlement = txRow.to.toLowerCase();
-  for (const channelId of input.channelIds) {
-    if (!evmNamesChannel(row.logs, settlement, channelId)) {
+  const settleIndex = hexToBigInt(row.transactionIndex);
+  if (receiptNumber == null || settleIndex == null || typeof row.blockNumber !== 'string') {
+    return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  }
+  const logFetch = input.fetchLogs || ((filter, rpcUrl) => jsonRpc(rpcUrl, 'eth_getLogs', [filter]));
+  for (const channel of input.channels) {
+    let claimLogs: unknown;
+    try {
+      claimLogs = await logFetch({
+        address: settlement,
+        fromBlock: '0x0',
+        toBlock: row.blockNumber,
+        topics: [EVM_CLAIMED_TOPIC, channel.channelId],
+      }, url);
+    } catch {
+      return { ok: false, exit: 2, reason: 'voucher_sweep_rpc_unavailable' };
+    }
+    if (!Array.isArray(claimLogs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+    if (!channelClaimedBeforeSettle(
+      claimLogs,
+      settlement,
+      channel.channelId,
+      channel.watermarkAfter,
+      receiptNumber,
+      settleIndex,
+    )) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
     }
   }
@@ -709,6 +758,7 @@ export async function evaluateVoucherEvidence(input: {
   fetchEvmReceipt?: (tx: string, rpcUrl: string) => Promise<unknown>;
   fetchEvmTransaction?: (tx: string, rpcUrl: string) => Promise<unknown>;
   fetchFinalizedBlock?: (rpcUrl: string) => Promise<unknown>;
+  fetchEvmLogs?: (filter: Record<string, unknown>, rpcUrl: string) => Promise<unknown>;
 }): Promise<VoucherEvidenceReport> {
   const offline = evaluateVoucherEvidenceOffline(input.document);
   if (offline.exit_code !== 0) return offline;
@@ -722,7 +772,14 @@ export async function evaluateVoucherEvidence(input: {
     return { ...offline, label: VOUCHER_OFFLINE_LABEL };
   }
 
-  const byTx = new Map<string, { network: string; recipient: string; asset: string; needed: bigint; channelIds: string[] }>();
+  const byTx = new Map<string, {
+    network: string;
+    recipient: string;
+    asset: string;
+    needed: bigint;
+    channelIds: string[];
+    channels: Array<{ channelId: string; watermarkAfter: bigint }>;
+  }>();
   for (const sweep of sweeps) {
     const network = String(sweep.network || '');
     const tx = typeof sweep.payout_tx === 'string' ? sweep.payout_tx : (typeof sweep.transaction === 'string' ? sweep.transaction : '');
@@ -748,12 +805,26 @@ export async function evaluateVoucherEvidence(input: {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_malformed', label: null };
     }
     const key = `${network}\n${tx}`;
-    const prior = byTx.get(key) || { network, recipient: recipientParty, asset: assetParty, needed: 0n, channelIds: [] };
+    const prior = byTx.get(key) || {
+      network,
+      recipient: recipientParty,
+      asset: assetParty,
+      needed: 0n,
+      channelIds: [],
+      channels: [],
+    };
     if (prior.recipient !== recipientParty || prior.asset !== assetParty) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_mismatch', label: null };
     }
     prior.needed += delta;
     if (!prior.channelIds.includes(channelId)) prior.channelIds.push(channelId);
+    const watermarkAfter = BigInt(canonicalAmount(sweep.claimed_watermark_after ?? sweep.claimedWatermarkAfter) || '0');
+    const seen = prior.channels.find((channel) => channel.channelId === channelId);
+    if (seen) {
+      if (watermarkAfter > seen.watermarkAfter) seen.watermarkAfter = watermarkAfter;
+    } else {
+      prior.channels.push({ channelId, watermarkAfter });
+    }
     byTx.set(key, prior);
   }
 
@@ -764,11 +835,12 @@ export async function evaluateVoucherEvidence(input: {
         asset: group.asset,
         recipient: group.recipient,
         needed: group.needed,
-        channelIds: group.channelIds,
+        channels: group.channels,
         rpcUrl: input.rpcUrl,
         fetchReceipt: input.fetchEvmReceipt,
         fetchTransaction: input.fetchEvmTransaction,
         fetchFinalizedBlock: input.fetchFinalizedBlock,
+        fetchLogs: input.fetchEvmLogs,
       })
       : await svmSweepPaid({
         tx: [...byTx.entries()].find(([, value]) => value === group)![0].split('\n')[1],

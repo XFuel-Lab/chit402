@@ -228,16 +228,27 @@ function transferLog(amount, recipient = EVM_RECIPIENT, asset = EVM_ASSET, from 
 
 const EVM_CLAIMED_TOPIC = '0x36bd546bb573e8921fdbfd934bbed62d872796b01792cd240cce27f79dd3eddd';
 
-function channelLog(channelId = EVM_CHANNEL) {
+function channelLog(channelId = EVM_CHANNEL, claimed = 2000, blockNumber = '0xf', transactionIndex = '0x0') {
+  const word = (value) => BigInt(value).toString(16).padStart(64, '0');
   return {
     address: EVM_SETTLEMENT,
     topics: [EVM_CLAIMED_TOPIC, channelId, `0x${'0'.repeat(24)}${'11'.repeat(20)}`],
-    data: `0x${'0'.repeat(128)}`,
+    data: `0x${word(claimed)}${word(claimed)}`,
+    blockNumber,
+    transactionIndex,
   };
 }
 
 function settleTx(input = settleInput()) {
   return { input, to: EVM_SETTLEMENT };
+}
+
+function settleReceipt(logs, blockNumber = '0x10') {
+  return { status: '0x1', blockNumber, transactionIndex: '0x1', logs };
+}
+
+function priorClaim(channelId = EVM_CHANNEL, claimed = 2000) {
+  return async () => [channelLog(channelId, claimed)];
 }
 
 function sweepDocument() {
@@ -296,9 +307,10 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const paid = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x10', logs: [channelLog(), transferLog(2000)] }),
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
     fetchEvmTransaction: async () => settleTx(),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(),
   });
   assert.equal(paid.exit_code, 0, paid.reason);
   assert.equal(paid.label, null);
@@ -306,9 +318,10 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const short = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x10', logs: [channelLog(), transferLog(1999)] }),
+    fetchEvmReceipt: async () => settleReceipt([transferLog(1999)]),
     fetchEvmTransaction: async () => settleTx(),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(),
   });
   assert.equal(short.exit_code, 1);
   assert.equal(short.reason, 'voucher_sweep_mismatch');
@@ -316,7 +329,7 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const claimOnly = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x10', logs: [] }),
+    fetchEvmReceipt: async () => settleReceipt([]),
     fetchEvmTransaction: async () => settleTx('0xeeb9dbea' + '00'.repeat(64)),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
   });
@@ -326,7 +339,7 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const notFinal = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x11', logs: [channelLog(), transferLog(2000)] }),
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)], '0x11'),
     fetchEvmTransaction: async () => settleTx(),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
   });
@@ -346,13 +359,10 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const otherChannel = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({
-      status: '0x1',
-      blockNumber: '0x10',
-      logs: [channelLog(`0x${'cd'.repeat(32)}`), transferLog(2000)],
-    }),
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
     fetchEvmTransaction: async () => settleTx(),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(`0x${'cd'.repeat(32)}`),
   });
   assert.equal(otherChannel.exit_code, 1);
   assert.equal(otherChannel.reason, 'voucher_sweep_channel_mismatch');
@@ -360,13 +370,12 @@ test('VC-9: online sweep mismatch exits 1 and missing finality exits 2', async (
   const unrelated = await evaluateVoucherEvidence({
     document: sweepDocument(),
     offline: false,
-    fetchEvmReceipt: async () => ({
-      status: '0x1',
-      blockNumber: '0x10',
-      logs: [channelLog(), transferLog(2000, EVM_RECIPIENT, EVM_ASSET, '0x2222222222222222222222222222222222222222')],
-    }),
+    fetchEvmReceipt: async () => settleReceipt([
+      transferLog(2000, EVM_RECIPIENT, EVM_ASSET, '0x2222222222222222222222222222222222222222'),
+    ]),
     fetchEvmTransaction: async () => settleTx(),
     fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(),
   });
   assert.equal(unrelated.exit_code, 1);
   assert.equal(unrelated.reason, 'voucher_sweep_mismatch');
@@ -532,13 +541,65 @@ test('EVM channel bind ignores the Transfer topic and a padded recipient', async
     const got = await evaluateVoucherEvidence({
       document: doc,
       offline: false,
-      fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x10', logs: [transferLog(2000)] }),
+      fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
       fetchEvmTransaction: async () => settleTx(),
       fetchFinalizedBlock: async () => ({ number: '0x10' }),
+      fetchEvmLogs: async () => [],
     });
     assert.equal(got.exit_code, 1, channel);
     assert.equal(got.reason, 'voucher_sweep_channel_mismatch');
   }
+});
+
+test('EVM settle passes when the channel was claimed in an earlier transaction', async () => {
+  const got = await evaluateVoucherEvidence({
+    document: sweepDocument(),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(),
+  });
+  assert.equal(got.exit_code, 0, got.reason);
+});
+
+test('EVM claim after the settle transaction does not bind the channel', async () => {
+  const got = await evaluateVoucherEvidence({
+    document: sweepDocument(),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: async () => [channelLog(EVM_CHANNEL, 2000, '0x10', '0x2')],
+  });
+  assert.equal(got.exit_code, 1);
+  assert.equal(got.reason, 'voucher_sweep_channel_mismatch');
+});
+
+test('EVM claim below the sweep watermark does not bind the channel', async () => {
+  const got = await evaluateVoucherEvidence({
+    document: sweepDocument(),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: priorClaim(EVM_CHANNEL, 1999),
+  });
+  assert.equal(got.exit_code, 1);
+  assert.equal(got.reason, 'voucher_sweep_channel_mismatch');
+});
+
+test('EVM claim log lookup failure exits 2', async () => {
+  const got = await evaluateVoucherEvidence({
+    document: sweepDocument(),
+    offline: false,
+    fetchEvmReceipt: async () => settleReceipt([transferLog(2000)]),
+    fetchEvmTransaction: async () => settleTx(),
+    fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    fetchEvmLogs: async () => { throw new Error('rpc'); },
+  });
+  assert.equal(got.exit_code, 2);
+  assert.equal(got.reason, 'voucher_sweep_rpc_unavailable');
 });
 
 test('standalone lineage still checks an invalid voucher file', () => {
