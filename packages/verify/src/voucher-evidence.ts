@@ -6,6 +6,7 @@
  * `VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED`.
  */
 
+import { keccak256, toUtf8Bytes } from 'ethers';
 import { jsonRpc } from './rpc-deadline.js';
 import { assertOnline, isOffline } from './offline.js';
 import { ERC20_TRANSFER_TOPIC, BASE_RPC_URL } from './base-payer.js';
@@ -468,16 +469,17 @@ function svmHasNamedInstruction(tx: SolanaRpcGetTransactionResult, name: string)
   return false;
 }
 
-function evmNamesChannel(txInput: string, logs: unknown[], channelId: string): boolean {
-  const needle = channelId.slice(2).toLowerCase();
-  if (txInput.toLowerCase().includes(needle)) return true;
+/** `Claimed(bytes32,address,uint128,uint128)` — indexed channel id is topic 1. */
+const EVM_CLAIMED_TOPIC = keccak256(toUtf8Bytes('Claimed(bytes32,address,uint128,uint128)')).toLowerCase();
+
+function evmNamesChannel(logs: unknown[], settlement: string, channelId: string): boolean {
+  const want = channelId.toLowerCase();
   for (const log of logs) {
-    if (!plain(log)) continue;
+    if (!plain(log) || typeof log.address !== 'string') continue;
+    if (log.address.toLowerCase() !== settlement) continue;
     const topics = Array.isArray(log.topics) ? log.topics : [];
-    for (const topic of topics) {
-      if (typeof topic === 'string' && topic.toLowerCase().includes(needle)) return true;
-    }
-    if (typeof log.data === 'string' && log.data.toLowerCase().includes(needle)) return true;
+    if (String(topics[0] || '').toLowerCase() !== EVM_CLAIMED_TOPIC) continue;
+    if (typeof topics[1] === 'string' && topics[1].toLowerCase() === want) return true;
   }
   return false;
 }
@@ -538,16 +540,15 @@ async function evmSweepPaid(input: {
     return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   }
   if (!Array.isArray(row.logs)) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-  const settleInputText = String(txRow.input);
-  for (const channelId of input.channelIds) {
-    if (!evmNamesChannel(settleInputText, row.logs, channelId)) {
-      return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
-    }
-  }
   if (typeof txRow.to !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(txRow.to)) {
     return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   }
   const settlement = txRow.to.toLowerCase();
+  for (const channelId of input.channelIds) {
+    if (!evmNamesChannel(row.logs, settlement, channelId)) {
+      return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
+    }
+  }
   let paid = 0n;
   const asset = input.asset.toLowerCase();
   const recipient = input.recipient.toLowerCase();
@@ -588,10 +589,74 @@ function svmCredited(tx: SolanaRpcGetTransactionResult, recipient: string, mint:
   return credited;
 }
 
-function svmNamesChannel(tx: SolanaRpcGetTransactionResult, channelId: string): boolean {
-  if (solanaTransferAccountKeys(tx).includes(channelId)) return true;
-  const logs = (tx.meta as { logMessages?: unknown } | null | undefined)?.logMessages;
-  return Array.isArray(logs) && logs.some((line) => typeof line === 'string' && line.includes(channelId));
+const PAYMENT_CHANNELS_PROGRAM = 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX';
+const DISTRIBUTE_DISCRIMINATOR = 7;
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function decodeBase58(value: string): Buffer | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  let zeros = 0;
+  while (zeros < value.length && value[zeros] === '1') zeros += 1;
+  const digits: number[] = [0];
+  for (let i = zeros; i < value.length; i += 1) {
+    const idx = BASE58_ALPHABET.indexOf(value[i]);
+    if (idx < 0) return null;
+    let carry = idx;
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] * 58;
+      digits[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      digits.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  const out = Buffer.alloc(zeros + digits.length);
+  for (let i = 0; i < digits.length; i += 1) out[out.length - 1 - i] = digits[i];
+  return out;
+}
+
+function instructionProgramId(ix: { programId?: string; programIdIndex?: number }, keys: string[]): string {
+  if (typeof ix.programId === 'string' && ix.programId.length > 0) return ix.programId;
+  if (typeof ix.programIdIndex === 'number' && keys[ix.programIdIndex]) return keys[ix.programIdIndex];
+  return '';
+}
+
+function instructionAccount(ix: { accounts?: Array<string | number> }, keys: string[], position: number): string | null {
+  const item = Array.isArray(ix.accounts) ? ix.accounts[position] : undefined;
+  if (typeof item === 'string' && item.length > 0) return item;
+  if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && keys[item]) return keys[item];
+  return null;
+}
+
+/** Channel PDA is account 0 of a payment-channels `distribute` instruction. */
+function svmDistributeChannels(tx: SolanaRpcGetTransactionResult): string[] | null {
+  const keys = solanaTransferAccountKeys(tx);
+  const tops = tx.transaction?.message?.instructions;
+  const groups = (tx.meta as { innerInstructions?: Array<{ instructions?: unknown[] }> } | null)?.innerInstructions;
+  if (!Array.isArray(tops) && !Array.isArray(groups)) return null;
+  const lists: unknown[][] = [
+    Array.isArray(tops) ? tops : [],
+    ...(Array.isArray(groups) ? groups.map((group) => Array.isArray(group.instructions) ? group.instructions : []) : []),
+  ];
+  const channels: string[] = [];
+  let sawInstruction = false;
+  for (const list of lists) {
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      sawInstruction = true;
+      const ix = raw as { programId?: string; programIdIndex?: number; accounts?: Array<string | number>; data?: string };
+      if (instructionProgramId(ix, keys) !== PAYMENT_CHANNELS_PROGRAM) continue;
+      if (typeof ix.data !== 'string') continue;
+      const data = decodeBase58(ix.data);
+      if (!data || data.length < 1 || data[0] !== DISTRIBUTE_DISCRIMINATOR) continue;
+      const channel = instructionAccount(ix, keys, 0);
+      if (channel) channels.push(channel);
+    }
+  }
+  if (!sawInstruction) return null;
+  return channels;
 }
 
 async function svmSweepPaid(input: {
@@ -623,10 +688,10 @@ async function svmSweepPaid(input: {
   if (!svmHasNamedInstruction(tx, 'distribute')) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
   }
-  const keys = solanaTransferAccountKeys(tx);
-  if (keys.length === 0) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  const distributed = svmDistributeChannels(tx);
+  if (distributed == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
   for (const channelId of input.channelIds) {
-    if (!svmNamesChannel(tx, channelId)) {
+    if (!distributed.includes(channelId)) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
     }
   }

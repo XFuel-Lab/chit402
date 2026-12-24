@@ -427,6 +427,7 @@ export async function runCli(): Promise<number> {
       issuerHistoryBytes,
       rowsText,
       policyText,
+      voucher: voucher.report,
     });
   }
   if (args.positionals.length === 0 && lineageText != null) {
@@ -596,6 +597,7 @@ async function runStandaloneLineage(input: {
   issuerHistoryBytes: string | null;
   rowsText: string | null;
   policyText: string | null;
+  voucher?: Awaited<ReturnType<typeof evaluateVoucherEvidence>> | null;
 }): Promise<number> {
   const bundled = loadBundledIssuerHistory().document;
   let suppliedHistory: IssuerHistoryDocument | null = null;
@@ -634,9 +636,10 @@ async function runStandaloneLineage(input: {
     : null;
   const lineageExit = lineage.result === 'invalid' ? 1 : lineage.result === 'incomplete' ? 2 : 0;
   const identityExit = identity ? identity.exit_code : 0;
-  const exit_code = lineageExit === 1 || identityExit === 1
+  const voucherExit = input.voucher?.exit_code ?? 0;
+  const exit_code = lineageExit === 1 || identityExit === 1 || voucherExit === 1
     ? 1
-    : lineageExit === 2 || identityExit === 2
+    : lineageExit === 2 || identityExit === 2 || voucherExit === 2
       ? 2
       : 0;
   const reason = identityExit === 1 && lineageExit !== 1
@@ -651,6 +654,11 @@ async function runStandaloneLineage(input: {
       reason,
       lineage,
       ...(identity ? { identity } : {}),
+      ...(input.voucher ? {
+        label: input.voucher.label,
+        voucher_pending_total: input.voucher.voucher_pending_total,
+        voucher_evidence: input.voucher,
+      } : {}),
     }, null, 2));
     return exit_code;
   }
@@ -683,6 +691,7 @@ async function runStandaloneLineage(input: {
   if (lineage.bound_later_edge_count !== 0) {
     console.log('Some lineage edges were bound after settlement.');
   }
+  if (input.voucher) printVoucherReport(input.voucher);
   return exit_code;
 }
 

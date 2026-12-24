@@ -22,7 +22,7 @@ const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const holderFixture = fileURLToPath(new URL('./offline-data/v13-holder.json', import.meta.url));
 
 const EVM_CHANNEL = `0x${'ab'.repeat(32)}`;
-const SVM_CHANNEL = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const SVM_CHANNEL = '6nrw46LjwSVeyCTRQYJ4KBaCsZqjM4ZqajsPhdWcG97C';
 const EVM_PAYER = '0x253695ff2daa549980d9181b962d042b73a5e499';
 const EVM_RECIPIENT = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const EVM_ASSET = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -226,8 +226,14 @@ function transferLog(amount, recipient = EVM_RECIPIENT, asset = EVM_ASSET, from 
   };
 }
 
+const EVM_CLAIMED_TOPIC = '0x36bd546bb573e8921fdbfd934bbed62d872796b01792cd240cce27f79dd3eddd';
+
 function channelLog(channelId = EVM_CHANNEL) {
-  return { address: EVM_SETTLEMENT, topics: [channelId], data: '0x' };
+  return {
+    address: EVM_SETTLEMENT,
+    topics: [EVM_CLAIMED_TOPIC, channelId, `0x${'0'.repeat(24)}${'11'.repeat(20)}`],
+    data: `0x${'0'.repeat(128)}`,
+  };
 }
 
 function settleTx(input = settleInput()) {
@@ -389,7 +395,16 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
       preTokenBalances: [{ accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } }],
       postTokenBalances: [{ accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } }],
     },
-    transaction: { message: { accountKeys: [SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL], instructions: [] } },
+    transaction: {
+      message: {
+        accountKeys: [SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL],
+        instructions: [{
+          programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+          accounts: [SVM_CHANNEL, SVM_PAYER],
+          data: '8',
+        }],
+      },
+    },
   };
   const paid = await evaluateVoucherEvidence({
     document: doc,
@@ -400,7 +415,16 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
 
   const otherChannelTx = {
     ...paidTx,
-    transaction: { message: { accountKeys: [SVM_PAYER, SVM_RECIPIENT], instructions: [] } },
+    transaction: {
+      message: {
+        accountKeys: [SVM_PAYER, SVM_RECIPIENT, SVM_CHANNEL],
+        instructions: [{
+          programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+          accounts: [SVM_RECIPIENT, SVM_PAYER],
+          data: '8',
+        }],
+      },
+    },
   };
   const otherChannel = await evaluateVoucherEvidence({
     document: doc,
@@ -474,6 +498,47 @@ test('oversized voucher evidence reports the voucher limit', () => {
   assert.equal(run.status, 1);
   const body = JSON.parse(run.stdout);
   assert.equal(body.reason, 'voucher_input_limit_exceeded');
+});
+
+test('standalone lineage keeps a successful voucher result', () => {
+  const voucher = writeTemp('good-voucher.json', evidence([evmClaim()]));
+  const lineage = writeTemp('lineage.json', { schema: 'nope' });
+  const run = runCli(['--offline', '--json', '--voucher-evidence', voucher, '--lineage', lineage]);
+  assert.equal(run.status, 1);
+  const body = JSON.parse(run.stdout);
+  assert.equal(body.voucher_evidence.label, VOUCHER_OFFLINE_LABEL);
+  assert.equal(body.voucher_pending_total, '5000');
+  assert.equal(body.label, VOUCHER_OFFLINE_LABEL);
+});
+
+test('EVM channel bind ignores the Transfer topic and a padded recipient', async () => {
+  const transferTopicChannel = `0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef`;
+  const paddedRecipient = `0x${'0'.repeat(24)}${EVM_RECIPIENT.slice(2)}`;
+  for (const channel of [transferTopicChannel, paddedRecipient]) {
+    const doc = evidence([
+      evmClaim({ channel_id: channel, signed_max_claimable: '2000' }),
+      {
+        kind: 'channel_sweep',
+        network: 'eip155:8453',
+        channel_id: channel,
+        settled_delta: '2000',
+        claimed_watermark_before: '0',
+        claimed_watermark_after: '2000',
+        payout_tx: `0x${'22'.repeat(32)}`,
+        recipient: EVM_RECIPIENT,
+        asset: EVM_ASSET,
+      },
+    ]);
+    const got = await evaluateVoucherEvidence({
+      document: doc,
+      offline: false,
+      fetchEvmReceipt: async () => ({ status: '0x1', blockNumber: '0x10', logs: [transferLog(2000)] }),
+      fetchEvmTransaction: async () => settleTx(),
+      fetchFinalizedBlock: async () => ({ number: '0x10' }),
+    });
+    assert.equal(got.exit_code, 1, channel);
+    assert.equal(got.reason, 'voucher_sweep_channel_mismatch');
+  }
 });
 
 test('standalone lineage still checks an invalid voucher file', () => {
