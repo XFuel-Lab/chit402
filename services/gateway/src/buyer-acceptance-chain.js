@@ -446,15 +446,19 @@ export async function readFinalizedSettlement(evidence, opts = {}) {
   if (canonicalLogIndex(transfer.log_index) !== logIndex) {
     return { ok: false, status: 400, error: 'authorization_unreadable' };
   }
+  const settledAmount = String(transfer.amount || '0');
+  if (settledAmount === '0' || !/^[0-9]+$/.test(settledAmount) || BigInt(settledAmount) <= 0n) {
+    return { ok: false, status: 400, error: 'authorization_unreadable' };
+  }
   return {
     ok: true,
     payment_ref: { chain_id: BASE_CHAIN_ID, tx_hash: txHash, log_index: logIndex },
-    amount: String(transfer.amount || '0'),
+    amount: settledAmount,
     transfer: {
       token: BASE_USDC,
       from: lowerHex(transfer.from),
       to: lowerHex(transfer.to),
-      amount: String(transfer.amount || '0'),
+      amount: settledAmount,
       log_index: logIndex,
     },
     payment_block: { number: paymentNumber, hash: paymentHash, timestamp: paymentTimestamp },

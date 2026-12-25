@@ -407,7 +407,7 @@ export function validateReversalInput(body) {
   if (!pointsTo) return fail(400, 'invalid_points_to');
   if (!KIND_SET.has(input.kind)) return fail(400, 'invalid_kind');
   const amount = canonicalAmount(input.amount);
-  if (amount == null) return fail(400, 'invalid_amount');
+  if (amount == null || amount === '0' || BigInt(amount) <= 0n) return fail(400, 'invalid_amount');
   const txHash = canonicalTxHash(input.tx_hash ?? input.payment_ref?.tx_hash);
   const logIndex = canonicalLogIndex(input.log_index ?? input.payment_ref?.log_index);
   if (!txHash || logIndex == null) return fail(400, 'invalid_chain_evidence');
@@ -516,7 +516,7 @@ export function resumsReversalChain(rows, originalAmount) {
   const seenSettlement = new Set();
   for (const row of list) {
     const amount = canonicalAmount(row.amount);
-    if (amount == null) continue;
+    if (amount == null || amount === '0') continue;
     const settlementKey = `${canonicalTxHash(row.tx_hash) || ''}:${canonicalLogIndex(row.log_index) ?? ''}`;
     if (seenSettlement.has(settlementKey)) continue;
     seenSettlement.add(settlementKey);
@@ -609,12 +609,18 @@ export function evaluateAcceptanceState(rows, ctx = {}) {
     if (chainTs >= t) timedOut = true;
   }
 
+  const citedOriginal = canonicalAmount(ctx.original_amount);
+  const resum = resumsReversalChain(
+    reversals,
+    citedOriginal && citedOriginal !== '0' ? citedOriginal : (acceptance?.amount || citedOriginal || '0'),
+  );
+
   let state = 'unaccepted';
   let label = 'unaccepted';
   if (disputeOpen) {
     state = 'disputed';
     label = 'disputed';
-  } else if (acceptance && reversals.length > 0) {
+  } else if (acceptance && BigInt(resum.verified_sum || '0') > 0n) {
     state = 'reversed';
     label = 'reversed';
   } else if (acceptance) {
@@ -624,12 +630,6 @@ export function evaluateAcceptanceState(rows, ctx = {}) {
     state = 'timed_out_released';
     label = TIMEOUT_LABEL;
   }
-
-  const citedOriginal = canonicalAmount(ctx.original_amount);
-  const resum = resumsReversalChain(
-    reversals,
-    citedOriginal && citedOriginal !== '0' ? citedOriginal : (acceptance?.amount || citedOriginal || '0'),
-  );
   const counted = related.map((row) => rowDigestOf(row));
   const citedPayment = payment || acceptance?.payment_ref || dispute?.payment_ref || null;
   const finality = ctx.finalized_block

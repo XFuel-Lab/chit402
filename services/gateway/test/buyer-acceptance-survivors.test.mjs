@@ -425,6 +425,27 @@ test('readFinalizedSettlement rejects a bad block hash and accepts a plain USDC 
   assert.strictEqual(refund.transfer.to, buyer.address.toLowerCase());
   assert.strictEqual(refund.transfer.token, USDC);
 
+  const zeroTransfer = await chain.readFinalizedSettlement({
+    tx_hash: TX_REV,
+    log_index: 1,
+  }, {
+    reader: async () => ({
+      found: true,
+      status: 1,
+      transfer: {
+        token: USDC,
+        from: PAYEE,
+        to: buyer.address.toLowerCase(),
+        amount: '0',
+        log_index: 1,
+      },
+      payment_block: { number: 110, hash: REV_HASH, timestamp: 3 },
+      finalized: { number: 120, hash: FINAL_HASH, timestamp: 4 },
+    }),
+  });
+  assert.strictEqual(zeroTransfer.ok, false);
+  assert.strictEqual(zeroTransfer.error, 'authorization_unreadable');
+
   const foreignToken = await chain.readFinalizedSettlement({
     tx_hash: TX_REV,
     log_index: 1,
@@ -479,6 +500,39 @@ test('engine validators and signature helpers reject the listed illegal shapes',
   );
   assert.strictEqual(shortSig.ok, false);
   assert.strictEqual(shortSig.status, 400);
+  assert.strictEqual(shortSig.error, 'signer_scheme_unsupported');
+  assert.deepEqual(engine.recoverEip712Signer(
+    engine.ACCEPTANCE_DOMAIN,
+    engine.ACCEPTANCE_TYPES,
+    engine.acceptanceTypedMessage({
+      receipt_ref: 'aa'.repeat(32),
+      payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+      received_digest: '33'.repeat(32),
+      window_s: 0,
+      signed_at: 1,
+      row_nonce: '11'.repeat(32),
+    }),
+    'not-a-signature',
+  ), { ok: false, status: 400, error: 'signer_scheme_unsupported' });
+  const signedFields = {
+    receipt_ref: 'aa'.repeat(32),
+    payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+    received_digest: '33'.repeat(32),
+    window_s: null,
+    signed_at: 1,
+    row_nonce: '11'.repeat(32),
+  };
+  const goodSig = await buyer.signTypedData(
+    engine.ACCEPTANCE_DOMAIN,
+    engine.ACCEPTANCE_TYPES,
+    engine.acceptanceTypedMessage(signedFields),
+  );
+  assert.deepEqual(engine.recoverEip712Signer(
+    engine.ACCEPTANCE_DOMAIN,
+    engine.ACCEPTANCE_TYPES,
+    engine.acceptanceTypedMessage(signedFields),
+    `0X${goodSig.slice(2)}`,
+  ), { ok: false, status: 400, error: 'signer_scheme_unsupported' });
 
   const jws = 'abc';
   const missingNonce = engine.validateAcceptanceInput({
@@ -628,6 +682,24 @@ test('evaluator ignores a later acceptance, keeps an earlier open dispute, and n
   assert.strictEqual(pinned.window_mismatch, false);
   assert.strictEqual(pinned.remaining_owed, '2000');
 
+  const zeroReversal = engine.evaluateAcceptanceState([first, {
+    schema: engine.REVERSAL_SCHEMA,
+    receipt_ref: first.receipt_ref,
+    payment_ref: first.payment_ref,
+    points_to: first.row_digest,
+    amount: '0',
+    block_number: 110,
+    log_index: 1,
+    row_digest: 'z1'.repeat(32),
+  }], {
+    receipt_ref: first.receipt_ref,
+    payment_ref: first.payment_ref,
+    original_amount: '2000',
+  });
+  assert.strictEqual(zeroReversal.state, 'accepted');
+  assert.strictEqual(zeroReversal.reversed, false);
+  assert.strictEqual(zeroReversal.remaining_owed, '2000');
+
   const disputeA = {
     schema: engine.DISPUTE_SCHEMA,
     receipt_ref: first.receipt_ref,
@@ -733,22 +805,26 @@ test('API writes reject mismatched targets, require receipt JWS, and keep first 
   process.env[FLAG] = '1';
   const opts = { env: process.env, ledgerDir: process.env.AGENTS_DIR, reader: async (req) => {
     if (req?.head_only) return { finalized: live.finalized };
-    const reversing = String(req?.tx_hash || '').toLowerCase() === TX_REV;
+    const tx = String(req?.tx_hash || '').toLowerCase();
+    const reversing = tx === TX_REV;
+    const earlier = tx === `0x${'78'.repeat(32)}`;
     return {
       found: true,
-      extracted: { authorizationKey: live.auth, amount: reversing ? '500' : live.amount, payee: PAYEE },
+      extracted: { authorizationKey: live.auth, amount: reversing || earlier ? '500' : live.amount, payee: PAYEE },
       transfer: {
         token: USDC,
-        from: reversing ? PAYEE : live.auth.authorizer,
-        to: reversing ? live.auth.authorizer : PAYEE,
-        amount: reversing ? '500' : live.amount,
+        from: reversing || earlier ? PAYEE : live.auth.authorizer,
+        to: reversing || earlier ? live.auth.authorizer : PAYEE,
+        amount: reversing || earlier ? '500' : live.amount,
         log_index: req.log_index,
       },
       code: '0x',
       status: 1,
-      payment_block: reversing
-        ? { number: 110, hash: REV_HASH, timestamp: 1_700_000_200 }
-        : live.payment_block,
+      payment_block: earlier
+        ? { number: 90, hash: `0x${'79'.repeat(32)}`, timestamp: 1_699_999_000 }
+        : reversing
+          ? { number: 110, hash: REV_HASH, timestamp: 1_700_000_200 }
+          : live.payment_block,
       finalized: live.finalized,
     };
   } };
@@ -782,11 +858,35 @@ test('API writes reject mismatched targets, require receipt JWS, and keep first 
   }, opts);
   assert.ok(disputeOnResolution.status === 400 || disputeOnResolution.status === 409);
 
+  const otherTx = `0x${'34'.repeat(32)}`;
+  const otherBody = await signedAcceptance({
+    row_nonce: '14'.repeat(32),
+    receipt_jws: receiptJws(`base:${otherTx}`),
+  });
+  otherBody.payment_ref = { chain_id: 8453, tx_hash: otherTx, log_index: 3 };
+  otherBody.buyer_sig = await buyer.signTypedData(
+    engine.ACCEPTANCE_DOMAIN,
+    engine.ACCEPTANCE_TYPES,
+    engine.acceptanceTypedMessage({
+      receipt_ref: otherBody.receipt_ref,
+      payment_ref: otherBody.payment_ref,
+      received_digest: otherBody.received_digest,
+      window_s: null,
+      signed_at: otherBody.signed_at,
+      row_nonce: otherBody.row_nonce,
+    }),
+  );
   const otherAccept = await api.writeAcceptance(otherIdentity.agent_id, {
-    ...(await signedAcceptance({ row_nonce: '14'.repeat(32) })),
+    ...otherBody,
     session: otherIdentity.session,
   }, opts);
   assert.strictEqual(otherAccept.ok, true, otherAccept.error);
+  const stolenAccept = await api.writeAcceptance(otherIdentity.agent_id, {
+    ...(await signedAcceptance({ row_nonce: '14'.repeat(32) })),
+    session: otherIdentity.session,
+  }, opts);
+  assert.strictEqual(stolenAccept.status, 409);
+  assert.strictEqual(stolenAccept.error, 'acceptance_immutable');
 
   const crossFields = {
     receipt_ref: otherAccept.row.receipt_ref,
@@ -954,6 +1054,36 @@ test('API writes reject mismatched targets, require receipt JWS, and keep first 
   }, opts);
   assert.strictEqual(dup.status, 409);
   assert.strictEqual(dup.error, 'settlement_already_recorded');
+  const replayRev = await api.writeReversal(identity.agent_id, {
+    points_to: first.row.row_digest,
+    kind: 'shortfall',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+    row_nonce: '1b'.repeat(32),
+  }, opts);
+  assert.strictEqual(replayRev.ok, true, replayRev.error);
+  assert.strictEqual(replayRev.idempotent, true);
+
+  const zeroRev = await api.writeReversal(identity.agent_id, {
+    points_to: first.row.row_digest,
+    kind: 'reversal',
+    amount: '0',
+    tx_hash: TX_REV,
+    log_index: 8,
+  }, opts);
+  assert.strictEqual(zeroRev.status, 400);
+  assert.strictEqual(zeroRev.error, 'invalid_amount');
+
+  const earlierRev = await api.writeReversal(identity.agent_id, {
+    points_to: first.row.row_digest,
+    kind: 'reversal',
+    amount: '500',
+    tx_hash: `0x${'78'.repeat(32)}`,
+    log_index: 1,
+  }, opts);
+  assert.strictEqual(earlierRev.status, 400);
+  assert.strictEqual(earlierRev.error, 'reversal_before_payment');
 
   const notReversalContinue = await api.writeReversal(identity.agent_id, {
     points_to: first.row.row_digest,
@@ -970,9 +1100,10 @@ test('API writes reject mismatched targets, require receipt JWS, and keep first 
       row_nonce: '1d'.repeat(32),
       receipt_jws: receiptJws(`eip155:8453:${TX}`),
     })),
+    session: otherIdentity.session,
   }, opts);
-  // other agent already accepted TX; use a fresh receipt on the same payment is immutable.
-  assert.ok(otherFirst.ok === false || otherFirst.ok === true);
+  assert.strictEqual(otherFirst.status, 409);
+  assert.strictEqual(otherFirst.error, 'acceptance_immutable');
 
   const crossContinue = await api.writeReversal(otherIdentity.agent_id, {
     points_to: otherAccept.row.row_digest,
@@ -1210,11 +1341,17 @@ test('flag-off acceptance routes 404 with unmatched cache headers and issuer wri
   process.env.OPS_ADMIN_TOKEN = saved;
   assert.strictEqual(unset.status, 401);
 
+  const malformedTx = `0x${'56'.repeat(32)}`;
+  const malformedBody = await signedAcceptance({
+    row_nonce: '52'.repeat(32),
+    receipt_jws: receiptJws(`base:${malformedTx}`),
+  });
+  malformedBody.payment_ref = { chain_id: 8453, tx_hash: malformedTx, log_index: 3 };
   const malformed = await json(await fetch(`${base}/v1/agents/${otherIdentity.agent_id}/book/acceptance`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      ...(await signedAcceptance({ row_nonce: '52'.repeat(32) })),
+      ...malformedBody,
       session: otherIdentity.session,
       buyer_sig: '0x1234',
     }),
@@ -1223,4 +1360,327 @@ test('flag-off acceptance routes 404 with unmatched cache headers and issuer wri
   assert.strictEqual(malformed.body.error, 'signer_scheme_unsupported');
   assert.strictEqual(api.acceptanceFailureStatus({ ok: false, error: 'signer_scheme_unsupported' }), 400);
   assert.strictEqual(api.acceptanceFailureStatus({ ok: false, status: 409, error: 'row_nonce_conflict' }), 409);
+});
+
+test('round 2 guards reject zero reversals, bind parties, and fail closed with assertions', async () => {
+  process.env[FLAG] = '1';
+  const authorizer = buyer.address.toLowerCase();
+
+  assert.doesNotThrow(() => {
+    assert.deepEqual(store.readBuyerAcceptanceRows('../bad', storeOpts()), []);
+  });
+  assert.doesNotThrow(() => {
+    const rejected = store.appendBuyerAcceptanceRow('../bad', { schema: engine.ACCEPTANCE_SCHEMA }, storeOpts());
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error, 'invalid_agent_id');
+  });
+
+  assert.doesNotThrow(() => {
+    assert.strictEqual(chain.authorizationFromReceipt({
+      logs: [authLog(authorizer, AUTH_NONCE, '0x2')],
+    }, { log_index: 3 }), null);
+  });
+  assert.doesNotThrow(() => {
+    assert.strictEqual(chain.authorizationFromReceipt({
+      logs: [
+        authLog(authorizer, AUTH_NONCE, '0x2'),
+        transferLog(authorizer, PAYEE, '0x0', '0x3'),
+      ],
+    }, { log_index: 3 }), null);
+  });
+
+  const zeroInput = engine.validateReversalInput({
+    points_to: 'aa'.repeat(32),
+    kind: 'reversal',
+    amount: '0',
+    tx_hash: TX_REV,
+    log_index: 1,
+  });
+  assert.strictEqual(zeroInput.ok, false);
+  assert.strictEqual(zeroInput.status, 400);
+  assert.strictEqual(zeroInput.error, 'invalid_amount');
+
+  const foreignPayment = await chain.readFinalizedPayment({ tx_hash: TX, log_index: 3 }, {
+    reader: async () => ({
+      found: true,
+      status: 1,
+      extracted: {
+        authorizationKey: {
+          chainId: 8453,
+          token: `0x${'11'.repeat(20)}`,
+          authorizer,
+          nonce: AUTH_NONCE,
+        },
+        amount: '2000',
+      },
+      code: '0x',
+      payment_block: { number: 100, hash: BLOCK_HASH, timestamp: 1 },
+      finalized: { number: 120, hash: FINAL_HASH, timestamp: 2 },
+    }),
+  });
+  assert.strictEqual(foreignPayment.ok, false);
+  assert.strictEqual(foreignPayment.error, 'token_not_usdc');
+
+  const revertedRefund = await chain.readFinalizedSettlement({ tx_hash: TX_REV, log_index: 1 }, {
+    reader: async () => ({
+      found: true,
+      status: '0x0',
+      transfer: { token: USDC, from: PAYEE, to: authorizer, amount: '500', log_index: 1 },
+      payment_block: { number: 110, hash: REV_HASH, timestamp: 3 },
+      finalized: { number: 120, hash: FINAL_HASH, timestamp: 4 },
+    }),
+  });
+  assert.strictEqual(revertedRefund.ok, false);
+  assert.strictEqual(revertedRefund.error, 'payment_reverted');
+
+  const wrongIndex = await chain.readFinalizedSettlement({ tx_hash: TX_REV, log_index: 1 }, {
+    reader: async () => ({
+      found: true,
+      status: 1,
+      transfer: { token: USDC, from: PAYEE, to: authorizer, amount: '500', log_index: 9 },
+      payment_block: { number: 110, hash: REV_HASH, timestamp: 3 },
+      finalized: { number: 120, hash: FINAL_HASH, timestamp: 4 },
+    }),
+  });
+  assert.strictEqual(wrongIndex.ok, false);
+  assert.strictEqual(wrongIndex.error, 'authorization_unreadable');
+
+  const zeroSettlement = await chain.readFinalizedSettlement({ tx_hash: TX_REV, log_index: 1 }, {
+    reader: async () => ({
+      found: true,
+      status: 1,
+      transfer: { token: USDC, from: PAYEE, to: authorizer, amount: '0', log_index: 1 },
+      payment_block: { number: 110, hash: REV_HASH, timestamp: 3 },
+      finalized: { number: 120, hash: FINAL_HASH, timestamp: 4 },
+    }),
+  });
+  assert.strictEqual(zeroSettlement.ok, false);
+
+  const once = engine.resumsReversalChain([
+    { schema: engine.REVERSAL_SCHEMA, amount: '40', block_number: 110, log_index: 1, tx_hash: TX_REV, row_digest: 'a1'.repeat(32) },
+    { schema: engine.REVERSAL_SCHEMA, amount: '40', block_number: 111, log_index: 1, tx_hash: TX_REV, row_digest: 'a2'.repeat(32) },
+  ], '2000');
+  assert.strictEqual(once.verified_sum, '40');
+
+  const zeroState = engine.evaluateAcceptanceState([
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: 'aa'.repeat(32),
+      payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+      amount: '2000',
+      row_digest: 'b1'.repeat(32),
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: 'aa'.repeat(32),
+      payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+      points_to: 'b1'.repeat(32),
+      amount: '0',
+      block_number: 110,
+      log_index: 1,
+      tx_hash: TX_REV,
+      row_digest: 'b2'.repeat(32),
+    },
+  ], {
+    receipt_ref: 'aa'.repeat(32),
+    payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+    original_amount: '2000',
+  });
+  assert.strictEqual(zeroState.state, 'accepted');
+  assert.strictEqual(zeroState.reversed, false);
+  assert.strictEqual(zeroState.verified_reversal_sum, '0');
+
+  const party = { to: authorizer, from: PAYEE, block: 110 };
+  const opts = {
+    env: process.env,
+    ledgerDir: process.env.AGENTS_DIR,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live.finalized };
+      const tx = String(req?.tx_hash || '').toLowerCase();
+      const reversing = tx === TX_REV || tx === `0x${'78'.repeat(32)}`;
+      const earlier = tx === `0x${'78'.repeat(32)}`;
+      return {
+        found: true,
+        extracted: {
+          authorizationKey: live.auth,
+          amount: reversing ? '500' : live.amount,
+          payee: PAYEE,
+        },
+        transfer: {
+          token: USDC,
+          from: reversing ? party.from : live.auth.authorizer,
+          to: reversing ? party.to : PAYEE,
+          amount: reversing ? '500' : live.amount,
+          log_index: req.log_index,
+        },
+        code: '0x',
+        status: 1,
+        payment_block: earlier
+          ? { number: 90, hash: `0x${'79'.repeat(32)}`, timestamp: 1_699_999_000 }
+          : reversing
+            ? { number: party.block, hash: REV_HASH, timestamp: 1_700_000_200 }
+            : live.payment_block,
+        finalized: live.finalized,
+      };
+    },
+  };
+
+  const accepted = await api.writeAcceptance(identity.agent_id, await signedAcceptance({ row_nonce: '61'.repeat(32) }), opts);
+  assert.strictEqual(accepted.ok, true, accepted.error);
+
+  const otherTx = `0x${'34'.repeat(32)}`;
+  const stolenBody = await signedAcceptance({
+    row_nonce: '62'.repeat(32),
+    receipt_jws: receiptJws(`base:${TX}`),
+  });
+  const stolen = await api.writeAcceptance(otherIdentity.agent_id, { ...stolenBody, session: otherIdentity.session }, opts);
+  assert.strictEqual(stolen.status, 409);
+  assert.strictEqual(stolen.error, 'acceptance_immutable');
+
+  const foreignJws = receiptJws(`base:${otherTx}`);
+  const foreignRef = engine.receiptRefFromJws(foreignJws);
+  const receiptMismatchFields = {
+    receipt_ref: foreignRef,
+    payment_ref: accepted.row.payment_ref,
+    points_to: accepted.row.row_digest,
+    reason: 'wrong_model',
+    row_nonce: '63'.repeat(32),
+  };
+  const receiptMismatch = await api.writeDispute(identity.agent_id, {
+    ...receiptMismatchFields,
+    receipt_jws: foreignJws,
+    buyer_sig: await buyer.signTypedData(
+      engine.DISPUTE_DOMAIN,
+      engine.DISPUTE_TYPES,
+      engine.disputeTypedMessage(receiptMismatchFields),
+    ),
+  }, opts);
+  assert.strictEqual(receiptMismatch.ok, false);
+  assert.strictEqual(receiptMismatch.error, 'payment_ref_mismatch');
+
+  const refMismatchFields = {
+    receipt_ref: 'ee'.repeat(32),
+    payment_ref: accepted.row.payment_ref,
+    points_to: accepted.row.row_digest,
+    reason: 'wrong_model',
+    row_nonce: '64'.repeat(32),
+  };
+  const refMismatch = await api.writeDispute(identity.agent_id, {
+    ...refMismatchFields,
+    buyer_sig: await buyer.signTypedData(
+      engine.DISPUTE_DOMAIN,
+      engine.DISPUTE_TYPES,
+      engine.disputeTypedMessage(refMismatchFields),
+    ),
+  }, opts);
+  assert.strictEqual(refMismatch.ok, false);
+  assert.strictEqual(refMismatch.error, 'receipt_ref_mismatch');
+
+  const savedAuth = live.auth;
+  live.auth = { ...live.auth, authorizer: other.address.toLowerCase() };
+  const authorizerFields = {
+    receipt_ref: accepted.row.receipt_ref,
+    payment_ref: accepted.row.payment_ref,
+    points_to: accepted.row.row_digest,
+    reason: 'wrong_model',
+    row_nonce: '65'.repeat(32),
+  };
+  const authorizerMismatch = await api.writeDispute(identity.agent_id, {
+    ...authorizerFields,
+    buyer_sig: await buyer.signTypedData(
+      engine.DISPUTE_DOMAIN,
+      engine.DISPUTE_TYPES,
+      engine.disputeTypedMessage(authorizerFields),
+    ),
+  }, opts);
+  live.auth = savedAuth;
+  assert.strictEqual(authorizerMismatch.ok, false);
+  assert.ok(authorizerMismatch.status === 400 || authorizerMismatch.status === 409);
+  assert.strictEqual(authorizerMismatch.error, 'signer_mismatch');
+
+  party.to = other.address.toLowerCase();
+  const wrongTo = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'reversal',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+  }, opts);
+  assert.strictEqual(wrongTo.ok, false);
+  assert.strictEqual(wrongTo.error, 'reversal_not_bound');
+
+  party.to = authorizer;
+  party.from = other.address.toLowerCase();
+  const wrongFrom = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'reversal',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+  }, opts);
+  assert.strictEqual(wrongFrom.ok, false);
+  assert.strictEqual(wrongFrom.error, 'reversal_not_bound');
+
+  party.from = PAYEE;
+  const earlier = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'reversal',
+    amount: '500',
+    tx_hash: `0x${'78'.repeat(32)}`,
+    log_index: 1,
+  }, opts);
+  assert.strictEqual(earlier.status, 400);
+  assert.strictEqual(earlier.error, 'reversal_before_payment');
+
+  const firstRev = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'shortfall',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+    row_nonce: '66'.repeat(32),
+  }, opts);
+  assert.strictEqual(firstRev.ok, true, firstRev.error);
+  const replay = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'shortfall',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+    row_nonce: '66'.repeat(32),
+  }, opts);
+  assert.strictEqual(replay.ok, true, replay.error);
+  assert.strictEqual(replay.idempotent, true);
+  const dup = await api.writeReversal(identity.agent_id, {
+    points_to: accepted.row.row_digest,
+    kind: 'shortfall',
+    amount: '500',
+    tx_hash: TX_REV,
+    log_index: 1,
+    row_nonce: '67'.repeat(32),
+  }, opts);
+  assert.strictEqual(dup.status, 409);
+  assert.strictEqual(dup.error, 'settlement_already_recorded');
+
+  delete process.env[FLAG];
+  const routes = [
+    ['POST', `/v1/agents/${identity.agent_id}/book/acceptance`],
+    ['POST', `/v1/agents/${identity.agent_id}/book/acceptance/dispute`],
+    ['POST', `/v1/agents/${identity.agent_id}/book/acceptance/resolution`],
+    ['POST', `/v1/agents/${identity.agent_id}/book/acceptance/reversal`],
+    ['GET', `/v1/agents/${identity.agent_id}/book/acceptance`],
+  ];
+  for (const [method, route] of routes) {
+    const res = await fetch(`${base}${route}`, {
+      method,
+      headers: { 'content-type': 'application/json', 'x-xfuel-session': identity.session },
+      body: method === 'POST' ? JSON.stringify({ session: identity.session }) : undefined,
+    });
+    assert.strictEqual(res.status, 404);
+    assert.strictEqual(await res.text(), '{"error":"not_found"}');
+    assert.strictEqual(res.headers.get('cache-control'), 'private, no-store');
+    assert.match(res.headers.get('cache-control'), /no-store/);
+    assert.equal(res.headers.get('etag') != null, true);
+    assert.equal(res.headers.get('vary'), null);
+  }
 });

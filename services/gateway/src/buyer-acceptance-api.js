@@ -164,7 +164,7 @@ async function bindPayment(paymentRef, opts) {
 }
 
 export async function writeAcceptance(agentId, body, opts = {}) {
-  return withAgentWriteLock(agentId, () => writeAcceptanceLocked(agentId, body, opts));
+  return withAgentWriteLock('*', () => withAgentWriteLock(agentId, () => writeAcceptanceLocked(agentId, body, opts)));
 }
 
 async function writeAcceptanceLocked(agentId, body, opts = {}) {
@@ -176,7 +176,7 @@ async function writeAcceptanceLocked(agentId, body, opts = {}) {
   if (!receiptPaymentMatches(receipt, parsed.value.payment_ref)) {
     return fail(400, 'payment_ref_mismatch');
   }
-  const priorRows = existingRows(agentId, opts);
+  const priorRows = allRows(opts);
   const duplicate = priorRows.find((row) => (
     row?.schema === ACCEPTANCE_SCHEMA
     && (
@@ -185,8 +185,9 @@ async function writeAcceptanceLocked(agentId, body, opts = {}) {
     )
   ));
   if (duplicate) {
+    const sameAgent = String(duplicate.agent_id) === String(agentId);
     const sameNonce = canonicalHex32(duplicate.row_nonce) === parsed.value.row_nonce;
-    if (!sameNonce) return fail(409, 'acceptance_immutable');
+    if (!sameAgent || !sameNonce) return fail(409, 'acceptance_immutable');
   }
   const live = await bindPayment(parsed.value.payment_ref, opts);
   if (!live.ok) return live;
@@ -468,12 +469,21 @@ async function writeReversalLocked(agentId, body, opts = {}) {
   if (!payee || live.transfer?.from !== payee) {
     return fail(400, 'reversal_not_bound');
   }
-  const already = rows.find((row) => (
-    row?.schema === REVERSAL_SCHEMA
-    && settlementKey(row.tx_hash, row.log_index) === settlementKey(live.payment_ref.tx_hash, live.payment_ref.log_index)
-  ));
-  if (already) return fail(409, 'settlement_already_recorded');
+  const paidBlock = Number(acceptance.payment_block?.number);
+  const paidIndex = Number(acceptance.payment_ref?.log_index);
+  const settledBlock = Number(live.payment_block?.number);
+  const settledIndex = Number(live.payment_ref?.log_index);
+  if (!Number.isSafeInteger(paidBlock) || !Number.isSafeInteger(paidIndex)
+    || !Number.isSafeInteger(settledBlock) || !Number.isSafeInteger(settledIndex)
+    || settledBlock < paidBlock
+    || (settledBlock === paidBlock && settledIndex <= paidIndex)) {
+    return fail(400, 'reversal_before_payment');
+  }
   const verifiedAmount = live.amount;
+  if (verifiedAmount === '0' || parsed.value.amount === '0'
+    || BigInt(verifiedAmount) <= 0n || BigInt(parsed.value.amount) <= 0n) {
+    return fail(400, 'invalid_amount');
+  }
   if (parsed.value.amount !== verifiedAmount) {
     return fail(400, 'amount_mismatch');
   }
@@ -504,6 +514,13 @@ async function writeReversalLocked(agentId, body, opts = {}) {
   if (!decision.ok) return decision;
   if (decision.idempotent) {
     return { ok: true, idempotent: true, row: projectAcceptanceRow(decision.row) };
+  }
+  const already = existingRows(agentId, opts).find((item) => (
+    item?.schema === REVERSAL_SCHEMA
+    && settlementKey(item.tx_hash, item.log_index) === settlementKey(live.payment_ref.tx_hash, live.payment_ref.log_index)
+  ));
+  if (already) {
+    return fail(409, 'settlement_already_recorded');
   }
   const receivedAt = new Date().toISOString();
   row.received_at = receivedAt;

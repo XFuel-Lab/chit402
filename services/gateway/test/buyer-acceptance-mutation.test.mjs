@@ -428,7 +428,7 @@ test('route rejects receipt mismatch, amount mismatch, and missing possession on
       kind: 'reversal',
       amount: '1',
       tx_hash: `0x${'cd'.repeat(32)}`,
-      log_index: 1,
+      log_index: 4,
     }),
   }));
   assert.strictEqual(amountMismatch.status, 400);

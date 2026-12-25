@@ -589,15 +589,25 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
   assert.equal(unknown.status, 409);
   assert.equal(unknown.body.error, 'points_to_unknown');
 
+  const otherTx = `0x${'34'.repeat(32)}`;
   const otherAccept = await postAcceptance(otherIdentity, await signedAcceptance({
     agent: otherIdentity,
     row_nonce: '14'.repeat(32),
+    receipt_jws: receiptJws({ paymentRef: `base:${otherTx}` }),
+    fields: { payment_ref: { chain_id: 8453, tx_hash: otherTx, log_index: 3 } },
   }));
   assert.equal(otherAccept.status, 200, otherAccept.text);
+  const replayOther = await postAcceptance(otherIdentity, await signedAcceptance({
+    agent: otherIdentity,
+    row_nonce: '14'.repeat(32),
+    receipt_jws: receiptJws({ paymentRef: `base:${TX}` }),
+  }));
+  assert.equal(replayOther.status, 409);
+  assert.equal(replayOther.body.error, 'acceptance_immutable');
   const otherDisputeNonce = '1a'.repeat(32);
   const otherDisputeFields = {
     receipt_ref: otherAccept.body.row.receipt_ref,
-    payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+    payment_ref: { chain_id: 8453, tx_hash: otherTx, log_index: 3 },
     points_to: otherAccept.body.row.row_digest,
     reason: 'wrong_model',
     row_nonce: otherDisputeNonce,
@@ -664,6 +674,24 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
   }));
   assert.equal(badAmount.status, 400);
   assert.equal(badAmount.body.error, 'invalid_amount');
+
+  const savedRev2 = live.reversal2.payment_block;
+  live.reversal2.payment_block = { number: 90, hash: `0x${'99'.repeat(32)}`, timestamp: 1_699_999_000 };
+  const earlier = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: acceptanceDigest,
+      kind: 'reversal',
+      amount: '250',
+      tx_hash: TX_REV2,
+      log_index: 0,
+    }),
+  }));
+  live.reversal2.payment_block = savedRev2;
+  assert.equal(earlier.status, 400);
+  assert.equal(earlier.body.error, 'reversal_before_payment');
 
   const reversed = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
@@ -982,6 +1010,21 @@ test('prefixed receipt refs, bound disputes, unique settlements, and concurrent 
   }));
   assert.equal(dupRev.status, 409);
   assert.equal(dupRev.body.error, 'settlement_already_recorded');
+  const replayRev = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: prefixed.body.row.row_digest,
+      kind: 'shortfall',
+      amount: '500',
+      tx_hash: TX_REV,
+      log_index: 1,
+      row_nonce: '23'.repeat(32),
+    }),
+  }));
+  assert.equal(replayRev.status, 200, replayRev.text);
+  assert.equal(replayRev.body.idempotent, true);
 
   const [one, two] = await Promise.all([
     postAcceptance(identity, prefixedBody),
