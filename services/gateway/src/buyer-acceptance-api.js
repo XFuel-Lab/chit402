@@ -99,6 +99,24 @@ function samePaymentRef(a, b) {
     && Number(a.log_index) === Number(b.log_index);
 }
 
+function findAcceptanceDuplicate(rows, parsed) {
+  return (Array.isArray(rows) ? rows : []).find((row) => (
+    row?.schema === ACCEPTANCE_SCHEMA
+    && (
+      canonicalHex32(row.receipt_ref) === parsed.value.receipt_ref
+      || samePaymentRef(row.payment_ref, parsed.value.payment_ref)
+    )
+  )) || null;
+}
+
+function acceptanceImmutable(duplicate, agentId, parsed) {
+  if (!duplicate) return null;
+  const sameAgent = String(duplicate.agent_id) === String(agentId);
+  const sameNonce = canonicalHex32(duplicate.row_nonce) === parsed.value.row_nonce;
+  if (!sameAgent || !sameNonce) return fail(409, 'acceptance_immutable');
+  return null;
+}
+
 function settlementKey(txHash, logIndex) {
   return `${String(txHash || '').toLowerCase()}:${Number(logIndex)}`;
 }
@@ -164,7 +182,7 @@ async function bindPayment(paymentRef, opts) {
 }
 
 export async function writeAcceptance(agentId, body, opts = {}) {
-  return withAgentWriteLock('*', () => withAgentWriteLock(agentId, () => writeAcceptanceLocked(agentId, body, opts)));
+  return withAgentWriteLock(agentId, () => writeAcceptanceLocked(agentId, body, opts));
 }
 
 async function writeAcceptanceLocked(agentId, body, opts = {}) {
@@ -175,19 +193,6 @@ async function writeAcceptanceLocked(agentId, body, opts = {}) {
   if (receipt.receipt_ref !== parsed.value.receipt_ref) return fail(400, 'receipt_ref_mismatch');
   if (!receiptPaymentMatches(receipt, parsed.value.payment_ref)) {
     return fail(400, 'payment_ref_mismatch');
-  }
-  const priorRows = allRows(opts);
-  const duplicate = priorRows.find((row) => (
-    row?.schema === ACCEPTANCE_SCHEMA
-    && (
-      canonicalHex32(row.receipt_ref) === parsed.value.receipt_ref
-      || samePaymentRef(row.payment_ref, parsed.value.payment_ref)
-    )
-  ));
-  if (duplicate) {
-    const sameAgent = String(duplicate.agent_id) === String(agentId);
-    const sameNonce = canonicalHex32(duplicate.row_nonce) === parsed.value.row_nonce;
-    if (!sameAgent || !sameNonce) return fail(409, 'acceptance_immutable');
   }
   const live = await bindPayment(parsed.value.payment_ref, opts);
   if (!live.ok) return live;
@@ -231,29 +236,35 @@ async function writeAcceptanceLocked(agentId, body, opts = {}) {
     row.buyer_window_s = parsed.value.window_s;
   }
   row.signed_digest = signedDigestOf({ ...row, buyer_sig: parsed.value.buyer_sig });
-  const decision = decideNonceAppend(existingRows(agentId, opts), {
-    rowNonce: row.row_nonce,
-    signedDigest: row.signed_digest,
+  return withAgentWriteLock('*', async () => {
+    const immutable = acceptanceImmutable(findAcceptanceDuplicate(allRows(opts), parsed), agentId, parsed);
+    if (immutable) return immutable;
+    const decision = decideNonceAppend(existingRows(agentId, opts), {
+      rowNonce: row.row_nonce,
+      signedDigest: row.signed_digest,
+    });
+    if (!decision.ok) return decision;
+    if (decision.idempotent) {
+      return { ok: true, idempotent: true, row: projectAcceptanceRow(decision.row) };
+    }
+    const receivedAt = new Date().toISOString();
+    row.received_at = receivedAt;
+    row.row_digest = signedDigestOf(row);
+    row.issuer_jws = await issuerAttest(row, receivedAt);
+    const againImmutable = acceptanceImmutable(findAcceptanceDuplicate(allRows(opts), parsed), agentId, parsed);
+    if (againImmutable) return againImmutable;
+    const again = decideNonceAppend(existingRows(agentId, opts), {
+      rowNonce: row.row_nonce,
+      signedDigest: row.signed_digest,
+    });
+    if (!again.ok) return again;
+    if (again.idempotent) {
+      return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
+    }
+    const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
+    if (!appended.ok) return appended;
+    return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
   });
-  if (!decision.ok) return decision;
-  if (decision.idempotent) {
-    return { ok: true, idempotent: true, row: projectAcceptanceRow(decision.row) };
-  }
-  const receivedAt = new Date().toISOString();
-  row.received_at = receivedAt;
-  row.row_digest = signedDigestOf(row);
-  row.issuer_jws = await issuerAttest(row, receivedAt);
-  const again = decideNonceAppend(existingRows(agentId, opts), {
-    rowNonce: row.row_nonce,
-    signedDigest: row.signed_digest,
-  });
-  if (!again.ok) return again;
-  if (again.idempotent) {
-    return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
-  }
-  const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
-  if (!appended.ok) return appended;
-  return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
 }
 
 export async function writeDispute(agentId, body, opts = {}) {

@@ -1684,3 +1684,147 @@ test('round 2 guards reject zero reversals, bind parties, and fail closed with a
     assert.equal(res.headers.get('vary'), null);
   }
 });
+
+test('cross-agent acceptance conflict waits for a valid buyer signature, and one agent lock does not stall another agent', async () => {
+  process.env[FLAG] = '1';
+  const snapshot = (req) => ({
+    found: true,
+    extracted: { authorizationKey: live.auth, amount: live.amount, payee: PAYEE },
+    transfer: {
+      token: USDC,
+      from: live.auth.authorizer,
+      to: PAYEE,
+      amount: live.amount,
+      log_index: req.log_index,
+    },
+    code: '0x',
+    status: 1,
+    payment_block: live.payment_block,
+    finalized: live.finalized,
+  });
+  const opts = {
+    env: process.env,
+    ledgerDir: process.env.AGENTS_DIR,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live.finalized };
+      return snapshot(req);
+    },
+  };
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const hangTx = `0x${'81'.repeat(32)}`;
+  const hangJws = receiptJws(`base:${hangTx}`);
+  const hangRef = engine.receiptRefFromJws(hangJws);
+  const hangFields = {
+    receipt_ref: hangRef,
+    payment_ref: { chain_id: 8453, tx_hash: hangTx, log_index: 3 },
+    points_to: hangRef,
+    reason: 'output_missing',
+    row_nonce: '75'.repeat(32),
+  };
+  const hangDispute = api.writeDispute(identity.agent_id, {
+    ...hangFields,
+    receipt_jws: hangJws,
+    buyer_sig: await buyer.signTypedData(
+      engine.DISPUTE_DOMAIN,
+      engine.DISPUTE_TYPES,
+      engine.disputeTypedMessage(hangFields),
+    ),
+  }, {
+    ...opts,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live.finalized };
+      entered();
+      await gate;
+      return snapshot(req);
+    },
+  });
+
+  let queued = Promise.resolve(null);
+  let otherWrite = Promise.resolve(null);
+  try {
+    await started;
+    const queuedBody = await signedAcceptance({
+      row_nonce: '76'.repeat(32),
+      receipt_jws: hangJws,
+    });
+    queuedBody.payment_ref = { chain_id: 8453, tx_hash: hangTx, log_index: 3 };
+    queuedBody.buyer_sig = await buyer.signTypedData(
+      engine.ACCEPTANCE_DOMAIN,
+      engine.ACCEPTANCE_TYPES,
+      engine.acceptanceTypedMessage({
+        receipt_ref: queuedBody.receipt_ref,
+        payment_ref: queuedBody.payment_ref,
+        received_digest: queuedBody.received_digest,
+        window_s: null,
+        signed_at: queuedBody.signed_at,
+        row_nonce: queuedBody.row_nonce,
+      }),
+    );
+    queued = api.writeAcceptance(identity.agent_id, queuedBody, opts);
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+
+    const otherTx = `0x${'82'.repeat(32)}`;
+    const otherBody = await signedAcceptance({
+      row_nonce: '77'.repeat(32),
+      receipt_jws: receiptJws(`base:${otherTx}`),
+    });
+    otherBody.session = otherIdentity.session;
+    otherBody.payment_ref = { chain_id: 8453, tx_hash: otherTx, log_index: 3 };
+    otherBody.buyer_sig = await buyer.signTypedData(
+      engine.ACCEPTANCE_DOMAIN,
+      engine.ACCEPTANCE_TYPES,
+      engine.acceptanceTypedMessage({
+        receipt_ref: otherBody.receipt_ref,
+        payment_ref: otherBody.payment_ref,
+        received_digest: otherBody.received_digest,
+        window_s: null,
+        signed_at: otherBody.signed_at,
+        row_nonce: otherBody.row_nonce,
+      }),
+    );
+    otherWrite = api.writeAcceptance(otherIdentity.agent_id, otherBody, opts);
+    let timer;
+    const finished = await Promise.race([
+      otherWrite.then((result) => ({ timedOut: false, result })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), 2000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.strictEqual(finished.timedOut, false);
+    assert.strictEqual(finished.result.ok, true, finished.result.error);
+  } finally {
+    release();
+    await Promise.allSettled([hangDispute, queued, otherWrite]);
+  }
+
+  const first = await api.writeAcceptance(identity.agent_id, await signedAcceptance({ row_nonce: '71'.repeat(32) }), opts);
+  assert.strictEqual(first.ok, true, first.error);
+
+  const forged = await signedAcceptance({ row_nonce: '72'.repeat(32), wallet: other });
+  forged.session = otherIdentity.session;
+  forged.signer = other.address;
+  const leaked = await api.writeAcceptance(otherIdentity.agent_id, forged, opts);
+  assert.strictEqual(leaked.ok, false);
+  assert.strictEqual(leaked.status, 400);
+  assert.strictEqual(leaked.error, 'signer_mismatch');
+
+  const badSig = await signedAcceptance({ row_nonce: '73'.repeat(32) });
+  badSig.session = otherIdentity.session;
+  badSig.buyer_sig = '0x1234';
+  const malformed = await api.writeAcceptance(otherIdentity.agent_id, badSig, opts);
+  assert.strictEqual(malformed.ok, false);
+  assert.strictEqual(malformed.status, 400);
+  assert.strictEqual(malformed.error, 'signer_scheme_unsupported');
+
+  const honest = await signedAcceptance({ row_nonce: '74'.repeat(32) });
+  honest.session = otherIdentity.session;
+  const conflict = await api.writeAcceptance(otherIdentity.agent_id, honest, opts);
+  assert.strictEqual(conflict.ok, false);
+  assert.strictEqual(conflict.status, 409);
+  assert.strictEqual(conflict.error, 'acceptance_immutable');
+});
