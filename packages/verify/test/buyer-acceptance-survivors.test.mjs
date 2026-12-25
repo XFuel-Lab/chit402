@@ -88,6 +88,7 @@ function paymentRef() {
 
 function seal(row) {
   const next = { ...row };
+  delete next.signed_digest;
   next.signed_digest = engine.signedDigestOf(next);
   next.received_at = '2026-12-25T00:00:00.000Z';
   next.row_digest = engine.signedDigestOf(next);
@@ -377,6 +378,7 @@ test('invalid verification paths stay exit 1', async () => {
   });
   const badKind = reversalRow(accepted.row_digest, { row_nonce: '54'.repeat(32) });
   badKind.kind = 'refund';
+  delete badKind.signed_digest;
   badKind.signed_digest = engine.signedDigestOf(badKind);
   badKind.row_digest = engine.signedDigestOf(badKind);
   badKind.issuer_jws = signIssuer({
@@ -591,7 +593,7 @@ test('duplicate JSON and CLI acceptance output stay fail-closed', async () => {
 
   const historyDup = writeTemp('history.json', '{"entries":[],"entries":[]}');
   const historyRun = runCli(['--offline', '--json', '--acceptance-rows', empty, '--issuer-history', historyDup]);
-  assert.equal(historyRun.status, 0, historyRun.stderr + historyRun.stdout);
-  assert.equal(JSON.parse(historyRun.stdout).exit_code, 0);
-  assert.equal(JSON.parse(historyRun.stdout).acceptance.exit_code, 0);
+  assert.equal(historyRun.status, 1, historyRun.stderr + historyRun.stdout);
+  assert.equal(JSON.parse(historyRun.stdout).exit_code, 1);
+  assert.equal(JSON.parse(historyRun.stdout).acceptance.reason, 'issuer_history_invalid');
 });

@@ -431,7 +431,7 @@ export async function runCli(): Promise<number> {
       voucherText,
       silent: true,
     });
-    if (voucher.exit_code !== 0) {
+    if (voucher.exit_code !== 0 && acceptanceText == null) {
       if (args.json) {
         console.log(JSON.stringify({
           exit_code: voucher.report.exit_code,
@@ -446,8 +446,17 @@ export async function runCli(): Promise<number> {
       }
       return voucher.exit_code;
     }
-    return runStandaloneLineage({
-      json: args.json,
+    if (voucher.exit_code !== 0 && acceptanceText != null) {
+      return finishLineageAcceptance({
+        json: args.json,
+        offline: args.offline,
+        acceptanceText,
+        issuerHistoryBytes,
+        lineageExit: voucher.exit_code,
+      });
+    }
+    const lineageExit = await runStandaloneLineage({
+      json: args.json && acceptanceText == null,
       offline: args.offline,
       lineageText,
       signedHeadText,
@@ -455,17 +464,35 @@ export async function runCli(): Promise<number> {
       rowsText,
       policyText,
       voucher: voucher.report,
+      silent: acceptanceText != null,
+    });
+    if (acceptanceText == null) return lineageExit;
+    return finishLineageAcceptance({
+      json: args.json,
+      offline: args.offline,
+      acceptanceText,
+      issuerHistoryBytes,
+      lineageExit,
     });
   }
   if (args.positionals.length === 0 && lineageText != null) {
-    return runStandaloneLineage({
-      json: args.json,
+    const lineageExit = await runStandaloneLineage({
+      json: args.json && acceptanceText == null,
       offline: args.offline,
       lineageText,
       signedHeadText,
       issuerHistoryBytes,
       rowsText,
       policyText,
+      silent: acceptanceText != null,
+    });
+    if (acceptanceText == null) return lineageExit;
+    return finishLineageAcceptance({
+      json: args.json,
+      offline: args.offline,
+      acceptanceText,
+      issuerHistoryBytes,
+      lineageExit,
     });
   }
   if (args.positionals.length === 0 && acceptanceText != null) {
@@ -652,17 +679,44 @@ async function runAcceptanceRows(input: {
   let history: IssuerHistoryDocument | null = input.history ?? bundled;
   if (!input.history && input.issuerHistoryBytes) {
     const preparedHistory = prepareExternalText(input.issuerHistoryBytes);
-    if (preparedHistory.utf8Replaced || preparedHistory.scan.duplicate || preparedHistory.scan.loneSurrogate || preparedHistory.scan.unscannable) {
-      history = bundled;
-    } else {
+    let accepted: IssuerHistoryDocument | null = null;
+    if (!preparedHistory.utf8Replaced && !preparedHistory.scan.duplicate && !preparedHistory.scan.loneSurrogate && !preparedHistory.scan.unscannable) {
       try {
         const doc = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
         const signed = verifyIssuerHistoryDocument(doc);
-        if (signed.valid && historyPrefixExtends(bundled, doc)) history = doc;
+        if (signed.valid && historyPrefixExtends(bundled, doc)) accepted = doc;
       } catch {
-        history = bundled;
+        accepted = null;
       }
     }
+    if (!accepted) {
+      const report: BuyerAcceptanceReport = {
+        result: 'invalid',
+        exit_code: 1,
+        reason: 'issuer_history_invalid',
+        label: null,
+        row_count: 0,
+        evaluations: [],
+        remaining_owed: null,
+        remaining_owed_mismatch: false,
+        verified_reversal_sum: null,
+      };
+      if (!input.silent) {
+        if (input.json) {
+          console.log(JSON.stringify({
+            exit_code: 1,
+            result: 'invalid',
+            reason: report.reason,
+            label: null,
+            acceptance: report,
+          }, null, 2));
+        } else {
+          printAcceptanceReport(report);
+        }
+      }
+      return { exit_code: 1, report };
+    }
+    history = accepted;
   }
   const report = parsed.ok
     ? await evaluateBuyerAcceptance({
@@ -748,6 +802,7 @@ async function runStandaloneLineage(input: {
   rowsText: string | null;
   policyText: string | null;
   voucher?: Awaited<ReturnType<typeof evaluateVoucherEvidence>> | null;
+  silent?: boolean;
 }): Promise<number> {
   const bundled = loadBundledIssuerHistory().document;
   let suppliedHistory: IssuerHistoryDocument | null = null;
@@ -797,6 +852,7 @@ async function runStandaloneLineage(input: {
     : exit_code === 2 && lineageExit === 0
       ? identity?.reason ?? lineage.reason
       : lineage.reason;
+  if (input.silent) return exit_code;
   if (input.json) {
     console.log(JSON.stringify({
       exit_code,
@@ -843,6 +899,35 @@ async function runStandaloneLineage(input: {
   }
   if (input.voucher) printVoucherReport(input.voucher);
   return exit_code;
+}
+
+async function finishLineageAcceptance(input: {
+  json: boolean;
+  offline: boolean;
+  acceptanceText: string;
+  issuerHistoryBytes: string | null;
+  lineageExit: number;
+}): Promise<number> {
+  const acceptance = await runAcceptanceRows({
+    json: false,
+    offline: input.offline,
+    acceptanceText: input.acceptanceText,
+    issuerHistoryBytes: input.issuerHistoryBytes,
+    silent: true,
+  });
+  const lineageExit: 0 | 1 | 2 = input.lineageExit === 1 || input.lineageExit === 2 ? input.lineageExit : 0;
+  const combined = worseExit(lineageExit, acceptance.exit_code);
+  if (input.json) {
+    console.log(JSON.stringify({
+      exit_code: combined,
+      result: combined === 0 ? 'verified' : combined === 1 ? 'invalid' : 'could_not_check',
+      reason: acceptance.exit_code === 1 ? acceptance.report.reason : null,
+      acceptance: acceptance.report,
+    }, null, 2));
+    return combined;
+  }
+  printAcceptanceReport(acceptance.report);
+  return combined;
 }
 
 function localReceipt(positional: string): { receiptArg: string; receipt: unknown | null; bundleRows: string | null } {

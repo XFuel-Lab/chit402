@@ -613,7 +613,7 @@ function findJwk(kid: string, trust: Trust): Es256Jwk | null {
   for (const jwk of trust.jwks?.keys || []) {
     if (!isEs256PublicJwk(jwk)) continue;
     try {
-      if (jwkThumbprint(jwk) === kid || jwk.kid === kid) return jwk;
+      if (jwkThumbprint(jwk) === kid) return jwk;
     } catch {
       // not a key
     }
@@ -671,10 +671,18 @@ function rowAuthorizer(row: Record<string, unknown>): string | null {
   return checksumAddress(row.signer);
 }
 
+function signedDigestWithoutField(row: Record<string, unknown>): string {
+  const copy = { ...row };
+  delete copy.signed_digest;
+  return signedDigestOf(copy);
+}
+
 function verifyRowDigests(row: Record<string, unknown>): string | null {
   const recomputed = signedDigestOf(row);
   if (canonicalHex32(row.row_digest) !== recomputed) return 'row_digest_mismatch';
-  if (row.signed_digest != null && canonicalHex32(row.signed_digest) == null) return 'signed_digest_mismatch';
+  if (row.signed_digest != null && canonicalHex32(row.signed_digest) !== signedDigestWithoutField(row)) {
+    return 'signed_digest_mismatch';
+  }
   return null;
 }
 
@@ -761,7 +769,9 @@ function verifyReversalRow(row: Record<string, unknown>): string | null {
   if (!KIND_SET.has(String(row.kind))) return 'invalid_kind';
   const amount = canonicalAmount(row.amount);
   if (amount == null || amount === '0' || BigInt(amount) <= 0n) return 'invalid_amount';
-  if (!canonicalTxHash(row.tx_hash) || canonicalLogIndex(row.log_index) == null) return 'invalid_chain_evidence';
+  if (!canonicalTxHash(row.tx_hash) || canonicalLogIndex(row.log_index) == null || canonicalLogIndex(row.block_number) == null) {
+    return 'invalid_chain_evidence';
+  }
   if (row.continues_from != null && row.continues_from !== '' && !canonicalHex32(row.continues_from)) {
     return 'invalid_continues_from';
   }
@@ -907,6 +917,17 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
         && checksumAddress(row.authorizationKey.authorizer) !== live.authorizationKey?.authorizer) {
         return failReport(1, 'signer_mismatch', { row_count: rows.length });
       }
+      if (row.authorizationKey && isPlainObject(row.authorizationKey) && row.authorizationKey.nonce != null
+        && String(row.authorizationKey.nonce).toLowerCase() !== String(live.authorizationKey?.nonce || '').toLowerCase()) {
+        return failReport(1, 'payment_ref_mismatch', { row_count: rows.length });
+      }
+      if (row.amount != null && canonicalAmount(row.amount) !== live.amount) {
+        return failReport(1, 'amount_mismatch', { row_count: rows.length });
+      }
+      if (row.payee != null && String(row.payee).trim() !== ''
+        && String(row.payee).toLowerCase() !== String(live.payee || '').toLowerCase()) {
+        return failReport(1, 'payment_ref_mismatch', { row_count: rows.length });
+      }
     }
 
     if (row.schema === ACCEPTANCE_SCHEMA) {
@@ -915,7 +936,7 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
       const receiptKey = canonicalHex32(row.receipt_ref)!;
       const pay = canonicalPaymentRef(row.payment_ref)!;
       const payKey = `${pay.tx_hash}:${pay.log_index}`;
-      const digest = canonicalHex32(row.signed_digest) || signedDigestOf(row);
+      const digest = signedDigestWithoutField(row);
       const prior = seenAcceptance.get(receiptKey) || seenAcceptance.get(payKey);
       if (prior && prior !== digest) return failReport(1, 'acceptance_immutable', { row_count: rows.length });
       seenAcceptance.set(receiptKey, digest);
@@ -928,6 +949,11 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
         if (pointed.schema !== ACCEPTANCE_SCHEMA) return failReport(1, 'points_to_unknown', { row_count: rows.length });
         if (String(pointed.agent_id) !== String(row.agent_id)) return failReport(1, 'points_to_cross_agent', { row_count: rows.length });
         if (canonicalHex32(pointed.receipt_ref) !== canonicalHex32(row.receipt_ref)) return failReport(1, 'receipt_ref_mismatch', { row_count: rows.length });
+        const pointedPay = canonicalPaymentRef(pointed.payment_ref);
+        const disputePay = canonicalPaymentRef(row.payment_ref);
+        if (!pointedPay || !disputePay || pointedPay.tx_hash !== disputePay.tx_hash || pointedPay.log_index !== disputePay.log_index) {
+          return failReport(1, 'payment_ref_mismatch', { row_count: rows.length });
+        }
       } else if (canonicalHex32(row.points_to) !== canonicalHex32(row.receipt_ref)) {
         return failReport(1, 'points_to_unknown', { row_count: rows.length });
       }
@@ -998,7 +1024,7 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
     }
 
     const nonce = canonicalHex32(row.row_nonce);
-    const digest = canonicalHex32(row.signed_digest) || signedDigestOf(row);
+    const digest = signedDigestWithoutField(row);
     if (nonce) {
       const prior = seenNonce.get(`${row.agent_id}:${nonce}`);
       if (prior && prior !== digest) return failReport(1, 'row_nonce_conflict', { row_count: rows.length });

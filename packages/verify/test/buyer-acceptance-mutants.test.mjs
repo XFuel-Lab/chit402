@@ -85,6 +85,7 @@ function paymentRef(tx = TX, log = 3) {
 
 function seal(row, key = issuer) {
   const next = { ...row };
+  delete next.signed_digest;
   next.signed_digest = engine.signedDigestOf(next);
   next.received_at = '2026-12-25T00:00:00.000Z';
   next.row_digest = engine.signedDigestOf(next);
