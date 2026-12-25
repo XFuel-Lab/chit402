@@ -66,6 +66,7 @@ import {
   type ReceiptPayerClaims,
   type PayerRail,
 } from './payer.js';
+import { inspectReceiptTransferIx, TRANSFER_IX_OFFLINE_LABEL } from './solana-transfer-ix.js';
 import { verifyV11Receipt, verifyReceiptUpToV10 as verifyReceiptUpToV10Impl, rejectReceiptVersion } from './v11-receipt.js';
 import { isExactV13Receipt, isServedShape, verifyV13Document } from './v13/verify.js';
 import { classifyReceiptDocument, classifySignedClaims, legacyIdentityErrors, unversionedOuterVersion } from './receipt-version.js';
@@ -1519,14 +1520,19 @@ function receiptViewFromClaims(receipt: XFuelReceipt, claims: Record<string, unk
 function payerClaimsFromPayload(payload: Record<string, unknown>): ReceiptPayerClaims {
   const payment = asRecord(payload.payment);
   const caller = asRecord(payload.caller_binding);
+  const claims: NonNullable<ReceiptPayerClaims['payment']> = {
+    ref: claimString(payment?.ref),
+    gross_amount: claimString(payment?.gross_amount),
+    settled_amount: claimString(payment?.settled_amount),
+    payee: claimString(payment?.payee),
+    asset: claimString(payment?.asset),
+    rail: claimString(payment?.rail),
+  };
+  if (payment && Object.prototype.hasOwnProperty.call(payment, 'transfer_ix')) {
+    claims.transfer_ix = payment.transfer_ix;
+  }
   return {
-    payment: {
-      ref: claimString(payment?.ref),
-      gross_amount: claimString(payment?.gross_amount),
-      payee: claimString(payment?.payee),
-      asset: claimString(payment?.asset),
-      rail: claimString(payment?.rail),
-    },
+    payment: claims,
     caller_binding: caller ? { payer_wallet: claimString(caller.payer_wallet) } : null,
   };
 }
@@ -1696,6 +1702,7 @@ export interface VerifyReceiptOptions {
   solanaRpcUrl?: string;
   verifierAddress?: string;
   fetchSolanaTransaction?: SolanaRpcFetcher;
+  fetchSolanaTransactionFinalized?: import('./solana-transfer-ix.js').SolanaFinalizedFetcher;
   fetchBaseReceipt?: BaseReceiptFetcher;
   /**
    * Tree head to check against the signed `tree_head_hash`. An equal root is
@@ -1911,7 +1918,7 @@ function nonReceiptSignedSchema(schema: string): boolean {
  */
 const SIGNED_PAYMENT_ECONOMIC = [
   'rail', 'ref', 'asset', 'payee', 'gross_amount', 'net_amount', 'fee_amount',
-  'protocol_fee_bps', 'platform_fee', 'platform_fee_bps', 'accounting',
+  'protocol_fee_bps', 'platform_fee', 'platform_fee_bps', 'accounting', 'transfer_ix',
 ] as const;
 
 const EVM_ADDRESS_EXACT = /^0x[0-9a-fA-F]{40}$/;
@@ -2332,6 +2339,26 @@ async function verifyReceiptChecks(
     errors.push('payment.ref is set and claim_id is null');
   }
 
+  const signedPayForIx = verifiedClaims ? asRecord(verifiedClaims.payment) : null;
+  const outerPayment = asRecord((receipt as { payment?: unknown }).payment);
+  // Signed locator claims are readable only after the issuer signature
+  // verifies. An unchecked signature is not an unsigned locator.
+  const transferIxInspect = issuer_signature.valid
+    ? inspectReceiptTransferIx({
+      paymentRef: claimString(signedPayForIx?.ref) ?? claimString(outerPayment?.ref),
+      asset: claimString(signedPayForIx?.asset) ?? claimString(outerPayment?.asset),
+      signedTransferIx: signedPayForIx && Object.prototype.hasOwnProperty.call(signedPayForIx, 'transfer_ix')
+        ? signedPayForIx.transfer_ix
+        : undefined,
+      outerTransferIx: outerPayment && Object.prototype.hasOwnProperty.call(outerPayment, 'transfer_ix')
+        ? outerPayment.transfer_ix
+        : undefined,
+    })
+    : { present: false, ok: true, exit: 0 as const, reason: null, locator: null, signature: null, cluster: null };
+  if (transferIxInspect.present && !transferIxInspect.ok) {
+    errors.push(transferIxInspect.reason || 'transfer_ix_malformed');
+  }
+
   const headVerdict = headBindingVerdict(issuer_signature.valid ? verifiedClaims : null);
   const headMissing = headVerdict === 'missing';
   if (headMissing) {
@@ -2506,6 +2533,7 @@ async function verifyReceiptChecks(
         rpcUrl: options.rpcUrl,
         solanaRpcUrl: options.solanaRpcUrl,
         fetchSolanaTransaction: options.fetchSolanaTransaction,
+        fetchSolanaTransactionFinalized: options.fetchSolanaTransactionFinalized,
         fetchBaseReceipt: options.fetchBaseReceipt,
       });
       const outcome = payerCheckOutcome(payerResult);
@@ -2584,6 +2612,9 @@ async function verifyReceiptChecks(
   const facts = factsFromClaims(verifiedClaims);
 
   const warnings: string[] = [];
+  if (transferIxInspect.present && transferIxInspect.ok && payer.outcome !== 'pass' && payer.outcome !== 'fail') {
+    warnings.push(TRANSFER_IX_OFFLINE_LABEL);
+  }
   const preimages = await verifyPublishedPreimages(receipt as unknown as Record<string, unknown>, {
     requirePreimages: options.requirePreimages === true,
     fetchImpl: options.fetchImpl,
@@ -2636,6 +2667,7 @@ async function verifyReceiptChecks(
   const mismatchFailed = claim_mismatches.length > 0;
   const bindingFailed = !!(binding.expected && !binding.matches);
   const payerFailed = options.checkPayer === true && payer.outcome === 'fail';
+  const transferIxFailed = transferIxInspect.present && !transferIxInspect.ok;
   const nullifierFailed = !!(
     options.checkNullifier
     && signedNullifier
@@ -2646,7 +2678,7 @@ async function verifyReceiptChecks(
   let overall: 'verified' | 'partial' | 'failed' | 'verified_carried_forward';
   const preimageFailed = !preimages.ok;
   const historyFailed = issuer_history.checked && !issuer_history.ok && !issuer_history.unreachable;
-  if (signatureFailed || mismatchFailed || bindingFailed || payerFailed || nullifierFailed || claimRefused || headMissing || headMismatch || sizeMismatch || headTrustFailed || inclusionFailed || preimageFailed || historyFailed || canonicalPreimageFailed) {
+  if (signatureFailed || mismatchFailed || bindingFailed || payerFailed || transferIxFailed || nullifierFailed || claimRefused || headMissing || headMismatch || sizeMismatch || headTrustFailed || inclusionFailed || preimageFailed || historyFailed || canonicalPreimageFailed) {
     overall = 'failed';
   } else if (signatureUnchecked) {
     overall = 'partial';
@@ -3030,6 +3062,24 @@ export {
   type PublicReceiptClaims,
 } from './public-attestation.js';
 export { verifyPublicBasePayment, verifyPublicSolanaPayment, verifyPublicPayment } from './public-payment.js';
+export {
+  parseTransferIx,
+  deriveSolTransferNullifier,
+  inspectReceiptTransferIx,
+  verifySolanaTransferIxOnline,
+  locateTransferInstruction,
+  TRANSFER_IX_OFFLINE_LABEL,
+  SOL_TRANSFER_NULLIFIER_DOMAIN,
+  type SolanaTransferIx,
+} from './solana-transfer-ix.js';
+export {
+  normalizeVoucherClaim,
+  evaluateVoucherEvidence,
+  evaluateVoucherEvidenceOffline,
+  VOUCHER_EVIDENCE_SCHEMA,
+  VOUCHER_OFFLINE_LABEL,
+} from './voucher-evidence.js';
+export { fetchSolanaTransactionFinalized } from './solana-payer.js';
 export {
   attachIdentityVerdict,
   buildVerifyVerdict,

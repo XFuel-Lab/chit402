@@ -987,7 +987,7 @@ test('honest receipt --json output with no --issuer-history is byte-identical to
   assert.equal(run.stdout, HONEST_JSON);
 });
 
-test('source scan: CLI accepts only --issuer-history, --released, --served-response, --served-salt, --identity-rows, --identity-policy, --lineage, --signed-head, --json, --offline and the existing help/version flags', () => {
+test('source scan: CLI accepts only --issuer-history, --released, --served-response, --served-salt, --identity-rows, --identity-policy, --lineage, --signed-head, --voucher-evidence, --json, --offline and the existing help/version flags', () => {
   const src = readFileSync(fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(/--issuer-history <file>/.test(src), 'help names --issuer-history');
   assert.ok(/--released <file>/.test(src), 'help names --released');
@@ -997,12 +997,13 @@ test('source scan: CLI accepts only --issuer-history, --released, --served-respo
   assert.ok(/--identity-policy <file>/.test(src), 'help names --identity-policy');
   assert.ok(/--lineage <file>/.test(src), 'help names --lineage');
   assert.ok(/--signed-head <file>/.test(src), 'help names --signed-head');
+  assert.ok(/--voucher-evidence <file>/.test(src), 'help names --voucher-evidence');
   assert.ok(/--json/.test(src), 'help names --json');
   assert.ok(/--offline/.test(src), 'help names --offline');
   assert.ok(/-h, --help/.test(src), 'help names help');
   assert.ok(/-V, --version/.test(src), 'help names version');
   assert.ok(/'--no-issuer-history': 'removed in 0\.4: the history check is always on'/.test(src), 'history check stays on');
-  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--released' && argv\[i \+ 1\]\) \{\n\s+parsed\.releasedFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-response' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedResponseFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-salt' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedSalt = argv\[\+\+i\];\n\s+\} else if \(arg === '--identity-rows' && argv\[i \+ 1\]\) \{\n\s+parsed\.identityRowsFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--identity-policy' && argv\[i \+ 1\]\) \{\n\s+parsed\.identityPolicyFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--lineage' && argv\[i \+ 1\]\) \{\n\s+parsed\.lineageFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--signed-head' && argv\[i \+ 1\]\) \{\n\s+parsed\.signedHeadFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--offline'\) \{\n\s+parsed\.offline = true;\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes the served flags with the existing file flags');
+  assert.ok(/else if \(arg === '--issuer-history' && argv\[i \+ 1\]\) \{\n\s+parsed\.issuerHistoryFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--released' && argv\[i \+ 1\]\) \{\n\s+parsed\.releasedFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-response' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedResponseFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--served-salt' && argv\[i \+ 1\]\) \{\n\s+parsed\.servedSalt = argv\[\+\+i\];\n\s+\} else if \(arg === '--identity-rows' && argv\[i \+ 1\]\) \{\n\s+parsed\.identityRowsFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--identity-policy' && argv\[i \+ 1\]\) \{\n\s+parsed\.identityPolicyFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--lineage' && argv\[i \+ 1\]\) \{\n\s+parsed\.lineageFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--signed-head' && argv\[i \+ 1\]\) \{\n\s+parsed\.signedHeadFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--voucher-evidence' && argv\[i \+ 1\]\) \{\n\s+parsed\.voucherEvidenceFile = argv\[\+\+i\];\n\s+\} else if \(arg === '--offline'\) \{\n\s+parsed\.offline = true;\n\s+\} else if \(!arg\.startsWith\('-'\) \|\| arg === '-'\)/.test(src), 'parser consumes the served flags with the existing file flags');
   assert.ok(/if \(arg === '--json' \|\| arg === '--offline' \|\| arg === '--help' \|\| arg === '-h' \|\| arg === '--version' \|\| arg === '-V'\) continue;/.test(src), 'removed-flag scan allows only json, offline, help and version');
 });
 

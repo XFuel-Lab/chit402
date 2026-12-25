@@ -27,6 +27,11 @@ import {
 import { parsePublicAttestation, verifyPublicAttestationTrust } from './public-attestation.js';
 import { isReceiptShell } from './shell.js';
 import { hasLoneSurrogate, prepareExternalText, strictTextRefuse } from './v13/json-keys.js';
+import {
+  deriveSolTransferNullifier,
+  inspectReceiptTransferIx,
+  transferIxFromPayment,
+} from './solana-transfer-ix.js';
 
 const ROW_SCHEMA = 'x402.lineage_row.v1';
 const BUNDLE_SCHEMA = 'x402.lineage_bundle.v1';
@@ -202,6 +207,9 @@ interface NodeView {
     solana: boolean;
     authNonce: string | null;
     authNonceBad: boolean;
+    transferNullifier: string | null;
+    transferAmount: string | null;
+    transferIxBad: boolean;
   } | null;
   holderTime: string | null;
   shellTime: string | null;
@@ -762,6 +770,7 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
         if (payerRaw && split && !split.solana) payer = evmAddr(payerRaw);
         else if (payerRaw && split?.solana && solanaWord(payerRaw, 32, 44)) payer = payerRaw;
         const nonce = readReceiptAuthNonce(payment, split?.solana ?? false);
+        const ix = readTransferIx(payment, receipt, split?.solana ?? false, txRef, asset);
         return {
           chainId: split?.chainId ?? null,
           txRef,
@@ -771,6 +780,9 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
           solana: split?.solana ?? false,
           authNonce: nonce.authNonce,
           authNonceBad: nonce.authNonceBad,
+          transferNullifier: ix.transferNullifier,
+          transferAmount: ix.transferAmount,
+          transferIxBad: ix.transferIxBad,
         };
       }
     }
@@ -789,10 +801,52 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
         solana: split?.solana ?? false,
         authNonce: null,
         authNonceBad: false,
+        transferNullifier: null,
+        transferAmount: null,
+        transferIxBad: Object.prototype.hasOwnProperty.call(
+          plain(receipt.payment) ? receipt.payment : {},
+          'transfer_ix',
+        ),
       };
     }
   }
   return null;
+}
+
+function readTransferIx(
+  payment: Record<string, unknown>,
+  receipt: Record<string, unknown>,
+  solana: boolean,
+  txRef: string | null,
+  asset: string | null,
+): { transferNullifier: string | null; transferAmount: string | null; transferIxBad: boolean } {
+  const signedIx = transferIxFromPayment(payment);
+  const outerPayment = plain(receipt.payment) ? receipt.payment : null;
+  const outerIx = outerPayment ? transferIxFromPayment(outerPayment) : undefined;
+  if (signedIx === undefined && outerIx === undefined) {
+    return { transferNullifier: null, transferAmount: null, transferIxBad: false };
+  }
+  const inspected = inspectReceiptTransferIx({
+    paymentRef: typeof payment.ref === 'string' ? payment.ref : null,
+    asset: typeof payment.asset === 'string' ? payment.asset : asset,
+    signedTransferIx: signedIx,
+    outerTransferIx: outerIx,
+  });
+  if (!inspected.ok || !inspected.locator || !inspected.signature || !solana || !txRef) {
+    return { transferNullifier: null, transferAmount: null, transferIxBad: true };
+  }
+  return {
+    transferNullifier: deriveSolTransferNullifier({
+      genesis: inspected.locator.genesis,
+      signature: inspected.signature,
+      top: inspected.locator.top,
+      inner: inspected.locator.inner,
+      mint: inspected.locator.mint,
+      dest: inspected.locator.dest,
+    }),
+    transferAmount: inspected.locator.amount,
+    transferIxBad: false,
+  };
 }
 
 function holderIssuedAt(receipt: Record<string, unknown>, trust: Trust): string | null {
@@ -875,6 +929,9 @@ function inspectSpendMembers(members: SpendPayment[]): { conflict: boolean; paye
   for (let i = 1; i < members.length; i += 1) {
     const payment = members[i];
     if (first.asset !== payment.asset || BigInt(first.gross!) !== BigInt(payment.gross!)) conflict = true;
+    if (first.transferAmount != null && payment.transferAmount != null && first.transferAmount !== payment.transferAmount) {
+      conflict = true;
+    }
     if (payment.payer != null) payers.add(payment.payer);
     else hasNullPayer = true;
   }
@@ -1422,15 +1479,33 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     if (node?.verified && node.payment?.authNonceBad && !fail) {
       fail = { exit: 1, reason: 'lineage_payment_nonce_malformed' };
     }
+    if (node?.verified && node.payment?.transferIxBad && !fail) {
+      fail = { exit: 1, reason: 'lineage_transfer_ix_invalid' };
+    }
     if (!node?.verified || !node.payment?.chainId || !node.payment.asset || node.payment.gross == null) continue;
     if (node.payment.txRef) {
-      const spendId = `${node.payment.chainId}\n${node.payment.txRef}`;
+      const spendId = node.payment.transferNullifier
+        ? `sol-ix\n${node.payment.transferNullifier}`
+        : `${node.payment.chainId}\n${node.payment.txRef}`;
       const group = spendGroups.get(spendId) || [];
       group.push(node.payment);
       spendGroups.set(spendId, group);
       continue;
     }
     addSpend(spendMap, node.payment);
+  }
+  const locatorTx = new Set<string>();
+  const bareTx = new Set<string>();
+  for (const members of spendGroups.values()) {
+    for (const payment of members) {
+      if (!payment.chainId || !payment.txRef) continue;
+      const txId = `${payment.chainId}\n${payment.txRef}`;
+      if (payment.transferNullifier) locatorTx.add(txId);
+      else bareTx.add(txId);
+    }
+  }
+  for (const txId of locatorTx) {
+    if (bareTx.has(txId) && !fail) fail = { exit: 1, reason: 'lineage_payment_conflict' };
   }
   for (const members of spendGroups.values()) {
     const nonced = members.filter((payment) => payment.authNonce != null);

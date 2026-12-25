@@ -889,6 +889,19 @@ export async function verifyPublicShell(
   opts: PublicShellOptions,
 ): Promise<VerifyVerdict | null> {
   if (!Object.prototype.hasOwnProperty.call(shell, 'public_attestation')) return null;
+  const shellPayment = shell.payment && typeof shell.payment === 'object' && !Array.isArray(shell.payment)
+    ? shell.payment as Record<string, unknown>
+    : null;
+  if (shellPayment && Object.prototype.hasOwnProperty.call(shellPayment, 'transfer_ix')) {
+    return publicVerdict(opts, 'invalid', 'transfer_ix_holder_only', {
+      signature: 'could_not_check',
+      key_window: 'could_not_check',
+      payment_binding: 'fail',
+      log_inclusion: 'could_not_check',
+      anchor: 'could_not_check',
+      shape: 'fail',
+    }, null, null, null);
+  }
   const could: PublicChecks = {
     signature: 'could_not_check',
     key_window: 'could_not_check',
@@ -1668,9 +1681,12 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     anchor: anchorState,
     logReason,
     log,
-    failureReason: result.payer_binding?.checked === true && result.payer_binding.valid === false
-      ? 'payer_binding_invalid'
-      : (fixedHeadInvalid ? 'fixed_head_invalid' : null),
+    failureReason: (result.issuer_signature.valid === true
+      ? (result.errors || []).find((err) => typeof err === 'string' && err.startsWith('transfer_ix_'))
+      : null)
+      || (result.payer_binding?.checked === true && result.payer_binding.valid === false
+        ? 'payer_binding_invalid'
+        : (fixedHeadInvalid ? 'fixed_head_invalid' : null)),
   });
   if (result.payer_binding) {
     verdict.payer_binding = {
@@ -1678,6 +1694,10 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       valid: result.payer_binding.valid,
       reason: result.payer_binding.valid ? null : result.payer_binding.reason,
     };
+  }
+  if (result.payer?.reason === 'transfer_ix_signed_not_chain_checked'
+    || (Array.isArray(result.warnings) && result.warnings.includes('transfer_ix_signed_not_chain_checked'))) {
+    verdict.prints = [...(verdict.prints ?? []), 'transfer_ix_signed_not_chain_checked'];
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
   let verified = result.issuer_signature.valid === true;
