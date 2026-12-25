@@ -38,6 +38,7 @@ import {
 import { buildFulfillmentEnvelope, OUTPUT_COMMITMENT_STATUS } from './fulfillment-receipt.js';
 import { claimIdFromView } from './claim-id.js';
 import { buildReceiptOgMeta, buildReceiptOgImageUrl, isKnownUsdcAsset } from './receipt-og-meta.js';
+import { mintReceiptTaskId } from './receipt-task-id.js';
 import { tier2ProofUnits, internalSettlementAccounting } from './pricing.js';
 import { renderCoverageSection } from './export-coverage.js';
 import { renderBookSeqSection } from './book-seq.js';
@@ -696,8 +697,10 @@ const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 
 /**
  * Normalize a task ID from a URL path for storage/lookup.
- * Converts `chit-<uuid>` to `xfuel-<uuid>` so paths like /receipt/chit-<uuid>
- * resolve to the same stored task. Stored task_id always uses the xfuel- prefix.
+ * Converts `chit-<uuid>` to `xfuel-<uuid>` so a public `/receipt/chit-<uuid>`
+ * path still names a legacy row stored as `xfuel-<uuid>`. Callers that read
+ * a store must also try the requested id (and the alias), because newly
+ * minted rows are stored as `chit-<uuid>`.
  *
  * @param {string} taskId - task ID from URL path (may have chit- or xfuel- prefix)
  * @returns {string} normalized task ID with xfuel- prefix (or unchanged if no recognized prefix)
@@ -726,7 +729,8 @@ export function preferredPathPrefix(reqHost) {
 
 /**
  * Convert a stored task ID to display form with the preferred prefix.
- * Stored IDs use xfuel-<uuid>; display may use chit-<uuid> on chit402.com.
+ * Legacy stored IDs use xfuel-<uuid>; newly minted IDs use chit-<uuid>.
+ * Display may use chit-<uuid> on chit402.com.
  *
  * @param {string} storedTaskId - stored task ID (xfuel-<uuid> or legacy format)
  * @param {'chit-'|'xfuel-'} preferredPrefix - preferred prefix for display
@@ -4441,7 +4445,7 @@ export async function issueSessionHandoffReceipt(parentTask, session, {
       || sessionAct?.message?.targetAgent,
     session.agent_pubkey,
   );
-  const childId = childTaskId || `xfuel-${crypto.randomUUID()}`;
+  const childId = childTaskId || mintReceiptTaskId();
   const now = Date.now();
   const parentIntent = parentTask.intent || {};
   const childTask = {

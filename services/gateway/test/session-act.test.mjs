@@ -503,7 +503,7 @@ describe('HTTP prove-key challenge → SessionAct → handoff', () => {
     const body = await actRes.json();
     assert.equal(body.status, 'session_handoff');
     assert.equal(body.parent_receipt_id, parent.taskId);
-    assert.ok(body.task_id.startsWith('xfuel-'));
+    assert.ok(body.task_id.startsWith('chit-'));
     assert.notEqual(body.task_id, parent.taskId);
     assert.equal(body.receipt.parent_receipt_id, parent.taskId);
     const childClaims = decodeReceiptClaims(body.receipt);
@@ -669,7 +669,7 @@ describe('HTTP prove-key challenge → SessionAct → handoff', () => {
     const body = await actRes.json();
     assert.equal(body.status, 'session_handoff');
     assert.equal(body.parent_receipt_id, parent.taskId);
-    assert.ok(body.task_id.startsWith('xfuel-'));
+    assert.ok(body.task_id.startsWith('chit-'));
     const parentAgain = await publicHolder(parent.taskId);
     assert.equal(parentAgain.issuer_signature.jws, genesisJws);
   });
@@ -812,7 +812,7 @@ describe('HTTP prove-key challenge → SessionAct → handoff', () => {
     assert.equal(res.status, 201);
     const body = await res.json();
     assert.equal(body.parent_receipt_id, parent.taskId);
-    assert.ok(body.task_id.startsWith('xfuel-'));
+    assert.ok(body.task_id.startsWith('chit-'));
     const parentAgain = await publicHolder(parent.taskId);
     assert.equal(parentAgain.issuer_signature.jws, genesisJws);
   });
@@ -944,7 +944,7 @@ describe('HTTP prove-key challenge → SessionAct → handoff', () => {
     const body = await actRes.json();
     assert.equal(body.status, 'session_handoff');
     assert.equal(body.parent_receipt_id, parent.taskId);
-    assert.ok(body.task_id.startsWith('xfuel-'));
+    assert.ok(body.task_id.startsWith('chit-'));
     const claims = decodeReceiptClaims(body.receipt);
     assert.equal(claims.kind, 'session_handoff');
     assert.equal(claims.action, 'handoff');

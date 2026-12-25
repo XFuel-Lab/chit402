@@ -235,9 +235,10 @@ export function signedClaimsOnAllowlist(claims: unknown): boolean {
 const UUID_BODY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * UUID ids must match the receipt version. Non-uuid task ids are documented
- * legacy formats and are not this check. A wrong prefix is reported even
- * when the version is otherwise unsupported.
+ * UUID ids may use either `chit-` or `xfuel-`. Both spellings name the same
+ * receipt. Non-uuid task ids are documented legacy formats and are not this
+ * check. A `chit-` UUID with no signed version still fails closed: those
+ * unversioned documents were issued as `xfuel-`.
  */
 export function legacyIdentityErrors(receipt: unknown): string[] {
   if (!isPlainObject(receipt)) return [];
@@ -257,7 +258,7 @@ export function legacyIdentityErrors(receipt: unknown): string[] {
     const match = /^(chit|xfuel)-(.+)$/i.exec(id);
     if (!match || !UUID_BODY.test(match[2])) continue;
     const prefix = match[1].toLowerCase();
-    if ((legacy && prefix === 'chit') || (!legacy && prefix === 'xfuel')) {
+    if (version == null && prefix === 'chit') {
       errors.push('id_prefix_version_mismatch');
       break;
     }

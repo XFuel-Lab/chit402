@@ -12,6 +12,7 @@ import {
   buildVerifyUrl, baseUrlFromReq, buildReceipt as buildSignedReceipt, mergeReceiptView, privacyOf,
   loadServedLegacyFlag, servedLegacyEnabled, settleAuthNonceHex,
 } from './receipt.js';
+import { mintReceiptTaskId } from './receipt-task-id.js';
 import { issuanceEnabled, mainnetSealerEnabled, storeEnabled } from './v13-flags.js';
 import { testSwitchesOn } from './test-switch.js';
 import { houseAuthorizationKey, issueHouseReceipt, readV13Runtime } from './v13-issue.js';
@@ -1657,7 +1658,7 @@ async function registerTaskAndProve({
   receiptTrack = null,
 }) {
   noteHouseRoute('register');
-  const taskId = providedTaskId || `xfuel-${crypto.randomUUID()}`;
+  const taskId = providedTaskId || mintReceiptTaskId();
   let aiListener = null;
   try {
     aiListener = getAIListener();
@@ -1751,6 +1752,11 @@ async function registerTaskAndProve({
   if (!deferProve) await startTaskProof(task, proveAllowed);
 
   return { taskId, proverConfigured, proveAllowed, task };
+}
+
+/** Test hook: mint path used when a `/v1` call has no provided task id. */
+export async function registerTaskAndProveForTests(opts) {
+  return registerTaskAndProve(opts);
 }
 
 /**
@@ -3310,7 +3316,7 @@ export function registerOpenAIRoutes(app, {
       return { halted: true };
     }
     const { header: paymentHeader } = extractPaymentHeader(req);
-    const taskId = `xfuel-${crypto.randomUUID()}`;
+    const taskId = mintReceiptTaskId();
     let metering = { halted: false, payment: null };
     if (!paymentHeader) {
       metering = await meterV1Request(req, res, {

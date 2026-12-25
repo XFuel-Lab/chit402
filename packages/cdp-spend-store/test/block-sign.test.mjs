@@ -146,7 +146,7 @@ test('the client-agnostic hook also blocks signing, then settles once', async ()
     };
     await client.handlePaymentResponse(ctx);
     const settled = ctx.chitReceipt;
-    assert.match(settled.verify_url, /\/receipt\/xfuel-/);
+    assert.match(settled.verify_url, /\/receipt\/chit-/);
     await client.handlePaymentResponse(ctx);
     assert.equal(ctx.chitReceipt.receipt.issuer_signature.jws, settled.receipt.issuer_signature.jws);
     assert.equal(ctx.chitReceipt.idempotent, true);

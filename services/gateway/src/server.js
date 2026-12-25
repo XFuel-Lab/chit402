@@ -58,6 +58,7 @@ import {
   configureRollingLedger,
 } from './rolling-settlement.js';
 import { buildReceipt, renderReceiptNotFound, buildVerifyUrl, baseUrlFromReq, normalizeTaskIdForLookup, proofOutcomeOf, verifyReceiptMultiKey, verifyOriginHandoff, verifyDestAck, issueSessionHandoffReceipt, mergeReceiptView, decodeReceiptClaims, storedReceiptJson, stampCoveringTreeHead, redactPublicReceipt, settleAuthNonceHex } from './receipt.js';
+import { aliasReceiptTaskId, receiptTaskIdLookupKeys } from './receipt-task-id.js';
 import {
   configureOpenRouterBroadcast,
   findOpenRouterPublicReceipt,
@@ -3773,7 +3774,7 @@ export async function createApp(options = {}) {
       let receipt = openRouterReceipt || foreignReceipt;
       if (!receipt) {
         const aiListener = getAIListener();
-        const task = _findTask(aiListener, taskId);
+        const task = _findTask(aiListener, rawTaskId) || _findTask(aiListener, taskId);
         if (!task) {
           return res.status(404).type('text/plain').send('not found');
         }
@@ -3930,7 +3931,7 @@ export async function createApp(options = {}) {
     try {
       // Exact lowercase chit- only. CHIT-, Chit-, and short ids stay unmatched.
       const found = await tree.inclusion(
-        normalizeTaskIdForLookup(req.params.task_id),
+        req.params.task_id,
         treeSize == null ? {} : { treeSize },
       );
       if (found) return res.json(found);
@@ -4083,7 +4084,9 @@ export async function createApp(options = {}) {
 
       const aiListener = getAIListener();
       // ?tx= may confirm this id. It must not select a different receipt.
-      const task = _findTask(aiListener, lookupId);
+      // Look up the requested spelling first so a newly minted chit-<uuid>
+      // row is found directly; _findTask also tries the xfuel-/chit- alias.
+      const task = _findTask(aiListener, rawTaskId) || (lookupId !== rawTaskId ? _findTask(aiListener, lookupId) : null);
 
       const getAction = receiptGetAction(task, baseUrl);
       if (getAction.kind === 'orphan') return sendTrackOrphan(res, wantsJson);
@@ -4133,7 +4136,7 @@ export async function createApp(options = {}) {
     if (!receipt) {
       let task = null;
       try {
-        task = _findTask(getAIListener(), taskId);
+        task = _findTask(getAIListener(), rawTaskId) || _findTask(getAIListener(), taskId);
       } catch (err) {
         if (!String(err?.message || '').includes('not initialized')) throw err;
       }
@@ -4205,7 +4208,6 @@ export async function createApp(options = {}) {
   app.post('/receipt/:taskId/handoff/origin', rateLimit, (req, res) => {
     try {
       const { taskId: rawTaskId } = req.params;
-      const taskId = normalizeTaskIdForLookup(rawTaskId);
       const { origin_address, dest_address, timestamp, signature } = req.body || {};
 
       if (!origin_address || !dest_address || !timestamp || !signature) {
@@ -4216,10 +4218,11 @@ export async function createApp(options = {}) {
       }
 
       const aiListener = getAIListener();
-      let task = _findTask(aiListener, taskId);
+      const task = _findTask(aiListener, rawTaskId);
       if (!task) {
         return res.status(404).json({ error: 'not_found', message: `Task ${rawTaskId} not found` });
       }
+      const storedTaskId = storedReceiptTaskId(task, rawTaskId);
 
       // Reject if handoff origin already exists (immutable once set)
       if (task.handoff?.origin) {
@@ -4229,9 +4232,8 @@ export async function createApp(options = {}) {
         });
       }
 
-      // Verify the signature
-      const verification = verifyOriginHandoff({
-        taskId,
+      // Verify the signature against the stored id, then the alias spelling.
+      const verification = verifyHandoffAgainstStoredId(verifyOriginHandoff, storedTaskId, {
         originAddress: origin_address,
         destAddress: dest_address,
         timestamp: Number(timestamp),
@@ -4258,14 +4260,15 @@ export async function createApp(options = {}) {
       };
       task.updatedAt = now;
 
-      // Persist the updated task (write-through to disk)
-      aiListener.activeTasks.set(taskId, task);
+      // Persist under the stored canonical key so a chit- row is not copied
+      // onto a second xfuel- key.
+      aiListener.activeTasks.set(storedTaskId, task);
 
-      logger.info({ reqId: req.id, taskId, origin: verification.recoveredAddress, dest: dest_address }, 'Handoff origin attached');
+      logger.info({ reqId: req.id, taskId: storedTaskId, origin: verification.recoveredAddress, dest: dest_address }, 'Handoff origin attached');
 
       return res.status(200).json({
         status: 'origin_attached',
-        task_id: taskId,
+        task_id: storedTaskId,
         handoff: {
           origin: {
             address: verification.recoveredAddress,
@@ -4290,7 +4293,6 @@ export async function createApp(options = {}) {
   app.post('/receipt/:taskId/handoff/dest', rateLimit, (req, res) => {
     try {
       const { taskId: rawTaskId } = req.params;
-      const taskId = normalizeTaskIdForLookup(rawTaskId);
       const { dest_address, timestamp, signature } = req.body || {};
 
       if (!dest_address || !timestamp || !signature) {
@@ -4301,10 +4303,11 @@ export async function createApp(options = {}) {
       }
 
       const aiListener = getAIListener();
-      let task = _findTask(aiListener, taskId);
+      const task = _findTask(aiListener, rawTaskId);
       if (!task) {
         return res.status(404).json({ error: 'not_found', message: `Task ${rawTaskId} not found` });
       }
+      const storedTaskId = storedReceiptTaskId(task, rawTaskId);
 
       // Require origin handoff to exist first
       if (!task.handoff?.origin) {
@@ -4331,9 +4334,8 @@ export async function createApp(options = {}) {
         });
       }
 
-      // Verify the signature
-      const verification = verifyDestAck({
-        taskId,
+      // Verify the signature against the stored id, then the alias spelling.
+      const verification = verifyHandoffAgainstStoredId(verifyDestAck, storedTaskId, {
         originAddress: task.handoff.origin.address,
         destAddress: dest_address,
         timestamp: Number(timestamp),
@@ -4358,14 +4360,14 @@ export async function createApp(options = {}) {
       };
       task.updatedAt = now;
 
-      // Persist the updated task
-      aiListener.activeTasks.set(taskId, task);
+      // Persist under the stored canonical key.
+      aiListener.activeTasks.set(storedTaskId, task);
 
-      logger.info({ reqId: req.id, taskId, origin: task.handoff.origin.address, dest: verification.recoveredAddress }, 'Handoff complete');
+      logger.info({ reqId: req.id, taskId: storedTaskId, origin: task.handoff.origin.address, dest: verification.recoveredAddress }, 'Handoff complete');
 
       return res.status(200).json({
         status: 'handoff_complete',
-        task_id: taskId,
+        task_id: storedTaskId,
         handoff: {
           origin: {
             address: task.handoff.origin.address,
@@ -7017,7 +7019,7 @@ export async function createApp(options = {}) {
       return { receipt: openRouterReceipt || foreignReceipt, ledgerRow, taskId };
     }
     let task = null;
-    try { task = _findTask(getAIListener(), taskId); } catch { task = null; }
+    try { task = _findTask(getAIListener(), rawId) || _findTask(getAIListener(), taskId); } catch { task = null; }
     if (!task) {
       const spend = spendHoldService?.lookup?.(taskId) || spendHoldService?.lookup?.(rawId);
       if (spend) return { receipt: spend, ledgerRow, taskId };
@@ -7251,7 +7253,7 @@ export async function createApp(options = {}) {
       // receipt for the same id while the listener is unavailable.
       return null;
     }
-    const task = _findTask(aiListener, lookupId);
+    const task = _findTask(aiListener, rawTaskId) || (lookupId !== rawTaskId ? _findTask(aiListener, lookupId) : null);
     const getAction = receiptGetAction(task, baseUrl);
     if (getAction.kind === 'orphan' || getAction.kind === 'redirect') return null;
     if (!task) {
@@ -7350,14 +7352,36 @@ const _a2aMessages = new Map();
  * @returns {Object|null}
  */
 function _findTask(aiListener, taskId, paymentRef = null) {
-  // Primary lookup by taskId
-  const byId = aiListener.activeTasks.get(taskId);
-  if (byId) return byId;
+  // Primary lookup by taskId. chit-<uuid> and xfuel-<uuid> name the same row.
+  for (const key of receiptTaskIdLookupKeys(taskId)) {
+    const byId = aiListener.activeTasks.get(key);
+    if (byId) return byId;
+  }
   // Secondary lookup by payment ref (enables Solana tx signature lookups)
   if (paymentRef && typeof aiListener.activeTasks.getByPaymentRef === 'function') {
     return aiListener.activeTasks.getByPaymentRef(paymentRef) || null;
   }
   return null;
+}
+
+/** Canonical stored spelling of a found task, falling back to the request id. */
+function storedReceiptTaskId(task, rawTaskId) {
+  if (task && typeof task.taskId === 'string' && task.taskId) return task.taskId;
+  return rawTaskId;
+}
+
+/**
+ * Verify a handoff signature against the stored id first, then the alias.
+ * A holder signing the id printed on a `chit-` receipt succeeds, and a
+ * legacy `xfuel-` holder signing either spelling also succeeds.
+ */
+function verifyHandoffAgainstStoredId(verifyFn, storedTaskId, fields) {
+  const primary = verifyFn({ ...fields, taskId: storedTaskId });
+  if (primary.valid) return primary;
+  const alias = aliasReceiptTaskId(storedTaskId);
+  if (!alias || alias === storedTaskId) return primary;
+  const secondary = verifyFn({ ...fields, taskId: alias });
+  return secondary.valid ? secondary : primary;
 }
 
 /**

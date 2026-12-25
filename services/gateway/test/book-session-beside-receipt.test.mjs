@@ -374,7 +374,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
     ],
     append: [
       sliceBetween(settled, 'async append(receipt, {', '_applyArrival(entry, ingressReceipt) {'),
-      '578baabada52d6eb84131346e0fdba7bd61492379e0623a939c8863de21344ce',
+      'ad18812abfa348528cc70a91e996871b289e0c13b85cca9a6429d604f7889139',
     ],
   };
   for (const [name, [text, pin]] of Object.entries(slices)) {
@@ -419,7 +419,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
     'services/gateway/test/v13-anchor-scheduler.test.mjs': '7f4ef85ef32832b6795c8e34520ededfc40e0a330bf8e11e61f6170f45488429',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'services/gateway/test/v13-wiring.test.mjs': '6befe7a4d6d48adb448fb1f50661b67995571b0b4fafcfee8ad6fbdb7d05da72',
-    'services/gateway/src/receipt.js': 'd399cd4938addb7b1ed0e95109b9d5ff5a374163dec5e222b1edba84f68789a1',
+    'services/gateway/src/receipt.js': '28ce1aabd3454f2c289d8a006788ace94670bf430af6400e849a82b5847a9aaa',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));
   for (const [rel, pin] of Object.entries(V13_CONTENT_PIN)) {

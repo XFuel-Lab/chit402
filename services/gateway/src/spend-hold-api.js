@@ -43,6 +43,7 @@ import {
   canonicalSignedClaims,
   explorerUrlForRef,
 } from './receipt.js';
+import { mintReceiptTaskId, mapGetByTaskId } from './receipt-task-id.js';
 import { RECEIPT_CANONICAL_FIELDS, sealCanonicalObject } from './canonical-preimage.js';
 import { getIssuerPublicKeyJwk, signJwsAsync } from './issuer-key.js';
 import { bookNetwork, extractRouteFromResource } from './foreign-x402-ingest.js';
@@ -316,7 +317,7 @@ export function createSpendHoldService({
     const amount = hold.reserved;
     const agentId = body.agent_id == null || body.agent_id === '' ? null : Number(body.agent_id);
     const claimId = Number.isInteger(agentId) && agentId >= 1 ? String(agentId) : null;
-    const taskId = `xfuel-${crypto.randomUUID()}`;
+    const taskId = mintReceiptTaskId();
     const paymentRef = `${network}:${tx}`;
     const configured = String(baseUrl || '').replace(/\/$/, '');
     const hostHeader = String(req.headers?.host || '');
@@ -574,7 +575,7 @@ export function createSpendHoldService({
   }
 
   function lookup(taskId) {
-    const id = taskIndex.get(String(taskId || ''));
+    const id = mapGetByTaskId(taskIndex, String(taskId || ''));
     if (!id) return null;
     return receipts.get(id) || null;
   }

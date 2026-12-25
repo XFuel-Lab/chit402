@@ -126,7 +126,7 @@ test('a hold whose first POST failed still settles on retry', async () => {
         network: NETWORK,
       },
     });
-    assert.match(settled.verify_url, /\/receipt\/xfuel-/);
+    assert.match(settled.verify_url, /\/receipt\/chit-/);
     assert.equal(posts, 2);
   } finally {
     await gateway.close();

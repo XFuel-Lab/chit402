@@ -406,7 +406,7 @@ test('POST /v1/chat/completions returns an OpenAI completion + Chit receipt', as
   // Verification receipt is mirrored in headers.
   const taskIdHdr = res.headers.get('x-xfuel-task-id');
   assert.equal(typeof taskIdHdr, 'string');
-  assert.match(taskIdHdr, /^xfuel-[0-9a-f-]{36}$/i);
+  assert.match(taskIdHdr, /^chit-[0-9a-f-]{36}$/i);
   assert.ok(['pending', 'unavailable', 'skipped'].includes(res.headers.get('x-xfuel-proof-status')));
   // Shareable proof link is present as a header and points at the receipt page.
   const verifyHeader = res.headers.get('x-xfuel-verify-url');
@@ -423,7 +423,7 @@ test('POST /v1/chat/completions returns an OpenAI completion + Chit receipt', as
   assert.equal(body.choices[0].finish_reason, 'stop');
   assert.ok(body.usage.total_tokens >= 1);
 
-  assert.match(body.xfuel.task_id, /^xfuel-/);
+  assert.match(body.xfuel.task_id, /^chit-/);
   assert.equal(body.xfuel.task_id, taskIdHdr);
 
   // Honest receipt: no provider keys in test → mock compute, proof skipped.
