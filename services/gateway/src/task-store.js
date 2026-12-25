@@ -3,6 +3,7 @@ import path from 'path';
 import logger from './logger.js';
 import { persistFailed } from './persist-error.js';
 import { scrubTaskForDisk } from './v11-seal.js';
+import { receiptTaskIdLookupKeys } from './receipt-task-id.js';
 
 /**
  * PersistentTaskStore — a durable, restart-safe task store.
@@ -220,13 +221,18 @@ export class PersistentTaskStore extends Map {
    * else the durable snapshot. A disk hit is not inserted into the hot map.
    */
   get(taskId) {
-    const live = super.get(taskId);
-    if (live !== undefined) return live;
-    const pinned = this._pinnedReads.get(taskId);
-    if (pinned) return pinned;
-    const snap = this._readSnapshot(taskId);
-    if (snap && typeof snap === 'object') this._attachSignaturePersist(snap);
-    return snap;
+    for (const key of receiptTaskIdLookupKeys(taskId)) {
+      const live = super.get(key);
+      if (live !== undefined) return live;
+      const pinned = this._pinnedReads.get(key);
+      if (pinned) return pinned;
+      const snap = this._readSnapshot(key);
+      if (snap && typeof snap === 'object') {
+        this._attachSignaturePersist(snap);
+        return snap;
+      }
+    }
+    return undefined;
   }
 
   /**

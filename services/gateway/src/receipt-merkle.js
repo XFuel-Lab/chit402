@@ -39,6 +39,7 @@ import { acquireReceiptLogLock, verifyReceiptLogLock } from './receipt-log-lock.
 import { fixedHeadFlagOn, openFixedHeadStore, publishedAtSeconds, signFixedHead } from './tree-head-eip712.js';
 import { quarantineListDir, quarantinedTriples } from './quarantine-list.js';
 import { isProductionProcess } from './production-process.js';
+import { mapGetByTaskId, mapHasByTaskId, mapStoredTaskId } from './receipt-task-id.js';
 import {
   appendJournal,
   freshGenesisAllowed,
@@ -1169,8 +1170,8 @@ export class ReceiptMerkleTree {
   prefixLeafPreimages(taskId, rowHashOf = null) {
     const closed = this._findClosed(taskId);
     const index = closed
-      ? closed.byTask.get(String(taskId))
-      : this.byTask.get(String(taskId));
+      ? mapGetByTaskId(closed.byTask, taskId)
+      : mapGetByTaskId(this.byTask, taskId);
     if (index == null) return { ok: false, reason: 'not_in_tree' };
     const metaList = closed ? closed.meta : this.meta;
     const leafList = closed ? closed.leaves : this.leaves;
@@ -1218,8 +1219,8 @@ export class ReceiptMerkleTree {
   publicPrefixAudit(taskId, rowHashOf = null) {
     const closed = this._findClosed(taskId);
     const index = closed
-      ? closed.byTask.get(String(taskId))
-      : this.byTask.get(String(taskId));
+      ? mapGetByTaskId(closed.byTask, taskId)
+      : mapGetByTaskId(this.byTask, taskId);
     if (index == null) return { ok: false, reason: 'not_in_tree' };
     const metaList = closed ? closed.meta : this.meta;
     const leafList = closed ? closed.leaves : this.leaves;
@@ -1261,7 +1262,7 @@ export class ReceiptMerkleTree {
 
   async appendReceipt(taskId, rowHash, { publish = true } = {}) {
     if (!taskId) return null;
-    if (this.byTask.has(String(taskId))) return await this.inclusion(taskId);
+    if (mapHasByTaskId(this.byTask, taskId)) return await this.inclusion(taskId);
     if (this._findClosed(taskId)) return await this.inclusion(taskId);
     if (this.leaves.length === 0) {
       if (this.durable && !this.allowFreshGenesis) {
@@ -1296,10 +1297,9 @@ export class ReceiptMerkleTree {
    * @returns {string|null}
    */
   _findClosed(taskId) {
-    const id = String(taskId);
     for (let i = this.closedEpochs.length - 1; i >= 0; i -= 1) {
       const epoch = this.closedEpochs[i];
-      if (epoch.byTask?.has(id)) return epoch;
+      if (mapHasByTaskId(epoch.byTask, taskId)) return epoch;
     }
     return null;
   }
@@ -1307,10 +1307,10 @@ export class ReceiptMerkleTree {
   prefixRoot(taskId) {
     const closed = this._findClosed(taskId);
     if (closed) {
-      const index = closed.byTask.get(String(taskId));
+      const index = mapGetByTaskId(closed.byTask, taskId);
       return hex(rootOf(closed.leaves.slice(0, index + 1)));
     }
-    const index = this.byTask.get(String(taskId));
+    const index = mapGetByTaskId(this.byTask, taskId);
     if (index == null) return null;
     return hex(rootOf(this.leaves.slice(0, index + 1)));
   }
@@ -1331,7 +1331,7 @@ export class ReceiptMerkleTree {
       prevEpochRoot: this.prevEpochRoot,
       prevEpochSize: this.prevEpochSize,
     });
-    const hits = views.filter((epoch) => epoch.byTask?.has(id));
+    const hits = views.filter((epoch) => mapHasByTaskId(epoch.byTask, id));
     if (hits.length < 2) return null;
     const old = hits[0];
     const current = hits[hits.length - 1];
@@ -1379,7 +1379,7 @@ export class ReceiptMerkleTree {
   _locate(taskId) {
     const closed = this._findClosed(taskId);
     if (closed) return closed;
-    if (this.byTask.get(String(taskId)) == null) return null;
+    if (mapGetByTaskId(this.byTask, taskId) == null) return null;
     return this._openEpoch();
   }
 
@@ -1548,7 +1548,7 @@ export class ReceiptMerkleTree {
     if (taskId == null || taskId === '') return null;
     const epoch = this._locate(taskId);
     if (!epoch?.byTask || typeof epoch.byTask.get !== 'function') return null;
-    const index = epoch.byTask.get(String(taskId));
+    const index = mapGetByTaskId(epoch.byTask, taskId);
     return Number.isSafeInteger(index) && index >= 0 ? index : null;
   }
 
@@ -1603,7 +1603,8 @@ export class ReceiptMerkleTree {
   }
 
   async _inclusionAgainstHead(epoch, taskId, head) {
-    const index = epoch.byTask.get(String(taskId));
+    const storedId = mapStoredTaskId(epoch.byTask, taskId);
+    const index = storedId == null ? null : mapGetByTaskId(epoch.byTask, storedId);
     if (index == null) return null;
     const size = Number(head.tree_size);
     const live = epoch.leaves.length;
@@ -1627,7 +1628,7 @@ export class ReceiptMerkleTree {
         epoch: epoch.epoch,
         prev_epoch_root: epoch.prevEpochRoot || null,
         prev_epoch_size: epoch.prevEpochSize || 0,
-        task_id: String(taskId),
+        task_id: storedId,
         leaf_index: index,
         leaf: epoch.leaves[index].toString('hex'),
         tree_size: size,
@@ -1658,7 +1659,7 @@ export class ReceiptMerkleTree {
       epoch: epoch.epoch,
       prev_epoch_root: epoch.prevEpochRoot || null,
       prev_epoch_size: epoch.prevEpochSize || 0,
-      task_id: String(taskId),
+      task_id: storedId,
       leaf_index: index,
       leaf: epoch.leaves[index].toString('hex'),
       tree_size: size,
@@ -1718,7 +1719,8 @@ export class ReceiptMerkleTree {
    * The default path calls `_newestAnchoredHead` first, and that does.
    */
   async _inclusionIn(epoch, taskId) {
-    const index = epoch.byTask.get(String(taskId));
+    const storedId = mapStoredTaskId(epoch.byTask, taskId);
+    const index = storedId == null ? null : mapGetByTaskId(epoch.byTask, storedId);
     if (index == null) return null;
     const proof = inclusionProof(epoch.leaves, index);
     const root = hex(rootOf(epoch.leaves));
@@ -1733,7 +1735,7 @@ export class ReceiptMerkleTree {
       epoch: epoch.epoch,
       prev_epoch_root: epoch.prevEpochRoot || null,
       prev_epoch_size: epoch.prevEpochSize || 0,
-      task_id: String(taskId),
+      task_id: storedId,
       leaf_index: index,
       leaf: epoch.leaves[index].toString('hex'),
       tree_size: epoch.leaves.length,

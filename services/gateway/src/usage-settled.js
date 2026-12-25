@@ -22,6 +22,7 @@ import { refusalAnchorOrUnavailable } from './refusal-anchor.js';
 import { issueRefusalReceipt } from './refusal-receipt.js';
 import { bodyCommitmentHex, claimIdempotency, isRequestBindingError, requestDigest, requestSalt, refusalMatchesRequest, saltReceiptId, saltRecoverable } from './request-binding.js';
 import { scrubLedgerRow } from './v11-seal.js';
+import { mapGetByTaskId, mapHasByTaskId } from './receipt-task-id.js';
 import { summarizeSupersession, supersessionForRow } from './supersession-fork.js';
 import {
   ClaimSettlementStore,
@@ -1453,7 +1454,7 @@ export class UsageSettledLedger {
   }
 
   findByTask(taskId) {
-    return this.byTask.get(String(taskId)) || null;
+    return mapGetByTaskId(this.byTask, String(taskId)) || null;
   }
 
   /**
@@ -1465,7 +1466,7 @@ export class UsageSettledLedger {
     if (!key) return null;
     const byId = this.byRefusal.get(key);
     if (byId?.refusal) return byId;
-    const byTask = this.byTask.get(key);
+    const byTask = mapGetByTaskId(this.byTask, key);
     if (byTask?.refusal) return byTask;
     return null;
   }
@@ -1501,7 +1502,7 @@ export class UsageSettledLedger {
     if (this.findByRef(paymentRef, bookSpend)) {
       return { ok: false, reason: 'duplicate payment.ref', code: 'duplicate_ref' };
     }
-    if (this.byTask.has(taskId)) {
+    if (mapHasByTaskId(this.byTask, taskId)) {
       return { ok: false, reason: 'duplicate task_id', code: 'duplicate_task' };
     }
 

@@ -53,7 +53,7 @@ test('POST /v1/responses with string input returns Responses-shaped output + Chi
 
   const taskIdHdr = res.headers.get('x-xfuel-task-id');
   assert.equal(typeof taskIdHdr, 'string');
-  assert.match(taskIdHdr, /^xfuel-[0-9a-f-]{36}$/i);
+  assert.match(taskIdHdr, /^chit-[0-9a-f-]{36}$/i);
 
   const verifyHeader = res.headers.get('x-xfuel-verify-url');
   assert.equal(typeof verifyHeader, 'string');
@@ -83,7 +83,7 @@ test('POST /v1/responses with string input returns Responses-shaped output + Chi
   assert.ok(body.usage.total_tokens >= 1);
 
   // Chit receipt
-  assert.match(body.xfuel.task_id, /^xfuel-/);
+  assert.match(body.xfuel.task_id, /^chit-/);
   assert.equal(body.xfuel.task_id, taskIdHdr);
   assert.equal(body.xfuel.compute.real, false); // No provider keys in test → mock
   assert.equal(body.xfuel.proof.status, 'skipped');

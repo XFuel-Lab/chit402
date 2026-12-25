@@ -645,7 +645,7 @@ describe('HTTP session status + revoke + child handoff', () => {
     const body = await res.json();
     assert.equal(body.status, 'session_handoff');
     assert.equal(body.parent_receipt_id, parent.taskId);
-    assert.ok(body.task_id.startsWith('xfuel-'));
+    assert.ok(body.task_id.startsWith('chit-'));
     assert.notEqual(body.task_id, parent.taskId);
     assert.equal(body.receipt.parent_receipt_id, parent.taskId);
     assert.equal(decodeReceiptClaims(body.receipt).agent_pubkey, AGENT.address);

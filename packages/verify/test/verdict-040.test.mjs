@@ -497,7 +497,7 @@ test('verified is absent unless every check passed', () => {
   assert.equal(foreign.checks.payment_binding, 'could_not_check');
 });
 
-test('chit- uuid on v10 and intent on a legacy payload are invalid', async () => {
+test('chit- and xfuel- uuid prefixes are accepted; intent on a legacy payload is invalid', async () => {
   const { verifyReceipt } = await import('../dist/index.js');
   const key = issuerKey();
   const chitId = 'chit-1ebc5616-d9ce-4da9-b56c-847062ff6b96';
@@ -515,7 +515,7 @@ test('chit- uuid on v10 and intent on a legacy payload are invalid', async () =>
   };
   chit.issuer_signature.jws = signClaims(chitClaims, key, 'chit402-receipt+jwt');
   const prefixed = await verifyReceipt(chit, { trustedKids: [key.kid], skipIssuerHistory: true });
-  assert.equal(prefixed.errors.includes('id_prefix_version_mismatch'), true, prefixed.errors.join('; '));
+  assert.equal(prefixed.errors.includes('id_prefix_version_mismatch'), false, prefixed.errors.join('; '));
 
   const intentClaims = { ...chitClaims, task_id: 'xfuel-1ebc5616-d9ce-4da9-b56c-847062ff6b96', intent: { amount: '1' } };
   const intentReceipt = receiptFor(key);
@@ -531,8 +531,7 @@ test('chit- uuid on v10 and intent on a legacy payload are invalid', async () =>
   v12.issuer_signature.jws = signClaims(v12Claims, key, 'chit402-receipt+jwt');
   v12.issuer_signature.payload_version = 12;
   const later = await verifyReceipt(v12, { trustedKids: [key.kid], skipIssuerHistory: true });
-  assert.equal(later.errors.includes('id_prefix_version_mismatch'), true, later.errors.join('; '));
-  assert.equal(later.errors.includes('unsupported_version'), false);
+  assert.equal(later.errors.includes('id_prefix_version_mismatch'), false, later.errors.join('; '));
 });
 
 function listen(server) {

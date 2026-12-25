@@ -58,6 +58,7 @@ import {
   configureRollingLedger,
 } from './rolling-settlement.js';
 import { buildReceipt, renderReceiptNotFound, buildVerifyUrl, baseUrlFromReq, normalizeTaskIdForLookup, proofOutcomeOf, verifyReceiptMultiKey, verifyOriginHandoff, verifyDestAck, issueSessionHandoffReceipt, mergeReceiptView, decodeReceiptClaims, storedReceiptJson, stampCoveringTreeHead, redactPublicReceipt, settleAuthNonceHex } from './receipt.js';
+import { receiptTaskIdLookupKeys } from './receipt-task-id.js';
 import {
   configureOpenRouterBroadcast,
   findOpenRouterPublicReceipt,
@@ -3773,7 +3774,7 @@ export async function createApp(options = {}) {
       let receipt = openRouterReceipt || foreignReceipt;
       if (!receipt) {
         const aiListener = getAIListener();
-        const task = _findTask(aiListener, taskId);
+        const task = _findTask(aiListener, rawTaskId) || _findTask(aiListener, taskId);
         if (!task) {
           return res.status(404).type('text/plain').send('not found');
         }
@@ -3930,7 +3931,7 @@ export async function createApp(options = {}) {
     try {
       // Exact lowercase chit- only. CHIT-, Chit-, and short ids stay unmatched.
       const found = await tree.inclusion(
-        normalizeTaskIdForLookup(req.params.task_id),
+        req.params.task_id,
         treeSize == null ? {} : { treeSize },
       );
       if (found) return res.json(found);
@@ -4083,7 +4084,9 @@ export async function createApp(options = {}) {
 
       const aiListener = getAIListener();
       // ?tx= may confirm this id. It must not select a different receipt.
-      const task = _findTask(aiListener, lookupId);
+      // Look up the requested spelling first so a newly minted chit-<uuid>
+      // row is found directly; _findTask also tries the xfuel-/chit- alias.
+      const task = _findTask(aiListener, rawTaskId) || (lookupId !== rawTaskId ? _findTask(aiListener, lookupId) : null);
 
       const getAction = receiptGetAction(task, baseUrl);
       if (getAction.kind === 'orphan') return sendTrackOrphan(res, wantsJson);
@@ -4133,7 +4136,7 @@ export async function createApp(options = {}) {
     if (!receipt) {
       let task = null;
       try {
-        task = _findTask(getAIListener(), taskId);
+        task = _findTask(getAIListener(), rawTaskId) || _findTask(getAIListener(), taskId);
       } catch (err) {
         if (!String(err?.message || '').includes('not initialized')) throw err;
       }
@@ -4216,7 +4219,7 @@ export async function createApp(options = {}) {
       }
 
       const aiListener = getAIListener();
-      let task = _findTask(aiListener, taskId);
+      let task = _findTask(aiListener, rawTaskId) || _findTask(aiListener, taskId);
       if (!task) {
         return res.status(404).json({ error: 'not_found', message: `Task ${rawTaskId} not found` });
       }
@@ -7017,7 +7020,7 @@ export async function createApp(options = {}) {
       return { receipt: openRouterReceipt || foreignReceipt, ledgerRow, taskId };
     }
     let task = null;
-    try { task = _findTask(getAIListener(), taskId); } catch { task = null; }
+    try { task = _findTask(getAIListener(), rawId) || _findTask(getAIListener(), taskId); } catch { task = null; }
     if (!task) {
       const spend = spendHoldService?.lookup?.(taskId) || spendHoldService?.lookup?.(rawId);
       if (spend) return { receipt: spend, ledgerRow, taskId };
@@ -7251,7 +7254,7 @@ export async function createApp(options = {}) {
       // receipt for the same id while the listener is unavailable.
       return null;
     }
-    const task = _findTask(aiListener, lookupId);
+    const task = _findTask(aiListener, rawTaskId) || (lookupId !== rawTaskId ? _findTask(aiListener, lookupId) : null);
     const getAction = receiptGetAction(task, baseUrl);
     if (getAction.kind === 'orphan' || getAction.kind === 'redirect') return null;
     if (!task) {
@@ -7350,9 +7353,11 @@ const _a2aMessages = new Map();
  * @returns {Object|null}
  */
 function _findTask(aiListener, taskId, paymentRef = null) {
-  // Primary lookup by taskId
-  const byId = aiListener.activeTasks.get(taskId);
-  if (byId) return byId;
+  // Primary lookup by taskId. chit-<uuid> and xfuel-<uuid> name the same row.
+  for (const key of receiptTaskIdLookupKeys(taskId)) {
+    const byId = aiListener.activeTasks.get(key);
+    if (byId) return byId;
+  }
   // Secondary lookup by payment ref (enables Solana tx signature lookups)
   if (paymentRef && typeof aiListener.activeTasks.getByPaymentRef === 'function') {
     return aiListener.activeTasks.getByPaymentRef(paymentRef) || null;

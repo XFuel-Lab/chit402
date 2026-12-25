@@ -6,12 +6,13 @@
 const VOLATILE_KEYS = new Set(['kid', 'x', 'y', 'issuer_jwk_pin']);
 
 function normString(value) {
-  if (value.startsWith('chatcmpl-') || value.startsWith('xfuel-') || value.startsWith('resp_')) return '<id>';
+  if (value.startsWith('chatcmpl-') || value.startsWith('xfuel-') || value.startsWith('chit-') || value.startsWith('resp_')) return '<id>';
   if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) && value.length > 40) return '<jws>';
   if (/^\d{4}-\d{2}-\d{2}T/.test(value)) return '<time>';
   return value
     .replace(/https?:\/\/127\.0\.0\.1:\d+/g, 'http://<host>')
     .replace(/xfuel-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, 'xfuel-<id>')
+    .replace(/chit-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, 'chit-<id>')
     .replace(/chatcmpl-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, 'chatcmpl-<id>')
     .replace(/"iat":\d+/g, '"iat":0')
     .replace(/0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, '0x<hex64>')

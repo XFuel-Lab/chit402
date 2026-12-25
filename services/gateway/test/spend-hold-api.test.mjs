@@ -146,7 +146,7 @@ test('release returns capacity and settle signs once', async () => {
     const first = await call(base, 'POST', '/v1/spend/holds/after-release/settle', settleBody);
     assert.equal(first.status, 200);
     assert.equal(first.json.idempotent, false);
-    assert.match(first.json.verify_url, /\/receipt\/xfuel-/);
+    assert.match(first.json.verify_url, /\/receipt\/chit-/);
     assert.match(first.json.receipt.issuer_signature.jws, /^[^.]+\.[^.]+\.[^.]+$/);
     assert.equal(first.json.receipt.payment.gross_amount, '3000');
     assert.equal(first.json.receipt.caller_binding.payer_wallet, PAYER);

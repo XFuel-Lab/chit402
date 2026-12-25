@@ -511,7 +511,7 @@ test('BYOK forwards the caller key, charges only the receipt, and redacts the ke
   assert.equal(paidBody.xfuel.idempotent_replay, paidBody.xfuel.settlement_status === 'idempotent_replay');
   if (paidBody.xfuel.idempotent_replay) {
     assert.equal(typeof paidBody.xfuel.replay_of, 'string');
-    assert.match(paidBody.xfuel.replay_of, /^xfuel-/);
+    assert.match(paidBody.xfuel.replay_of, /^chit-/);
   } else {
     assert.equal(paidBody.xfuel.replay_of, null);
   }
