@@ -1360,8 +1360,8 @@ test('voucher normalizer and sweeps cover remaining amount, party, and instructi
   innerDistribute.meta.innerInstructions = [{
     index: 0,
     instructions: [
-      distribute,
-      svmPaidTx().meta.innerInstructions[0].instructions[0],
+      { ...distribute, stackHeight: 2 },
+      { ...svmPaidTx().meta.innerInstructions[0].instructions[0], stackHeight: 3 },
     ],
   }];
   const innerPaid = await evaluateVoucherEvidence({

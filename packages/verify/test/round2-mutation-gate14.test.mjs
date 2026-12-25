@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 await import('./dist-built.mjs');
 
@@ -533,14 +533,14 @@ assert.equal((await line([notSol])).result, 'invalid');
 assert.equal((await line([good, bare])).reason, 'lineage_disconnected_subgraph');
 assert.equal((await line([assetBad])).result, 'verified');
 
-const cli = new URL('../dist/cli.js', import.meta.url).pathname;
-const harness = new URL('./offline-net-harness.mjs', import.meta.url).pathname;
+const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const harness = new URL('./offline-net-harness.mjs', import.meta.url).href;
 const runCli = (args) => {
   const env = { ...process.env };
   delete env.BASE_RPC_URL;
   delete env.SOLANA_RPC_URL;
   delete env.NODE_TEST_CONTEXT;
-  return spawnSync(process.execPath, ['--import', pathToFileURL(harness).href, cli, ...args], { encoding: 'utf8', timeout: 20000, env });
+  return spawnSync(process.execPath, ['--import', harness, cli, ...args], { encoding: 'utf8', timeout: 20000, env });
 };
 const receiptPath = writeTemp('receipt.json', fixtureReceipt().receipt);
 const alone = runCli([receiptPath, '--offline', '--json']);

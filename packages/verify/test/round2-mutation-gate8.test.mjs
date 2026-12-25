@@ -233,7 +233,13 @@ test('SVM distribute credits only the named inner transfer', async () => {
 
   const innerOnly = JSON.parse(JSON.stringify(svm));
   innerOnly.transaction.message.instructions = [];
-  innerOnly.meta.innerInstructions = [{ index: 0, instructions: [svm.transaction.message.instructions[0], svm.meta.innerInstructions[0].instructions[0]] }];
+  innerOnly.meta.innerInstructions = [{
+    index: 0,
+    instructions: [
+      { ...svm.transaction.message.instructions[0], stackHeight: 2 },
+      { ...svm.meta.innerInstructions[0].instructions[0], stackHeight: 3 },
+    ],
+  }];
   const inner = await evaluateVoucherEvidence({ document: doc, offline: false, fetchSolanaTransaction: async () => innerOnly });
   assert.equal(inner.exit_code, 0, inner.reason);
 

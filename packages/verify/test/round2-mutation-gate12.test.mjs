@@ -524,7 +524,10 @@ test('voucher sweep operands reject one bad field', async () => {
   delete innerOnly.transaction.message.instructions;
   innerOnly.meta.innerInstructions = [{
     index: 0,
-    instructions: [svm.transaction.message.instructions[0], svm.meta.innerInstructions[0].instructions[0]],
+    instructions: [
+      { ...svm.transaction.message.instructions[0], stackHeight: 2 },
+      { ...svm.meta.innerInstructions[0].instructions[0], stackHeight: 3 },
+    ],
   }];
   const inner = await evaluateVoucherEvidence({ document: svmDoc, offline: false, fetchSolanaTransaction: async () => innerOnly });
   assert.equal(inner.exit_code, 0, inner.reason);

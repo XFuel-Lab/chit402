@@ -456,3 +456,73 @@ test('locator and lineage keep each failed operand observable', async () => {
   const notSolReport = await line(notSol);
   assert.equal(notSolReport.result, 'invalid');
 });
+
+test('inner distribute without stack height does not credit a later transfer', async () => {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(1);
+  const share = Buffer.alloc(2);
+  share.writeUInt16LE(10000);
+  const distData = encodeBase58(Buffer.concat([Buffer.from([7]), count, decodeBase58(OWNER), share]));
+  const transfer = (stackHeight) => ({
+    programId: TOKEN,
+    ...(stackHeight === undefined ? {} : { stackHeight }),
+    parsed: { type: 'transferChecked', info: { source: DEST, destination: RECIPIENT_TOKEN, mint: MINT, tokenAmount: { amount: '2000' } } },
+  });
+  const distribute = (stackHeight) => ({
+    programId: CHANNELS,
+    ...(stackHeight === undefined ? {} : { stackHeight }),
+    accounts: [DEST, PAYER, PAYER, DEST, PAYER, DEST, DEST, MINT, MINT, MINT, MINT, RECIPIENT_TOKEN],
+    data: distData,
+  });
+  const tx = (instructions) => ({
+    meta: {
+      err: null,
+      preTokenBalances: [{ accountIndex: 0, mint: MINT, owner: OWNER, uiTokenAmount: { amount: '0' } }],
+      postTokenBalances: [{ accountIndex: 0, mint: MINT, owner: OWNER, uiTokenAmount: { amount: '2000' } }],
+      innerInstructions: [{ index: 0, instructions }],
+    },
+    transaction: {
+      signatures: [SIG],
+      message: {
+        accountKeys: [RECIPIENT_TOKEN, PAYER, OWNER, DEST, MINT, DEST, TOKEN, CHANNELS],
+        instructions: [{ programId: TOKEN, data: encodeBase58(Buffer.from([1])) }],
+      },
+    },
+  });
+  const doc = evidence([
+    { kind: 'voucher_claim', network: SVM_NETWORK, extra: { commitmentId: `${DEST}:2000` }, payer: PAYER, recipient: OWNER, asset: MINT },
+    { kind: 'channel_sweep', network: SVM_NETWORK, channel_id: DEST, settled_delta: '2000', claimed_watermark_before: '0', claimed_watermark_after: '2000', payout_tx: SIG, recipient: OWNER, asset: MINT },
+  ]);
+  const run = (instructions) => evaluateVoucherEvidence({
+    document: doc,
+    offline: false,
+    fetchSolanaTransaction: async () => tx(instructions),
+  });
+
+  const nested = await run([distribute(2), transfer(3)]);
+  assert.equal(nested.exit_code, 0, nested.reason);
+  assert.equal(nested.result, 'verified');
+
+  const missingParent = await run([distribute(), transfer(3)]);
+  assert.equal(missingParent.exit_code, 2);
+  assert.equal(missingParent.reason, 'voucher_sweep_not_finalized');
+  assert.equal(missingParent.result, 'could_not_check');
+
+  const missingChild = await run([distribute(2), transfer()]);
+  assert.equal(missingChild.exit_code, 2);
+  assert.equal(missingChild.reason, 'voucher_sweep_not_finalized');
+  assert.equal(missingChild.result, 'could_not_check');
+
+  const missingBoth = await run([distribute(), transfer()]);
+  assert.equal(missingBoth.exit_code, 2);
+  assert.equal(missingBoth.reason, 'voucher_sweep_not_finalized');
+  assert.equal(missingBoth.result, 'could_not_check');
+
+  const siblingOnly = await run([
+    distribute(2),
+    { programId: TOKEN, stackHeight: 3, parsed: { type: 'transferChecked', info: { source: DEST, destination: PAYER, mint: MINT, tokenAmount: { amount: '1' } } } },
+    transfer(2),
+  ]);
+  assert.equal(siblingOnly.exit_code, 1);
+  assert.equal(siblingOnly.reason, 'voucher_sweep_mismatch');
+});

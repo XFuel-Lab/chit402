@@ -956,7 +956,8 @@ function distributeInnerTransfers(
     const ix = group.instructions[index] as { stackHeight?: number };
     if (bound.innerIndex != null) {
       const parent = group.instructions[bound.innerIndex] as { stackHeight?: number };
-      if (typeof parent.stackHeight === 'number' && typeof ix.stackHeight === 'number' && ix.stackHeight <= parent.stackHeight) break;
+      if (typeof parent.stackHeight !== 'number' || typeof ix.stackHeight !== 'number') return null;
+      if (ix.stackHeight <= parent.stackHeight) break;
     }
     const transfer = tokenTransfer(group.instructions[index], keys);
     if (transfer) found.push(transfer);
