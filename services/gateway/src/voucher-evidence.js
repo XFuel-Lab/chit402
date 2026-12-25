@@ -207,8 +207,13 @@ function collectSources(input) {
     if (isPlainObject(bag.channelState)) stateCandidates.push(bag.channelState);
     else if (isPlainObject(bag.channel_state)) stateCandidates.push(bag.channel_state);
     if (extra) {
-      if (isPlainObject(extra.channelState)) stateCandidates.push(extra.channelState);
-      else if (isPlainObject(extra.channel_state)) stateCandidates.push(extra.channel_state);
+      const extraState = isPlainObject(extra.channelState) ? extra.channelState
+        : (isPlainObject(extra.channel_state) ? extra.channel_state : null);
+      // Protocol channel state may carry channelId and chargedCumulativeAmount
+      // without a signed ceiling. Only a ceiling makes it a commitment source.
+      if (extraState && (extraState.signedMaxClaimable != null || extraState.signed_max_claimable != null)) {
+        stateCandidates.push(extraState);
+      }
     }
     for (const state of stateCandidates) {
       if (state.channelId != null || state.channel_id != null || state.signedMaxClaimable != null || state.signed_max_claimable != null) {
@@ -255,6 +260,8 @@ function collectSources(input) {
 function chargedSources(input) {
   const extra = isPlainObject(input?.extra) ? input.extra : null;
   const payloadExtra = isPlainObject(input?.payload?.extra) ? input.payload.extra : null;
+  const accepted = isPlainObject(input?.accepted) ? input.accepted : null;
+  const acceptedExtra = isPlainObject(accepted?.extra) ? accepted.extra : null;
   const bags = [
     input,
     input?.payload,
@@ -269,6 +276,12 @@ function chargedSources(input) {
     payloadExtra,
     payloadExtra?.channelState,
     payloadExtra?.channel_state,
+    accepted,
+    accepted?.channelState,
+    accepted?.channel_state,
+    acceptedExtra,
+    acceptedExtra?.channelState,
+    acceptedExtra?.channel_state,
   ];
   const found = [];
   for (const bag of bags) {
@@ -489,36 +502,27 @@ export function decideVoucherClaimAppend(existing, normalized, fields = {}) {
     return fail(409, 'voucher_channel_conflict');
   }
 
-  const priorPending = channelPendingAmount(rows, candidate.network, candidate.channel_id);
-  const nextPending = candidate.charged_cumulative_amount || candidate.signed_max_claimable;
-  if (priorPending != null && BigInt(nextPending) < BigInt(priorPending)) {
-    return fail(400, candidate.charged_cumulative_amount
-      ? 'decreasing_charged_cumulative_amount'
-      : 'decreasing_cumulative_amount');
+  const priorCharged = channelChargedAmount(rows, candidate.network, candidate.channel_id);
+  if (candidate.charged_cumulative_amount && priorCharged != null
+    && BigInt(candidate.charged_cumulative_amount) < BigInt(priorCharged)) {
+    return fail(400, 'decreasing_charged_cumulative_amount');
   }
   return { ok: true, idempotent: false };
 }
 
-function claimPendingAmount(row) {
-  const ceiling = canonicalAmount(row?.signed_max_claimable);
-  if (!ceiling) return null;
-  const charged = row?.charged_cumulative_amount != null
-    ? canonicalAmount(row.charged_cumulative_amount)
-    : null;
-  return charged || ceiling;
-}
-
-function channelPendingAmount(rows, network, channelId) {
-  let pending = null;
-  if (!Array.isArray(rows)) return pending;
+function channelChargedAmount(rows, network, channelId) {
+  let charged = null;
+  if (!Array.isArray(rows)) return charged;
   for (const row of rows) {
     if (row?.kind !== 'voucher_claim') continue;
     if (row.network !== network || row.channel_id !== channelId) continue;
-    const amount = claimPendingAmount(row);
+    const amount = row.charged_cumulative_amount != null
+      ? canonicalAmount(row.charged_cumulative_amount)
+      : null;
     if (!amount) continue;
-    if (pending == null || BigInt(amount) > BigInt(pending)) pending = amount;
+    if (charged == null || BigInt(amount) > BigInt(charged)) charged = amount;
   }
-  return pending;
+  return charged;
 }
 
 export function decideSweepAppend(existing, candidate) {
@@ -619,16 +623,21 @@ export function latestPendingByChannel(rows) {
     const key = `${row.network}|${row.channel_id}`;
     const ceiling = canonicalAmount(row.signed_max_claimable);
     if (!ceiling) continue;
-    const pending = claimPendingAmount(row);
-    if (!pending) continue;
+    const charged = row.charged_cumulative_amount != null
+      ? canonicalAmount(row.charged_cumulative_amount)
+      : null;
     const prev = latest.get(key);
     if (!prev) {
-      latest.set(key, { ceiling, pending });
+      latest.set(key, { ceiling, charged, pending: charged || ceiling });
       continue;
     }
+    const nextCeiling = BigInt(ceiling) > BigInt(prev.ceiling) ? ceiling : prev.ceiling;
+    const nextCharged = charged == null ? prev.charged
+      : (prev.charged == null || BigInt(charged) > BigInt(prev.charged) ? charged : prev.charged);
     latest.set(key, {
-      ceiling: BigInt(ceiling) > BigInt(prev.ceiling) ? ceiling : prev.ceiling,
-      pending: BigInt(pending) > BigInt(prev.pending) ? pending : prev.pending,
+      ceiling: nextCeiling,
+      charged: nextCharged,
+      pending: nextCharged || nextCeiling,
     });
   }
   return latest;

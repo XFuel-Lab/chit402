@@ -238,6 +238,34 @@ test('normalizer covers sources, canonical ids, transactions, and charged ceilin
   assert.strictEqual(chargedDisagree.ok, false);
   assert.strictEqual(chargedDisagree.error, 'charged_cumulative_disagreement');
 
+  const protocolState = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    voucher: { channelId: CHANNEL, maxClaimableAmount: '10000' },
+    extra: { channelState: { channelId: CHANNEL, chargedCumulativeAmount: '2500' } },
+  });
+  assert.strictEqual(protocolState.ok, true);
+  assert.strictEqual(protocolState.signed_max_claimable, '10000');
+  assert.strictEqual(protocolState.charged_cumulative_amount, '2500');
+
+  const acceptedCharged = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000' },
+    accepted: { extra: { channelState: { channelId: CHANNEL, chargedCumulativeAmount: '2500' } } },
+  });
+  assert.strictEqual(acceptedCharged.ok, true);
+  assert.strictEqual(acceptedCharged.charged_cumulative_amount, '2500');
+
+  const acceptedDisagree = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000', chargedCumulativeAmount: '2500' },
+    accepted: { extra: { channelState: { chargedCumulativeAmount: '3000' } } },
+  });
+  assert.strictEqual(acceptedDisagree.ok, false);
+  assert.strictEqual(acceptedDisagree.error, 'charged_cumulative_disagreement');
+
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: { hash: '0xabc' } })).error, 'transaction_not_allowed_on_voucher');
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: 7 })).error, 'transaction_not_allowed_on_voucher');
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: ['0xabc'] })).error, 'transaction_not_allowed_on_voucher');
@@ -338,6 +366,27 @@ test('pending total uses charged cumulative and payout hash case does not double
     chargedCumulativeAmount: '1600',
   }));
   assert.equal(evidence.decideVoucherClaimAppend([row], raised, { charged_cumulative_amount: '1600' }).ok, true);
+
+  const ceilingOnlyRow = evidence.buildVoucherClaimRow({
+    agentId: 1,
+    normalized: evidence.normalizeVoucherCommitment(claimInput({
+      channelState: { channelId: CHANNEL, signedMaxClaimable: '10000' },
+    })),
+  });
+  const laterCharged = evidence.normalizeVoucherCommitment(claimInput({
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '12000' },
+    chargedCumulativeAmount: '2500',
+  }));
+  assert.strictEqual(
+    evidence.decideVoucherClaimAppend([ceilingOnlyRow], laterCharged, { charged_cumulative_amount: '2500' }).ok,
+    true,
+  );
+  const laterChargedRow = evidence.buildVoucherClaimRow({
+    agentId: 1,
+    normalized: laterCharged,
+    chargedCumulativeAmount: '2500',
+  });
+  assert.strictEqual(evidence.voucherPendingTotal([ceilingOnlyRow, laterChargedRow]), '2500');
 
   const sweepRow = evidence.buildChannelSweepRow({
     agentId: 1,
