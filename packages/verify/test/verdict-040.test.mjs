@@ -532,6 +532,40 @@ test('chit- and xfuel- uuid prefixes are accepted; intent on a legacy payload is
   v12.issuer_signature.payload_version = 12;
   const later = await verifyReceipt(v12, { trustedKids: [key.kid], skipIssuerHistory: true });
   assert.equal(later.errors.includes('id_prefix_version_mismatch'), false, later.errors.join('; '));
+
+  const unversionedChitClaims = { ...chitClaims };
+  delete unversionedChitClaims.payload_version;
+  const unversionedChit = receiptFor(key);
+  unversionedChit.task_id = chitId;
+  unversionedChit.issuer_signature.jws = signClaims(unversionedChitClaims, key, 'chit402-receipt+jwt');
+  delete unversionedChit.issuer_signature.payload_version;
+  const unversionedChitResult = await verifyReceipt(unversionedChit, { trustedKids: [key.kid], skipIssuerHistory: true });
+  assert.equal(unversionedChitResult.errors.includes('id_prefix_version_mismatch'), true, unversionedChitResult.errors.join('; '));
+
+  const unversionedXfuelClaims = { ...chitClaims, task_id: 'xfuel-1ebc5616-d9ce-4da9-b56c-847062ff6b96' };
+  delete unversionedXfuelClaims.payload_version;
+  const unversionedXfuel = receiptFor(key);
+  unversionedXfuel.task_id = unversionedXfuelClaims.task_id;
+  unversionedXfuel.issuer_signature.jws = signClaims(unversionedXfuelClaims, key, 'chit402-receipt+jwt');
+  delete unversionedXfuel.issuer_signature.payload_version;
+  const unversionedXfuelResult = await verifyReceipt(unversionedXfuel, { trustedKids: [key.kid], skipIssuerHistory: true });
+  assert.equal(unversionedXfuelResult.errors.includes('id_prefix_version_mismatch'), false, unversionedXfuelResult.errors.join('; '));
+
+  const v10XfuelClaims = { ...chitClaims, task_id: 'xfuel-1ebc5616-d9ce-4da9-b56c-847062ff6b96', payload_version: 10 };
+  const v10Xfuel = receiptFor(key);
+  v10Xfuel.task_id = v10XfuelClaims.task_id;
+  v10Xfuel.issuer_signature.jws = signClaims(v10XfuelClaims, key, 'chit402-receipt+jwt');
+  v10Xfuel.issuer_signature.payload_version = 10;
+  const v10XfuelResult = await verifyReceipt(v10Xfuel, { trustedKids: [key.kid], skipIssuerHistory: true });
+  assert.equal(v10XfuelResult.errors.includes('id_prefix_version_mismatch'), false, v10XfuelResult.errors.join('; '));
+
+  const v10ChitClaims = { ...chitClaims, payload_version: 10 };
+  const v10Chit = receiptFor(key);
+  v10Chit.task_id = chitId;
+  v10Chit.issuer_signature.jws = signClaims(v10ChitClaims, key, 'chit402-receipt+jwt');
+  v10Chit.issuer_signature.payload_version = 10;
+  const v10ChitResult = await verifyReceipt(v10Chit, { trustedKids: [key.kid], skipIssuerHistory: true });
+  assert.equal(v10ChitResult.errors.includes('id_prefix_version_mismatch'), false, v10ChitResult.errors.join('; '));
 });
 
 function listen(server) {

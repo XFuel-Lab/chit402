@@ -1754,6 +1754,11 @@ async function registerTaskAndProve({
   return { taskId, proverConfigured, proveAllowed, task };
 }
 
+/** Test hook: mint path used when a `/v1` call has no provided task id. */
+export async function registerTaskAndProveForTests(opts) {
+  return registerTaskAndProve(opts);
+}
+
 /**
  * Measure what a `/v1` call actually cost us, and burn it against the float.
  *
