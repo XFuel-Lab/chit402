@@ -266,6 +266,33 @@ test('normalizer covers sources, canonical ids, transactions, and charged ceilin
   assert.strictEqual(acceptedDisagree.ok, false);
   assert.strictEqual(acceptedDisagree.error, 'charged_cumulative_disagreement');
 
+  const paymentCharged = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    voucher: { channelId: CHANNEL, maxClaimableAmount: '10000' },
+    payment: { extra: { channelState: { channelId: CHANNEL, chargedCumulativeAmount: '2500' } } },
+  });
+  assert.strictEqual(paymentCharged.ok, true);
+  assert.strictEqual(paymentCharged.charged_cumulative_amount, '2500');
+
+  const nestedPayloadCharged = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    voucher: { channelId: CHANNEL, maxClaimableAmount: '10000' },
+    payload: { payload: { extra: { channelState: { channelId: CHANNEL, chargedCumulativeAmount: '2500' } } } },
+  });
+  assert.strictEqual(nestedPayloadCharged.ok, true);
+  assert.strictEqual(nestedPayloadCharged.charged_cumulative_amount, '2500');
+
+  const paymentDisagree = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000', chargedCumulativeAmount: '2500' },
+    payment: { extra: { channelState: { chargedCumulativeAmount: '3000' } } },
+  });
+  assert.strictEqual(paymentDisagree.ok, false);
+  assert.strictEqual(paymentDisagree.error, 'charged_cumulative_disagreement');
+
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: { hash: '0xabc' } })).error, 'transaction_not_allowed_on_voucher');
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: 7 })).error, 'transaction_not_allowed_on_voucher');
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: ['0xabc'] })).error, 'transaction_not_allowed_on_voucher');

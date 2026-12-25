@@ -185,8 +185,7 @@ function pickNetwork(input) {
     ?? null;
 }
 
-function collectSources(input) {
-  const sources = [];
+function voucherBags(input) {
   const bags = [input];
   if (isPlainObject(input?.payload)) bags.push(input.payload);
   if (isPlainObject(input?.payment)) bags.push(input.payment);
@@ -194,8 +193,12 @@ function collectSources(input) {
   if (isPlainObject(input?.extra)) bags.push({ extra: input.extra });
   if (isPlainObject(input?.payload?.extra)) bags.push({ extra: input.payload.extra });
   if (isPlainObject(input?.payload?.payload)) bags.push(input.payload.payload);
+  return bags;
+}
 
-  for (const bag of bags) {
+function collectSources(input) {
+  const sources = [];
+  for (const bag of voucherBags(input)) {
     if (!isPlainObject(bag)) continue;
     const extra = isPlainObject(bag.extra) ? bag.extra : null;
     if (extra && extra.commitmentId != null) {
@@ -257,37 +260,24 @@ function collectSources(input) {
   return sources;
 }
 
+function pushCharged(found, bag) {
+  if (!isPlainObject(bag)) return;
+  if (bag.chargedCumulativeAmount != null) found.push(bag.chargedCumulativeAmount);
+  if (bag.charged_cumulative_amount != null) found.push(bag.charged_cumulative_amount);
+}
+
 function chargedSources(input) {
-  const extra = isPlainObject(input?.extra) ? input.extra : null;
-  const payloadExtra = isPlainObject(input?.payload?.extra) ? input.payload.extra : null;
-  const accepted = isPlainObject(input?.accepted) ? input.accepted : null;
-  const acceptedExtra = isPlainObject(accepted?.extra) ? accepted.extra : null;
-  const bags = [
-    input,
-    input?.payload,
-    input?.payment,
-    input?.channelState,
-    input?.channel_state,
-    input?.payload?.channelState,
-    input?.payload?.channel_state,
-    extra,
-    extra?.channelState,
-    extra?.channel_state,
-    payloadExtra,
-    payloadExtra?.channelState,
-    payloadExtra?.channel_state,
-    accepted,
-    accepted?.channelState,
-    accepted?.channel_state,
-    acceptedExtra,
-    acceptedExtra?.channelState,
-    acceptedExtra?.channel_state,
-  ];
   const found = [];
-  for (const bag of bags) {
+  for (const bag of voucherBags(input)) {
     if (!isPlainObject(bag)) continue;
-    if (bag.chargedCumulativeAmount != null) found.push(bag.chargedCumulativeAmount);
-    if (bag.charged_cumulative_amount != null) found.push(bag.charged_cumulative_amount);
+    pushCharged(found, bag);
+    pushCharged(found, bag.channelState);
+    pushCharged(found, bag.channel_state);
+    const extra = isPlainObject(bag.extra) ? bag.extra : null;
+    pushCharged(found, extra);
+    if (!extra) continue;
+    pushCharged(found, extra.channelState);
+    pushCharged(found, extra.channel_state);
   }
   return found;
 }
