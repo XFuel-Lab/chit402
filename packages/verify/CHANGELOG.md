@@ -3,13 +3,16 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.5.4 — 2026-12-25
 
-### Added: Solana holder transfer locator
-- Holder receipts may carry a signed `payment.transfer_ix` locator (`genesis`, `top`, `inner`, `mint`, `dest`, `amount`). Offline checks validate the locator and label `transfer_ix_signed_not_chain_checked`. Online checks resolve the named instruction, including v0 ALT keys and inner CPI, credit only that instruction's destination token account, and bind `caller_binding.payer_wallet` and `payment.payee`. Lineage deduplicates located Solana transfers by a derived nullifier that is never a public field. Receipts without `payment.transfer_ix` keep the 0.5.3 verdicts.
+### Added: Solana signed transfer locators
+- Holder receipts may carry a signed `payment.transfer_ix` locator. Offline checks validate the locator. Online checks resolve the named instruction, including v0 ALT keys and inner CPI, and bind payer and payee. Receipts without `payment.transfer_ix` keep the 0.5.3 verdicts. (#799)
 
-### Added: voucher-channel evidence
-- `--voucher-evidence <file>` checks a `chit402.voucher_evidence.v1` document for PayAI / x402 `batch-settlement` claims. The flag is opt-in. Offline results use `VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED` and never `VERIFIED_PUBLIC`. EVM `payout_tx` hashes are compared case-insensitively. Online sweep checks bind each sweep `channel_id` to a prior EVM `Claimed` event from the settlement contract, because `settle` pays the receiver and does not name the channel, or to account 0 of an SVM payment-channels `distribute` instruction. Claim-log reads walk backward from the settle block in spans of at most 500 blocks, inspect each fetched page once, and stop after 50,000 blocks or 30 seconds. A claim not found inside that window is exit 2, not a scan back to genesis. SVM sweeps credit the token transfers made by that channel's `distribute` instruction to the recipient named in the instruction, including a split across more than one recipient account. An inner `distribute` is credited only while later instructions stay nested under it; a missing stack height is exit 2. A balance increase from another instruction does not count. A present `charged_cumulative_amount` sets the pending total and does not replace the signed settlement ceiling.
+### Added: PayAI voucher-channel evidence
+- `--voucher-evidence <file>` checks a `chit402.voucher_evidence.v1` PayAI / x402 `batch-settlement` document on EVM and SVM. The flag is opt-in. Offline results never print `VERIFIED_PUBLIC`. CLI runs without the flag keep prior verdicts. (#799)
+
+### Compatibility
+- Existing `0.5.3` receipts stay backward-compatible.
 
 ## 0.5.3 — 2026-12-24
 

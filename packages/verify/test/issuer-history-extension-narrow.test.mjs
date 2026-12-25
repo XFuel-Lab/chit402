@@ -61,7 +61,7 @@ const HONEST_JSON = `{
   "log": null,
   "verifier": {
     "name": "chit402-verify",
-    "version": "0.5.3"
+    "version": "0.5.4"
   }
 }
 `;
