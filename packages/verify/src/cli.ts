@@ -624,7 +624,7 @@ export async function runCli(): Promise<number> {
     else verdict = { ...verdict, voucher_evidence: voucher.report } as VerifyVerdict;
   }
   if (acceptanceText != null) {
-    const carried = carriedReceiptRef(local.receipt);
+    const carried = carriedReceiptRef(local.receipt ?? outcome.receipt);
     const acceptance = await runAcceptanceRows({
       json: false,
       offline: args.offline,

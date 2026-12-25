@@ -1069,9 +1069,18 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
         const payee = String(acceptance.payee || '').toLowerCase();
         if (!payer || live.transfer?.to !== payer) return failReport(1, 'reversal_not_bound', { row_count: rows.length });
         if (!payee || live.transfer?.from !== payee) return failReport(1, 'reversal_not_bound', { row_count: rows.length });
-        const livePaidBlock = canonicalLogIndex((acceptance.payment_block as ChainBlock | undefined)?.number) ?? live.payment_block.number;
-        const livePaidIndex = paidIndex ?? paid?.log_index ?? null;
-        if (livePaidIndex == null || !settlementAfterPayment(livePaidBlock, livePaidIndex, live.payment_block.number, live.payment_ref.log_index)) {
+        if (!paid) return failReport(1, 'invalid_payment_ref', { row_count: rows.length });
+        const payKey = `${paid.tx_hash}:${paid.log_index}`;
+        if (!livePayments.has(payKey)) {
+          livePayments.set(payKey, await readFinalizedPayment(paid, { reader: input.reader, rpcUrl: input.rpcUrl }));
+        }
+        const paidLive = livePayments.get(payKey)!;
+        if (!paidLive.ok) {
+          return failReport(paidLive.status === 502 ? 2 : 1, paidLive.error === 'COULD_NOT_CHECK' ? (paidLive.reason || 'rpc_unavailable') : paidLive.error, { row_count: rows.length });
+        }
+        const livePaidBlock = paidLive.payment_block.number;
+        const livePaidIndex = paidLive.payment_ref.log_index;
+        if (!settlementAfterPayment(livePaidBlock, livePaidIndex, live.payment_block.number, live.payment_ref.log_index)) {
           return failReport(1, 'reversal_before_payment', { row_count: rows.length });
         }
       } else {

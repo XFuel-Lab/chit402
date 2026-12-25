@@ -3,9 +3,10 @@
  * Throws become assertions so a crash is not a silent pass.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -660,3 +661,97 @@ test('a bad acceptance file leaves the receipt checks intact and aligns result w
   assert.equal(keptBody.acceptance.exit_code, 0);
   assert.deepEqual(keptBody.checks, aloneBody.checks);
 });
+
+test('online reversal order uses the finalized payment block from chain', async () => {
+  const revHash = `0x${'cd'.repeat(32)}`;
+  const readerAt = (settledBlock, settledLog) => async (req) => {
+    if (req?.head_only) return { finalized: { number: 120, hash: FINAL_HASH, timestamp: 1_700_000_400 } };
+    if (String(req?.tx_hash || '').toLowerCase() === revHash) {
+      return {
+        found: true,
+        transfer: { token: USDC, from: PAYEE, to: buyer.address.toLowerCase(), amount: '500', log_index: settledLog },
+        status: 1,
+        receipt: { status: '0x1', blockHash: BLOCK_HASH },
+        payment_block: { number: settledBlock, hash: BLOCK_HASH, timestamp: 1_700_000_100 },
+        finalized: { number: 120, hash: FINAL_HASH, timestamp: 1_700_000_400 },
+      };
+    }
+    return livePayment();
+  };
+
+  const accepted = await acceptanceRow();
+  const bare = { ...accepted };
+  delete bare.payment_block;
+  const resealed = seal(bare);
+  const early = reversalRow(resealed.row_digest, { block_number: 90 });
+  const missing = await engine.evaluateBuyerAcceptance({
+    rows: [resealed, early],
+    offline: false,
+    reader: readerAt(90, 1),
+    ...trust(),
+  });
+  assert.equal(missing.exit_code, 1, JSON.stringify(missing));
+  assert.equal(missing.reason, 'reversal_before_payment');
+
+  const claimed = await acceptanceRow();
+  const shifted = seal({ ...claimed, payment_block: { number: 80, hash: BLOCK_HASH, timestamp: 1 } });
+  const between = reversalRow(shifted.row_digest, { block_number: 90 });
+  const claimedEarly = await engine.evaluateBuyerAcceptance({
+    rows: [shifted, between],
+    offline: false,
+    reader: readerAt(90, 1),
+    ...trust(),
+  });
+  assert.equal(claimedEarly.exit_code, 1, JSON.stringify(claimedEarly));
+  assert.equal(claimedEarly.reason, 'reversal_before_payment');
+
+  const later = reversalRow(resealed.row_digest, { block_number: 110, log_index: 1 });
+  const ok = await engine.evaluateBuyerAcceptance({
+    rows: [resealed, later],
+    offline: false,
+    reader: readerAt(110, 1),
+    ...trust(),
+  });
+  assert.equal(ok.exit_code, 0, JSON.stringify(ok));
+  assert.equal(ok.evaluations[0].state, 'reversed');
+});
+
+test('a receipt URL binds acceptance rows to the fetched issuer JWS', async () => {
+  const receiptPath = fileURLToPath(new URL('./fixtures/public/chit-1ebc5616.json', import.meta.url));
+  const receiptText = readFileSync(receiptPath);
+  const receipt = JSON.parse(receiptText.toString('utf8'));
+  const receiptRef = engine.receiptRefFromJws(receipt.issuer_signature.jws);
+  assert.equal(typeof receiptRef, 'string');
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(receiptText);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/receipt/chit-1ebc5616-0000-4000-8000-000000000000`;
+  try {
+    const foreign = await acceptanceRow({ receipt_ref: 'bb'.repeat(32) });
+    const foreignFile = writeTemp('url-foreign.json', [foreign]);
+    const run = await runCliAsync([url, '--json', '--acceptance-rows', foreignFile]);
+    assert.equal(run.status, 1, run.stderr + run.stdout);
+    const body = parseCliJson(run);
+    assert.equal(body.acceptance.reason, 'receipt_ref_mismatch');
+    assert.notEqual(body.acceptance.reason, 'receipt_jws_required');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+function runCliAsync(args) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cli, ...args], { env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}

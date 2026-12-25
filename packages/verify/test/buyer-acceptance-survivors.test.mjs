@@ -508,8 +508,31 @@ test('invalid verification paths stay exit 1', async () => {
     },
     ...trust(),
   });
-  assert.equal(unsafeOrder.exit_code, 1);
-  assert.equal(unsafeOrder.reason, 'reversal_before_payment');
+  assert.equal(unsafeOrder.exit_code, 0, JSON.stringify(unsafeOrder));
+  assert.equal(unsafeOrder.evaluations[0].state, 'reversed');
+
+  const beforeRev = reversalRow(noPaidBlock.row_digest, { block_number: 90 });
+  const beforeLive = await engine.evaluateBuyerAcceptance({
+    rows: [noPaidBlock, beforeRev],
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 120, hash: FINAL_HASH, timestamp: 2 } };
+      if (String(req.tx_hash).toLowerCase() === TX_REV) {
+        return {
+          found: true,
+          transfer: { token: USDC, from: PAYEE, to: buyer.address.toLowerCase(), amount: '500', log_index: 1 },
+          status: 1,
+          receipt: { status: '0x1', blockHash: `0x${'66'.repeat(32)}` },
+          payment_block: { number: 90, hash: `0x${'66'.repeat(32)}`, timestamp: 2 },
+          finalized: { number: 120, hash: FINAL_HASH, timestamp: 3 },
+        };
+      }
+      return livePayment();
+    },
+    ...trust(),
+  });
+  assert.equal(beforeLive.exit_code, 1);
+  assert.equal(beforeLive.reason, 'reversal_before_payment');
 });
 
 test('duplicate JSON and CLI acceptance output stay fail-closed', async () => {
