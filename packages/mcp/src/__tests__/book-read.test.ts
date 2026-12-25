@@ -17,6 +17,10 @@ import {
   validateBookExportInput,
   validateWeeklyBookInput,
 } from '../book-read-shared.js';
+import {
+  projectBookExport as projectBookExportMjs,
+  projectWeeklyBook as projectWeeklyBookMjs,
+} from '../../shared/book-read.mjs';
 import { HttpBookSource } from '../book-source.js';
 import {
   BOOK_EXPORT_DESCRIPTION,
@@ -305,6 +309,155 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   assert.equal(exportedClosure.payer, undefined);
   assert.equal(exportedClosure.closure_id, 'c2');
   assert.equal((exported.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
+});
+
+test('acceptance summary and rows project while payer session proof and payer_wallet are stripped', () => {
+  const projected = projectWeeklyBook({
+    entries: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    acceptance_summary: {
+      row_count: 1,
+      accepted: 1,
+      payer: '0xdead',
+      session: 'sess-secret',
+      proof: 'proof-secret',
+      payer_wallet: '0xdead',
+    },
+    acceptance_rows: [{
+      schema: 'chit402.buyer_acceptance.v1',
+      receipt_ref: 'aa'.repeat(32),
+      outcome: 'accept',
+      payer: '0xdead',
+      session: 'sess-secret',
+      proof: 'proof-secret',
+      payer_wallet: '0xdead',
+      nested: { payer: '0xdead', session: 'sess-secret', proof: 'x', payer_wallet: '0xdead', keep: 'yes' },
+    }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 20,
+  });
+  assert.ok(projected.acceptance_summary && typeof projected.acceptance_summary === 'object');
+  const summary = projected.acceptance_summary as Record<string, unknown>;
+  assert.strictEqual(summary.row_count, 1);
+  assert.strictEqual(summary.accepted, 1);
+  assert.strictEqual(summary.payer, undefined);
+  assert.strictEqual(summary.session, undefined);
+  assert.strictEqual(summary.proof, undefined);
+  assert.strictEqual(summary.payer_wallet, undefined);
+  assert.ok(Array.isArray(projected.acceptance_rows));
+  assert.strictEqual((projected.acceptance_rows as unknown[]).length, 1);
+  const row = (projected.acceptance_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(row && typeof row === 'object');
+  assert.strictEqual(row.schema, 'chit402.buyer_acceptance.v1');
+  assert.strictEqual(row.outcome, 'accept');
+  assert.strictEqual(row.payer, undefined);
+  assert.strictEqual(row.session, undefined);
+  assert.strictEqual(row.proof, undefined);
+  assert.strictEqual(row.payer_wallet, undefined);
+  assert.ok(row.nested && typeof row.nested === 'object');
+  const nested = row.nested as Record<string, unknown>;
+  assert.strictEqual(nested.payer, undefined);
+  assert.strictEqual(nested.session, undefined);
+  assert.strictEqual(nested.proof, undefined);
+  assert.strictEqual(nested.payer_wallet, undefined);
+  assert.strictEqual(nested.keep, 'yes');
+
+  const exported = projectBookExport({
+    rows: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    acceptance_summary: { row_count: 1, disputed: 1, payer: '0xdead', session: 's', proof: 'p', payer_wallet: '0xdead' },
+    acceptance_rows: [{ schema: 'chit402.buyer_dispute.v1', reason: 'wrong_model', payer: '0xdead', session: 's', proof: 'p', payer_wallet: '0xdead' }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 50,
+  });
+  assert.ok(exported.acceptance_summary && typeof exported.acceptance_summary === 'object');
+  const exportedSummary = exported.acceptance_summary as Record<string, unknown>;
+  assert.strictEqual(exportedSummary.disputed, 1);
+  assert.strictEqual(exportedSummary.payer, undefined);
+  assert.strictEqual(exportedSummary.session, undefined);
+  assert.strictEqual(exportedSummary.proof, undefined);
+  assert.strictEqual(exportedSummary.payer_wallet, undefined);
+  assert.ok(Array.isArray(exported.acceptance_rows));
+  const exportedRow = (exported.acceptance_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(exportedRow && typeof exportedRow === 'object');
+  assert.strictEqual(exportedRow.reason, 'wrong_model');
+  assert.strictEqual(exportedRow.payer, undefined);
+  assert.strictEqual(exportedRow.session, undefined);
+  assert.strictEqual(exportedRow.proof, undefined);
+  assert.strictEqual(exportedRow.payer_wallet, undefined);
+});
+
+test('committed book-read.mjs strips private acceptance fields the same way as the TypeScript source', () => {
+  const weekly = projectWeeklyBookMjs({
+    entries: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    acceptance_summary: {
+      row_count: 2,
+      accepted: 1,
+      payer: '0xdead',
+      session: 'sess-secret',
+      proof: 'proof-secret',
+      payer_wallet: '0xdead',
+    },
+    acceptance_rows: [{
+      schema: 'chit402.buyer_acceptance.v1',
+      outcome: 'accept',
+      payer: '0xdead',
+      session: 'sess-secret',
+      proof: 'proof-secret',
+      payer_wallet: '0xdead',
+    }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 20,
+  }) as Record<string, unknown>;
+  assert.ok(weekly.acceptance_summary && typeof weekly.acceptance_summary === 'object');
+  const weeklySummary = weekly.acceptance_summary as Record<string, unknown>;
+  assert.strictEqual(weeklySummary.row_count, 2);
+  assert.strictEqual(weeklySummary.payer, undefined);
+  assert.strictEqual(weeklySummary.session, undefined);
+  assert.strictEqual(weeklySummary.proof, undefined);
+  assert.strictEqual(weeklySummary.payer_wallet, undefined);
+  assert.ok(Array.isArray(weekly.acceptance_rows));
+  assert.strictEqual((weekly.acceptance_rows as unknown[]).length, 1);
+  const weeklyRow = (weekly.acceptance_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(weeklyRow && typeof weeklyRow === 'object');
+  assert.strictEqual(weeklyRow.outcome, 'accept');
+  assert.strictEqual(weeklyRow.payer, undefined);
+  assert.strictEqual(weeklyRow.session, undefined);
+  assert.strictEqual(weeklyRow.proof, undefined);
+  assert.strictEqual(weeklyRow.payer_wallet, undefined);
+
+  const exported = projectBookExportMjs({
+    rows: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    acceptance_summary: { row_count: 1, disputed: 1, payer: '0xdead', session: 's', proof: 'p', payer_wallet: '0xdead' },
+    acceptance_rows: [{ schema: 'chit402.buyer_dispute.v1', reason: 'wrong_model', payer: '0xdead', session: 's', proof: 'p', payer_wallet: '0xdead' }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 50,
+  }) as Record<string, unknown>;
+  assert.ok(exported.acceptance_summary && typeof exported.acceptance_summary === 'object');
+  const exportedSummary = exported.acceptance_summary as Record<string, unknown>;
+  assert.strictEqual(exportedSummary.disputed, 1);
+  assert.strictEqual(exportedSummary.payer, undefined);
+  assert.strictEqual(exportedSummary.session, undefined);
+  assert.strictEqual(exportedSummary.proof, undefined);
+  assert.strictEqual(exportedSummary.payer_wallet, undefined);
+  assert.ok(Array.isArray(exported.acceptance_rows));
+  const exportedRow = (exported.acceptance_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(exportedRow && typeof exportedRow === 'object');
+  assert.strictEqual(exportedRow.reason, 'wrong_model');
+  assert.strictEqual(exportedRow.payer, undefined);
+  assert.strictEqual(exportedRow.session, undefined);
+  assert.strictEqual(exportedRow.proof, undefined);
+  assert.strictEqual(exportedRow.payer_wallet, undefined);
 });
 
 test('totals_by_trust never blends USDC atomic with USD micro and matches signed spend', () => {

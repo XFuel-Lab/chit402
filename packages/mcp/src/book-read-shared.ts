@@ -525,6 +525,12 @@ function attachBookSideProjection(
   if (Array.isArray(body.unsettled_rows)) {
     projected.unsettled_rows = asRows(body.unsettled_rows).map((row) => stripPrivateFields(row));
   }
+  if (isPlainObject(body.acceptance_summary)) {
+    projected.acceptance_summary = stripPrivateFields(body.acceptance_summary);
+  }
+  if (Array.isArray(body.acceptance_rows)) {
+    projected.acceptance_rows = asRows(body.acceptance_rows).map((row) => stripPrivateFields(row));
+  }
 }
 
 function voucherPendingOf(body: Record<string, unknown>): string | undefined {
