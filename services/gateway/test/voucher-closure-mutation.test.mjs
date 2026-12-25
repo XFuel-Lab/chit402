@@ -152,7 +152,10 @@ test('flags accept only exact true or 1, with closure aliases trimmed', () => {
     assert.equal(flags.unsettledClosureEnabled({ UNSETTLED_CLOSURE_ENABLED: value }), false, String(value));
   }
   assert.equal(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: 'true' }), true);
-  assert.equal(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: '1' }), true);
+  assert.strictEqual(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: '1' }), true);
+  assert.strictEqual(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: 'yes' }), false);
+  assert.strictEqual(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: '2' }), false);
+  assert.strictEqual(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: 'TRUE' }), false);
   assert.equal(flags.voucherChannelEvidenceEnabled({ CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED: ' true' }), false);
   assert.equal(flags.unsettledClosureEnabled({ CHIT_UNSETTLED_CLOSURE_ENABLED: ' true ' }), true);
   assert.equal(flags.unsettledClosureEnabled({ CHIT_UNSETTLED_CLOSURE_ENABLED: ' 1 ' }), true);
@@ -195,6 +198,45 @@ test('normalizer covers sources, canonical ids, transactions, and charged ceilin
   });
   assert.equal(payload.ok, true);
   assert.equal(payload.charged_cumulative_amount, '1500');
+
+  const extraCharged = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000' },
+    extra: { channelState: { chargedCumulativeAmount: '2500' } },
+  });
+  assert.strictEqual(extraCharged.ok, true);
+  assert.strictEqual(extraCharged.charged_cumulative_amount, '2500');
+  assert.strictEqual(extraCharged.signed_max_claimable, '10000');
+
+  const extraOnly = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    extra: { channelState: { channelId: CHANNEL, signedMaxClaimable: '10000', chargedCumulativeAmount: '2500' } },
+  });
+  assert.strictEqual(extraOnly.ok, true);
+  assert.strictEqual(extraOnly.charged_cumulative_amount, '2500');
+  assert.strictEqual(extraOnly.signed_max_claimable, '10000');
+
+  const payloadExtra = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    payload: {
+      extra: { channelState: { channelId: CHANNEL, signedMaxClaimable: '10000', chargedCumulativeAmount: '2500' } },
+    },
+  });
+  assert.strictEqual(payloadExtra.ok, true);
+  assert.strictEqual(payloadExtra.charged_cumulative_amount, '2500');
+  assert.strictEqual(payloadExtra.signed_max_claimable, '10000');
+
+  const chargedDisagree = evidence.normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000', chargedCumulativeAmount: '2500' },
+    extra: { channelState: { chargedCumulativeAmount: '3000' } },
+  });
+  assert.strictEqual(chargedDisagree.ok, false);
+  assert.strictEqual(chargedDisagree.error, 'charged_cumulative_disagreement');
 
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: { hash: '0xabc' } })).error, 'transaction_not_allowed_on_voucher');
   assert.equal(evidence.normalizeVoucherCommitment(claimInput({ transaction: 7 })).error, 'transaction_not_allowed_on_voucher');
@@ -397,15 +439,21 @@ test('closure store rejects duplicate ids, bad attempt refs, and forked supersed
   }), opts);
   assert.equal(overwrite.status, 409);
 
-  const missing = closureStore.appendUnsettledClosureRow(closureRow({
-    closure_id: 'term-3',
-    attempt_ref: 'attempt-term',
-    supersedes: 'no-such-row',
-    reason: 'missing',
-    state: 'open',
-    closed: false,
-  }), opts);
-  assert.equal(missing.error, 'supersedes_unknown');
+  let missing;
+  assert.doesNotThrow(() => {
+    missing = closureStore.appendUnsettledClosureRow(closureRow({
+      closure_id: 'term-3',
+      attempt_ref: 'attempt-term',
+      supersedes: 'no-such-row',
+      reason: 'missing',
+      state: 'open',
+      closed: false,
+    }), opts);
+  });
+  assert.ok(missing && typeof missing === 'object');
+  assert.strictEqual(missing.status, 409);
+  assert.strictEqual(missing.error, 'supersedes_unknown');
+  assert.strictEqual(missing.ok, false);
 
   const otherAgent = closureStore.appendUnsettledClosureRow(closureRow({
     closure_id: 'other-1',
@@ -910,8 +958,14 @@ test('cap exclusion, store return flags, and remaining normalizer branches stay 
   assert.equal(voucherStore.canonicalVoucherAgentId(1), '1');
   assert.equal(voucherStore.canonicalVoucherAgentId(0), null);
   assert.equal(voucherStore.canonicalVoucherAgentId('01'), null);
-  assert.equal(voucherStore.appendVoucherEvidenceRow(0, { kind: 'voucher_claim' }, storeOpts()).ok, false);
-  assert.equal(voucherStore.appendVoucherEvidenceRow(0, { kind: 'voucher_claim' }, storeOpts()).error, 'invalid_agent_id');
+  let invalidOne;
+  assert.doesNotThrow(() => {
+    invalidOne = voucherStore.appendVoucherEvidenceRow(0, { kind: 'voucher_claim' }, storeOpts());
+  });
+  assert.ok(invalidOne && typeof invalidOne === 'object');
+  assert.strictEqual(invalidOne.ok, false);
+  assert.strictEqual(invalidOne.status, 400);
+  assert.strictEqual(invalidOne.error, 'invalid_agent_id');
   assert.equal(voucherStore.appendVoucherEvidenceRows(9, [], storeOpts()).ok, true);
   assert.equal(voucherStore.voucherEvidenceFileExists(0, storeOpts()), false);
   const corrupt = path.join(process.env.AGENTS_DIR, 'voucher-evidence', '9.jsonl');
@@ -1494,8 +1548,14 @@ test('mutation survivors stay pinned across stores, normalizers, and sweep branc
   assert.deepEqual(closureStore.readUnsettledClosureRows({ env: flagEnv, file: path.join(isolated, 'missing.jsonl') }), []);
   assert.equal(voucherStore.appendVoucherEvidenceRows(4, [{ kind: 'voucher_claim', channel_id: CHANNEL }], { env: flagEnv, ledgerDir: isolated }).ok, true);
   assert.equal(voucherStore.readVoucherEvidenceRows(4, { env: flagEnv, ledgerDir: isolated }).length, 1);
-  assert.equal(voucherStore.appendVoucherEvidenceRows(0, [{ kind: 'voucher_claim' }], { env: flagEnv, ledgerDir: isolated }).ok, false);
-  assert.equal(voucherStore.appendVoucherEvidenceRows(0, [{ kind: 'voucher_claim' }], { env: flagEnv, ledgerDir: isolated }).error, 'invalid_agent_id');
+  let invalidMany;
+  assert.doesNotThrow(() => {
+    invalidMany = voucherStore.appendVoucherEvidenceRows(0, [{ kind: 'voucher_claim' }], { env: flagEnv, ledgerDir: isolated });
+  });
+  assert.ok(invalidMany && typeof invalidMany === 'object');
+  assert.strictEqual(invalidMany.ok, false);
+  assert.strictEqual(invalidMany.status, 400);
+  assert.strictEqual(invalidMany.error, 'invalid_agent_id');
 
   const dirAsFile = path.join(isolated, 'voucher-evidence', '5.jsonl');
   fs.mkdirSync(dirAsFile, { recursive: true });
@@ -1511,17 +1571,21 @@ test('mutation survivors stay pinned across stores, normalizers, and sweep branc
   assert.equal(nullRows[0].closure_id, 'kept-null');
 
   const opts = { env: flagEnv, file: path.join(isolated, 'closure.jsonl') };
-  const missing = closureStore.appendUnsettledClosureRow(closureRow({
-    closure_id: 'pin-missing',
-    attempt_ref: 'pin-attempt',
-    supersedes: 'nope',
-    reason: 'missing',
-    state: 'open',
-    closed: false,
-  }), opts);
-  assert.equal(missing.ok, false);
-  assert.equal(missing.status, 409);
-  assert.equal(missing.error, 'supersedes_unknown');
+  let missing;
+  assert.doesNotThrow(() => {
+    missing = closureStore.appendUnsettledClosureRow(closureRow({
+      closure_id: 'pin-missing',
+      attempt_ref: 'pin-attempt',
+      supersedes: 'nope',
+      reason: 'missing',
+      state: 'open',
+      closed: false,
+    }), opts);
+  });
+  assert.ok(missing && typeof missing === 'object');
+  assert.strictEqual(missing.ok, false);
+  assert.strictEqual(missing.status, 409);
+  assert.strictEqual(missing.error, 'supersedes_unknown');
 
   assert.equal(closureStore.appendUnsettledClosureRow(closureRow({
     closure_id: 'pin-a',
@@ -2192,4 +2256,167 @@ test('closure route keeps receipt_ref and nonce account value', async () => {
     });
     assert.equal(nullBody.status, 400, `${pathName} ${nullBody.status}`);
   }
+});
+
+test('extra channelState charged amounts and remaining sweep guards stay strict', async () => {
+  process.env.CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED = 'true';
+  process.env.CHIT_UNSETTLED_CLOSURE_ENABLED = 'true';
+
+  const wrongTo = await sweep.checkVoucherSweep(sweepRequest(), {
+    reader: async () => ({ receipt: evmReceipt({ to: OTHER }), headBlock: 12 }),
+  });
+  assert.strictEqual(wrongTo.status, 'fail');
+  assert.strictEqual(wrongTo.reason, 'not_payout');
+
+  const wrongSelector = await sweep.checkVoucherSweep(sweepRequest(), {
+    reader: async () => ({
+      receipt: evmReceipt({ input: `0xdeadbeef${'00'.repeat(64)}` }),
+      headBlock: 12,
+    }),
+  });
+  assert.strictEqual(wrongSelector.status, 'fail');
+  assert.strictEqual(wrongSelector.reason, 'not_payout');
+
+  const underflow = await sweep.checkVoucherSweep(sweepRequest({
+    channels: [{ channel_id: CHANNEL, claimed_watermark_before: '2000', claimed_watermark_after: '1000' }],
+  }), {
+    reader: async () => ({ receipt: evmReceipt(), headBlock: 12 }),
+  });
+  assert.strictEqual(underflow.status, 'fail');
+  assert.strictEqual(underflow.reason, 'channel_delta_invalid');
+
+  const overswept = evidence.voucherPendingTotal([
+    {
+      kind: 'voucher_claim',
+      network: 'eip155:8453',
+      channel_id: CHANNEL,
+      signed_max_claimable: '1000',
+      charged_cumulative_amount: '1000',
+    },
+    {
+      kind: 'channel_sweep',
+      network: 'eip155:8453',
+      channel_id: CHANNEL,
+      payout_tx: `0x${'11'.repeat(32)}`,
+      settled_delta: '1500',
+    },
+    {
+      kind: 'voucher_claim',
+      network: 'eip155:8453',
+      channel_id: CHANNEL_B,
+      signed_max_claimable: '2000',
+      charged_cumulative_amount: '2000',
+    },
+  ]);
+  assert.strictEqual(overswept, '2000');
+
+  const agent = app.locals.__test.agentRegistry.allocate({ taskId: 'mutation-round3' });
+  const post = (pathName, body) => fetch(`${base}/v1/agents/${agent.agent_id}${pathName}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  const extraClaim = await post('/book/vouchers', {
+    session: agent.session,
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '10000' },
+    extra: { channelState: { chargedCumulativeAmount: '2500' } },
+  });
+  const extraBody = await extraClaim.json();
+  assert.strictEqual(extraClaim.status, 200, JSON.stringify(extraBody));
+  assert.strictEqual(extraBody.voucher_pending_total, '2500');
+  const extraRows = voucherStore.readVoucherEvidenceRows(agent.agent_id, storeOpts());
+  assert.ok(Array.isArray(extraRows));
+  assert.strictEqual(extraRows.length, 1);
+  assert.strictEqual(extraRows[0].charged_cumulative_amount, '2500');
+
+  const payloadAgent = app.locals.__test.agentRegistry.allocate({ taskId: 'mutation-round3-payload' });
+  const payloadClaim = await fetch(`${base}/v1/agents/${payloadAgent.agent_id}/book/vouchers`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: payloadAgent.session,
+      network: 'base',
+      recipient: PAY_TO,
+      payload: {
+        extra: {
+          channelState: {
+            channelId: CHANNEL_B,
+            signedMaxClaimable: '10000',
+            chargedCumulativeAmount: '2500',
+          },
+        },
+      },
+    }),
+  });
+  const payloadBody = await payloadClaim.json();
+  assert.strictEqual(payloadClaim.status, 200, JSON.stringify(payloadBody));
+  assert.strictEqual(payloadBody.voucher_pending_total, '2500');
+
+  const bare = app.locals.__test.agentRegistry.allocate({ taskId: 'mutation-round3-bare' });
+  const noClaim = await fetch(`${base}/v1/agents/${bare.agent_id}/book/vouchers/sweep`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: bare.session,
+      network: 'base',
+      payout_tx: `0x${'33'.repeat(32)}`,
+      channels: [{ channel_id: CHANNEL, claimed_watermark_before: '0', claimed_watermark_after: '500' }],
+    }),
+  });
+  const noClaimBody = await noClaim.json();
+  assert.strictEqual(noClaim.status, 400);
+  assert.strictEqual(noClaimBody.error, 'channel_claim_required');
+
+  sweep.setVoucherSweepReaderForTests(async () => ({
+    finalized: true,
+    kind: 'settle',
+    recipient: PAY_TO,
+    amount: '500',
+    channels: [{ channel_id: CHANNEL, claimed_watermark_before: '0', claimed_watermark_after: '500' }],
+  }));
+  const firstSweep = await post('/book/vouchers/sweep', {
+    session: agent.session,
+    network: 'base',
+    payout_tx: `0x${'44'.repeat(32)}`,
+    channels: [{ channel_id: CHANNEL, claimed_watermark_before: '0', claimed_watermark_after: '500' }],
+  });
+  const firstSweepBody = await firstSweep.json();
+  assert.strictEqual(firstSweep.status, 200, JSON.stringify(firstSweepBody));
+
+  sweep.setVoucherSweepReaderForTests(async () => ({
+    finalized: true,
+    kind: 'settle',
+    recipient: PAY_TO,
+    amount: '700',
+    channels: [{ channel_id: CHANNEL, claimed_watermark_before: '100', claimed_watermark_after: '800' }],
+  }));
+  const gap = await post('/book/vouchers/sweep', {
+    session: agent.session,
+    network: 'base',
+    payout_tx: `0x${'55'.repeat(32)}`,
+    channels: [{ channel_id: CHANNEL, claimed_watermark_before: '100', claimed_watermark_after: '800' }],
+  });
+  const gapBody = await gap.json();
+  assert.strictEqual(gap.status, 400);
+  assert.strictEqual(gapBody.error, 'channel_delta_invalid');
+
+  const closed = await post('/book/unsettled-closure', {
+    session: agent.session,
+    close_method: 'eip3009',
+    closure_id: 'round3-payer',
+    attempt_ref: 'round3-attempt',
+    payer: OTHER,
+    authorization: { auth_nonce: `0x${'33'.repeat(32)}`, payer: OTHER },
+  });
+  const closedBody = await closed.json();
+  assert.strictEqual(closed.status, 200, JSON.stringify(closedBody));
+  assert.ok(closedBody.row && typeof closedBody.row === 'object');
+  assert.strictEqual(closedBody.row.payer, undefined);
+  assert.strictEqual('payer' in closedBody.row, false);
+  assert.ok(closedBody.row.authorization && typeof closedBody.row.authorization === 'object');
+  assert.strictEqual(closedBody.row.authorization.payer, undefined);
+  assert.strictEqual('payer' in closedBody.row.authorization, false);
 });

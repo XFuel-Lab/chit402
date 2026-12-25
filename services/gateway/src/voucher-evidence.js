@@ -203,18 +203,25 @@ function collectSources(input) {
       if (parsed) sources.push({ source: 'svm_commitment', ...parsed });
       else sources.push({ source: 'svm_commitment', invalid: true });
     }
-    const state = isPlainObject(bag.channelState) ? bag.channelState
-      : (isPlainObject(bag.channel_state) ? bag.channel_state : null);
-    if (state && (state.channelId != null || state.channel_id != null || state.signedMaxClaimable != null || state.signed_max_claimable != null)) {
-      const channel = state.channelId ?? state.channel_id;
-      const rawAmount = state.signedMaxClaimable ?? state.signed_max_claimable;
-      const amount = canonicalAmount(rawAmount);
-      if (typeof channel === 'string' && amount) {
-        sources.push({ source: 'evm_channel_state', channel_id: channel, signed_max_claimable: amount });
-      } else if (rawAmount != null && !amount) {
-        sources.push({ source: 'evm_channel_state', invalid: true, non_canonical: true });
-      } else {
-        sources.push({ source: 'evm_channel_state', invalid: true });
+    const stateCandidates = [];
+    if (isPlainObject(bag.channelState)) stateCandidates.push(bag.channelState);
+    else if (isPlainObject(bag.channel_state)) stateCandidates.push(bag.channel_state);
+    if (extra) {
+      if (isPlainObject(extra.channelState)) stateCandidates.push(extra.channelState);
+      else if (isPlainObject(extra.channel_state)) stateCandidates.push(extra.channel_state);
+    }
+    for (const state of stateCandidates) {
+      if (state.channelId != null || state.channel_id != null || state.signedMaxClaimable != null || state.signed_max_claimable != null) {
+        const channel = state.channelId ?? state.channel_id;
+        const rawAmount = state.signedMaxClaimable ?? state.signed_max_claimable;
+        const amount = canonicalAmount(rawAmount);
+        if (typeof channel === 'string' && amount) {
+          sources.push({ source: 'evm_channel_state', channel_id: channel, signed_max_claimable: amount });
+        } else if (rawAmount != null && !amount) {
+          sources.push({ source: 'evm_channel_state', invalid: true, non_canonical: true });
+        } else {
+          sources.push({ source: 'evm_channel_state', invalid: true });
+        }
       }
     }
     const voucher = isPlainObject(bag.voucher) ? bag.voucher
@@ -246,7 +253,23 @@ function collectSources(input) {
 }
 
 function chargedSources(input) {
-  const bags = [input, input?.payload, input?.payment, input?.channelState, input?.payload?.channelState];
+  const extra = isPlainObject(input?.extra) ? input.extra : null;
+  const payloadExtra = isPlainObject(input?.payload?.extra) ? input.payload.extra : null;
+  const bags = [
+    input,
+    input?.payload,
+    input?.payment,
+    input?.channelState,
+    input?.channel_state,
+    input?.payload?.channelState,
+    input?.payload?.channel_state,
+    extra,
+    extra?.channelState,
+    extra?.channel_state,
+    payloadExtra,
+    payloadExtra?.channelState,
+    payloadExtra?.channel_state,
+  ];
   const found = [];
   for (const bag of bags) {
     if (!isPlainObject(bag)) continue;

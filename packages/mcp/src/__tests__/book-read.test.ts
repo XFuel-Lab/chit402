@@ -233,7 +233,10 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   });
   assert.equal(projected.voucher_pending_total, '6000');
   assert.equal((projected.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
+  assert.ok(Array.isArray(projected.voucher_rows));
+  assert.strictEqual((projected.voucher_rows as unknown[]).length, 1);
   const voucher = (projected.voucher_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(voucher && typeof voucher === 'object');
   assert.equal(voucher.kind, 'voucher_claim');
   assert.equal(voucher.network, 'eip155:8453');
   assert.equal(voucher.channel_id, '0xabc');
@@ -244,8 +247,12 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   assert.equal(voucher.payer, undefined);
   assert.equal(voucher.session, undefined);
   assert.equal(voucher.amount, undefined);
-  assert.equal((projected.unsettled_summary as { open: number }).open, 1);
+  assert.ok(projected.unsettled_summary && typeof projected.unsettled_summary === 'object');
+  assert.strictEqual((projected.unsettled_summary as { open: number }).open, 1);
+  assert.ok(Array.isArray(projected.unsettled_rows));
+  assert.strictEqual((projected.unsettled_rows as unknown[]).length, 1);
   const closure = (projected.unsettled_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(closure && typeof closure === 'object');
   assert.equal(closure.closure_id, 'c1');
   assert.equal(closure.payer, undefined);
   assert.equal((closure.authorization as { payer?: string }).payer, undefined);
@@ -273,7 +280,10 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
     to: '2026-06-08T00:00:00.000Z',
     limit: 50,
   });
+  assert.ok(Array.isArray(exported.voucher_rows));
+  assert.strictEqual((exported.voucher_rows as unknown[]).length, 1);
   const swept = (exported.voucher_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(swept && typeof swept === 'object');
   assert.equal(swept.kind, 'channel_sweep');
   assert.equal(swept.network, 'eip155:8453');
   assert.equal(swept.channel_id, '0xabc');
@@ -286,9 +296,14 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   assert.equal(swept.payer, undefined);
   assert.equal(swept.amount, undefined);
   assert.equal(exported.voucher_pending_total, '6000');
-  assert.equal((exported.unsettled_summary as { expired_unsettled: number }).expired_unsettled, 1);
-  assert.equal((exported.unsettled_rows as Array<Record<string, unknown>>)[0].payer, undefined);
-  assert.equal((exported.unsettled_rows as Array<Record<string, unknown>>)[0].closure_id, 'c2');
+  assert.ok(exported.unsettled_summary && typeof exported.unsettled_summary === 'object');
+  assert.strictEqual((exported.unsettled_summary as { expired_unsettled: number }).expired_unsettled, 1);
+  assert.ok(Array.isArray(exported.unsettled_rows));
+  assert.strictEqual((exported.unsettled_rows as unknown[]).length, 1);
+  const exportedClosure = (exported.unsettled_rows as Array<Record<string, unknown>>)[0];
+  assert.ok(exportedClosure && typeof exportedClosure === 'object');
+  assert.equal(exportedClosure.payer, undefined);
+  assert.equal(exportedClosure.closure_id, 'c2');
   assert.equal((exported.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
 });
 
