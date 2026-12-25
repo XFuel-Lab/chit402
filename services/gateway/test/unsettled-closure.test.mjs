@@ -1328,3 +1328,25 @@ test('summarizeClosureRows keeps anonymous rows separate and joins names found l
   assert.equal(namedLater.open, 0);
   assert.equal(namedLater.settled_after_open, 1);
 });
+
+test('summarizeClosureRows folds object attempt_ref advances', () => {
+  const summary = summarizeClosureRows([
+    {
+      closure_id: 'obj-open',
+      attempt_ref: { kind: 'x402_pending', pending_id: 'pend-1' },
+      state: 'open',
+    },
+    {
+      closure_id: 'obj-paid',
+      attempt_ref: { pending_id: 'pend-1', kind: 'x402_pending' },
+      state: 'settled',
+    },
+    {
+      closure_id: 'obj-other',
+      attempt_ref: { kind: 'x402_pending', pending_id: 'pend-2' },
+      state: 'open',
+    },
+  ]);
+  assert.equal(summary.open, 1);
+  assert.equal(summary.settled_after_open, 1);
+});
