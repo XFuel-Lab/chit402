@@ -105,6 +105,47 @@ function txWith(instructions, extra = {}) {
   };
 }
 
+function decodeBase58(value) {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let zeros = 0;
+  while (zeros < value.length && value[zeros] === '1') zeros += 1;
+  const digits = [0];
+  for (let i = zeros; i < value.length; i += 1) {
+    let carry = alphabet.indexOf(value[i]);
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] * 58;
+      digits[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      digits.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  return Buffer.concat([Buffer.alloc(zeros), Buffer.from(digits.reverse())]);
+}
+
+function distributeData(recipient, bps = 10000) {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(1);
+  const share = Buffer.alloc(2);
+  share.writeUInt16LE(bps);
+  return encodeBase58(Buffer.concat([Buffer.from([7]), count, decodeBase58(recipient), share]));
+}
+
+function payoutInner(source, destination, amount, index = 0) {
+  return [{
+    index,
+    instructions: [{
+      programId: TOKEN,
+      parsed: {
+        type: 'transferChecked',
+        info: { source, destination, mint: MINT, tokenAmount: { amount: String(amount) } },
+      },
+    }],
+  }];
+}
+
 function encodeBase58(bytes) {
   const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   let zeros = 0;
@@ -737,6 +778,7 @@ test('online voucher sweep guards removed logs, SVM signature, and meta', async 
       err: null,
       preTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } }],
       postTokenBalances: [{ accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } }],
+      innerInstructions: payoutInner(PAYEE_TOKEN, DEST2, 2000),
     },
     transaction: {
       signatures: [sig],
@@ -748,7 +790,7 @@ test('online voucher sweep guards removed logs, SVM signature, and meta', async 
             SVM_CHANNEL, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET,
             SVM_ASSET, SVM_ASSET, SVM_ASSET, DEST2,
           ],
-          data: '8',
+          data: distributeData(SVM_RECIPIENT),
         }],
       },
     },
@@ -898,6 +940,7 @@ test('SVM distribute credits the recipient account and does not reuse one credit
         { accountIndex: 0, mint: SVM_ASSET, owner, uiTokenAmount: { amount: credited } },
         { accountIndex: 2, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
       ],
+      innerInstructions: payoutInner(PAYEE_TOKEN, recipientToken, credited),
     },
     transaction: {
       signatures: [sig],
@@ -910,7 +953,7 @@ test('SVM distribute credits the recipient account and does not reuse one credit
   const distribute = (channel) => ({
     programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
     accounts: accounts(channel),
-    data: '8',
+    data: distributeData(SVM_RECIPIENT),
   });
 
   const paid = await evaluateVoucherEvidence({
@@ -940,4 +983,146 @@ test('SVM distribute credits the recipient account and does not reuse one credit
   });
   assert.equal(shared.exit_code, 1);
   assert.equal(shared.reason, 'voucher_sweep_mismatch');
+});
+
+test('SVM distribute credits split recipient transfers and ignores an unrelated increase', async () => {
+  const recipientToken = 'AG7Fkh8zhsrEM8FZdeEz25d4ehCsyifSZRVg778MFBxF';
+  const secondToken = DEST;
+  const otherRecipient = SVM_PAYER;
+  const claim = {
+    kind: 'voucher_claim',
+    network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+    extra: { commitmentId: `${SVM_CHANNEL}:2000` },
+    payer: SVM_PAYER,
+    recipient: SVM_RECIPIENT,
+    asset: SVM_ASSET,
+    transaction: '',
+  };
+  const sweepRow = {
+    kind: 'channel_sweep',
+    network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+    channel_id: SVM_CHANNEL,
+    settled_delta: '2000',
+    claimed_watermark_before: '0',
+    claimed_watermark_after: '2000',
+    payout_tx: SIG,
+    recipient: SVM_RECIPIENT,
+    asset: SVM_ASSET,
+  };
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(2);
+  const share = (bps) => {
+    const buf = Buffer.alloc(2);
+    buf.writeUInt16LE(bps);
+    return buf;
+  };
+  const splitData = encodeBase58(Buffer.concat([
+    Buffer.from([7]),
+    count,
+    decodeBase58(SVM_RECIPIENT),
+    share(5000),
+    decodeBase58(SVM_RECIPIENT),
+    share(5000),
+  ]));
+  const splitAccounts = [
+    SVM_CHANNEL, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET,
+    SVM_ASSET, SVM_ASSET, SVM_ASSET, recipientToken, secondToken,
+  ];
+  const split = await evaluateVoucherEvidence({
+    document: evidence([claim, sweepRow]),
+    offline: false,
+    fetchSolanaTransaction: async () => ({
+      meta: {
+        err: null,
+        preTokenBalances: [
+          { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } },
+          { accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } },
+        ],
+        postTokenBalances: [
+          { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '1000' } },
+          { accountIndex: 1, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '1000' } },
+        ],
+        innerInstructions: [{
+          index: 0,
+          instructions: [
+            {
+              programId: TOKEN,
+              parsed: { type: 'transferChecked', info: { source: PAYEE_TOKEN, destination: recipientToken, mint: SVM_ASSET, tokenAmount: { amount: '1000' } } },
+            },
+            {
+              programId: TOKEN,
+              parsed: { type: 'transferChecked', info: { source: PAYEE_TOKEN, destination: secondToken, mint: SVM_ASSET, tokenAmount: { amount: '1000' } } },
+            },
+          ],
+        }],
+      },
+      transaction: {
+        signatures: [SIG],
+        message: {
+          accountKeys: [recipientToken, secondToken, PAYEE_TOKEN],
+          instructions: [{
+            programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+            accounts: splitAccounts,
+            data: splitData,
+          }],
+        },
+      },
+    }),
+  });
+  assert.equal(split.exit_code, 0, split.reason);
+
+  const unrelatedData = encodeBase58(Buffer.concat([
+    Buffer.from([7]),
+    count,
+    decodeBase58(SVM_RECIPIENT),
+    share(1),
+    decodeBase58(otherRecipient),
+    share(9999),
+  ]));
+  const unrelated = await evaluateVoucherEvidence({
+    document: evidence([claim, sweepRow]),
+    offline: false,
+    fetchSolanaTransaction: async () => ({
+      meta: {
+        err: null,
+        preTokenBalances: [
+          { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '0' } },
+          { accountIndex: 1, mint: SVM_ASSET, owner: otherRecipient, uiTokenAmount: { amount: '0' } },
+        ],
+        postTokenBalances: [
+          { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } },
+          { accountIndex: 1, mint: SVM_ASSET, owner: otherRecipient, uiTokenAmount: { amount: '2000' } },
+        ],
+        innerInstructions: [{
+          index: 0,
+          instructions: [{
+            programId: TOKEN,
+            parsed: { type: 'transferChecked', info: { source: PAYEE_TOKEN, destination: secondToken, mint: SVM_ASSET, tokenAmount: { amount: '2000' } } },
+          }],
+        }],
+      },
+      transaction: {
+        signatures: [SIG],
+        message: {
+          accountKeys: [recipientToken, secondToken, PAYEE_TOKEN],
+          instructions: [
+            {
+              programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
+              accounts: [
+                SVM_CHANNEL, SVM_PAYER, SVM_PAYER, PAYEE_TOKEN, SVM_PAYER, PAYEE_TOKEN, PAYEE_TOKEN, SVM_ASSET,
+                SVM_ASSET, SVM_ASSET, SVM_ASSET, recipientToken, secondToken,
+              ],
+              data: unrelatedData,
+            },
+            {
+              programId: TOKEN,
+              parsed: { type: 'transferChecked', info: { source: PAYEE_TOKEN, destination: recipientToken, mint: SVM_ASSET, tokenAmount: { amount: '2000' } } },
+            },
+          ],
+        },
+      },
+    }),
+  });
+  assert.equal(unrelated.exit_code, 1);
+  assert.equal(unrelated.reason, 'voucher_sweep_mismatch');
 });

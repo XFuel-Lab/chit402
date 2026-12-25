@@ -56,6 +56,54 @@ function svmClaim(patch = {}) {
   };
 }
 
+function decodeBase58(value) {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let zeros = 0;
+  while (zeros < value.length && value[zeros] === '1') zeros += 1;
+  const digits = [0];
+  for (let i = zeros; i < value.length; i += 1) {
+    let carry = alphabet.indexOf(value[i]);
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] * 58;
+      digits[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      digits.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  return Buffer.concat([Buffer.alloc(zeros), Buffer.from(digits.reverse())]);
+}
+
+function encodeBase58(bytes) {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros += 1;
+  const digits = [0];
+  for (let i = zeros; i < bytes.length; i += 1) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  return `${'1'.repeat(zeros)}${digits.reverse().map((digit) => alphabet[digit]).join('')}`;
+}
+
+function distributeData(recipient, bps = 10000) {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(1);
+  const share = Buffer.alloc(2);
+  share.writeUInt16LE(bps);
+  return encodeBase58(Buffer.concat([Buffer.from([7]), count, decodeBase58(recipient), share]));
+}
+
 function evidence(rows) {
   return { schema: 'chit402.voucher_evidence.v1', rows };
 }
@@ -415,6 +463,21 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
         { accountIndex: 0, mint: SVM_ASSET, owner: SVM_RECIPIENT, uiTokenAmount: { amount: '2000' } },
         { accountIndex: 5, mint: SVM_ASSET, owner: SVM_PAYER, uiTokenAmount: { amount: '0' } },
       ],
+      innerInstructions: [{
+        index: 0,
+        instructions: [{
+          programId: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+          parsed: {
+            type: 'transferChecked',
+            info: {
+              source: payeeToken,
+              destination: recipientToken,
+              mint: SVM_ASSET,
+              tokenAmount: { amount: '2000' },
+            },
+          },
+        }],
+      }],
     },
     transaction: {
       signatures: [sig],
@@ -423,7 +486,7 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
           accounts: distributeAccounts,
-          data: '8',
+          data: distributeData(SVM_RECIPIENT),
         }],
       },
     },
@@ -444,7 +507,7 @@ test('VC-9b: SVM distribute credits the recipient and claim-only exits 1', async
         instructions: [{
           programId: 'CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX',
           accounts: [SVM_RECIPIENT, ...distributeAccounts.slice(1)],
-          data: '8',
+          data: distributeData(SVM_RECIPIENT),
         }],
       },
     },

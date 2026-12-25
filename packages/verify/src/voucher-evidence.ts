@@ -644,7 +644,6 @@ async function evmSweepPaid(input: {
   }
   const logFetch = input.fetchLogs || ((filter, rpcUrl) => jsonRpc(rpcUrl, 'eth_getLogs', [filter]));
   for (const channel of input.channels) {
-    const claimLogs: unknown[] = [];
     let bound = false;
     let windowEnd = receiptNumber;
     const earliest = receiptNumber > EVM_CLAIM_LOOKBACK ? receiptNumber - EVM_CLAIM_LOOKBACK : 0n;
@@ -671,9 +670,8 @@ async function evmSweepPaid(input: {
       if (page.some((log) => plain(log) && log.removed === true)) {
         return { ok: false, exit: 2, reason: 'voucher_sweep_log_removed' };
       }
-      claimLogs.push(...page);
       if (channelClaimedBeforeSettle(
-        claimLogs,
+        page,
         settlement,
         channel.channelId,
         channel.watermarkAfter,
@@ -782,55 +780,187 @@ function instructionAccount(ix: { accounts?: Array<string | number> }, keys: str
 
 interface SvmChannelIx {
   channel: string;
-  recipients: string[];
+  channelToken: string | null;
+  payouts: Array<{ account: string; recipient: string }>;
   mint: string | null;
   kind: 'distribute' | 'settle';
+  topIndex: number;
+  innerIndex: number | null;
+}
+
+interface DistributeEntry {
+  recipient: string;
+  bps: number;
 }
 
 const DISTRIBUTE_FIXED_ACCOUNTS = 11;
 
 /** Bind payment-channels instructions by program id and discriminator, never by log text. */
-function svmChannelInstructions(tx: SolanaRpcGetTransactionResult): SvmChannelIx[] | null {
+function encodeBase58(bytes: Buffer): string {
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros += 1;
+  const digits: number[] = [0];
+  for (let i = zeros; i < bytes.length; i += 1) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  return `${'1'.repeat(zeros)}${digits.reverse().map((digit) => BASE58_ALPHABET[digit]).join('')}`;
+}
+
+function decodeDistribute(data: Buffer): DistributeEntry[] | null {
+  if (data.length < 5 || data[0] !== DISTRIBUTE_DISCRIMINATOR) return null;
+  const count = data.readUInt32LE(1);
+  if (count < 1 || count > 16 || data.length !== 5 + count * 34) return null;
+  const entries: DistributeEntry[] = [];
+  let bpsSum = 0;
+  for (let index = 0; index < count; index += 1) {
+    const offset = 5 + index * 34;
+    const bps = data.readUInt16LE(offset + 32);
+    if (bps === 0) return null;
+    bpsSum += bps;
+    entries.push({ recipient: encodeBase58(data.subarray(offset, offset + 32)), bps });
+  }
+  if (bpsSum > 10_000) return null;
+  return entries;
+}
+
+function svmChannelInstructions(tx: SolanaRpcGetTransactionResult): SvmChannelIx[] | 'malformed' | null {
   const keys = solanaTransferAccountKeys(tx);
   const tops = tx.transaction?.message?.instructions;
   const groups = tx.meta?.innerInstructions;
   if (!Array.isArray(tops) && !Array.isArray(groups)) return null;
-  const lists: unknown[][] = [
-    Array.isArray(tops) ? tops : [],
-    ...(Array.isArray(groups) ? groups.map((group) => Array.isArray(group.instructions) ? group.instructions : []) : []),
-  ];
   const found: SvmChannelIx[] = [];
   let sawInstruction = false;
-  for (const list of lists) {
-    for (const raw of list) {
-      if (!raw || typeof raw !== 'object') continue;
-      sawInstruction = true;
-      const ix = raw as { programId?: string; programIdIndex?: number; accounts?: Array<string | number>; data?: string };
-      if (instructionProgramId(ix, keys) !== PAYMENT_CHANNELS_PROGRAM) continue;
-      if (typeof ix.data !== 'string') continue;
-      const data = decodeBase58(ix.data);
-      if (!data || data.length < 1) continue;
-      const channel = instructionAccount(ix, keys, 0);
-      if (!channel) continue;
-      if (data[0] === DISTRIBUTE_DISCRIMINATOR) {
-        const recipients: string[] = [];
-        const accounts = Array.isArray(ix.accounts) ? ix.accounts : [];
-        for (let position = DISTRIBUTE_FIXED_ACCOUNTS; position < accounts.length; position += 1) {
-          const recipientAccount = instructionAccount(ix, keys, position);
-          if (recipientAccount) recipients.push(recipientAccount);
-        }
-        found.push({
-          channel,
-          recipients,
-          mint: instructionAccount(ix, keys, 7),
-          kind: 'distribute',
-        });
-      } else if (data[0] === SETTLE_DISCRIMINATOR || data[0] === SETTLE_AND_SEAL_DISCRIMINATOR) {
-        found.push({ channel, recipients: [], mint: null, kind: 'settle' });
+  const visit = (raw: unknown, topIndex: number, innerIndex: number | null): 'malformed' | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    sawInstruction = true;
+    const ix = raw as { programId?: string; programIdIndex?: number; accounts?: Array<string | number>; data?: string };
+    if (instructionProgramId(ix, keys) !== PAYMENT_CHANNELS_PROGRAM) return null;
+    if (typeof ix.data !== 'string') return null;
+    const data = decodeBase58(ix.data);
+    if (!data || data.length < 1) return null;
+    const channel = instructionAccount(ix, keys, 0);
+    if (!channel) return null;
+    if (data[0] === DISTRIBUTE_DISCRIMINATOR) {
+      const entries = decodeDistribute(data);
+      const accounts = Array.isArray(ix.accounts) ? ix.accounts : [];
+      if (!entries || accounts.length !== DISTRIBUTE_FIXED_ACCOUNTS + entries.length) return 'malformed';
+      const payouts: Array<{ account: string; recipient: string }> = [];
+      for (let position = 0; position < entries.length; position += 1) {
+        const account = instructionAccount(ix, keys, DISTRIBUTE_FIXED_ACCOUNTS + position);
+        if (!account) return 'malformed';
+        payouts.push({ account, recipient: entries[position].recipient });
+      }
+      found.push({
+        channel,
+        channelToken: instructionAccount(ix, keys, 3),
+        payouts,
+        mint: instructionAccount(ix, keys, 7),
+        kind: 'distribute',
+        topIndex,
+        innerIndex,
+      });
+    } else if (data[0] === SETTLE_DISCRIMINATOR || data[0] === SETTLE_AND_SEAL_DISCRIMINATOR) {
+      found.push({
+        channel,
+        channelToken: null,
+        payouts: [],
+        mint: null,
+        kind: 'settle',
+        topIndex,
+        innerIndex,
+      });
+    }
+    return null;
+  };
+  if (Array.isArray(tops)) {
+    for (let topIndex = 0; topIndex < tops.length; topIndex += 1) {
+      if (visit(tops[topIndex], topIndex, null) === 'malformed') return 'malformed';
+    }
+  }
+  if (Array.isArray(groups)) {
+    for (const group of groups) {
+      if (!group || !Array.isArray(group.instructions) || !Number.isInteger(group.index)) continue;
+      for (let innerIndex = 0; innerIndex < group.instructions.length; innerIndex += 1) {
+        if (visit(group.instructions[innerIndex], group.index, innerIndex) === 'malformed') return 'malformed';
       }
     }
   }
   if (!sawInstruction) return null;
+  return found;
+}
+
+function tokenTransfer(ix: unknown, keys: string[]): { source: string; destination: string; mint: string | null; amount: bigint } | null {
+  if (!ix || typeof ix !== 'object') return null;
+  const row = ix as {
+    programId?: string;
+    programIdIndex?: number;
+    accounts?: Array<string | number>;
+    data?: string;
+    parsed?: { type?: string; info?: Record<string, unknown> };
+  };
+  const program = instructionProgramId(row, keys);
+  if (program !== 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' && program !== 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb') {
+    return null;
+  }
+  const parsed = row.parsed;
+  if (parsed && (parsed.type === 'transfer' || parsed.type === 'transferChecked') && parsed.info) {
+    const source = typeof parsed.info.source === 'string' ? parsed.info.source : null;
+    const destination = typeof parsed.info.destination === 'string' ? parsed.info.destination : null;
+    const mint = typeof parsed.info.mint === 'string' ? parsed.info.mint : null;
+    const tokenAmount = parsed.info.tokenAmount && typeof parsed.info.tokenAmount === 'object'
+      ? (parsed.info.tokenAmount as { amount?: unknown }).amount
+      : parsed.info.amount;
+    if (!source || !destination || typeof tokenAmount !== 'string' || !CANONICAL_AMOUNT.test(tokenAmount)) return null;
+    return { source, destination, mint, amount: BigInt(tokenAmount) };
+  }
+  if (typeof row.data !== 'string') return null;
+  const data = decodeBase58(row.data);
+  if (!data || data.length < 9) return null;
+  if (data[0] === 3 && data.length >= 9) {
+    const source = instructionAccount(row, keys, 0);
+    const destination = instructionAccount(row, keys, 1);
+    if (!source || !destination) return null;
+    return { source, destination, mint: null, amount: data.readBigUInt64LE(1) };
+  }
+  if (data[0] === 12 && data.length >= 10) {
+    const source = instructionAccount(row, keys, 0);
+    const mint = instructionAccount(row, keys, 1);
+    const destination = instructionAccount(row, keys, 2);
+    if (!source || !destination) return null;
+    return { source, destination, mint, amount: data.readBigUInt64LE(1) };
+  }
+  return null;
+}
+
+function distributeInnerTransfers(
+  tx: SolanaRpcGetTransactionResult,
+  bound: SvmChannelIx,
+): Array<{ source: string; destination: string; mint: string | null; amount: bigint }> | null {
+  const groups = tx.meta?.innerInstructions;
+  if (!Array.isArray(groups)) return null;
+  const group = groups.find((row) => row && row.index === bound.topIndex);
+  if (!group || !Array.isArray(group.instructions)) return [];
+  const keys = solanaTransferAccountKeys(tx);
+  const start = bound.innerIndex == null ? 0 : bound.innerIndex + 1;
+  const found: Array<{ source: string; destination: string; mint: string | null; amount: bigint }> = [];
+  for (let index = start; index < group.instructions.length; index += 1) {
+    const ix = group.instructions[index] as { stackHeight?: number };
+    if (bound.innerIndex != null) {
+      const parent = group.instructions[bound.innerIndex] as { stackHeight?: number };
+      if (typeof parent.stackHeight === 'number' && typeof ix.stackHeight === 'number' && ix.stackHeight <= parent.stackHeight) break;
+    }
+    const transfer = tokenTransfer(group.instructions[index], keys);
+    if (transfer) found.push(transfer);
+  }
   return found;
 }
 
@@ -860,6 +990,7 @@ async function svmSweepPaid(input: {
   if (tx.meta.err != null) return { ok: false, exit: 1, reason: 'voucher_sweep_tx_failed' };
   const instructions = svmChannelInstructions(tx);
   if (instructions == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+  if (instructions === 'malformed') return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   const distributes = instructions.filter((row) => row.kind === 'distribute');
   const settles = instructions.filter((row) => row.kind === 'settle');
   if (settles.length > 0 && distributes.length === 0) {
@@ -868,47 +999,30 @@ async function svmSweepPaid(input: {
   if (distributes.length === 0) {
     return { ok: false, exit: 1, reason: 'voucher_sweep_not_settle' };
   }
-  const creditedByAccount = new Map<string, bigint>();
-  const claimedByAccount = new Map<string, bigint>();
+  let paid = 0n;
   for (const channel of input.channels) {
     const bound = distributes.find((row) => row.channel === channel.channelId);
-    if (!bound || bound.recipients.length === 0) {
+    if (!bound || bound.payouts.length === 0 || !bound.channelToken) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_channel_mismatch' };
     }
     if (bound.mint && bound.mint !== input.asset) {
       return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
     }
-    if (channel.watermarkAfter < channel.delta) {
-      return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
-    }
-    const payouts: string[] = [];
-    let sawOwnerMismatch = false;
-    for (const account of bound.recipients) {
-      const credited = svmAccountCredit(tx, account, input.asset, input.recipient);
-      if (credited === -1n) {
-        sawOwnerMismatch = true;
-        continue;
-      }
-      if (credited == null) continue;
-      payouts.push(account);
-      if (!creditedByAccount.has(account)) creditedByAccount.set(account, credited);
-    }
-    if (payouts.length === 0) {
-      if (sawOwnerMismatch) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
-      return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
-    }
+    const destinations = bound.payouts.filter((row) => row.recipient === input.recipient).map((row) => row.account);
+    if (destinations.length === 0) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    const transfers = distributeInnerTransfers(tx, bound);
+    if (transfers == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
     let channelCredit = 0n;
-    for (const account of payouts) channelCredit += creditedByAccount.get(account) || 0n;
-    if (channelCredit < channel.delta) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
-    for (const account of payouts) {
-      claimedByAccount.set(account, (claimedByAccount.get(account) || 0n) + channel.delta);
+    for (const transfer of transfers) {
+      if (transfer.source !== bound.channelToken || !destinations.includes(transfer.destination)) continue;
+      if (transfer.mint && transfer.mint !== input.asset) continue;
+      const owner = svmAccountCredit(tx, transfer.destination, input.asset, input.recipient);
+      if (owner === -1n) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+      if (owner == null) return { ok: false, exit: 2, reason: 'voucher_sweep_not_finalized' };
+      channelCredit += transfer.amount;
     }
-  }
-  let paid = 0n;
-  for (const [account, claimed] of claimedByAccount) {
-    const credited = creditedByAccount.get(account) || 0n;
-    if (credited < claimed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
-    paid += credited;
+    if (channelCredit < channel.delta) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
+    paid += channelCredit;
   }
   if (paid < input.needed) return { ok: false, exit: 1, reason: 'voucher_sweep_mismatch' };
   return { ok: true };

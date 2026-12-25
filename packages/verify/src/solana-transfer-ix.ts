@@ -337,8 +337,7 @@ function tokenProgram(ix: ParsedIx, keys: string[]): boolean {
   return ix.program === 'spl-token' || ix.program === 'spl-token-2022';
 }
 
-function resolveAccount(ix: ParsedIx, keys: string[], position: number, named?: unknown): string | null {
-  if (typeof named === 'string' && named.length > 0) return named;
+function resolveAccount(ix: ParsedIx, keys: string[], position: number): string | null {
   const accounts = Array.isArray(ix.accounts) ? ix.accounts : [];
   const item = accounts[position];
   if (typeof item === 'string' && item.length > 0) return item;
