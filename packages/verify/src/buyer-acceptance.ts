@@ -487,12 +487,44 @@ export function resumsReversalChain(rows: unknown, originalAmount: unknown): {
   };
 }
 
-function latestResolution(rows: Record<string, unknown>[], disputeDigest: unknown): Record<string, unknown> | null {
+function resolutionOrder(a: Record<string, unknown>, b: Record<string, unknown>): number {
+  const left = typeof a.received_at === 'string' ? a.received_at : '';
+  const right = typeof b.received_at === 'string' ? b.received_at : '';
+  if (left !== right) return left < right ? -1 : 1;
+  return String(rowDigestOf(a) || '').localeCompare(String(rowDigestOf(b) || ''));
+}
+
+function resolutionsFor(rows: Record<string, unknown>[], disputeDigest: unknown): Record<string, unknown>[] {
   const want = canonicalHex32(disputeDigest);
-  const list = rows.filter((row) => (
+  return rows.filter((row) => (
     row?.schema === RESOLUTION_SCHEMA && canonicalHex32(row.points_to) === want
-  ));
+  )).sort(resolutionOrder);
+}
+
+function latestResolution(rows: Record<string, unknown>[], disputeDigest: unknown): Record<string, unknown> | null {
+  const list = resolutionsFor(rows, disputeDigest);
   return list.length ? list[list.length - 1] : null;
+}
+
+function resolutionConflict(rows: Record<string, unknown>[]): boolean {
+  const disputes = rows.filter((row) => row.schema === DISPUTE_SCHEMA);
+  for (const dispute of disputes) {
+    const outcomes = new Set(resolutionsFor(rows, rowDigestOf(dispute)).map((row) => String(row.resolution)));
+    if (outcomes.size > 1) return true;
+  }
+  return false;
+}
+
+function acceptanceForReceipt(rows: Record<string, unknown>[], receiptRef: unknown): Record<string, unknown> | null {
+  const want = canonicalHex32(receiptRef);
+  if (!want) return null;
+  return rows.find((row) => row.schema === ACCEPTANCE_SCHEMA && canonicalHex32(row.receipt_ref) === want) || null;
+}
+
+function samePayment(a: unknown, b: unknown): boolean {
+  const left = canonicalPaymentRef(a);
+  const right = canonicalPaymentRef(b);
+  return !!left && !!right && left.tx_hash === right.tx_hash && left.log_index === right.log_index;
 }
 
 export function evaluateAcceptanceState(
@@ -545,6 +577,8 @@ export function evaluateAcceptanceState(
     && !acceptance
     && disputes.length === 0
   ) {
+    // Matches the gateway writer: the window is closed once the chain clock
+    // reaches T, so chainTs >= paymentTs + offerWindow is timed out.
     const t = paymentTs! + offerWindow;
     if (chainTs! >= t) timedOut = true;
   }
@@ -894,8 +928,15 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
   const seenSettlement = new Set<string>();
   const livePayments = new Map<string, Awaited<ReturnType<typeof readFinalizedPayment>>>();
 
+  const boundReceipt = ctx.receipt_ref ? canonicalHex32(ctx.receipt_ref) : null;
+  if (ctx.receipt_ref && !boundReceipt) return failReport(1, 'invalid_receipt_ref', { row_count: rows.length });
+
   for (const row of rows) {
     if (!SCHEMAS.has(String(row.schema))) return failReport(1, 'invalid_row_schema', { row_count: rows.length });
+    if (boundReceipt && (row.schema === ACCEPTANCE_SCHEMA || row.schema === DISPUTE_SCHEMA || row.receipt_ref != null)
+      && canonicalHex32(row.receipt_ref) !== boundReceipt) {
+      return failReport(1, 'receipt_ref_mismatch', { row_count: rows.length });
+    }
     const attest = verifyIssuerAttestation(row, trust);
     if (!attest.ok) return failReport(1, attest.reason, { row_count: rows.length });
 
@@ -949,13 +990,31 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
         if (pointed.schema !== ACCEPTANCE_SCHEMA) return failReport(1, 'points_to_unknown', { row_count: rows.length });
         if (String(pointed.agent_id) !== String(row.agent_id)) return failReport(1, 'points_to_cross_agent', { row_count: rows.length });
         if (canonicalHex32(pointed.receipt_ref) !== canonicalHex32(row.receipt_ref)) return failReport(1, 'receipt_ref_mismatch', { row_count: rows.length });
-        const pointedPay = canonicalPaymentRef(pointed.payment_ref);
-        const disputePay = canonicalPaymentRef(row.payment_ref);
-        if (!pointedPay || !disputePay || pointedPay.tx_hash !== disputePay.tx_hash || pointedPay.log_index !== disputePay.log_index) {
+        if (!samePayment(pointed.payment_ref, row.payment_ref)) {
           return failReport(1, 'payment_ref_mismatch', { row_count: rows.length });
+        }
+        const pointedPayer = rowAuthorizer(pointed);
+        const disputePayer = rowAuthorizer(row);
+        if (!pointedPayer || !disputePayer || pointedPayer !== disputePayer) {
+          return failReport(1, 'signer_mismatch', { row_count: rows.length });
         }
       } else if (canonicalHex32(row.points_to) !== canonicalHex32(row.receipt_ref)) {
         return failReport(1, 'points_to_unknown', { row_count: rows.length });
+      }
+      const boundAcceptance = pointed && pointed.schema === ACCEPTANCE_SCHEMA
+        ? pointed
+        : acceptanceForReceipt(rows, row.receipt_ref);
+      if (boundAcceptance) {
+        if (!samePayment(boundAcceptance.payment_ref, row.payment_ref)) {
+          return failReport(1, 'payment_ref_mismatch', { row_count: rows.length });
+        }
+        const boundPayer = rowAuthorizer(boundAcceptance);
+        const disputePayer = rowAuthorizer(row);
+        if (!boundPayer || !disputePayer || boundPayer !== disputePayer) {
+          return failReport(1, 'signer_mismatch', { row_count: rows.length });
+        }
+      } else if (!canonicalPaymentRef(row.payment_ref) || !rowAuthorizer(row)) {
+        return failReport(1, !canonicalPaymentRef(row.payment_ref) ? 'invalid_payment_ref' : 'signer_mismatch', { row_count: rows.length });
       }
     } else if (row.schema === RESOLUTION_SCHEMA) {
       const dispute = findRowByDigest(rows, row.points_to);
@@ -983,11 +1042,14 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
       if (paid && paid.tx_hash === canonicalTxHash(row.tx_hash) && paid.log_index === canonicalLogIndex(row.log_index)) {
         return failReport(1, 'reversal_reuses_payment', { row_count: rows.length });
       }
-      const paidBlock = Number((acceptance.payment_block as ChainBlock | undefined)?.number ?? row.paid_block);
-      const paidIndex = Number(paid?.log_index);
-      const settledBlock = Number(row.block_number);
-      const settledIndex = Number(row.log_index);
-      if (Number.isSafeInteger(paidBlock) && Number.isSafeInteger(settledBlock)
+      const paidBlock = canonicalLogIndex((acceptance.payment_block as ChainBlock | undefined)?.number ?? row.paid_block);
+      const paidIndex = canonicalLogIndex(paid?.log_index);
+      const settledBlock = canonicalLogIndex(row.block_number);
+      const settledIndex = canonicalLogIndex(row.log_index);
+      if (offline && (paidBlock == null || paidIndex == null)) {
+        return failReport(2, 'paid_block_unknown', { row_count: rows.length });
+      }
+      if (paidBlock != null && paidIndex != null && settledBlock != null && settledIndex != null
         && !settlementAfterPayment(paidBlock, paidIndex, settledBlock, settledIndex)) {
         return failReport(1, 'reversal_before_payment', { row_count: rows.length });
       }
@@ -1007,8 +1069,9 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
         const payee = String(acceptance.payee || '').toLowerCase();
         if (!payer || live.transfer?.to !== payer) return failReport(1, 'reversal_not_bound', { row_count: rows.length });
         if (!payee || live.transfer?.from !== payee) return failReport(1, 'reversal_not_bound', { row_count: rows.length });
-        const livePaidBlock = Number((acceptance.payment_block as ChainBlock | undefined)?.number);
-        if (!settlementAfterPayment(livePaidBlock, paidIndex, live.payment_block.number, live.payment_ref.log_index)) {
+        const livePaidBlock = canonicalLogIndex((acceptance.payment_block as ChainBlock | undefined)?.number) ?? live.payment_block.number;
+        const livePaidIndex = paidIndex ?? paid?.log_index ?? null;
+        if (livePaidIndex == null || !settlementAfterPayment(livePaidBlock, livePaidIndex, live.payment_block.number, live.payment_ref.log_index)) {
           return failReport(1, 'reversal_before_payment', { row_count: rows.length });
         }
       } else {
@@ -1032,6 +1095,8 @@ async function evaluateNow(input: BuyerAcceptanceInput): Promise<BuyerAcceptance
     }
     verified.push(row);
   }
+
+  if (resolutionConflict(verified)) return failReport(1, 'resolution_conflict', { row_count: rows.length });
 
   let finalized: { number?: number; hash?: string; timestamp?: number } | null = ctx.finalized_block ?? null;
   if (!offline) {

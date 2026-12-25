@@ -355,7 +355,7 @@ export async function readFinalizedPayment(
   const codeText = String(code).toLowerCase();
   const isEoa = codeText === '0x' || codeText === '0x0' || codeText === '';
   if (!isEoa) {
-    return { ok: false, status: 400, error: 'signer_scheme_unsupported' };
+    return couldNotCheck('signer_scheme_unsupported');
   }
   const payee = lowerHex(extracted.payee || extracted.transfer?.to || '');
   return {

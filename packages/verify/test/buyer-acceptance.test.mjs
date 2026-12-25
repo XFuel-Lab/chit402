@@ -717,6 +717,8 @@ test('online payment binding checks finality, status, USDC authorization, and EO
     reader: reader({ payment: { code: '0x60016000' } }),
     ...trust(),
   });
+  assert.equal(contract.exit_code, 2);
+  assert.equal(contract.result, 'could_not_check');
   assert.equal(contract.reason, 'signer_scheme_unsupported');
 
   const rpc = await evaluate({

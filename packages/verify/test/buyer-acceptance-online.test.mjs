@@ -195,7 +195,9 @@ test('default live reader fails closed on a missing payment, hash mismatch, and 
   try {
     const got = await chain.readFinalizedPayment({ tx_hash: TX, log_index: 3 }, { rpcUrl: contract.url });
     assert.equal(got.ok, false);
-    assert.equal(got.error, 'signer_scheme_unsupported');
+    assert.equal(got.status, 502);
+    assert.equal(got.error, 'COULD_NOT_CHECK');
+    assert.equal(got.reason, 'signer_scheme_unsupported');
   } finally {
     await contract.close();
   }

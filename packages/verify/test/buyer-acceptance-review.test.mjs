@@ -166,6 +166,25 @@ async function disputeRow(pointsTo, patch = {}) {
   });
 }
 
+async function resolutionRow(pointsTo, patch = {}) {
+  const fields = {
+    points_to: pointsTo,
+    resolution: patch.resolution || 'rejected',
+    evidence_digest: '44'.repeat(32),
+    row_nonce: patch.row_nonce || '13'.repeat(32),
+  };
+  return seal({
+    schema: engine.RESOLUTION_SCHEMA,
+    agent_id: 7,
+    receipt_ref: 'aa'.repeat(32),
+    payment_ref: paymentRef(),
+    points_to: fields.points_to,
+    resolution: fields.resolution,
+    evidence_digest: fields.evidence_digest,
+    row_nonce: fields.row_nonce,
+  });
+}
+
 function reversalRow(pointsTo, patch = {}) {
   return seal({
     schema: engine.REVERSAL_SCHEMA,
@@ -416,4 +435,228 @@ test('lineage plus acceptance rows still checks the acceptance file', () => {
   const voucherOkAcceptance = runCli(['--offline', '--json', '--lineage', lineage, '--voucher-evidence', badVoucher, '--acceptance-rows', empty]);
   assert.equal(voucherOkAcceptance.status, 1, voucherOkAcceptance.stderr + voucherOkAcceptance.stdout);
   assert.equal(parseCliJson(voucherOkAcceptance).acceptance.exit_code, 0);
+});
+
+test('combined lineage and acceptance output keeps the failing reason and headline', () => {
+  const tape = JSON.parse(readFileSync(fileURLToPath(new URL('./corpus/tapes/public.json', import.meta.url)), 'utf8'));
+  const shell = JSON.parse(tape.entries['GET https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15?format=json'].body);
+  const lineage = writeTemp('lineage.json', {
+    schema: 'x402.lineage_bundle.v1',
+    bundle_version: 1,
+    root_receipt_hash: shell.inclusion.leaf_hash,
+    exported_at: '2024-06-02T00:00:00Z',
+    receipts: [{ receipt_hash: shell.inclusion.leaf_hash, receipt: shell }],
+    edges: [],
+    opaque_nodes: [],
+  });
+  const empty = writeTemp('empty.json', []);
+  const badLineage = writeTemp('bad-lineage.json', '{');
+
+  const lineageFail = runCli(['--offline', '--json', '--lineage', badLineage, '--acceptance-rows', empty]);
+  assert.equal(lineageFail.status, 1, lineageFail.stderr + lineageFail.stdout);
+  const lineageBody = parseCliJson(lineageFail);
+  assert.equal(lineageBody.exit_code, 1);
+  assert.equal(lineageBody.acceptance.exit_code, 0);
+  assert.equal(typeof lineageBody.reason, 'string');
+  assert.equal(lineageBody.reason.length > 0, true);
+  assert.equal(lineageBody.reason, lineageBody.lineage.reason);
+  assert.equal(lineageBody.lineage.result, 'invalid');
+
+  const lineageHuman = runCli(['--offline', '--lineage', badLineage, '--acceptance-rows', empty]);
+  assert.equal(lineageHuman.status, 1, lineageHuman.stderr + lineageHuman.stdout);
+  assert.equal(lineageHuman.stdout.trim().startsWith('VERIFIED'), false);
+  assert.equal(lineageHuman.stdout.trim().startsWith('INVALID'), true);
+  assert.match(lineageHuman.stdout, /Lineage: invalid/);
+  assert.match(lineageHuman.stdout, /Acceptance: VERIFIED/);
+
+  const badVoucher = writeTemp('voucher.json', '{');
+  const voucherFail = runCli(['--offline', '--json', '--lineage', lineage, '--voucher-evidence', badVoucher, '--acceptance-rows', empty]);
+  assert.equal(voucherFail.status, 1, voucherFail.stderr + voucherFail.stdout);
+  const voucherBody = parseCliJson(voucherFail);
+  assert.equal(voucherBody.exit_code, 1);
+  assert.equal(voucherBody.acceptance.exit_code, 0);
+  assert.equal(voucherBody.reason, voucherBody.voucher_evidence.reason);
+  assert.equal(typeof voucherBody.reason, 'string');
+  assert.equal(voucherBody.voucher_evidence.exit_code, 1);
+
+  const voucherHuman = runCli(['--offline', '--lineage', lineage, '--voucher-evidence', badVoucher, '--acceptance-rows', empty]);
+  assert.equal(voucherHuman.status, 1, voucherHuman.stderr + voucherHuman.stdout);
+  assert.equal(voucherHuman.stdout.trim().startsWith('VERIFIED'), false);
+  assert.equal(voucherHuman.stdout.trim().startsWith('INVALID'), true);
+  assert.match(voucherHuman.stdout, /Acceptance: VERIFIED/);
+
+  const voucherOnlyFail = runCli(['--offline', '--json', '--voucher-evidence', badVoucher, '--acceptance-rows', empty]);
+  assert.equal(voucherOnlyFail.status, 1, voucherOnlyFail.stderr + voucherOnlyFail.stdout);
+  const voucherOnlyBody = parseCliJson(voucherOnlyFail);
+  assert.equal(voucherOnlyBody.reason, voucherOnlyBody.voucher_evidence.reason);
+  assert.equal(voucherOnlyBody.acceptance.exit_code, 0);
+
+  const voucherOnlyHuman = runCli(['--offline', '--voucher-evidence', badVoucher, '--acceptance-rows', empty]);
+  assert.equal(voucherOnlyHuman.status, 1, voucherOnlyHuman.stderr + voucherOnlyHuman.stdout);
+  assert.equal(voucherOnlyHuman.stdout.trim().startsWith('INVALID'), true);
+  assert.match(voucherOnlyHuman.stdout, /Acceptance: VERIFIED/);
+});
+
+test('acceptance rows bind to the carried receipt and reject a foreign receipt ref', async () => {
+  const receiptPath = fileURLToPath(new URL('./fixtures/public/chit-1ebc5616.json', import.meta.url));
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const receiptRef = engine.receiptRefFromJws(receipt.issuer_signature.jws);
+  assert.equal(typeof receiptRef, 'string');
+  assert.equal(receiptRef.length, 64);
+
+  const foreign = await acceptanceRow({ receipt_ref: 'bb'.repeat(32) });
+  const mismatched = await verify([foreign], { receipt_ref: receiptRef });
+  assert.equal(mismatched.exit_code, 1);
+  assert.equal(mismatched.reason, 'receipt_ref_mismatch');
+
+  const matched = await acceptanceRow({ receipt_ref: receiptRef });
+  const bound = await verify([matched], { receipt_ref: receiptRef });
+  assert.equal(bound.exit_code, 0, JSON.stringify(bound));
+
+  const foreignFile = writeTemp('foreign.json', [foreign]);
+  const cliMismatch = runCli([receiptPath, '--offline', '--json', '--acceptance-rows', foreignFile]);
+  assert.equal(cliMismatch.status, 1, cliMismatch.stderr + cliMismatch.stdout);
+  const mismatchBody = parseCliJson(cliMismatch);
+  assert.equal(mismatchBody.acceptance.reason, 'receipt_ref_mismatch');
+  assert.equal(mismatchBody.exit_code, 1);
+  assert.equal(mismatchBody.result, 'invalid');
+
+  const holder = fileURLToPath(new URL('./offline-data/v13-holder.json', import.meta.url));
+  const rowFile = writeTemp('row.json', [await acceptanceRow()]);
+  const missingJws = runCli([holder, '--offline', '--json', '--acceptance-rows', rowFile]);
+  assert.equal(missingJws.status, 1, missingJws.stderr + missingJws.stdout);
+  assert.equal(parseCliJson(missingJws).acceptance.reason, 'receipt_jws_required');
+
+  const empty = writeTemp('empty.json', []);
+  const emptyOk = runCli([holder, '--offline', '--json', '--acceptance-rows', empty]);
+  assert.equal(parseCliJson(emptyOk).acceptance.exit_code, 0);
+  assert.equal(parseCliJson(emptyOk).acceptance.reason, null);
+});
+
+test('a dispute aimed at the receipt still binds payment and payer', async () => {
+  const accepted = await acceptanceRow();
+  const other = new Wallet(`0x${'88'.repeat(32)}`);
+  const foreignFields = {
+    receipt_ref: 'aa'.repeat(32),
+    payment_ref: paymentRef(),
+    points_to: 'aa'.repeat(32),
+    reason: 'wrong_model',
+    row_nonce: '71'.repeat(32),
+  };
+  const foreignSig = await other.signTypedData(engine.DISPUTE_DOMAIN, engine.DISPUTE_TYPES, engine.disputeTypedMessage(foreignFields));
+  const foreign = seal({
+    schema: engine.DISPUTE_SCHEMA,
+    agent_id: 7,
+    receipt_ref: foreignFields.receipt_ref,
+    payment_ref: foreignFields.payment_ref,
+    points_to: foreignFields.points_to,
+    reason: foreignFields.reason,
+    row_nonce: foreignFields.row_nonce,
+    signer: other.address.toLowerCase(),
+    buyer_sig: foreignSig,
+    authorizationKey: {
+      chainId: 8453,
+      token: USDC,
+      authorizer: other.address.toLowerCase(),
+      nonce: AUTH_NONCE,
+    },
+  });
+  const stolen = await verify([accepted, foreign]);
+  assert.equal(stolen.exit_code, 1);
+  assert.equal(stolen.reason, 'signer_mismatch');
+
+  const otherPay = await disputeRow('aa'.repeat(32), {
+    payment_ref: paymentRef(TX2, 3),
+    row_nonce: '72'.repeat(32),
+  });
+  const wrongPay = await verify([accepted, otherPay]);
+  assert.equal(wrongPay.exit_code, 1);
+  assert.equal(wrongPay.reason, 'payment_ref_mismatch');
+
+  const honest = await disputeRow('aa'.repeat(32), { row_nonce: '73'.repeat(32) });
+  const disputed = await verify([accepted, honest]);
+  assert.equal(disputed.exit_code, 0, JSON.stringify(disputed));
+  assert.equal(disputed.evaluations[0].state, 'disputed');
+});
+
+test('conflicting resolutions are rejected in either file order', async () => {
+  const accepted = await acceptanceRow();
+  const dispute = await disputeRow(accepted.row_digest);
+  const rejected = await resolutionRow(dispute.row_digest, { resolution: 'rejected', row_nonce: '81'.repeat(32) });
+  const upheld = await resolutionRow(dispute.row_digest, { resolution: 'upheld', row_nonce: '82'.repeat(32) });
+  const first = await verify([accepted, dispute, upheld, rejected]);
+  const second = await verify([accepted, dispute, rejected, upheld]);
+  assert.equal(first.exit_code, 1);
+  assert.equal(second.exit_code, 1);
+  assert.equal(first.reason, 'resolution_conflict');
+  assert.equal(second.reason, first.reason);
+  assert.deepEqual(first.evaluations, second.evaluations);
+});
+
+test('offline reversal without a paid block is could not check', async () => {
+  const accepted = await acceptanceRow();
+  const bare = { ...accepted };
+  delete bare.payment_block;
+  const resealed = seal(bare);
+  const rev = reversalRow(resealed.row_digest);
+  const got = await verify([resealed, rev]);
+  assert.equal(got.exit_code, 2);
+  assert.equal(got.result, 'could_not_check');
+  assert.equal(got.reason, 'paid_block_unknown');
+});
+
+test('timeout matches the gateway boundary at T and stays false before T', () => {
+  const atT = engine.evaluateAcceptanceState([], {
+    offer_window_s: 60,
+    payment_block: { timestamp: 1000 },
+    finalized_block: { number: 200, hash: FINAL_HASH, timestamp: 1060 },
+  });
+  assert.equal(atT.timeout_at, 1060);
+  assert.equal(atT.timed_out_released, true);
+  assert.equal(atT.accepted, false);
+  assert.equal(atT.state, 'timed_out_released');
+
+  const beforeT = engine.evaluateAcceptanceState([], {
+    offer_window_s: 60,
+    payment_block: { timestamp: 1000 },
+    finalized_block: { number: 200, hash: FINAL_HASH, timestamp: 1059 },
+  });
+  assert.equal(beforeT.timed_out_released, false);
+  assert.equal(beforeT.accepted, false);
+  assert.equal(beforeT.state, 'unaccepted');
+});
+
+test('a bad acceptance file leaves the receipt checks intact and aligns result with exit code', () => {
+  const receiptPath = fileURLToPath(new URL('./fixtures/public/chit-1ebc5616.json', import.meta.url));
+  const alone = runCli([receiptPath, '--offline', '--json']);
+  const aloneBody = parseCliJson(alone);
+  assert.equal(alone.status, aloneBody.exit_code);
+  assert.equal(typeof aloneBody.result, 'string');
+  assert.equal(aloneBody.checks && typeof aloneBody.checks, 'object');
+
+  const bad = writeTemp('bad-acceptance.json', '{');
+  const combined = runCli([receiptPath, '--offline', '--json', '--acceptance-rows', bad]);
+  assert.equal(combined.status, 1, combined.stderr + combined.stdout);
+  const body = parseCliJson(combined);
+  assert.equal(body.exit_code, 1);
+  assert.equal(body.result, 'invalid');
+  assert.equal(body.acceptance.exit_code, 1);
+  assert.equal(body.acceptance.result, 'invalid');
+  assert.equal(body.reason, body.acceptance.reason);
+  assert.deepEqual(body.checks, aloneBody.checks);
+  assert.equal(body.signature_valid, aloneBody.signature_valid);
+
+  const human = runCli([receiptPath, '--offline', '--acceptance-rows', bad]);
+  assert.equal(human.status, 1, human.stderr + human.stdout);
+  assert.equal(human.stdout.trim().startsWith('VERIFIED'), false);
+  assert.equal(human.stdout.includes('INVALID'), true);
+
+  const empty = writeTemp('empty-acceptance.json', []);
+  const kept = runCli([receiptPath, '--offline', '--json', '--acceptance-rows', empty]);
+  const keptBody = parseCliJson(kept);
+  assert.equal(kept.status, alone.status);
+  assert.equal(keptBody.exit_code, aloneBody.exit_code);
+  assert.equal(keptBody.result, aloneBody.result);
+  assert.equal(keptBody.acceptance.exit_code, 0);
+  assert.deepEqual(keptBody.checks, aloneBody.checks);
 });
