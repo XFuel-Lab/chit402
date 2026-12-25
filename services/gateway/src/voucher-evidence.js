@@ -446,6 +446,15 @@ export function decideVoucherClaimAppend(existing, normalized, fields = {}) {
     return fail(400, 'decreasing_cumulative_amount');
   }
 
+  const binding = recordedChannelBinding(rows, candidate.network, candidate.channel_id);
+  if (binding) {
+    const recipient = canonicalRecipient(candidate.recipient, candidate.network);
+    const asset = canonicalAsset(candidate.asset, candidate.network);
+    if (!recipient || recipient !== binding.recipient || !asset || asset !== binding.asset) {
+      return fail(409, 'voucher_channel_conflict');
+    }
+  }
+
   for (const row of rows) {
     if (row?.kind !== 'voucher_claim') continue;
     if (row.network !== candidate.network) continue;
@@ -456,7 +465,37 @@ export function decideVoucherClaimAppend(existing, normalized, fields = {}) {
     }
     return fail(409, 'voucher_channel_conflict');
   }
+
+  const priorPending = channelPendingAmount(rows, candidate.network, candidate.channel_id);
+  const nextPending = candidate.charged_cumulative_amount || candidate.signed_max_claimable;
+  if (priorPending != null && BigInt(nextPending) < BigInt(priorPending)) {
+    return fail(400, candidate.charged_cumulative_amount
+      ? 'decreasing_charged_cumulative_amount'
+      : 'decreasing_cumulative_amount');
+  }
   return { ok: true, idempotent: false };
+}
+
+function claimPendingAmount(row) {
+  const ceiling = canonicalAmount(row?.signed_max_claimable);
+  if (!ceiling) return null;
+  const charged = row?.charged_cumulative_amount != null
+    ? canonicalAmount(row.charged_cumulative_amount)
+    : null;
+  return charged || ceiling;
+}
+
+function channelPendingAmount(rows, network, channelId) {
+  let pending = null;
+  if (!Array.isArray(rows)) return pending;
+  for (const row of rows) {
+    if (row?.kind !== 'voucher_claim') continue;
+    if (row.network !== network || row.channel_id !== channelId) continue;
+    const amount = claimPendingAmount(row);
+    if (!amount) continue;
+    if (pending == null || BigInt(amount) > BigInt(pending)) pending = amount;
+  }
+  return pending;
 }
 
 export function decideSweepAppend(existing, candidate) {
@@ -557,29 +596,32 @@ export function latestPendingByChannel(rows) {
     const key = `${row.network}|${row.channel_id}`;
     const ceiling = canonicalAmount(row.signed_max_claimable);
     if (!ceiling) continue;
+    const pending = claimPendingAmount(row);
+    if (!pending) continue;
     const prev = latest.get(key);
-    if (prev != null && BigInt(ceiling) < BigInt(prev.ceiling)) continue;
-    const charged = row.charged_cumulative_amount != null
-      ? canonicalAmount(row.charged_cumulative_amount)
-      : null;
-    latest.set(key, { ceiling, pending: charged || ceiling });
+    if (!prev) {
+      latest.set(key, { ceiling, pending });
+      continue;
+    }
+    latest.set(key, {
+      ceiling: BigInt(ceiling) > BigInt(prev.ceiling) ? ceiling : prev.ceiling,
+      pending: BigInt(pending) > BigInt(prev.pending) ? pending : prev.pending,
+    });
   }
   return latest;
 }
 
 export function recordedChannelBinding(rows, network, channelId) {
-  let found = null;
   if (!Array.isArray(rows)) return null;
   for (const row of rows) {
     if (row?.kind !== 'voucher_claim') continue;
     if (row.network !== network || row.channel_id !== channelId) continue;
-    found = row;
+    const recipient = canonicalRecipient(row.recipient, network);
+    const asset = canonicalAsset(row.asset, network);
+    if (!recipient || !asset) continue;
+    return { recipient, asset };
   }
-  if (!found) return null;
-  const recipient = canonicalRecipient(found.recipient, network);
-  const asset = canonicalAsset(found.asset, network);
-  if (!recipient || !asset) return null;
-  return { recipient, asset };
+  return null;
 }
 
 /**

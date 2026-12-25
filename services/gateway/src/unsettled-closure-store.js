@@ -100,7 +100,26 @@ function attemptOf(row) {
 }
 
 function sameClosureRow(left, right) {
-  const keys = ['schema', 'closure_id', 'agent_id', 'close_method', 'state', 'attempt_ref', 'supersedes', 'reason'];
+  if (attemptOf(left) !== attemptOf(right)) return false;
+  const keys = [
+    'schema',
+    'closure_id',
+    'agent_id',
+    'close_method',
+    'state',
+    'closed',
+    'expiry_applies',
+    'supersedes',
+    'reason',
+    'authorization',
+    'boundary',
+    'consuming_evidence',
+    'signed_domain',
+    'read_domain',
+    'nonce_bit',
+    'nonce_account_value',
+    'receipt_ref',
+  ];
   return keys.every((key) => JSON.stringify(left?.[key] ?? null) === JSON.stringify(right?.[key] ?? null));
 }
 

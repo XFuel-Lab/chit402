@@ -273,6 +273,30 @@ test('pending total uses charged cumulative and payout hash case does not double
   }));
   assert.equal(evidence.decideVoucherClaimAppend([row], lower).error, 'decreasing_cumulative_amount');
 
+  const higherCeiling = evidence.normalizeVoucherCommitment(claimInput({
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '3000' },
+    chargedCumulativeAmount: '100',
+  }));
+  assert.equal(
+    evidence.decideVoucherClaimAppend([row], higherCeiling, { charged_cumulative_amount: '100' }).error,
+    'decreasing_charged_cumulative_amount',
+  );
+  const rebound = evidence.normalizeVoucherCommitment(claimInput({
+    recipient: OTHER,
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '3000' },
+    chargedCumulativeAmount: '1600',
+  }));
+  assert.equal(rebound.ok, true);
+  assert.equal(
+    evidence.decideVoucherClaimAppend([row], rebound, { charged_cumulative_amount: '1600' }).error,
+    'voucher_channel_conflict',
+  );
+  const raised = evidence.normalizeVoucherCommitment(claimInput({
+    channelState: { channelId: CHANNEL, signedMaxClaimable: '3000' },
+    chargedCumulativeAmount: '1600',
+  }));
+  assert.equal(evidence.decideVoucherClaimAppend([row], raised, { charged_cumulative_amount: '1600' }).ok, true);
+
   const sweepRow = evidence.buildChannelSweepRow({
     agentId: 1,
     network: 'base',
@@ -333,6 +357,27 @@ test('closure store rejects duplicate ids, bad attempt refs, and forked supersed
     closed: false,
   }), opts);
   assert.equal(same.idempotent, true);
+  const authReplay = closureStore.appendUnsettledClosureRow(closureRow({
+    closure_id: 'obj-1',
+    attempt_ref: objectRef,
+    state: 'open',
+    closed: false,
+    authorization: { auth_nonce: `0x${'22'.repeat(32)}` },
+  }), opts);
+  assert.equal(authReplay.status, 409);
+  assert.equal(authReplay.error, 'closure_id_conflict');
+  const boundaryReplay = closureStore.appendUnsettledClosureRow(closureRow({
+    closure_id: 'obj-1',
+    attempt_ref: objectRef,
+    state: 'open',
+    closed: false,
+    boundary: {
+      field: 'validBefore',
+      comparison: 'finalized_block_timestamp >= validBefore',
+      value: '9',
+    },
+  }), opts);
+  assert.equal(boundaryReplay.status, 409);
   const dup = closureStore.appendUnsettledClosureRow(closureRow({
     closure_id: 'obj-1',
     attempt_ref: objectRef,
@@ -1587,8 +1632,13 @@ test('mutation survivors stay pinned across stores, normalizers, and sweep branc
     { kind: 'voucher_claim', network: 'eip155:8453', channel_id: CHANNEL, signed_max_claimable: '2000', charged_cumulative_amount: '500', recipient: PAY_TO, asset: USDC },
     { kind: 'voucher_claim', network: 'eip155:8453', channel_id: CHANNEL_B, signed_max_claimable: '900', recipient: OTHER, asset: USDC },
   ];
-  assert.equal(evidence.voucherPendingTotal(laterCharge), '1400');
+  assert.equal(evidence.voucherPendingTotal(laterCharge), '2900');
   assert.equal(evidence.recordedChannelBinding(laterCharge, 'eip155:8453', CHANNEL).recipient, PAY_TO);
+  const reboundRows = [
+    { kind: 'voucher_claim', network: 'eip155:8453', channel_id: CHANNEL, signed_max_claimable: '2000', recipient: PAY_TO, asset: USDC },
+    { kind: 'voucher_claim', network: 'eip155:8453', channel_id: CHANNEL, signed_max_claimable: '3000', recipient: OTHER, asset: USDC },
+  ];
+  assert.equal(evidence.recordedChannelBinding(reboundRows, 'eip155:8453', CHANNEL).recipient, PAY_TO);
   assert.equal(evidence.recordedChannelBinding(laterCharge, 'eip155:8453', CHANNEL_B).recipient, OTHER);
 
   const projected = evidence.projectVoucherRowForBook({

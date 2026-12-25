@@ -894,8 +894,14 @@ export function projectClosureRowForBook(row) {
 }
 
 function namedAttempt(row) {
-  if (typeof row?.attempt_ref === 'string' && row.attempt_ref.trim() !== '') return row.attempt_ref.trim();
-  if (typeof row?.attempt_id === 'string' && row.attempt_id.trim() !== '') return row.attempt_id.trim();
+  const ref = row?.attempt_ref;
+  if (typeof ref === 'string' && ref.trim() !== '') return `s:${ref.trim()}`;
+  if (ref && typeof ref === 'object' && !Array.isArray(ref)) {
+    const kind = typeof ref.kind === 'string' ? ref.kind.trim() : '';
+    const pending = typeof ref.pending_id === 'string' ? ref.pending_id.trim() : '';
+    if (kind && pending) return `o:${JSON.stringify({ kind, pending_id: pending })}`;
+  }
+  if (typeof row?.attempt_id === 'string' && row.attempt_id.trim() !== '') return `s:${row.attempt_id.trim()}`;
   return null;
 }
 
