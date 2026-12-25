@@ -60,10 +60,7 @@ const SOLANA_NONCE_BOUNDARY = 'nonce_account_value == signed_nonce';
  * Default-OFF. On only when the trimmed env value is exactly `"true"` or `"1"`.
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
  */
-export function unsettledClosureEnabled(env = process.env) {
-  const value = String(env?.CHIT_UNSETTLED_CLOSURE_ENABLED || '').trim();
-  return value === 'true' || value === '1';
-}
+export { unsettledClosureEnabled } from './x402-flags.js';
 
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
@@ -897,8 +894,14 @@ export function projectClosureRowForBook(row) {
 }
 
 function namedAttempt(row) {
-  if (typeof row?.attempt_ref === 'string' && row.attempt_ref.trim() !== '') return row.attempt_ref.trim();
-  if (typeof row?.attempt_id === 'string' && row.attempt_id.trim() !== '') return row.attempt_id.trim();
+  const ref = row?.attempt_ref;
+  if (typeof ref === 'string' && ref.trim() !== '') return `s:${ref.trim()}`;
+  if (ref && typeof ref === 'object' && !Array.isArray(ref)) {
+    const kind = typeof ref.kind === 'string' ? ref.kind.trim() : '';
+    const pending = typeof ref.pending_id === 'string' ? ref.pending_id.trim() : '';
+    if (kind && pending) return `o:${JSON.stringify({ kind, pending_id: pending })}`;
+  }
+  if (typeof row?.attempt_id === 'string' && row.attempt_id.trim() !== '') return `s:${row.attempt_id.trim()}`;
   return null;
 }
 

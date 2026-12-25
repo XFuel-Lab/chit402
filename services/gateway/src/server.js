@@ -189,6 +189,53 @@ import {
 } from './lineage-sidecar.js';
 import { scheduleIdentityReads } from './identity-runner.js';
 import { privateNoStore } from './private-read.js';
+import {
+  voucherChannelEvidenceEnabled,
+  normalizeVoucherCommitment,
+  decideVoucherClaimAppend,
+  decideSweepAppend,
+  buildVoucherClaimRow,
+  buildChannelSweepRow,
+  projectVoucherBookFields,
+  voucherErrorBody,
+  canonicalNetwork,
+  canonicalChannelId,
+  canonicalAmount,
+  canonicalPayoutTx,
+  canonicalRecipient,
+  lastSweptWatermark,
+  recordedChannelBinding,
+} from './voucher-evidence.js';
+import {
+  readVoucherEvidenceRows,
+  appendVoucherEvidenceRow,
+  appendVoucherEvidenceRows,
+} from './voucher-evidence-store.js';
+import { checkVoucherSweep, sweepHttpStatus } from './voucher-sweep-check.js';
+import {
+  unsettledClosureEnabled,
+  evaluateUnsettledClosure,
+  SCHEMA_ID as UNSETTLED_CLOSURE_SCHEMA,
+} from './unsettled-closure.js';
+import {
+  readUnsettledClosureRows,
+  appendUnsettledClosureRow,
+  projectUnsettledBookFields,
+} from './unsettled-closure-store.js';
+import {
+  buyerAcceptanceEnabled,
+  canonicalAgentId as canonicalAcceptanceAgentId,
+  publicErrorBody,
+} from './buyer-acceptance.js';
+import {
+  writeAcceptance,
+  writeDispute,
+  writeResolution,
+  writeReversal,
+  readAcceptanceView,
+  attachAcceptanceBookFields,
+  acceptanceFailureStatus,
+} from './buyer-acceptance-api.js';
 import { coverageForLedger } from './export-coverage.js';
 import { isMcpHttpPath, mcpHttpEnabled, mountMcpHttp } from './mcp-http.js';
 import {
@@ -5549,11 +5596,76 @@ export async function createApp(options = {}) {
         if (result.status === 401) return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
         return res.status(result.status).end();
       }
-      return res.status(result.status).json(result.body);
+      return res.status(result.status).json(await attachBookSideFields(req.params.agent_id, result.body));
     } catch (err) {
+      const failed = sendAcceptanceAttachFailure(res, err);
+      if (failed) return failed;
       logger.error({ err, reqId: req.id }, 'agent book error');
       return res.status(403).end();
     }
+  }
+
+  function bookSideStoreOpts() {
+    return {
+      env: process.env,
+      ledgerDir: usageSettled.dir || agentsDir || null,
+    };
+  }
+
+  async function attachBookSideFields(agentId, body) {
+    if (!body || typeof body !== 'object') return body;
+    const voucherOn = voucherChannelEvidenceEnabled(process.env);
+    const closureOn = unsettledClosureEnabled(process.env);
+    const acceptanceOn = buyerAcceptanceEnabled(process.env);
+    if (!voucherOn && !closureOn && !acceptanceOn) return body;
+    const next = { ...body };
+    if (voucherOn) {
+      Object.assign(next, projectVoucherBookFields(readVoucherEvidenceRows(agentId, bookSideStoreOpts())));
+    }
+    if (closureOn) {
+      Object.assign(next, projectUnsettledBookFields(readUnsettledClosureRows({
+        ...bookSideStoreOpts(),
+        agentId,
+      })));
+    }
+    if (acceptanceOn) {
+      const attached = await attachAcceptanceBookFields(agentId, next, {
+        ...bookSideStoreOpts(),
+        reader: app.locals.buyerAcceptanceChainReader,
+      });
+      if (!attached.ok) {
+        const err = new Error(attached.error || 'COULD_NOT_CHECK');
+        err.status = attached.status || 502;
+        err.publicBody = publicErrorBody(attached.error || 'COULD_NOT_CHECK');
+        throw err;
+      }
+      return attached.body;
+    }
+    return next;
+  }
+
+  function sendAcceptanceAttachFailure(res, err) {
+    if (err && err.publicBody) {
+      return res.status(err.status || 502).json(err.publicBody);
+    }
+    return null;
+  }
+
+  function gateBookWrite(req, res) {
+    const claim = claimFromRequest(req);
+    const session = claim.session;
+    const proof = claim.proof;
+    if (!session && !proof) {
+      sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
+      return null;
+    }
+    const id = Number(req.params.agent_id);
+    const checked = verifyBook({ agentId: id, window: 50, session, proof });
+    if (!checked || checked.checked !== true || checked.valid !== true) {
+      res.status(403).end();
+      return null;
+    }
+    return { id, claim };
   }
 
   app.get('/v1/agents/:agent_id/book', privateNoStore(), sendAgentBook);
@@ -5896,7 +6008,7 @@ export async function createApp(options = {}) {
           res.set('Cache-Control', 'private, no-store');
           res.vary('X-XFuel-Session');
           res.vary('X-XFuel-Book-Proof');
-          return res.json(packed);
+          return res.json(await attachBookSideFields(req.params.agent_id, packed));
         }
       }
       res.type(result.contentType);
@@ -5904,10 +6016,12 @@ export async function createApp(options = {}) {
         res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
       }
       if (typeof result.body === 'object') {
-        return res.json(result.body);
+        return res.json(await attachBookSideFields(req.params.agent_id, result.body));
       }
       return res.send(result.body);
     } catch (err) {
+      const failed = sendAcceptanceAttachFailure(res, err);
+      if (failed) return failed;
       return sendPublicInternal(res, err, 'book export get error', 'book_export_failed', req);
     }
   });
@@ -5962,11 +6076,363 @@ export async function createApp(options = {}) {
         res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
       }
       if (typeof result.body === 'object') {
-        return res.json(result.body);
+        return res.json(await attachBookSideFields(req.params.agent_id, result.body));
       }
       return res.send(result.body);
     } catch (err) {
+      const failed = sendAcceptanceAttachFailure(res, err);
+      if (failed) return failed;
       return sendPublicInternal(res, err, 'book export post error', 'book_export_failed', req);
+    }
+  });
+
+  function voucherFlagOff(req, res, next) {
+    if (!voucherChannelEvidenceEnabled(process.env)) return next('route');
+    return privateNoStore()(req, res, next);
+  }
+
+  function closureFlagOff(req, res, next) {
+    if (!unsettledClosureEnabled(process.env)) return next('route');
+    return privateNoStore()(req, res, next);
+  }
+
+  app.post('/v1/agents/:agent_id/book/vouchers', voucherFlagOff, async (req, res) => {
+    try {
+      if (!voucherChannelEvidenceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateBookWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const normalized = normalizeVoucherCommitment(body);
+      if (!normalized.ok) {
+        return res.status(normalized.status).json(voucherErrorBody(normalized.error));
+      }
+      const existing = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      const charged = normalized.charged_cumulative_amount;
+      const decision = decideVoucherClaimAppend(existing, normalized, {
+        charged_cumulative_amount: charged,
+      });
+      if (!decision.ok) {
+        return res.status(decision.status).json(voucherErrorBody(decision.error));
+      }
+      if (decision.idempotent) {
+        return res.status(200).json({
+          ok: true,
+          idempotent: true,
+          voucher_pending_total: projectVoucherBookFields(existing).voucher_pending_total,
+        });
+      }
+      const row = buildVoucherClaimRow({
+        agentId: gated.id,
+        normalized,
+        chargedCumulativeAmount: charged,
+      });
+      const appended = appendVoucherEvidenceRow(gated.id, row, bookSideStoreOpts());
+      if (!appended.ok) return res.status(appended.status).json({ error: appended.error });
+      const after = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      return res.status(200).json({
+        ok: true,
+        idempotent: false,
+        voucher_pending_total: projectVoucherBookFields(after).voucher_pending_total,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'POST book/vouchers error', 'voucher_submit_failed', req);
+    }
+  });
+
+  app.post('/v1/agents/:agent_id/book/vouchers/sweep', voucherFlagOff, async (req, res) => {
+    try {
+      if (!voucherChannelEvidenceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateBookWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const network = canonicalNetwork(body.network);
+      if (!network) return res.status(400).json(voucherErrorBody('voucher_network_required'));
+      const channelsIn = Array.isArray(body.channels) ? body.channels : [];
+      const channels = [];
+      for (const channel of channelsIn) {
+        const channelId = canonicalChannelId(channel?.channel_id ?? channel?.channelId, network);
+        const before = canonicalAmount(channel?.claimed_watermark_before ?? channel?.claimedWatermarkBefore);
+        const after = canonicalAmount(channel?.claimed_watermark_after ?? channel?.claimedWatermarkAfter);
+        if (!channelId || !before || !after || BigInt(after) < BigInt(before)) {
+          return res.status(400).json(voucherErrorBody('channel_delta_invalid'));
+        }
+        channels.push({
+          channel_id: channelId,
+          claimed_watermark_before: before,
+          claimed_watermark_after: after,
+          settled_delta: (BigInt(after) - BigInt(before)).toString(),
+        });
+      }
+      const payoutTx = canonicalPayoutTx(body.payout_tx ?? body.payoutTx ?? body.transaction, network);
+      if (!payoutTx) return res.status(400).json(voucherErrorBody('payout_tx_required'));
+      const existingBefore = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      let boundRecipient = null;
+      let boundAsset = null;
+      for (const channel of channels) {
+        const binding = recordedChannelBinding(existingBefore, network, channel.channel_id);
+        if (!binding) return res.status(400).json(voucherErrorBody('channel_claim_required'));
+        if (boundRecipient && boundRecipient !== binding.recipient) {
+          return res.status(400).json(voucherErrorBody('recipient_mismatch'));
+        }
+        if (boundAsset && boundAsset !== binding.asset) {
+          return res.status(400).json(voucherErrorBody('asset_mismatch'));
+        }
+        boundRecipient = binding.recipient;
+        boundAsset = binding.asset;
+      }
+      const callerRecipient = body.expected_recipient ?? body.expectedRecipient ?? body.pay_to;
+      if (callerRecipient != null) {
+        const named = canonicalRecipient(callerRecipient, network);
+        if (!named || named !== boundRecipient) {
+          return res.status(400).json(voucherErrorBody('recipient_mismatch'));
+        }
+      }
+      const check = await checkVoucherSweep({
+        network,
+        payout_tx: payoutTx,
+        expected_recipient: boundRecipient,
+        asset: boundAsset,
+        channels,
+      }, { reader: req.app?.locals?.voucherSweepReader });
+      if (check.status !== 'pass') {
+        const status = sweepHttpStatus(check);
+        const error = check.status === 'could_not_check' ? 'COULD_NOT_CHECK' : (check.reason || 'sweep_failed');
+        return res.status(status).json({ error, status: check.status });
+      }
+      const existing = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      const pending = [];
+      let appendedAny = false;
+      for (const channel of check.channels || channels) {
+        const candidate = buildChannelSweepRow({
+          agentId: gated.id,
+          network,
+          channelId: channel.channel_id,
+          payoutTx,
+          settledDelta: channel.settled_delta,
+          claimedWatermarkBefore: channel.claimed_watermark_before,
+          claimedWatermarkAfter: channel.claimed_watermark_after,
+        });
+        const decision = decideSweepAppend(existing, candidate);
+        if (!decision.ok) {
+          return res.status(decision.status).json(voucherErrorBody(decision.error));
+        }
+        if (decision.idempotent) continue;
+        if (candidate.claimed_watermark_before !== lastSweptWatermark(existing, network, candidate.channel_id)) {
+          return res.status(400).json(voucherErrorBody('channel_delta_invalid'));
+        }
+        pending.push(candidate);
+        existing.push(candidate);
+        appendedAny = true;
+      }
+      if (pending.length > 0) {
+        const appended = appendVoucherEvidenceRows(gated.id, pending, bookSideStoreOpts());
+        if (!appended.ok) return res.status(appended.status).json({ error: appended.error });
+      }
+      const afterRows = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      return res.status(200).json({
+        ok: true,
+        idempotent: !appendedAny,
+        voucher_pending_total: projectVoucherBookFields(afterRows).voucher_pending_total,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'POST book/vouchers/sweep error', 'voucher_sweep_failed', req);
+    }
+  });
+
+  app.post('/v1/agents/:agent_id/book/unsettled-closure', closureFlagOff, async (req, res) => {
+    try {
+      if (!unsettledClosureEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateBookWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      if (typeof body.close_method !== 'string' || body.close_method.trim() === '') {
+        return res.status(400).json({ error: 'close_method_required' });
+      }
+      const evaluated = evaluateUnsettledClosure(body);
+      const closureId = typeof body.closure_id === 'string' && body.closure_id.trim() !== ''
+        ? body.closure_id.trim()
+        : crypto.randomBytes(16).toString('hex');
+      const row = {
+        schema: UNSETTLED_CLOSURE_SCHEMA,
+        closure_id: closureId,
+        agent_id: gated.id,
+        close_method: evaluated.close_method,
+        state: evaluated.state,
+        closed: evaluated.closed,
+        expiry_applies: evaluated.expiry_applies,
+        boundary: evaluated.boundary || {
+          field: 'unchecked',
+          comparison: String(evaluated.reason || 'could_not_be_checked'),
+          value: '0',
+        },
+        reason: body.supersedes ? (body.reason || evaluated.reason) : evaluated.reason,
+        consuming_evidence: evaluated.consuming_evidence,
+        authorization: body.authorization,
+        signed_domain: body.signed_domain || body.domain,
+        read_domain: body.read_domain,
+        nonce_bit: body.nonce_bit,
+        attempt_ref: body.attempt_ref || body.attempt_id || null,
+        receipt_ref: body.receipt_ref || null,
+        recorded_at: new Date().toISOString(),
+      };
+      if (evaluated.nonce_account_value !== undefined) {
+        row.nonce_account_value = evaluated.nonce_account_value;
+      }
+      if (typeof body.supersedes === 'string' && body.supersedes.trim() !== '') {
+        row.supersedes = body.supersedes.trim();
+        if (typeof row.reason !== 'string' || row.reason.trim() === '') {
+          return res.status(400).json({ error: 'correction_reason_required' });
+        }
+      }
+      const appended = appendUnsettledClosureRow(row, bookSideStoreOpts());
+      if (!appended.ok) {
+        return res.status(appended.status).json({
+          error: appended.error,
+          ...(appended.errors ? { errors: appended.errors } : {}),
+        });
+      }
+      return res.status(200).json({
+        ok: true,
+        idempotent: appended.idempotent === true,
+        row: projectUnsettledBookFields([appended.row || row]).unsettled_rows[0],
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'POST book/unsettled-closure error', 'unsettled_closure_failed', req);
+    }
+  });
+
+  function acceptanceFlagOff(req, res, next) {
+    if (!buyerAcceptanceEnabled(process.env)) return next('route');
+    return privateNoStore()(req, res, next);
+  }
+
+  function acceptanceStoreOpts(req) {
+    return {
+      ...bookSideStoreOpts(),
+      reader: req.app?.locals?.buyerAcceptanceChainReader,
+    };
+  }
+
+  function gateAcceptanceWrite(req, res) {
+    if (!canonicalAcceptanceAgentId(String(req.params.agent_id))) {
+      res.status(400).json({ error: 'invalid_agent_id' });
+      return null;
+    }
+    return gateBookWrite(req, res);
+  }
+
+  async function sendAcceptanceWrite(req, res, writer, failCode) {
+    try {
+      if (!buyerAcceptanceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateAcceptanceWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const written = await writer(gated.id, body, acceptanceStoreOpts(req));
+      if (!written.ok) {
+        return res.status(acceptanceFailureStatus(written)).json(publicErrorBody(written.error));
+      }
+      return res.status(200).json({
+        ok: true,
+        idempotent: written.idempotent === true,
+        row: written.row,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, `POST book/acceptance error`, failCode, req);
+    }
+  }
+
+  app.post('/v1/agents/:agent_id/book/acceptance', acceptanceFlagOff, (req, res) => (
+    sendAcceptanceWrite(req, res, writeAcceptance, 'buyer_acceptance_failed')
+  ));
+  app.post('/v1/agents/:agent_id/book/acceptance/dispute', acceptanceFlagOff, (req, res) => (
+    sendAcceptanceWrite(req, res, writeDispute, 'buyer_dispute_failed')
+  ));
+  function acceptanceOpsToken(env = process.env) {
+    const raw = env.OPS_ADMIN_TOKEN;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+  }
+
+  function extractAcceptanceOpsToken(req) {
+    const auth = req.headers?.authorization;
+    if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return '';
+    return auth.slice(7).trim();
+  }
+
+  function gateAcceptanceIssuerWrite(req, res) {
+    if (!canonicalAcceptanceAgentId(String(req.params.agent_id))) {
+      res.status(400).json({ error: 'invalid_agent_id' });
+      return null;
+    }
+    const expected = acceptanceOpsToken(process.env);
+    const got = extractAcceptanceOpsToken(req);
+    if (!expected || !got) {
+      res.status(401).json({ error: 'unauthorized' });
+      return null;
+    }
+    const a = Buffer.from(got);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(403).json({ error: 'forbidden' });
+      return null;
+    }
+    return { id: Number(req.params.agent_id) };
+  }
+
+  async function sendAcceptanceIssuerWrite(req, res, writer, failCode) {
+    try {
+      if (!buyerAcceptanceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateAcceptanceIssuerWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const written = await writer(gated.id, body, acceptanceStoreOpts(req));
+      if (!written.ok) {
+        return res.status(acceptanceFailureStatus(written)).json(publicErrorBody(written.error));
+      }
+      return res.status(200).json({
+        ok: true,
+        idempotent: written.idempotent === true,
+        row: written.row,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'POST book/acceptance issuer error', failCode, req);
+    }
+  }
+
+  app.post('/v1/agents/:agent_id/book/acceptance/resolution', acceptanceFlagOff, (req, res) => (
+    sendAcceptanceIssuerWrite(req, res, writeResolution, 'buyer_resolution_failed')
+  ));
+  app.post('/v1/agents/:agent_id/book/acceptance/reversal', acceptanceFlagOff, (req, res) => (
+    sendAcceptanceIssuerWrite(req, res, writeReversal, 'buyer_reversal_failed')
+  ));
+
+  app.get('/v1/agents/:agent_id/book/acceptance', acceptanceFlagOff, async (req, res) => {
+    try {
+      if (!buyerAcceptanceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateAcceptanceWrite(req, res);
+      if (!gated) return;
+      const view = await readAcceptanceView(gated.id, acceptanceStoreOpts(req));
+      if (!view.ok) {
+        return res.status(view.status).json(publicErrorBody(view.error));
+      }
+      return res.status(200).json({
+        acceptance_summary: view.acceptance_summary,
+        acceptance_rows: view.acceptance_rows,
+        finalized_block: view.finalized_block,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'GET book/acceptance error', 'buyer_acceptance_read_failed', req);
     }
   });
 

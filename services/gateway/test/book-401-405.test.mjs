@@ -425,8 +425,8 @@ test('library book reads still return a null 401 body', async () => {
 test('401 hint is referenced at the book, export, and lineage link sites; llms files are unchanged', () => {
   const src = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const hits = src.split('\n').filter((line) => line.includes('BOOK_POSSESSION_REQUIRED_BODY'));
-  assert.equal(hits.length, 6, hits.join('\n'));
-  assert.equal(hits.filter((line) => line.includes('sendBookPossessionRequired')).length, 5);
+  assert.equal(hits.length, 7, hits.join('\n'));
+  assert.equal(hits.filter((line) => line.includes('sendBookPossessionRequired')).length, 6);
   assert.equal(hits.filter((line) => line.includes("from './agent-book.js'")).length, 1);
 
   const start = src.indexOf('const LLMS_TXT = `');
@@ -560,6 +560,14 @@ test('router walk: POST-only book routes match BOOK_POST_ONLY_SUBROUTES', () => 
     if (has(pathName, 'post') && !has(pathName, 'get') && !has(pathName, 'head')) {
       // GET .../book/lineage/link is served by the existing GET .../book/lineage/:task_id route.
       if (pathName === '/v1/agents/:agent_id/book/lineage/link') continue;
+      // Flag-gated voucher and closure writes stay unmatched (404) while the flags are off.
+      if (pathName === '/v1/agents/:agent_id/book/vouchers') continue;
+      if (pathName === '/v1/agents/:agent_id/book/vouchers/sweep') continue;
+      if (pathName === '/v1/agents/:agent_id/book/unsettled-closure') continue;
+      // Flag-gated buyer acceptance writes stay unmatched (404) while the flag is off.
+      if (pathName === '/v1/agents/:agent_id/book/acceptance/dispute') continue;
+      if (pathName === '/v1/agents/:agent_id/book/acceptance/resolution') continue;
+      if (pathName === '/v1/agents/:agent_id/book/acceptance/reversal') continue;
       assert.ok(BOOK_POST_ONLY_SUBROUTES.includes(pathName), pathName);
     }
   }

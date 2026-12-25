@@ -110,6 +110,10 @@ export const BOOK_EVIDENCE = {
   INGEST_STAMP: 'ingest_stamp',
   /** OpenRouter Broadcast report. Visible on the book; Chit did not settle it. */
   OPENROUTER_REPORTED: 'openrouter_reported',
+  /** Off-chain voucher claim. Side-store only; never a signed x402 total. */
+  VOUCHER_CHANNEL_UNSETTLED: 'voucher_channel_unsettled',
+  /** On-chain voucher-channel sweep. Side-store only until settled_delta is reconciled. */
+  VOUCHER_CHANNEL_SWEPT: 'voucher_channel_swept',
 };
 
 /** Arrival sub-state on settle-time rows (recorder ≠ arrival). */
@@ -209,6 +213,14 @@ export function deriveEvidence(entry) {
   if (entry.evidence === BOOK_EVIDENCE.FOREIGN_INGEST || entry.source === 'foreign_ingest') {
     return BOOK_EVIDENCE.FOREIGN_INGEST;
   }
+  if (entry.evidence === BOOK_EVIDENCE.VOUCHER_CHANNEL_UNSETTLED
+    || entry.kind === 'voucher_claim') {
+    return BOOK_EVIDENCE.VOUCHER_CHANNEL_UNSETTLED;
+  }
+  if (entry.evidence === BOOK_EVIDENCE.VOUCHER_CHANNEL_SWEPT
+    || entry.kind === 'channel_sweep') {
+    return BOOK_EVIDENCE.VOUCHER_CHANNEL_SWEPT;
+  }
   if (entry.inflow_claim && typeof entry.inflow_claim === 'object') {
     return BOOK_EVIDENCE.INFLOW_CLAIMED;
   }
@@ -266,7 +278,9 @@ export function entryQualifiesForCap(entry) {
     || evidence === BOOK_EVIDENCE.BOARD_OPS
     || evidence === BOOK_EVIDENCE.BOARD_BID
     || evidence === BOOK_EVIDENCE.BOARD_PICK
-    || evidence === BOOK_EVIDENCE.BOARD_CLOSE) {
+    || evidence === BOOK_EVIDENCE.BOARD_CLOSE
+    || evidence === BOOK_EVIDENCE.VOUCHER_CHANNEL_UNSETTLED
+    || evidence === BOOK_EVIDENCE.VOUCHER_CHANNEL_SWEPT) {
     return false;
   }
   if (evidence === BOOK_EVIDENCE.ARRIVAL_UNVERIFIED) return false;

@@ -39,6 +39,8 @@ export const ALLOWED_EVIDENCE = Object.freeze([
     'refund_owed',
     'ingest_stamp',
     'openrouter_reported',
+    'voucher_channel_unsettled',
+    'voucher_channel_swept',
 ]);
 const ALLOWED_EVIDENCE_SET = new Set(ALLOWED_EVIDENCE);
 const WEEKLY_KEYS = Object.freeze(['agent_id', 'from', 'to', 'limit']);
@@ -337,6 +339,12 @@ export function projectTrust(row) {
         }
         return projected;
     }
+    if (evidence === 'voucher_channel_unsettled') {
+        return { trust_tier: 'voucher_unsettled', label: 'Voucher channel unsettled' };
+    }
+    if (evidence === 'voucher_channel_swept') {
+        return { trust_tier: 'voucher_swept', label: 'Voucher channel swept' };
+    }
     return { trust_tier: 'not_spend', label: evidence };
 }
 function paymentOf(row) {
@@ -417,6 +425,78 @@ export function totalsByTrust(rows, truncated) {
         other_rows_count: other,
         scope: truncated ? 'returned_entries' : 'window',
     };
+}
+const VOUCHER_ROW_KEYS = [
+    'schema',
+    'kind',
+    'evidence',
+    'network',
+    'channel_id',
+    'signed_max_claimable',
+    'charged_cumulative_amount',
+    'settled_delta',
+    'claimed_watermark_before',
+    'claimed_watermark_after',
+    'payout_tx',
+    'scheme',
+    'recorded_at',
+    'agent_id',
+];
+function stripPrivateFields(value) {
+    if (Array.isArray(value))
+        return value.map(stripPrivateFields);
+    if (!isPlainObject(value))
+        return value;
+    const out = {};
+    for (const [key, child] of Object.entries(value)) {
+        if (key === 'payer' || key === 'session' || key === 'proof' || key === 'payer_wallet')
+            continue;
+        out[key] = stripPrivateFields(child);
+    }
+    return out;
+}
+export function projectVoucherEvidenceRow(row) {
+    const trust = projectTrust(row);
+    const projected = {
+        trust_tier: trust.trust_tier,
+        label: trust.label,
+    };
+    for (const key of VOUCHER_ROW_KEYS) {
+        if (row[key] !== undefined)
+            projected[key] = row[key];
+    }
+    if (projected.evidence == null)
+        projected.evidence = evidenceOf(row);
+    return stripPrivateFields(projected);
+}
+function attachBookSideProjection(projected, body) {
+    const pending = voucherPendingOf(body);
+    if (pending !== undefined)
+        projected.voucher_pending_total = pending;
+    if (Array.isArray(body.voucher_rows)) {
+        projected.voucher_rows = asRows(body.voucher_rows).map(projectVoucherEvidenceRow);
+    }
+    if (isPlainObject(body.unsettled_summary)) {
+        projected.unsettled_summary = stripPrivateFields(body.unsettled_summary);
+    }
+    if (Array.isArray(body.unsettled_rows)) {
+        projected.unsettled_rows = asRows(body.unsettled_rows).map((row) => stripPrivateFields(row));
+    }
+    if (isPlainObject(body.acceptance_summary)) {
+        projected.acceptance_summary = stripPrivateFields(body.acceptance_summary);
+    }
+    if (Array.isArray(body.acceptance_rows)) {
+        projected.acceptance_rows = asRows(body.acceptance_rows).map((row) => stripPrivateFields(row));
+    }
+}
+function voucherPendingOf(body) {
+    if (typeof body.voucher_pending_total === 'string' && body.voucher_pending_total !== '') {
+        return body.voucher_pending_total;
+    }
+    if (typeof body.voucher_pending_total === 'number' && Number.isFinite(body.voucher_pending_total)) {
+        return String(body.voucher_pending_total);
+    }
+    return undefined;
 }
 function optionalString(value) {
     return typeof value === 'string' && value ? value : undefined;
@@ -629,7 +709,7 @@ export function projectWeeklyBook(body, input) {
     const summary = summaryOf(body, input.from, input.to);
     const receipts = typeof summary.receipts === 'number' ? summary.receipts : null;
     const truncated = coverageTruncated(body.coverage, entries.length, receipts);
-    return {
+    const projected = {
         agent_id: input.agent_id,
         view: 'weekly',
         window: { from: input.from, to: input.to },
@@ -640,6 +720,8 @@ export function projectWeeklyBook(body, input) {
         entries_truncated: truncated,
         caps: capsOf(body),
     };
+    attachBookSideProjection(projected, body);
+    return projected;
 }
 export function projectBookExport(body, input) {
     const sourceRows = asRows(body.rows);
@@ -649,7 +731,7 @@ export function projectBookExport(body, input) {
         ? coverage.universe_count
         : null;
     const truncated = coverageTruncated(coverage, rows.length, universe);
-    return {
+    const projected = {
         schema: 'chit402.book_audit.v1',
         agent_id: input.agent_id,
         exported_at: body.exported_at ?? null,
@@ -660,6 +742,8 @@ export function projectBookExport(body, input) {
         rows,
         rows_truncated: truncated,
     };
+    attachBookSideProjection(projected, body);
+    return projected;
 }
 export function formatWeeklyBookText(projected) {
     const totals = projected.totals_by_trust;
