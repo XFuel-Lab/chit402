@@ -469,6 +469,64 @@ export function totalsByTrust(
   };
 }
 
+const VOUCHER_ROW_KEYS = [
+  'schema',
+  'kind',
+  'evidence',
+  'network',
+  'channel_id',
+  'signed_max_claimable',
+  'charged_cumulative_amount',
+  'settled_delta',
+  'claimed_watermark_before',
+  'claimed_watermark_after',
+  'payout_tx',
+  'scheme',
+  'recorded_at',
+  'agent_id',
+] as const;
+
+function stripPrivateFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripPrivateFields);
+  if (!isPlainObject(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'payer' || key === 'session' || key === 'proof' || key === 'payer_wallet') continue;
+    out[key] = stripPrivateFields(child);
+  }
+  return out;
+}
+
+export function projectVoucherEvidenceRow(row: Record<string, unknown>): Record<string, unknown> {
+  const trust = projectTrust(row);
+  const projected: Record<string, unknown> = {
+    trust_tier: trust.trust_tier,
+    label: trust.label,
+  };
+  for (const key of VOUCHER_ROW_KEYS) {
+    if (row[key] !== undefined) projected[key] = row[key];
+  }
+  if (projected.evidence == null) projected.evidence = evidenceOf(row);
+  return stripPrivateFields(projected) as Record<string, unknown>;
+}
+
+function attachBookSideProjection(
+  projected: Record<string, unknown>,
+  body: Record<string, unknown>,
+): void {
+  const pending = voucherPendingOf(body);
+  if (pending !== undefined) projected.voucher_pending_total = pending;
+  if (Array.isArray(body.voucher_rows)) {
+    projected.voucher_rows = asRows(body.voucher_rows).map(projectVoucherEvidenceRow);
+  }
+  if (isPlainObject(body.unsettled_summary)) {
+    projected.unsettled_summary = stripPrivateFields(body.unsettled_summary);
+  }
+  if (Array.isArray(body.unsettled_rows)) {
+    projected.unsettled_rows = asRows(body.unsettled_rows).map((row) => stripPrivateFields(row));
+  }
+}
+
 function voucherPendingOf(body: Record<string, unknown>): string | undefined {
   if (typeof body.voucher_pending_total === 'string' && body.voucher_pending_total !== '') {
     return body.voucher_pending_total;
@@ -707,11 +765,7 @@ export function projectWeeklyBook(
     entries_truncated: truncated,
     caps: capsOf(body),
   };
-  const pending = voucherPendingOf(body);
-  if (pending !== undefined) projected.voucher_pending_total = pending;
-  if (Array.isArray(body.voucher_rows)) {
-    projected.voucher_rows = asRows(body.voucher_rows).map(projectWeeklyEntry);
-  }
+  attachBookSideProjection(projected, body);
   return projected;
 }
 
@@ -737,11 +791,7 @@ export function projectBookExport(
     rows,
     rows_truncated: truncated,
   };
-  const pending = voucherPendingOf(body);
-  if (pending !== undefined) projected.voucher_pending_total = pending;
-  if (Array.isArray(body.voucher_rows)) {
-    projected.voucher_rows = asRows(body.voucher_rows).map(projectExportRow);
-  }
+  attachBookSideProjection(projected, body);
   return projected;
 }
 

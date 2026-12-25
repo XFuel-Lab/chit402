@@ -30,7 +30,9 @@ const {
   normalizeVoucherCommitment,
   voucherPendingTotal,
   decideVoucherClaimAppend,
+  decideSweepAppend,
   publicErrorMentionsSecret,
+  canonicalPayoutTx,
 } = await import('../src/voucher-evidence.js');
 const {
   readVoucherEvidenceRows,
@@ -42,6 +44,9 @@ const {
   checkVoucherSweep,
   setVoucherSweepReaderForTests,
   clearVoucherSweepReaderForTests,
+  decodeEvmChannelState,
+  decodeSolanaChannelAccount,
+  SOLANA_PAYMENT_CHANNELS_PROGRAM,
 } = await import('../src/voucher-sweep-check.js');
 const { BOOK_EVIDENCE, deriveEvidence, entryQualifiesForTotals, entryQualifiesForCap } = await import('../src/usage-settled.js');
 const { totalsOf } = await import('../src/agent-book.js');
@@ -142,6 +147,14 @@ test('VC-1 flag accepts only true or 1, stays off /health, and flag-off book byt
   }));
   assert.equal(missing.status, 404);
   assert.equal(missing.text, '{"error":"not_found"}');
+  const unmatched = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/does-not-exist`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: identity.session }),
+  }));
+  assert.equal(unmatched.status, 404);
+  assert.equal(unmatched.text, missing.text);
+  assert.equal(missing.headers.get('cache-control'), unmatched.headers.get('cache-control'));
 
   const sweepMissing = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/vouchers/sweep`, {
     method: 'POST',
@@ -150,6 +163,7 @@ test('VC-1 flag accepts only true or 1, stays off /health, and flag-off book byt
   }));
   assert.equal(sweepMissing.status, 404);
   assert.equal(sweepMissing.text, '{"error":"not_found"}');
+  assert.equal(sweepMissing.headers.get('cache-control'), unmatched.headers.get('cache-control'));
 
   assert.equal(voucherEvidenceFileExists(identity.agent_id, storeOpts()), false);
   assert.equal(voucherStoreOpenCount(), 0);
@@ -160,6 +174,7 @@ test('VC-1 flag accepts only true or 1, stays off /health, and flag-off book byt
 test('VC-2 EVM and SVM commitments normalize; disagreement and illegal shapes are 400', () => {
   const evm = normalizeVoucherCommitment({
     network: 'base',
+    recipient: PAY_TO,
     channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
   });
   assert.equal(evm.ok, true);
@@ -169,6 +184,7 @@ test('VC-2 EVM and SVM commitments normalize; disagreement and illegal shapes ar
 
   const svm = normalizeVoucherCommitment({
     network: 'solana',
+    recipient: PAY_TO_SVM,
     extra: { commitmentId: `${CHANNEL_SVM}:4000` },
   });
   assert.equal(svm.ok, true);
@@ -177,6 +193,7 @@ test('VC-2 EVM and SVM commitments normalize; disagreement and illegal shapes ar
 
   const reference = normalizeVoucherCommitment({
     network: 'eip155:8453',
+    recipient: PAY_TO,
     reference: { type: 'voucher_commitment', value: `${CHANNEL_EVM}:2000`, scheme: 'batch-settlement' },
     channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
   });
@@ -184,6 +201,7 @@ test('VC-2 EVM and SVM commitments normalize; disagreement and illegal shapes ar
 
   const disagree = normalizeVoucherCommitment({
     network: 'base',
+    recipient: PAY_TO,
     channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
     reference: { type: 'voucher_commitment', value: `${CHANNEL_EVM}:4000` },
   });
@@ -222,6 +240,7 @@ test('VC-3 cumulative 2000/4000/6000 pending total is 6000, never blended into s
       body: JSON.stringify({
         session: identity.session,
         network: 'base',
+        recipient: PAY_TO,
         channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: amount },
         payer: PAYER_LEAK,
       }),
@@ -252,6 +271,7 @@ test('VC-3 cumulative 2000/4000/6000 pending total is 6000, never blended into s
     body: JSON.stringify({
       session: identity.session,
       network: 'base',
+      recipient: PAY_TO,
       channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '4000' },
     }),
   }));
@@ -264,6 +284,7 @@ test('VC-4 identical repeat is zero-charge idempotent 200; conflicting fields ar
   const payload = {
     session: identity.session,
     network: 'base',
+    recipient: PAY_TO,
     channelState: { channelId: CHANNEL_EVM_B, signedMaxClaimable: '2500' },
   };
   const first = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/vouchers`, {
@@ -369,6 +390,7 @@ test('VC-6 multi-channel EVM settle and SVM distribute reconcile each channel in
       body: JSON.stringify({
         session: other.session,
         network: 'base',
+        recipient: PAY_TO,
         channelState: { channelId: channel, signedMaxClaimable: amount },
       }),
     }));
@@ -408,6 +430,7 @@ test('VC-6 multi-channel EVM settle and SVM distribute reconcile each channel in
     body: JSON.stringify({
       session: svmAgent.session,
       network: 'solana',
+      recipient: PAY_TO_SVM,
       extra: { commitmentId: `${CHANNEL_SVM}:1500` },
     }),
   }));
@@ -451,6 +474,7 @@ test('VC-7 claim-only stays unswept; underpay and wrong recipient fail closed', 
     body: JSON.stringify({
       session: agent.session,
       network: 'base',
+      recipient: PAY_TO,
       channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
     }),
   });
@@ -535,6 +559,7 @@ test('VC-8 RPC down or not finalized is 502 COULD_NOT_CHECK', async () => {
     body: JSON.stringify({
       session: agent.session,
       network: 'base',
+      recipient: PAY_TO,
       channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
     }),
   });
@@ -574,9 +599,261 @@ test('VC-8 RPC down or not finalized is 502 COULD_NOT_CHECK', async () => {
     payout_tx: `0x${'88'.repeat(32)}`,
     expected_recipient: PAY_TO,
     channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
-    chain: { removed: true, kind: 'settle', recipient: PAY_TO, amount: '2000', channels: [] },
+  }, {
+    reader: async () => ({ removed: true, kind: 'settle', recipient: PAY_TO, amount: '2000', channels: [] }),
   });
   assert.equal(unit.status, 'could_not_check');
+});
+
+test('caller chain snapshot cannot mint a sweep, and live watermarks come from chain state', async () => {
+  enableFlag('true');
+  const agent = app.locals.__test.agentRegistry.allocate({ taskId: 'voucher-chain-spoof' });
+  const claimed = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      recipient: PAY_TO,
+      channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
+    }),
+  }));
+  assert.equal(claimed.status, 200, claimed.text);
+
+  const spoof = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers/sweep`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      payout_tx: `0x${'99'.repeat(32)}`,
+      expected_recipient: PAY_TO,
+      channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+      chain: {
+        finalized: true,
+        kind: 'settle',
+        recipient: PAY_TO,
+        amount: '2000',
+        channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+      },
+    }),
+  }));
+  assert.equal(spoof.status, 502);
+  assert.equal(spoof.body.error, 'COULD_NOT_CHECK');
+  const book = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: agent.session }),
+  }));
+  assert.equal(book.body.voucher_pending_total, '2000');
+  assert.equal(book.body.voucher_rows.every((row) => row.kind !== 'channel_sweep'), true);
+
+  const unobserved = await checkVoucherSweep({
+    network: 'base',
+    payout_tx: `0x${'aa'.repeat(32)}`,
+    expected_recipient: PAY_TO,
+    channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+  }, {
+    reader: async () => ({
+      receipt: {
+        status: 1,
+        blockNumber: 10,
+        to: '0x4020074e9df2ce1dee5a9c1b5c3f541d02a10003',
+        input: '0x9db32a8f',
+        logs: [],
+      },
+      headBlock: 12,
+    }),
+  });
+  assert.equal(unobserved.status, 'could_not_check');
+  assert.equal(unobserved.reason, 'channel_delta_unobserved');
+
+  const observed = await checkVoucherSweep({
+    network: 'base',
+    payout_tx: `0x${'bb'.repeat(32)}`,
+    expected_recipient: PAY_TO,
+    channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+  }, {
+    reader: async () => ({
+      receipt: {
+        status: 1,
+        blockNumber: 10,
+        to: '0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003',
+        input: `0x9db32a8f${'00'.repeat(64)}`,
+        logs: [{
+          address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+          topics: [
+            '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+            `0x${'00'.repeat(12)}${'11'.repeat(20)}`,
+            `0x${'00'.repeat(12)}${PAY_TO.slice(2)}`,
+          ],
+          data: `0x${(2000).toString(16)}`,
+        }],
+        channels: [{ channel_id: CHANNEL_EVM, total_claimed: '2000' }],
+      },
+      headBlock: 12,
+    }),
+  });
+  assert.equal(observed.status, 'pass', observed.reason);
+
+  const short = await checkVoucherSweep({
+    network: 'base',
+    payout_tx: `0x${'cc'.repeat(32)}`,
+    expected_recipient: PAY_TO,
+    channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+  }, {
+    reader: async () => ({
+      finalized: true,
+      kind: 'settle',
+      recipient: PAY_TO,
+      amount: '2000',
+      channels: [{ channel_id: CHANNEL_EVM, total_claimed: '1999' }],
+    }),
+  });
+  assert.equal(short.status, 'fail');
+  assert.equal(short.reason, 'channel_delta_mismatch');
+
+  const word = `${'0'.repeat(64)}${BigInt(2000).toString(16).padStart(64, '0')}`;
+  assert.equal(decodeEvmChannelState(`0x${word}`).total_claimed, '2000');
+  const account = Buffer.alloc(256);
+  account[0] = 1;
+  account[1] = 1;
+  account.writeBigUInt64LE(2500n, 20);
+  account.writeBigUInt64LE(1500n, 28);
+  const decoded = decodeSolanaChannelAccount(account.toString('base64'), SOLANA_PAYMENT_CHANNELS_PROGRAM);
+  assert.equal(decoded.settled, '2500');
+  assert.equal(decoded.payout_watermark, '1500');
+  assert.equal(decodeSolanaChannelAccount(account.toString('base64'), '11111111111111111111111111111111'), null);
+});
+
+test('EVM payout hash case, nested charged amount, and multi-channel conflict stay consistent', async () => {
+  enableFlag('true');
+  const agent = app.locals.__test.agentRegistry.allocate({ taskId: 'voucher-consistency' });
+  const nested = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      recipient: PAY_TO,
+      channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
+      payment: { chargedCumulativeAmount: '2000' },
+    }),
+  }));
+  assert.equal(nested.status, 200, nested.text);
+  const stored = readVoucherEvidenceRows(agent.agent_id, storeOpts());
+  assert.equal(stored[0].charged_cumulative_amount, '2000');
+
+  const disagree = normalizeVoucherCommitment({
+    network: 'base',
+    recipient: PAY_TO,
+    channelState: { channelId: CHANNEL_EVM_B, signedMaxClaimable: '1000', chargedCumulativeAmount: '1000' },
+    payment: { chargedCumulativeAmount: '1' },
+  });
+  assert.equal(disagree.ok, false);
+  assert.equal(disagree.error, 'charged_cumulative_disagreement');
+
+  const other = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      recipient: PAY_TO,
+      channelState: { channelId: CHANNEL_EVM_B, signedMaxClaimable: '1000' },
+    }),
+  }));
+  assert.equal(other.status, 200, other.text);
+
+  setVoucherSweepReaderForTests(async () => ({
+    finalized: true,
+    kind: 'settle',
+    recipient: PAY_TO,
+    amount: '2000',
+    channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+  }));
+  const mixed = `0x${'Ab'.repeat(32)}`;
+  const first = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers/sweep`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      payout_tx: mixed,
+      expected_recipient: PAY_TO,
+      channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+    }),
+  }));
+  assert.equal(first.status, 200, first.text);
+  assert.equal(canonicalPayoutTx(mixed, 'base'), mixed.toLowerCase());
+
+  const replay = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers/sweep`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      payout_tx: mixed.toLowerCase(),
+      expected_recipient: PAY_TO,
+      channels: [{ channel_id: CHANNEL_EVM, claimed_watermark_before: '0', claimed_watermark_after: '2000' }],
+    }),
+  }));
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.body.idempotent, true);
+  assert.equal(replay.body.voucher_pending_total, '1000');
+
+  const beforeConflict = readVoucherEvidenceRows(agent.agent_id, storeOpts()).length;
+  setVoucherSweepReaderForTests(async () => ({
+    finalized: true,
+    kind: 'settle',
+    recipient: PAY_TO,
+    amount: '3000',
+    channels: [
+      { channel_id: CHANNEL_EVM, claimed_watermark_before: '2000', claimed_watermark_after: '2000' },
+      { channel_id: CHANNEL_EVM_B, claimed_watermark_before: '0', claimed_watermark_after: '1000' },
+    ],
+  }));
+  const conflictRows = readVoucherEvidenceRows(agent.agent_id, storeOpts());
+  const seeded = decideSweepAppend(conflictRows, {
+    network: 'eip155:8453',
+    channel_id: CHANNEL_EVM_B,
+    payout_tx: `0x${'dd'.repeat(32)}`,
+    settled_delta: '999',
+    claimed_watermark_before: '0',
+    claimed_watermark_after: '999',
+  });
+  assert.equal(seeded.ok, true);
+  const { appendVoucherEvidenceRow } = await import('../src/voucher-evidence-store.js');
+  appendVoucherEvidenceRow(agent.agent_id, {
+    schema: 'chit402.voucher_evidence.v1',
+    kind: 'channel_sweep',
+    evidence: 'voucher_channel_swept',
+    network: 'eip155:8453',
+    channel_id: CHANNEL_EVM_B,
+    payout_tx: `0x${'dd'.repeat(32)}`,
+    settled_delta: '999',
+    claimed_watermark_before: '0',
+    claimed_watermark_after: '999',
+  }, storeOpts());
+
+  const partial = await json(await fetch(`${base}/v1/agents/${agent.agent_id}/book/vouchers/sweep`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: agent.session,
+      network: 'base',
+      payout_tx: `0x${'dd'.repeat(32)}`,
+      expected_recipient: PAY_TO,
+      channels: [
+        { channel_id: CHANNEL_EVM, claimed_watermark_before: '2000', claimed_watermark_after: '2000' },
+        { channel_id: CHANNEL_EVM_B, claimed_watermark_before: '0', claimed_watermark_after: '1000' },
+      ],
+    }),
+  }));
+  assert.equal(partial.status, 409, partial.text);
+  const afterConflict = readVoucherEvidenceRows(agent.agent_id, storeOpts());
+  assert.equal(afterConflict.length, beforeConflict + 1);
+  assert.equal(afterConflict.some((row) => row.channel_id === CHANNEL_EVM && row.payout_tx === `0x${'dd'.repeat(32)}`), false);
 });
 
 test('VC-9 possession gating, privacy, and receipt/health silence', async () => {
@@ -586,6 +863,7 @@ test('VC-9 possession gating, privacy, and receipt/health silence', async () => 
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       network: 'base',
+      recipient: PAY_TO,
       channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
     }),
   }));
@@ -597,6 +875,7 @@ test('VC-9 possession gating, privacy, and receipt/health silence', async () => 
     body: JSON.stringify({
       session: 'wrong-session',
       network: 'base',
+      recipient: PAY_TO,
       channelState: { channelId: CHANNEL_EVM, signedMaxClaimable: '2000' },
     }),
   });
@@ -650,8 +929,22 @@ test('VC-10 BOOK_EVIDENCE labels are read-time only and voucher rows never quali
   assert.equal(BOOK_EVIDENCE.VOUCHER_CHANNEL_UNSETTLED, 'voucher_channel_unsettled');
   assert.equal(BOOK_EVIDENCE.VOUCHER_CHANNEL_SWEPT, 'voucher_channel_swept');
   assert.equal(deriveEvidence({ evidence: 'voucher_channel_unsettled' }), 'voucher_channel_unsettled');
+  assert.equal(deriveEvidence({ kind: 'voucher_claim' }), 'voucher_channel_unsettled');
   assert.equal(deriveEvidence({ kind: 'channel_sweep' }), 'voucher_channel_swept');
+  assert.equal(deriveEvidence({ evidence: 'voucher_channel_swept' }), 'voucher_channel_swept');
   assert.equal(entryQualifiesForTotals({
+    evidence: 'voucher_channel_unsettled',
+    collected: true,
+    rail: 'usdc',
+    amount: '6000',
+  }), false);
+  assert.equal(entryQualifiesForTotals({
+    kind: 'channel_sweep',
+    collected: true,
+    rail: 'usdc',
+    amount: '6000',
+  }), false);
+  assert.equal(entryQualifiesForCap({
     evidence: 'voucher_channel_unsettled',
     collected: true,
     rail: 'usdc',

@@ -201,10 +201,15 @@ import {
   canonicalNetwork,
   canonicalChannelId,
   canonicalAmount,
+  canonicalPayoutTx,
+  canonicalRecipient,
+  lastSweptWatermark,
+  recordedChannelBinding,
 } from './voucher-evidence.js';
 import {
   readVoucherEvidenceRows,
   appendVoucherEvidenceRow,
+  appendVoucherEvidenceRows,
 } from './voucher-evidence-store.js';
 import { checkVoucherSweep, sweepHttpStatus } from './voucher-sweep-check.js';
 import {
@@ -6063,8 +6068,7 @@ export async function createApp(options = {}) {
         return res.status(normalized.status).json(voucherErrorBody(normalized.error));
       }
       const existing = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
-      const charged = body.chargedCumulativeAmount ?? body.charged_cumulative_amount
-        ?? body.channelState?.chargedCumulativeAmount ?? null;
+      const charged = normalized.charged_cumulative_amount;
       const decision = decideVoucherClaimAppend(existing, normalized, {
         charged_cumulative_amount: charged,
       });
@@ -6122,12 +6126,36 @@ export async function createApp(options = {}) {
           settled_delta: (BigInt(after) - BigInt(before)).toString(),
         });
       }
+      const payoutTx = canonicalPayoutTx(body.payout_tx ?? body.payoutTx ?? body.transaction, network);
+      if (!payoutTx) return res.status(400).json(voucherErrorBody('payout_tx_required'));
+      const existingBefore = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
+      let boundRecipient = null;
+      let boundAsset = null;
+      for (const channel of channels) {
+        const binding = recordedChannelBinding(existingBefore, network, channel.channel_id);
+        if (!binding) return res.status(400).json(voucherErrorBody('channel_claim_required'));
+        if (boundRecipient && boundRecipient !== binding.recipient) {
+          return res.status(400).json(voucherErrorBody('recipient_mismatch'));
+        }
+        if (boundAsset && boundAsset !== binding.asset) {
+          return res.status(400).json(voucherErrorBody('asset_mismatch'));
+        }
+        boundRecipient = binding.recipient;
+        boundAsset = binding.asset;
+      }
+      const callerRecipient = body.expected_recipient ?? body.expectedRecipient ?? body.pay_to;
+      if (callerRecipient != null) {
+        const named = canonicalRecipient(callerRecipient, network);
+        if (!named || named !== boundRecipient) {
+          return res.status(400).json(voucherErrorBody('recipient_mismatch'));
+        }
+      }
       const check = await checkVoucherSweep({
         network,
-        payout_tx: body.payout_tx ?? body.payoutTx ?? body.transaction,
-        expected_recipient: body.expected_recipient ?? body.expectedRecipient ?? body.pay_to,
+        payout_tx: payoutTx,
+        expected_recipient: boundRecipient,
+        asset: boundAsset,
         channels,
-        chain: body.chain,
       }, { reader: req.app?.locals?.voucherSweepReader });
       if (check.status !== 'pass') {
         const status = sweepHttpStatus(check);
@@ -6135,7 +6163,7 @@ export async function createApp(options = {}) {
         return res.status(status).json({ error, status: check.status });
       }
       const existing = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
-      const payoutTx = String(body.payout_tx ?? body.payoutTx ?? body.transaction);
+      const pending = [];
       let appendedAny = false;
       for (const channel of check.channels || channels) {
         const candidate = buildChannelSweepRow({
@@ -6152,10 +6180,16 @@ export async function createApp(options = {}) {
           return res.status(decision.status).json(voucherErrorBody(decision.error));
         }
         if (decision.idempotent) continue;
-        const appended = appendVoucherEvidenceRow(gated.id, candidate, bookSideStoreOpts());
-        if (!appended.ok) return res.status(appended.status).json({ error: appended.error });
+        if (candidate.claimed_watermark_before !== lastSweptWatermark(existing, network, candidate.channel_id)) {
+          return res.status(400).json(voucherErrorBody('channel_delta_invalid'));
+        }
+        pending.push(candidate);
         existing.push(candidate);
         appendedAny = true;
+      }
+      if (pending.length > 0) {
+        const appended = appendVoucherEvidenceRows(gated.id, pending, bookSideStoreOpts());
+        if (!appended.ok) return res.status(appended.status).json({ error: appended.error });
       }
       const afterRows = readVoucherEvidenceRows(gated.id, bookSideStoreOpts());
       return res.status(200).json({
@@ -6224,7 +6258,8 @@ export async function createApp(options = {}) {
       }
       return res.status(200).json({
         ok: true,
-        row: projectUnsettledBookFields([row]).unsettled_rows[0],
+        idempotent: appended.idempotent === true,
+        row: projectUnsettledBookFields([appended.row || row]).unsettled_rows[0],
       });
     } catch (err) {
       return sendPublicInternal(res, err, 'POST book/unsettled-closure error', 'unsettled_closure_failed', req);

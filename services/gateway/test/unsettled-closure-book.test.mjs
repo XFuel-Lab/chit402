@@ -55,7 +55,7 @@ function storeOpts() {
 
 async function json(res) {
   const text = await res.text();
-  return { status: res.status, text, body: text ? JSON.parse(text) : null };
+  return { status: res.status, text, body: text ? JSON.parse(text) : null, headers: res.headers };
 }
 
 function enableFlag(value = 'true') {
@@ -141,6 +141,14 @@ test('flag-off is silent, 404s the new route, and never opens the side file', as
   }));
   assert.equal(missing.status, 404);
   assert.equal(missing.text, '{"error":"not_found"}');
+  const unmatched = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/does-not-exist`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: identity.session, close_method: 'eip3009' }),
+  }));
+  assert.equal(unmatched.status, 404);
+  assert.equal(unmatched.text, missing.text);
+  assert.equal(missing.headers.get('cache-control'), unmatched.headers.get('cache-control'));
   assert.equal(unsettledClosureFileExists(storeOpts()), false);
   assert.equal(closureStoreOpenCount(), 0);
   assert.deepEqual(readUnsettledClosureRows(storeOpts()), []);
@@ -233,6 +241,15 @@ test('append-only supersedes never rewrites a terminal row', async () => {
   assert.equal(rows.length, 3);
   assert.equal(rows[1].state, 'expired_unsettled');
   assert.equal(rows[1].closure_id, 'closure-expired-2');
+
+  const stale = await postClosure(agent, vector('vector-1-eip3009-exact-boundary').input, {
+    attempt_ref: 'attempt-open',
+    closure_id: 'closure-stale-5',
+    supersedes: 'closure-expired-2',
+    reason: 'must name the current tip',
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(readUnsettledClosureRows({ ...storeOpts(), agentId: agent.agent_id }).length, 3);
 });
 
 test('book and export project unsettled fields without changing entries, totals, or payer leak', async () => {

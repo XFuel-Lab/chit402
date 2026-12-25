@@ -73,7 +73,7 @@ export function voucherChannelEvidenceEnabled(env = process.env) {
 export function unsettledClosureEnabled(env = process.env) {
   const primary = String(env?.CHIT_UNSETTLED_CLOSURE_ENABLED || '').trim();
   if (primary === 'true' || primary === '1') return true;
-  const alias = env?.UNSETTLED_CLOSURE_ENABLED;
+  const alias = String(env?.UNSETTLED_CLOSURE_ENABLED || '').trim();
   return alias === 'true' || alias === '1';
 }
 

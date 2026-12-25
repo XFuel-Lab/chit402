@@ -213,7 +213,18 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   const projected = projectWeeklyBook({
     entries: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
     voucher_pending_total: '6000',
-    voucher_rows: [{ evidence: 'voucher_channel_unsettled', amount: '6000' }],
+    voucher_rows: [{
+      evidence: 'voucher_channel_unsettled',
+      kind: 'voucher_claim',
+      network: 'eip155:8453',
+      channel_id: '0xabc',
+      signed_max_claimable: '6000',
+      charged_cumulative_amount: '1500',
+      payer: '0xdead',
+      session: 'sess-secret',
+    }],
+    unsettled_summary: { open: 1, expired_unsettled: 0, cancelled: 0, could_not_be_checked: 0, settled_after_open: 0 },
+    unsettled_rows: [{ closure_id: 'c1', state: 'open', payer: '0xdead', authorization: { payer: '0xdead', nonce: '1' } }],
   }, {
     agent_id: 7,
     from: '2026-06-01T00:00:00.000Z',
@@ -222,6 +233,63 @@ test('voucher pending total stays separate from signed_x402_total and voucher ro
   });
   assert.equal(projected.voucher_pending_total, '6000');
   assert.equal((projected.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
+  const voucher = (projected.voucher_rows as Array<Record<string, unknown>>)[0];
+  assert.equal(voucher.kind, 'voucher_claim');
+  assert.equal(voucher.network, 'eip155:8453');
+  assert.equal(voucher.channel_id, '0xabc');
+  assert.equal(voucher.signed_max_claimable, '6000');
+  assert.equal(voucher.charged_cumulative_amount, '1500');
+  assert.equal(voucher.evidence, 'voucher_channel_unsettled');
+  assert.equal(voucher.trust_tier, 'voucher_unsettled');
+  assert.equal(voucher.payer, undefined);
+  assert.equal(voucher.session, undefined);
+  assert.equal(voucher.amount, undefined);
+  assert.equal((projected.unsettled_summary as { open: number }).open, 1);
+  const closure = (projected.unsettled_rows as Array<Record<string, unknown>>)[0];
+  assert.equal(closure.closure_id, 'c1');
+  assert.equal(closure.payer, undefined);
+  assert.equal((closure.authorization as { payer?: string }).payer, undefined);
+  assert.equal((closure.authorization as { nonce: string }).nonce, '1');
+
+  const exported = projectBookExport({
+    rows: [{ evidence: 'collected', collected: true, payment: { rail: 'usdc', amount: '2000' } }],
+    voucher_pending_total: '6000',
+    voucher_rows: [{
+      evidence: 'voucher_channel_swept',
+      kind: 'channel_sweep',
+      network: 'eip155:8453',
+      channel_id: '0xabc',
+      settled_delta: '6000',
+      payout_tx: '0x11',
+      claimed_watermark_before: '0',
+      claimed_watermark_after: '6000',
+      payer: '0xdead',
+    }],
+    unsettled_summary: { open: 0, expired_unsettled: 1, cancelled: 0, could_not_be_checked: 0, settled_after_open: 0 },
+    unsettled_rows: [{ closure_id: 'c2', state: 'expired_unsettled', payer: '0xdead' }],
+  }, {
+    agent_id: 7,
+    from: '2026-06-01T00:00:00.000Z',
+    to: '2026-06-08T00:00:00.000Z',
+    limit: 50,
+  });
+  const swept = (exported.voucher_rows as Array<Record<string, unknown>>)[0];
+  assert.equal(swept.kind, 'channel_sweep');
+  assert.equal(swept.network, 'eip155:8453');
+  assert.equal(swept.channel_id, '0xabc');
+  assert.equal(swept.settled_delta, '6000');
+  assert.equal(swept.claimed_watermark_before, '0');
+  assert.equal(swept.claimed_watermark_after, '6000');
+  assert.equal(swept.payout_tx, '0x11');
+  assert.equal(swept.evidence, 'voucher_channel_swept');
+  assert.equal(swept.trust_tier, 'voucher_swept');
+  assert.equal(swept.payer, undefined);
+  assert.equal(swept.amount, undefined);
+  assert.equal(exported.voucher_pending_total, '6000');
+  assert.equal((exported.unsettled_summary as { expired_unsettled: number }).expired_unsettled, 1);
+  assert.equal((exported.unsettled_rows as Array<Record<string, unknown>>)[0].payer, undefined);
+  assert.equal((exported.unsettled_rows as Array<Record<string, unknown>>)[0].closure_id, 'c2');
+  assert.equal((exported.totals_by_trust as { signed_x402_total: { usdc_atomic: string } }).signed_x402_total.usdc_atomic, '2000');
 });
 
 test('totals_by_trust never blends USDC atomic with USD micro and matches signed spend', () => {

@@ -9,6 +9,8 @@
  * Error messages never echo `session`, `payer`, or `channel_id` values.
  */
 
+export { voucherChannelEvidenceEnabled } from './x402-flags.js';
+
 export const VOUCHER_EVIDENCE_SCHEMA = 'chit402.voucher_evidence.v1';
 export const VOUCHER_CLAIM_EVIDENCE = 'voucher_channel_unsettled';
 export const VOUCHER_SWEEP_EVIDENCE = 'voucher_channel_swept';
@@ -42,15 +44,6 @@ const NETWORK_CANON = Object.freeze({
   'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1': 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
 });
 
-/**
- * Default-OFF. On only when the env value is exactly `"true"` or `"1"`.
- * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
- */
-export function voucherChannelEvidenceEnabled(env = process.env) {
-  const value = env?.CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED;
-  return value === 'true' || value === '1';
-}
-
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -80,23 +73,78 @@ export function canonicalAmount(value) {
   return text;
 }
 
+const SOLANA_PUBKEY = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const EVM_TX = /^0x[0-9a-fA-F]{64}$/;
+
+const DEFAULT_ASSET = Object.freeze({
+  'eip155:8453': '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+  'eip155:84532': '0x036cbd53842c5426634e7929541ec2318f3dcf7e',
+  'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp': 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1': '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
+});
+
 export function canonicalChannelId(channelId, network) {
   if (typeof channelId !== 'string' || channelId.trim() === '') return null;
   const text = channelId.trim();
   const net = canonicalNetwork(network);
   if (net && net.startsWith('eip155:')) {
-    if (!EVM_CHANNEL.test(text) && !/^0x[0-9a-fA-F]{40}$/.test(text)) {
-      if (!/^0x[0-9a-fA-F]+$/.test(text)) return null;
-    }
+    if (!EVM_CHANNEL.test(text)) return null;
     return text.toLowerCase();
   }
   if (net && net.startsWith('solana:')) {
-    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text)) return null;
+    if (!SOLANA_PUBKEY.test(text)) return null;
     return text;
   }
-  if (EVM_CHANNEL.test(text) || /^0x[0-9a-fA-F]{40}$/.test(text)) return text.toLowerCase();
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text)) return text;
-  return text;
+  if (EVM_CHANNEL.test(text)) return text.toLowerCase();
+  if (SOLANA_PUBKEY.test(text)) return text;
+  return null;
+}
+
+export function canonicalRecipient(value, network) {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const text = value.trim();
+  const net = canonicalNetwork(network);
+  if (net && net.startsWith('eip155:')) return EVM_ADDRESS.test(text) ? text.toLowerCase() : null;
+  if (net && net.startsWith('solana:')) return SOLANA_PUBKEY.test(text) ? text : null;
+  if (EVM_ADDRESS.test(text)) return text.toLowerCase();
+  if (SOLANA_PUBKEY.test(text)) return text;
+  return null;
+}
+
+export function canonicalAsset(value, network) {
+  if (value == null || value === '') return DEFAULT_ASSET[canonicalNetwork(network)] || null;
+  return canonicalRecipient(value, network);
+}
+
+function recipientOf(input) {
+  const bags = [input, input?.payload, input?.payment, input?.channelState];
+  for (const bag of bags) {
+    if (!isPlainObject(bag)) continue;
+    const value = bag.recipient ?? bag.pay_to ?? bag.payTo ?? bag.expected_recipient;
+    if (value != null) return value;
+  }
+  return null;
+}
+
+function assetOf(input) {
+  const bags = [input, input?.payload, input?.payment, input?.channelState];
+  for (const bag of bags) {
+    if (!isPlainObject(bag)) continue;
+    const value = bag.asset ?? bag.token ?? bag.mint;
+    if (value != null) return value;
+  }
+  return null;
+}
+
+function hasPaymentSecret(input) {
+  const bags = [input, input?.payload, input?.payment];
+  for (const bag of bags) {
+    if (!isPlainObject(bag)) continue;
+    if (bag.ref != null || bag.auth_nonce != null || bag.payment_ref != null) return true;
+    if (isPlainObject(bag.payment) && (bag.payment.ref != null || bag.payment.auth_nonce != null)) return true;
+  }
+  return false;
 }
 
 function parseSvmCommitment(value) {
@@ -197,14 +245,56 @@ function collectSources(input) {
   return sources;
 }
 
-function chargedCumulativeOf(input) {
+function chargedSources(input) {
   const bags = [input, input?.payload, input?.payment, input?.channelState, input?.payload?.channelState];
+  const found = [];
   for (const bag of bags) {
     if (!isPlainObject(bag)) continue;
-    if (bag.chargedCumulativeAmount != null) return bag.chargedCumulativeAmount;
-    if (bag.charged_cumulative_amount != null) return bag.charged_cumulative_amount;
+    if (bag.chargedCumulativeAmount != null) found.push(bag.chargedCumulativeAmount);
+    if (bag.charged_cumulative_amount != null) found.push(bag.charged_cumulative_amount);
   }
-  return undefined;
+  return found;
+}
+
+/**
+ * Charged cumulative from every accepted source. Sources must agree after
+ * canonical formatting. Absent on every source → null.
+ */
+export function chargedCumulativeAgreement(input) {
+  const sources = chargedSources(input);
+  if (sources.length === 0) return { ok: true, value: null };
+  let canonical = null;
+  for (const source of sources) {
+    const amount = canonicalAmount(source);
+    if (!amount) return { ok: false, error: 'non_canonical_cumulative_amount' };
+    if (canonical == null) canonical = amount;
+    else if (canonical !== amount) return { ok: false, error: 'charged_cumulative_disagreement' };
+  }
+  return { ok: true, value: canonical };
+}
+
+export function canonicalPayoutTx(value, network) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text === '') return null;
+  const net = canonicalNetwork(network);
+  if ((net && net.startsWith('eip155:')) || (!net && text.startsWith('0x'))) {
+    if (!EVM_TX.test(text)) return null;
+    return text.toLowerCase();
+  }
+  return text;
+}
+
+export function lastSweptWatermark(rows, network, channelId) {
+  let after = '0';
+  if (!Array.isArray(rows)) return after;
+  for (const row of rows) {
+    if (row?.kind !== 'channel_sweep') continue;
+    if (row.network !== network || row.channel_id !== channelId) continue;
+    const watermark = canonicalAmount(row.claimed_watermark_after);
+    if (watermark) after = watermark;
+  }
+  return after;
 }
 
 function transactionOf(input) {
@@ -229,7 +319,12 @@ export function normalizeVoucherCommitment(input) {
   const network = canonicalNetwork(pickNetwork(input));
   if (!network) return fail(400, 'voucher_network_required');
 
+  if (hasPaymentSecret(input)) return fail(400, 'payment_ref_not_allowed_on_voucher');
+
   const tx = transactionOf(input);
+  if (tx !== undefined && tx !== null && typeof tx !== 'string') {
+    return fail(400, 'transaction_not_allowed_on_voucher');
+  }
   if (typeof tx === 'string' && tx.trim() !== '') {
     return fail(400, 'transaction_not_allowed_on_voucher');
   }
@@ -242,9 +337,10 @@ export function normalizeVoucherCommitment(input) {
     return fail(400, 'voucher_commitment_invalid');
   }
 
-  const charged = chargedCumulativeOf(input);
+  const charged = chargedCumulativeAgreement(input);
+  if (!charged.ok) return fail(400, charged.error);
   if (sources.length === 0) {
-    if (charged !== undefined) return fail(400, 'charged_cumulative_without_signed_ceiling');
+    if (charged.value != null) return fail(400, 'charged_cumulative_without_signed_ceiling');
     if (tx === '') return fail(400, 'empty_transaction_without_commitment');
     return fail(400, 'voucher_commitment_required');
   }
@@ -265,10 +361,14 @@ export function normalizeVoucherCommitment(input) {
     }
   }
 
-  if (charged !== undefined) {
-    const chargedCanon = canonicalAmount(charged);
-    if (!chargedCanon) return fail(400, 'non_canonical_cumulative_amount');
+  if (charged.value != null && BigInt(charged.value) > BigInt(first.signed_max_claimable)) {
+    return fail(400, 'charged_cumulative_exceeds_ceiling');
   }
+
+  const recipient = canonicalRecipient(recipientOf(input), network);
+  if (!recipient) return fail(400, 'voucher_recipient_required');
+  const asset = canonicalAsset(assetOf(input), network);
+  if (!asset) return fail(400, 'voucher_asset_required');
 
   return {
     ok: true,
@@ -276,6 +376,9 @@ export function normalizeVoucherCommitment(input) {
     scheme: 'voucher',
     channel_id: first.channel_id,
     signed_max_claimable: first.signed_max_claimable,
+    charged_cumulative_amount: charged.value,
+    recipient,
+    asset,
     key: `${network}|voucher|${first.channel_id}|${first.signed_max_claimable}`,
   };
 }
@@ -286,6 +389,8 @@ function fingerprintClaim(row) {
     channel_id: row.channel_id,
     signed_max_claimable: row.signed_max_claimable,
     charged_cumulative_amount: row.charged_cumulative_amount ?? null,
+    recipient: row.recipient ?? null,
+    asset: row.asset ?? null,
     scheme: row.scheme ?? 'batch-settlement',
   });
 }
@@ -294,7 +399,7 @@ function fingerprintSweep(row) {
   return JSON.stringify({
     network: row.network,
     channel_id: row.channel_id,
-    payout_tx: row.payout_tx,
+    payout_tx: canonicalPayoutTx(row.payout_tx, row.network) || row.payout_tx,
     settled_delta: row.settled_delta,
     claimed_watermark_before: row.claimed_watermark_before,
     claimed_watermark_after: row.claimed_watermark_after,
@@ -332,6 +437,8 @@ export function decideVoucherClaimAppend(existing, normalized, fields = {}) {
     signed_max_claimable: normalized.signed_max_claimable,
     charged_cumulative_amount: charged,
     scheme: 'batch-settlement',
+    recipient: normalized.recipient ?? null,
+    asset: normalized.asset ?? null,
   };
 
   const latest = latestCumulativeByChannel(rows).get(`${candidate.network}|${candidate.channel_id}`);
@@ -358,7 +465,8 @@ export function decideSweepAppend(existing, candidate) {
     if (row?.kind !== 'channel_sweep') continue;
     if (row.network !== candidate.network) continue;
     if (row.channel_id !== candidate.channel_id) continue;
-    if (row.payout_tx !== candidate.payout_tx) continue;
+    if ((canonicalPayoutTx(row.payout_tx, row.network) || row.payout_tx)
+      !== (canonicalPayoutTx(candidate.payout_tx, candidate.network) || candidate.payout_tx)) continue;
     if (fingerprintSweep(row) === fingerprintSweep(candidate)) {
       return { ok: true, idempotent: true, row };
     }
@@ -383,6 +491,8 @@ export function buildVoucherClaimRow({
     channel_id: normalized.channel_id,
     signed_max_claimable: normalized.signed_max_claimable,
     scheme: 'batch-settlement',
+    recipient: normalized.recipient,
+    asset: normalized.asset,
     recorded_at: recordedAt,
   };
   if (chargedCumulativeAmount != null) {
@@ -410,7 +520,7 @@ export function buildChannelSweepRow({
     agent_id: Number(agentId),
     network: canonicalNetwork(network) || network,
     channel_id: channelId,
-    payout_tx: payoutTx,
+    payout_tx: canonicalPayoutTx(payoutTx, network) || payoutTx,
     settled_delta: canonicalAmount(settledDelta),
     claimed_watermark_before: canonicalAmount(claimedWatermarkBefore),
     claimed_watermark_after: canonicalAmount(claimedWatermarkAfter),
@@ -423,7 +533,7 @@ function settledDeltaOnce(rows) {
   const byChannel = new Map();
   for (const row of rows) {
     if (row?.kind !== 'channel_sweep') continue;
-    const once = `${row.network}|${row.channel_id}|${row.payout_tx}`;
+    const once = `${row.network}|${row.channel_id}|${canonicalPayoutTx(row.payout_tx, row.network) || row.payout_tx}`;
     if (seen.has(once)) continue;
     seen.add(once);
     const delta = canonicalAmount(row.settled_delta);
@@ -439,14 +549,53 @@ function settledDeltaOnce(rows) {
  * Never blended into signed totals.
  * @param {object[]} rows
  */
+export function latestPendingByChannel(rows) {
+  const latest = new Map();
+  if (!Array.isArray(rows)) return latest;
+  for (const row of rows) {
+    if (!isPlainObject(row) || row.kind !== 'voucher_claim') continue;
+    const key = `${row.network}|${row.channel_id}`;
+    const ceiling = canonicalAmount(row.signed_max_claimable);
+    if (!ceiling) continue;
+    const prev = latest.get(key);
+    if (prev != null && BigInt(ceiling) < BigInt(prev.ceiling)) continue;
+    const charged = row.charged_cumulative_amount != null
+      ? canonicalAmount(row.charged_cumulative_amount)
+      : null;
+    latest.set(key, { ceiling, pending: charged || ceiling });
+  }
+  return latest;
+}
+
+export function recordedChannelBinding(rows, network, channelId) {
+  let found = null;
+  if (!Array.isArray(rows)) return null;
+  for (const row of rows) {
+    if (row?.kind !== 'voucher_claim') continue;
+    if (row.network !== network || row.channel_id !== channelId) continue;
+    found = row;
+  }
+  if (!found) return null;
+  const recipient = canonicalRecipient(found.recipient, network);
+  const asset = canonicalAsset(found.asset, network);
+  if (!recipient || !asset) return null;
+  return { recipient, asset };
+}
+
+/**
+ * Latest pending amount per channel minus reconciled settled_delta.
+ * A charged cumulative, when recorded, is the pending amount; otherwise the
+ * signed ceiling is. Never blended into signed totals.
+ * @param {object[]} rows
+ */
 export function voucherPendingTotal(rows) {
   const list = Array.isArray(rows) ? rows : [];
-  const latest = latestCumulativeByChannel(list);
+  const latest = latestPendingByChannel(list);
   const settled = settledDeltaOnce(list);
   let pending = 0n;
-  for (const [key, cumulative] of latest.entries()) {
+  for (const [key, row] of latest.entries()) {
     const swept = settled.get(key) || 0n;
-    const left = BigInt(cumulative) - swept;
+    const left = BigInt(row.pending) - swept;
     if (left > 0n) pending += left;
   }
   return pending.toString();

@@ -106,6 +106,26 @@ export function appendVoucherEvidenceRow(agentId, row, opts = {}) {
   return { ok: true };
 }
 
+/**
+ * Append several voucher rows in one write. Callers preflight every row
+ * before this, so a rejected multi-channel sweep writes nothing.
+ */
+export function appendVoucherEvidenceRows(agentId, rows, opts = {}) {
+  if (!voucherChannelEvidenceEnabled(envOf(opts))) {
+    return { ok: false, status: 404, error: 'not_found' };
+  }
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.length === 0) return { ok: true };
+  const file = fileFor(agentId, opts);
+  if (!file) return { ok: false, status: 400, error: 'invalid_agent_id' };
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  noteOpen();
+  const body = list.map((row) => `${JSON.stringify(row)}\n`).join('');
+  fs.appendFileSync(file, body, { encoding: 'utf8', mode: FILE_MODE });
+  return { ok: true };
+}
+
 export function voucherEvidenceFileExists(agentId, opts = {}) {
   const file = fileFor(agentId, opts);
   if (!file) return false;

@@ -426,6 +426,63 @@ export function totalsByTrust(rows, truncated) {
         scope: truncated ? 'returned_entries' : 'window',
     };
 }
+const VOUCHER_ROW_KEYS = [
+    'schema',
+    'kind',
+    'evidence',
+    'network',
+    'channel_id',
+    'signed_max_claimable',
+    'charged_cumulative_amount',
+    'settled_delta',
+    'claimed_watermark_before',
+    'claimed_watermark_after',
+    'payout_tx',
+    'scheme',
+    'recorded_at',
+    'agent_id',
+];
+function stripPrivateFields(value) {
+    if (Array.isArray(value))
+        return value.map(stripPrivateFields);
+    if (!isPlainObject(value))
+        return value;
+    const out = {};
+    for (const [key, child] of Object.entries(value)) {
+        if (key === 'payer' || key === 'session' || key === 'proof' || key === 'payer_wallet')
+            continue;
+        out[key] = stripPrivateFields(child);
+    }
+    return out;
+}
+export function projectVoucherEvidenceRow(row) {
+    const trust = projectTrust(row);
+    const projected = {
+        trust_tier: trust.trust_tier,
+        label: trust.label,
+    };
+    for (const key of VOUCHER_ROW_KEYS) {
+        if (row[key] !== undefined)
+            projected[key] = row[key];
+    }
+    if (projected.evidence == null)
+        projected.evidence = evidenceOf(row);
+    return stripPrivateFields(projected);
+}
+function attachBookSideProjection(projected, body) {
+    const pending = voucherPendingOf(body);
+    if (pending !== undefined)
+        projected.voucher_pending_total = pending;
+    if (Array.isArray(body.voucher_rows)) {
+        projected.voucher_rows = asRows(body.voucher_rows).map(projectVoucherEvidenceRow);
+    }
+    if (isPlainObject(body.unsettled_summary)) {
+        projected.unsettled_summary = stripPrivateFields(body.unsettled_summary);
+    }
+    if (Array.isArray(body.unsettled_rows)) {
+        projected.unsettled_rows = asRows(body.unsettled_rows).map((row) => stripPrivateFields(row));
+    }
+}
 function voucherPendingOf(body) {
     if (typeof body.voucher_pending_total === 'string' && body.voucher_pending_total !== '') {
         return body.voucher_pending_total;
@@ -657,12 +714,7 @@ export function projectWeeklyBook(body, input) {
         entries_truncated: truncated,
         caps: capsOf(body),
     };
-    const pending = voucherPendingOf(body);
-    if (pending !== undefined)
-        projected.voucher_pending_total = pending;
-    if (Array.isArray(body.voucher_rows)) {
-        projected.voucher_rows = asRows(body.voucher_rows).map(projectWeeklyEntry);
-    }
+    attachBookSideProjection(projected, body);
     return projected;
 }
 export function projectBookExport(body, input) {
@@ -684,12 +736,7 @@ export function projectBookExport(body, input) {
         rows,
         rows_truncated: truncated,
     };
-    const pending = voucherPendingOf(body);
-    if (pending !== undefined)
-        projected.voucher_pending_total = pending;
-    if (Array.isArray(body.voucher_rows)) {
-        projected.voucher_rows = asRows(body.voucher_rows).map(projectExportRow);
-    }
+    attachBookSideProjection(projected, body);
     return projected;
 }
 export function formatWeeklyBookText(projected) {
