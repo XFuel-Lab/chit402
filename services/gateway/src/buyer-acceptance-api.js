@@ -51,9 +51,56 @@ import {
 } from './buyer-acceptance-store.js';
 
 const ISSUER_TYP = 'chit402-buyer-acceptance+jwt';
+const writeTails = new Map();
 
 function fail(status, error, extra = {}) {
   return { ok: false, status, error, ...extra };
+}
+
+export function acceptanceFailureStatus(written) {
+  const status = Number(written && written.status);
+  if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
+  return 400;
+}
+
+async function withAgentWriteLock(agentId, fn) {
+  const key = String(agentId);
+  const prev = writeTails.get(key) || Promise.resolve();
+  let unlock;
+  const gate = new Promise((resolve) => {
+    unlock = resolve;
+  });
+  writeTails.set(key, prev.then(() => gate));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    unlock();
+  }
+}
+
+function txHashFromReceiptRef(ref) {
+  if (typeof ref !== 'string' || ref.trim() === '') return null;
+  const text = ref.trim().toLowerCase();
+  if (/^0x[0-9a-f]{64}$/.test(text)) return text;
+  if (text.startsWith('base:') && /^0x[0-9a-f]{64}$/.test(text.slice(5))) return text.slice(5);
+  if (text.startsWith('eip155:8453:') && /^0x[0-9a-f]{64}$/.test(text.slice('eip155:8453:'.length))) {
+    return text.slice('eip155:8453:'.length);
+  }
+  return null;
+}
+
+function samePaymentRef(a, b) {
+  if (!a || !b) return false;
+  const chainA = a.chain_id == null ? 8453 : Number(a.chain_id);
+  const chainB = b.chain_id == null ? 8453 : Number(b.chain_id);
+  return chainA === chainB
+    && String(a.tx_hash || '').toLowerCase() === String(b.tx_hash || '').toLowerCase()
+    && Number(a.log_index) === Number(b.log_index);
+}
+
+function settlementKey(txHash, logIndex) {
+  return `${String(txHash || '').toLowerCase()}:${Number(logIndex)}`;
 }
 
 function chainOpts(opts) {
@@ -75,12 +122,12 @@ export function verifyCarriedReceipt(jws) {
     claims,
     receipt_ref: receiptRefFromJws(jws),
     offer_window_s: offerWindowFromReceipt(claims),
-    payment_tx: typeof claims?.payment?.ref === 'string' ? claims.payment.ref.toLowerCase() : null,
+    payment_tx: txHashFromReceiptRef(claims?.payment?.ref),
   };
 }
 
 function receiptPaymentMatches(receipt, paymentRef) {
-  if (!receipt?.payment_tx) return true;
+  if (!receipt?.payment_tx) return false;
   return receipt.payment_tx === paymentRef.tx_hash;
 }
 
@@ -117,6 +164,10 @@ async function bindPayment(paymentRef, opts) {
 }
 
 export async function writeAcceptance(agentId, body, opts = {}) {
+  return withAgentWriteLock(agentId, () => writeAcceptanceLocked(agentId, body, opts));
+}
+
+async function writeAcceptanceLocked(agentId, body, opts = {}) {
   const parsed = validateAcceptanceInput(body);
   if (!parsed.ok) return parsed;
   const receipt = verifyCarriedReceipt(parsed.value.receipt_jws);
@@ -124,6 +175,18 @@ export async function writeAcceptance(agentId, body, opts = {}) {
   if (receipt.receipt_ref !== parsed.value.receipt_ref) return fail(400, 'receipt_ref_mismatch');
   if (!receiptPaymentMatches(receipt, parsed.value.payment_ref)) {
     return fail(400, 'payment_ref_mismatch');
+  }
+  const priorRows = existingRows(agentId, opts);
+  const duplicate = priorRows.find((row) => (
+    row?.schema === ACCEPTANCE_SCHEMA
+    && (
+      canonicalHex32(row.receipt_ref) === parsed.value.receipt_ref
+      || samePaymentRef(row.payment_ref, parsed.value.payment_ref)
+    )
+  ));
+  if (duplicate) {
+    const sameNonce = canonicalHex32(duplicate.row_nonce) === parsed.value.row_nonce;
+    if (!sameNonce) return fail(409, 'acceptance_immutable');
   }
   const live = await bindPayment(parsed.value.payment_ref, opts);
   if (!live.ok) return live;
@@ -159,6 +222,7 @@ export async function writeAcceptance(agentId, body, opts = {}) {
     amount: live.amount,
     offer_window_s: offerWindow,
   };
+  if (live.payee) row.payee = live.payee;
   if (parsed.value.window_s != null) row.window_s = parsed.value.window_s;
   if (offerWindow != null) row.window_s = offerWindow;
   if (windowMismatch) {
@@ -178,12 +242,24 @@ export async function writeAcceptance(agentId, body, opts = {}) {
   row.received_at = receivedAt;
   row.row_digest = signedDigestOf(row);
   row.issuer_jws = await issuerAttest(row, receivedAt);
+  const again = decideNonceAppend(existingRows(agentId, opts), {
+    rowNonce: row.row_nonce,
+    signedDigest: row.signed_digest,
+  });
+  if (!again.ok) return again;
+  if (again.idempotent) {
+    return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
+  }
   const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
   if (!appended.ok) return appended;
   return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
 }
 
 export async function writeDispute(agentId, body, opts = {}) {
+  return withAgentWriteLock(agentId, () => writeDisputeLocked(agentId, body, opts));
+}
+
+async function writeDisputeLocked(agentId, body, opts = {}) {
   const parsed = validateDisputeInput(body);
   if (!parsed.ok) return parsed;
   const rows = existingRows(agentId, opts);
@@ -199,6 +275,7 @@ export async function writeDispute(agentId, body, opts = {}) {
       }
       return fail(409, 'points_to_unknown');
     }
+    if (!parsed.value.receipt_jws) return fail(400, 'receipt_jws_required');
   } else if (String(acceptance.agent_id) !== String(agentId)) {
     return fail(409, 'points_to_cross_agent');
   }
@@ -209,6 +286,17 @@ export async function writeDispute(agentId, body, opts = {}) {
     const receipt = verifyCarriedReceipt(parsed.value.receipt_jws);
     if (!receipt.ok) return receipt;
     if (receipt.receipt_ref !== parsed.value.receipt_ref) return fail(400, 'receipt_ref_mismatch');
+    if (!receiptPaymentMatches(receipt, parsed.value.payment_ref)) {
+      return fail(400, 'payment_ref_mismatch');
+    }
+  }
+  if (acceptance) {
+    if (canonicalHex32(acceptance.receipt_ref) !== parsed.value.receipt_ref) {
+      return fail(400, 'receipt_ref_mismatch');
+    }
+    if (!samePaymentRef(acceptance.payment_ref, parsed.value.payment_ref)) {
+      return fail(400, 'payment_ref_mismatch');
+    }
   }
   live = await bindPayment(parsed.value.payment_ref, opts);
   if (!live.ok) return live;
@@ -244,7 +332,7 @@ export async function writeDispute(agentId, body, opts = {}) {
   };
   if (parsed.value.evidence_digest) row.evidence_digest = parsed.value.evidence_digest;
   row.signed_digest = signedDigestOf({ ...row, buyer_sig: parsed.value.buyer_sig });
-  const decision = decideNonceAppend(rows, {
+  const decision = decideNonceAppend(existingRows(agentId, opts), {
     rowNonce: row.row_nonce,
     signedDigest: row.signed_digest,
   });
@@ -256,12 +344,24 @@ export async function writeDispute(agentId, body, opts = {}) {
   row.received_at = receivedAt;
   row.row_digest = signedDigestOf(row);
   row.issuer_jws = await issuerAttest(row, receivedAt);
+  const again = decideNonceAppend(existingRows(agentId, opts), {
+    rowNonce: row.row_nonce,
+    signedDigest: row.signed_digest,
+  });
+  if (!again.ok) return again;
+  if (again.idempotent) {
+    return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
+  }
   const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
   if (!appended.ok) return appended;
   return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
 }
 
 export async function writeResolution(agentId, body, opts = {}) {
+  return withAgentWriteLock(agentId, () => writeResolutionLocked(agentId, body, opts));
+}
+
+async function writeResolutionLocked(agentId, body, opts = {}) {
   const parsed = validateResolutionInput(body);
   if (!parsed.ok) return parsed;
   const rows = existingRows(agentId, opts);
@@ -298,7 +398,7 @@ export async function writeResolution(agentId, body, opts = {}) {
   };
   if (parsed.value.buyer_sig) row.buyer_sig = parsed.value.buyer_sig;
   row.signed_digest = signedDigestOf(row);
-  const decision = decideNonceAppend(rows, {
+  const decision = decideNonceAppend(existingRows(agentId, opts), {
     rowNonce: row.row_nonce,
     signedDigest: row.signed_digest,
   });
@@ -310,12 +410,24 @@ export async function writeResolution(agentId, body, opts = {}) {
   row.received_at = receivedAt;
   row.row_digest = signedDigestOf(row);
   row.issuer_jws = await issuerAttest(row, receivedAt);
+  const again = decideNonceAppend(existingRows(agentId, opts), {
+    rowNonce: row.row_nonce,
+    signedDigest: row.signed_digest,
+  });
+  if (!again.ok) return again;
+  if (again.idempotent) {
+    return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
+  }
   const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
   if (!appended.ok) return appended;
   return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
 }
 
 export async function writeReversal(agentId, body, opts = {}) {
+  return withAgentWriteLock(agentId, () => writeReversalLocked(agentId, body, opts));
+}
+
+async function writeReversalLocked(agentId, body, opts = {}) {
   const parsed = validateReversalInput(body);
   if (!parsed.ok) return parsed;
   const rows = existingRows(agentId, opts);
@@ -332,6 +444,9 @@ export async function writeReversal(agentId, body, opts = {}) {
     if (!prior.ok) {
       return fail(prior.status, prior.error === 'points_to_cross_agent' ? 'continues_from_cross_agent' : 'continues_from_unknown');
     }
+    if (canonicalHex32(prior.row.points_to) !== parsed.value.points_to) {
+      return fail(409, 'continues_from_mismatch');
+    }
   }
   const live = await readFinalizedSettlement({
     chain_id: 8453,
@@ -341,6 +456,23 @@ export async function writeReversal(agentId, body, opts = {}) {
     block_hash: parsed.value.block_hash,
   }, chainOpts(opts));
   if (!live.ok) return live;
+  const acceptance = pointed.row;
+  if (samePaymentRef(acceptance.payment_ref, live.payment_ref)) {
+    return fail(400, 'reversal_reuses_payment');
+  }
+  const payer = String(acceptance.authorizationKey?.authorizer || acceptance.signer || '').toLowerCase();
+  const payee = String(acceptance.payee || '').toLowerCase();
+  if (!payer || live.transfer?.to !== payer) {
+    return fail(400, 'reversal_not_bound');
+  }
+  if (!payee || live.transfer?.from !== payee) {
+    return fail(400, 'reversal_not_bound');
+  }
+  const already = rows.find((row) => (
+    row?.schema === REVERSAL_SCHEMA
+    && settlementKey(row.tx_hash, row.log_index) === settlementKey(live.payment_ref.tx_hash, live.payment_ref.log_index)
+  ));
+  if (already) return fail(409, 'settlement_already_recorded');
   const verifiedAmount = live.amount;
   if (parsed.value.amount !== verifiedAmount) {
     return fail(400, 'amount_mismatch');
@@ -348,8 +480,8 @@ export async function writeReversal(agentId, body, opts = {}) {
   const row = {
     schema: REVERSAL_SCHEMA,
     agent_id: Number(agentId),
-    receipt_ref: pointed.row.receipt_ref,
-    payment_ref: pointed.row.payment_ref,
+    receipt_ref: acceptance.receipt_ref,
+    payment_ref: acceptance.payment_ref,
     points_to: parsed.value.points_to,
     kind: parsed.value.kind,
     amount: verifiedAmount,
@@ -358,13 +490,14 @@ export async function writeReversal(agentId, body, opts = {}) {
     block_hash: live.payment_block.hash,
     tx_hash: live.payment_ref.tx_hash,
     finalized_block: { number: live.finalized_block.number, hash: live.finalized_block.hash },
-    authorizationKey: live.authorizationKey,
+    transfer_from: live.transfer.from,
+    transfer_to: live.transfer.to,
   };
   if (parsed.value.continues_from) row.continues_from = parsed.value.continues_from;
   if (parsed.value.remaining_owed != null) row.remaining_owed = parsed.value.remaining_owed;
   row.row_nonce = canonicalHex32(body?.row_nonce) || signedDigestOf(row);
   row.signed_digest = signedDigestOf(row);
-  const decision = decideNonceAppend(rows, {
+  const decision = decideNonceAppend(existingRows(agentId, opts), {
     rowNonce: row.row_nonce,
     signedDigest: row.signed_digest,
   });
@@ -376,9 +509,21 @@ export async function writeReversal(agentId, body, opts = {}) {
   row.received_at = receivedAt;
   row.row_digest = signedDigestOf(row);
   row.issuer_jws = await issuerAttest(row, receivedAt);
+  const again = decideNonceAppend(existingRows(agentId, opts), {
+    rowNonce: row.row_nonce,
+    signedDigest: row.signed_digest,
+  });
+  if (!again.ok) return again;
+  if (again.idempotent) {
+    return { ok: true, idempotent: true, row: projectAcceptanceRow(again.row) };
+  }
   const appended = appendBuyerAcceptanceRow(agentId, row, storeOpts(opts));
   if (!appended.ok) return appended;
   return { ok: true, idempotent: false, row: projectAcceptanceRow(row) };
+}
+
+export function collectAcceptancePayments(rows) {
+  return uniquePayments(rows);
 }
 
 function uniquePayments(rows) {
@@ -393,10 +538,16 @@ function uniquePayments(rows) {
         payment_ref: ref,
         offer_window_s: row.offer_window_s ?? null,
         payment_block: row.payment_block || null,
-        original_amount: row.amount || '0',
+        original_amount: row.schema === 'chit402.buyer_acceptance.v1' && row.amount ? row.amount : '0',
       });
-    } else if (row.offer_window_s != null) {
-      seen.get(key).offer_window_s = row.offer_window_s;
+    } else {
+      const current = seen.get(key);
+      if (row.offer_window_s != null) current.offer_window_s = row.offer_window_s;
+      if (row.schema === 'chit402.buyer_acceptance.v1' && row.amount) {
+        current.original_amount = row.amount;
+        if (row.payment_block) current.payment_block = row.payment_block;
+        if (row.receipt_ref) current.receipt_ref = row.receipt_ref;
+      }
     }
   }
   return [...seen.values()];

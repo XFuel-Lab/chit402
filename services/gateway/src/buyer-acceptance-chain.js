@@ -88,57 +88,95 @@ function logIndexOf(log, fallback) {
   return n == null ? fallback : n;
 }
 
-/**
- * Pull EIP-3009 authorization from a finalized transaction receipt.
- * Never trusts caller-supplied authorizer or nonce.
- */
-export function authorizationFromReceipt(receipt, paymentRef = {}) {
-  if (!isPlainObject(receipt)) return null;
-  const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
-  const wantIndex = canonicalLogIndex(paymentRef.log_index);
-  let auth = null;
-  let transfer = null;
+function usdcLogs(receipt) {
+  const logs = Array.isArray(receipt?.logs) ? receipt.logs : [];
+  const out = [];
   for (let i = 0; i < logs.length; i += 1) {
     const log = logs[i];
     if (!isPlainObject(log) || log.removed === true) continue;
-    const topics = Array.isArray(log.topics) ? log.topics : [];
-    const topic0 = lowerHex(topics[0]);
-    const idx = logIndexOf(log, i);
-    const token = lowerHex(log.address);
-    if (topic0 === AUTH_USED_TOPIC && topics.length >= 3) {
-      const authorizer = topicAddress(topics[1]);
-      const nonce = topics[2] ? lowerHex(topics[2]) : null;
-      if (authorizer && nonce && /^0x[0-9a-f]{64}$/.test(nonce)) {
-        if (wantIndex == null || idx === wantIndex || auth == null) {
-          auth = { token, authorizer, nonce, log_index: idx };
-        }
-      }
-    }
-    if (topic0 === TRANSFER_TOPIC && topics.length >= 3) {
-      const from = topicAddress(topics[1]);
-      let amount = 0n;
-      try { amount = BigInt(log.data || '0x0'); } catch { amount = 0n; }
-      if (from && (wantIndex == null || idx === wantIndex || transfer == null)) {
-        transfer = { token, from, amount: amount.toString(), log_index: idx };
-      }
-    }
+    if (lowerHex(log.address) !== BASE_USDC) continue;
+    out.push({ log, index: logIndexOf(log, i) });
   }
-  if (!auth) return null;
-  if (wantIndex != null && auth.log_index !== wantIndex && transfer && transfer.log_index !== wantIndex) {
-    return null;
-  }
-  const token = auth.token || transfer?.token || BASE_USDC;
+  return out;
+}
+
+function parseAuthLog(entry) {
+  const topics = Array.isArray(entry?.log?.topics) ? entry.log.topics : [];
+  if (lowerHex(topics[0]) !== AUTH_USED_TOPIC || topics.length < 3) return null;
+  const authorizer = topicAddress(topics[1]);
+  const nonce = topics[2] ? lowerHex(topics[2]) : null;
+  if (!authorizer || !nonce || !/^0x[0-9a-f]{64}$/.test(nonce)) return null;
+  return { authorizer, nonce, log_index: entry.index, token: BASE_USDC };
+}
+
+function parseTransferLog(entry) {
+  const topics = Array.isArray(entry?.log?.topics) ? entry.log.topics : [];
+  if (lowerHex(topics[0]) !== TRANSFER_TOPIC || topics.length < 3) return null;
+  const from = topicAddress(topics[1]);
+  const to = topicAddress(topics[2]);
+  if (!from || !to) return null;
+  let amount = 0n;
+  try { amount = BigInt(entry.log.data || '0x0'); } catch { amount = 0n; }
   return {
-    authorizationKey: {
-      chainId: BASE_CHAIN_ID,
-      token,
-      authorizer: auth.authorizer,
-      nonce: auth.nonce,
-    },
-    amount: transfer?.amount || '0',
-    log_index: wantIndex != null ? wantIndex : (transfer?.log_index ?? auth.log_index),
-    payer: auth.authorizer,
+    token: BASE_USDC,
+    from,
+    to,
+    amount: amount.toString(),
+    log_index: entry.index,
   };
+}
+
+/**
+ * Pull the USDC Transfer at one log index. Used for reversal and shortfall
+ * evidence, which may be a plain refund rather than a new EIP-3009 payment.
+ */
+export function transferFromReceipt(receipt, paymentRef = {}) {
+  if (!isPlainObject(receipt)) return null;
+  const wantIndex = canonicalLogIndex(paymentRef.log_index);
+  if (wantIndex == null) return null;
+  for (const entry of usdcLogs(receipt)) {
+    if (entry.index !== wantIndex) continue;
+    return parseTransferLog(entry);
+  }
+  return null;
+}
+
+/**
+ * Pull EIP-3009 authorization from a finalized transaction receipt.
+ * Pairs AuthorizationUsed with the following USDC Transfer and requires
+ * the transfer sender to equal the authorizer. Never trusts caller input.
+ */
+export function authorizationFromReceipt(receipt, paymentRef = {}) {
+  if (!isPlainObject(receipt)) return null;
+  const wantIndex = canonicalLogIndex(paymentRef.log_index);
+  const filtered = usdcLogs(receipt);
+  for (let k = 0; k < filtered.length; k += 1) {
+    const auth = parseAuthLog(filtered[k]);
+    if (!auth) continue;
+    const next = filtered[k + 1];
+    const transfer = next ? parseTransferLog(next) : null;
+    if (!transfer) continue;
+    if (transfer.from !== auth.authorizer) continue;
+    if (wantIndex != null && transfer.log_index !== wantIndex) {
+      continue;
+    }
+    if (transfer.token !== BASE_USDC || auth.token !== BASE_USDC) continue;
+    if (transfer.amount === '0') continue;
+    return {
+      authorizationKey: {
+        chainId: BASE_CHAIN_ID,
+        token: BASE_USDC,
+        authorizer: auth.authorizer,
+        nonce: auth.nonce,
+      },
+      amount: transfer.amount,
+      log_index: transfer.log_index,
+      payer: auth.authorizer,
+      payee: transfer.to,
+      transfer,
+    };
+  }
+  return null;
 }
 
 async function defaultLiveReader(request) {
@@ -174,6 +212,9 @@ async function defaultLiveReader(request) {
     return { rpc_error: true };
   }
   if (!paymentBlock || !paymentBlock.hash) return { rpc_error: true };
+  if (receipt.blockHash && lowerHex(receipt.blockHash) !== lowerHex(paymentBlock.hash)) {
+    return { rpc_error: true, reason: 'block_hash_mismatch' };
+  }
   const paymentTimestamp = hexToNumber(paymentBlock.timestamp);
   if (paymentTimestamp == null) return { rpc_error: true };
   const extracted = authorizationFromReceipt(receipt, request);
@@ -192,7 +233,7 @@ async function defaultLiveReader(request) {
     code,
     payment_block: {
       number: blockNumber,
-      hash: lowerHex(receipt.blockHash || paymentBlock.hash),
+      hash: lowerHex(paymentBlock.hash),
       timestamp: paymentTimestamp,
     },
     finalized: {
@@ -255,12 +296,24 @@ export async function readFinalizedPayment(paymentRef, opts = {}) {
   if (paymentNumber > finalizedNumber) {
     return { ok: false, status: 400, error: 'payment_not_finalized' };
   }
+  const receiptStatus = hexToNumber(snapshot.status ?? snapshot.receipt?.status);
+  if (receiptStatus !== 1) {
+    return { ok: false, status: 400, error: 'payment_reverted' };
+  }
+  const receiptHash = lowerHex(snapshot.receipt?.blockHash);
+  if (receiptHash && receiptHash !== paymentHash) {
+    return { ok: false, status: 400, error: 'block_mismatch' };
+  }
   const extracted = snapshot.extracted || authorizationFromReceipt(snapshot.receipt, {
     tx_hash: txHash,
     log_index: logIndex,
   });
   if (!extracted?.authorizationKey) {
     return { ok: false, status: 400, error: 'authorization_unreadable' };
+  }
+  const token = lowerHex(extracted.authorizationKey.token);
+  if (token !== BASE_USDC) {
+    return { ok: false, status: 400, error: 'token_not_usdc' };
   }
   const code = snapshot.code;
   if (code == null) return couldNotCheck('eoa_unreadable');
@@ -269,16 +322,18 @@ export async function readFinalizedPayment(paymentRef, opts = {}) {
   if (!isEoa) {
     return { ok: false, status: 400, error: 'signer_scheme_unsupported' };
   }
+  const payee = lowerHex(extracted.payee || extracted.transfer?.to || '');
   return {
     ok: true,
     payment_ref: { chain_id: BASE_CHAIN_ID, tx_hash: txHash, log_index: logIndex },
     authorizationKey: {
       chainId: BASE_CHAIN_ID,
-      token: lowerHex(extracted.authorizationKey.token),
+      token: BASE_USDC,
       authorizer: lowerHex(extracted.authorizationKey.authorizer),
       nonce: lowerHex(extracted.authorizationKey.nonce),
     },
     amount: String(extracted.amount || '0'),
+    payee: /^0x[0-9a-f]{40}$/.test(payee) ? payee : null,
     payment_block: { number: paymentNumber, hash: paymentHash, timestamp: paymentTimestamp },
     finalized_block: { number: finalizedNumber, hash: finalizedHash, timestamp: finalizedTimestamp },
   };
@@ -327,20 +382,82 @@ export async function readFinalizedHead(opts = {}) {
 }
 
 /**
- * Read a later reversal or shortfall transfer at finalized depth.
+ * Read a later reversal or shortfall USDC transfer at finalized depth.
+ * Refunds need not be a new EIP-3009 authorization.
  */
 export async function readFinalizedSettlement(evidence, opts = {}) {
-  const payment = await readFinalizedPayment({
-    chain_id: evidence?.chain_id ?? BASE_CHAIN_ID,
-    tx_hash: evidence?.tx_hash,
-    log_index: evidence?.log_index,
-  }, opts);
-  if (!payment.ok) return payment;
-  if (evidence?.block_number != null && Number(evidence.block_number) !== payment.payment_block.number) {
+  const txHash = canonicalTxHash(evidence?.tx_hash);
+  const logIndex = canonicalLogIndex(evidence?.log_index);
+  if (!txHash || logIndex == null) {
+    return { ok: false, status: 400, error: 'invalid_payment_ref' };
+  }
+  const chainId = evidence?.chain_id == null ? BASE_CHAIN_ID : Number(evidence.chain_id);
+  if (chainId !== BASE_CHAIN_ID) {
+    return { ok: false, status: 400, error: 'chain_not_supported' };
+  }
+  let snapshot;
+  try {
+    snapshot = await readerOf(opts)({
+      chain_id: BASE_CHAIN_ID,
+      tx_hash: txHash,
+      log_index: logIndex,
+      env: opts.env || process.env,
+    });
+  } catch {
+    return couldNotCheck('rpc_unavailable');
+  }
+  if (!snapshot || snapshot.rpc_error === true) return couldNotCheck(snapshot?.reason);
+  const finalizedNumber = hexToNumber(snapshot.finalized?.number);
+  const finalizedHash = lowerHex(snapshot.finalized?.hash);
+  const finalizedTimestamp = hexToNumber(snapshot.finalized?.timestamp);
+  if (finalizedNumber == null || !/^0x[0-9a-f]{64}$/.test(finalizedHash) || finalizedTimestamp == null) {
+    return couldNotCheck('finalized_unreadable');
+  }
+  if (snapshot.found === false) {
+    return { ok: false, status: 400, error: 'payment_not_found' };
+  }
+  const paymentNumber = hexToNumber(snapshot.payment_block?.number);
+  const paymentHash = lowerHex(snapshot.payment_block?.hash);
+  const paymentTimestamp = hexToNumber(snapshot.payment_block?.timestamp);
+  if (paymentNumber == null || !/^0x[0-9a-f]{64}$/.test(paymentHash) || paymentTimestamp == null) {
+    return couldNotCheck('payment_block_unreadable');
+  }
+  if (paymentNumber > finalizedNumber) {
+    return { ok: false, status: 400, error: 'payment_not_finalized' };
+  }
+  const receiptStatus = hexToNumber(snapshot.status ?? snapshot.receipt?.status);
+  if (receiptStatus !== 1) {
+    return { ok: false, status: 400, error: 'payment_reverted' };
+  }
+  const receiptHash = lowerHex(snapshot.receipt?.blockHash);
+  if (receiptHash && receiptHash !== paymentHash) {
     return { ok: false, status: 400, error: 'block_mismatch' };
   }
-  if (evidence?.block_hash != null && lowerHex(evidence.block_hash) !== payment.payment_block.hash) {
+  if (evidence?.block_number != null && Number(evidence.block_number) !== paymentNumber) {
     return { ok: false, status: 400, error: 'block_mismatch' };
   }
-  return payment;
+  if (evidence?.block_hash != null && lowerHex(evidence.block_hash) !== paymentHash) {
+    return { ok: false, status: 400, error: 'block_mismatch' };
+  }
+  const transfer = snapshot.transfer || transferFromReceipt(snapshot.receipt, { log_index: logIndex });
+  if (!transfer || lowerHex(transfer.token) !== BASE_USDC) {
+    return { ok: false, status: 400, error: 'authorization_unreadable' };
+  }
+  if (canonicalLogIndex(transfer.log_index) !== logIndex) {
+    return { ok: false, status: 400, error: 'authorization_unreadable' };
+  }
+  return {
+    ok: true,
+    payment_ref: { chain_id: BASE_CHAIN_ID, tx_hash: txHash, log_index: logIndex },
+    amount: String(transfer.amount || '0'),
+    transfer: {
+      token: BASE_USDC,
+      from: lowerHex(transfer.from),
+      to: lowerHex(transfer.to),
+      amount: String(transfer.amount || '0'),
+      log_index: logIndex,
+    },
+    payment_block: { number: paymentNumber, hash: paymentHash, timestamp: paymentTimestamp },
+    finalized_block: { number: finalizedNumber, hash: finalizedHash, timestamp: finalizedTimestamp },
+  };
 }

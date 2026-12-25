@@ -199,13 +199,13 @@ function sameAddress(a, b) {
 
 export function recoverEip712Signer(domain, types, message, signature) {
   if (typeof signature !== 'string' || !SIG_RE.test(signature)) {
-    return { ok: false, error: 'signer_scheme_unsupported' };
+    return { ok: false, status: 400, error: 'signer_scheme_unsupported' };
   }
   try {
     const recovered = getAddress(verifyTypedData(domain, types, message, signature));
     return { ok: true, signer: recovered.toLowerCase() };
   } catch {
-    return { ok: false, error: 'signer_scheme_unsupported' };
+    return { ok: false, status: 400, error: 'signer_scheme_unsupported' };
   }
 }
 
@@ -252,6 +252,8 @@ export function signedDigestOf(row) {
   const copy = { ...row };
   delete copy.issuer_jws;
   delete copy.row_digest;
+  delete copy.finalized_block;
+  delete copy.received_at;
   return sha256Hex(Buffer.from(canonicalJson(copy), 'utf8'));
 }
 
@@ -308,7 +310,7 @@ export function validateAcceptanceInput(body) {
   const signedAt = signedAtSeconds(input.signed_at);
   if (signedAt == null) return fail(400, 'invalid_signed_at');
   let buyerWindow = null;
-  if (input.window_s !== undefined) {
+  if (input.window_s != null && input.window_s !== '') {
     buyerWindow = windowSeconds(input.window_s);
     if (buyerWindow == null) return fail(400, 'invalid_window_s');
   }
@@ -438,7 +440,7 @@ export function validateReversalInput(body) {
 
 export function bindBuyerSignature({ domain, types, message, buyerSig, claimedSigner, authorizer }) {
   const recovered = recoverEip712Signer(domain, types, message, buyerSig);
-  if (!recovered.ok) return recovered;
+  if (!recovered.ok) return fail(400, recovered.error || 'signer_scheme_unsupported');
   if (!sameAddress(recovered.signer, authorizer)) {
     return fail(400, 'signer_mismatch');
   }
@@ -511,9 +513,13 @@ export function resumsReversalChain(rows, originalAmount) {
   let summed = 0n;
   const flags = [];
   const counted = [];
+  const seenSettlement = new Set();
   for (const row of list) {
     const amount = canonicalAmount(row.amount);
     if (amount == null) continue;
+    const settlementKey = `${canonicalTxHash(row.tx_hash) || ''}:${canonicalLogIndex(row.log_index) ?? ''}`;
+    if (seenSettlement.has(settlementKey)) continue;
+    seenSettlement.add(settlementKey);
     summed += BigInt(amount);
     counted.push(rowDigestOf(row));
     const original = canonicalAmount(originalAmount) || '0';
@@ -581,10 +587,12 @@ export function evaluateAcceptanceState(rows, ctx = {}) {
   const acceptances = related.filter((row) => row.schema === ACCEPTANCE_SCHEMA);
   const disputes = related.filter((row) => row.schema === DISPUTE_SCHEMA);
   const reversals = related.filter((row) => row.schema === REVERSAL_SCHEMA);
-  const acceptance = acceptances.length ? acceptances[acceptances.length - 1] : null;
-  const dispute = disputes.length ? disputes[disputes.length - 1] : null;
-  const resolution = dispute ? latestResolution(list, rowDigestOf(dispute)) : null;
-  const disputeOpen = Boolean(dispute) && (!resolution || resolution.resolution !== 'rejected');
+  const acceptance = acceptances.length ? acceptances[0] : null;
+  const dispute = disputes.length ? disputes[0] : null;
+  const disputeOpen = disputes.some((item) => {
+    const resolution = latestResolution(list, rowDigestOf(item));
+    return !resolution || resolution.resolution !== 'rejected';
+  });
 
   const offerWindow = windowSeconds(ctx.offer_window_s);
   const paymentTs = ctx.payment_block?.timestamp;
@@ -595,7 +603,7 @@ export function evaluateAcceptanceState(rows, ctx = {}) {
     && Number.isSafeInteger(paymentTs)
     && Number.isSafeInteger(chainTs)
     && !acceptance
-    && !dispute
+    && disputes.length === 0
   ) {
     const t = paymentTs + offerWindow;
     if (chainTs >= t) timedOut = true;
@@ -617,7 +625,11 @@ export function evaluateAcceptanceState(rows, ctx = {}) {
     label = TIMEOUT_LABEL;
   }
 
-  const resum = resumsReversalChain(reversals, ctx.original_amount || acceptance?.amount || '0');
+  const citedOriginal = canonicalAmount(ctx.original_amount);
+  const resum = resumsReversalChain(
+    reversals,
+    citedOriginal && citedOriginal !== '0' ? citedOriginal : (acceptance?.amount || citedOriginal || '0'),
+  );
   const counted = related.map((row) => rowDigestOf(row));
   const citedPayment = payment || acceptance?.payment_ref || dispute?.payment_ref || null;
   const finality = ctx.finalized_block

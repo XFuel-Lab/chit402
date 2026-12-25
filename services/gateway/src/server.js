@@ -234,6 +234,7 @@ import {
   writeReversal,
   readAcceptanceView,
   attachAcceptanceBookFields,
+  acceptanceFailureStatus,
 } from './buyer-acceptance-api.js';
 import { coverageForLedger } from './export-coverage.js';
 import { isMcpHttpPath, mcpHttpEnabled, mountMcpHttp } from './mcp-http.js';
@@ -6336,7 +6337,7 @@ export async function createApp(options = {}) {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const written = await writer(gated.id, body, acceptanceStoreOpts(req));
       if (!written.ok) {
-        return res.status(written.status).json(publicErrorBody(written.error));
+        return res.status(acceptanceFailureStatus(written)).json(publicErrorBody(written.error));
       }
       return res.status(200).json({
         ok: true,
@@ -6354,11 +6355,64 @@ export async function createApp(options = {}) {
   app.post('/v1/agents/:agent_id/book/acceptance/dispute', acceptanceFlagOff, (req, res) => (
     sendAcceptanceWrite(req, res, writeDispute, 'buyer_dispute_failed')
   ));
+  function acceptanceOpsToken(env = process.env) {
+    const raw = env.OPS_ADMIN_TOKEN;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+  }
+
+  function extractAcceptanceOpsToken(req) {
+    const auth = req.headers?.authorization;
+    if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return '';
+    return auth.slice(7).trim();
+  }
+
+  function gateAcceptanceIssuerWrite(req, res) {
+    if (!canonicalAcceptanceAgentId(String(req.params.agent_id))) {
+      res.status(400).json({ error: 'invalid_agent_id' });
+      return null;
+    }
+    const expected = acceptanceOpsToken(process.env);
+    const got = extractAcceptanceOpsToken(req);
+    if (!expected || !got) {
+      res.status(401).json({ error: 'unauthorized' });
+      return null;
+    }
+    const a = Buffer.from(got);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(403).json({ error: 'forbidden' });
+      return null;
+    }
+    return { id: Number(req.params.agent_id) };
+  }
+
+  async function sendAcceptanceIssuerWrite(req, res, writer, failCode) {
+    try {
+      if (!buyerAcceptanceEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateAcceptanceIssuerWrite(req, res);
+      if (!gated) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const written = await writer(gated.id, body, acceptanceStoreOpts(req));
+      if (!written.ok) {
+        return res.status(acceptanceFailureStatus(written)).json(publicErrorBody(written.error));
+      }
+      return res.status(200).json({
+        ok: true,
+        idempotent: written.idempotent === true,
+        row: written.row,
+      });
+    } catch (err) {
+      return sendPublicInternal(res, err, 'POST book/acceptance issuer error', failCode, req);
+    }
+  }
+
   app.post('/v1/agents/:agent_id/book/acceptance/resolution', acceptanceFlagOff, (req, res) => (
-    sendAcceptanceWrite(req, res, writeResolution, 'buyer_resolution_failed')
+    sendAcceptanceIssuerWrite(req, res, writeResolution, 'buyer_resolution_failed')
   ));
   app.post('/v1/agents/:agent_id/book/acceptance/reversal', acceptanceFlagOff, (req, res) => (
-    sendAcceptanceWrite(req, res, writeReversal, 'buyer_reversal_failed')
+    sendAcceptanceIssuerWrite(req, res, writeReversal, 'buyer_reversal_failed')
   ));
 
   app.get('/v1/agents/:agent_id/book/acceptance', acceptanceFlagOff, async (req, res) => {

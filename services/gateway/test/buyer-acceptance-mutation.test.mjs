@@ -22,6 +22,7 @@ process.env.AGENTS_DIR = path.join(tmp, 'agents');
 process.env.NODE_ENV = 'test';
 process.env.RECEIPT_SIGNING_SECRET = 'test-buyer-acceptance-mutation-secret';
 delete process.env.CHIT_BUYER_ACCEPTANCE_ENABLED;
+process.env.OPS_ADMIN_TOKEN = 'test-buyer-acceptance-ops';
 
 const { createApp } = await import('../src/server.js');
 const flags = await import('../src/x402-flags.js');
@@ -62,13 +63,23 @@ function installReader(overrides = {}) {
       extracted: {
         authorizationKey: {
           chainId: 8453,
-          token: USDC,
+          token: overrides.token || USDC,
           authorizer: buyer.address.toLowerCase(),
           nonce: AUTH_NONCE,
         },
         amount: overrides.amount || '2000',
+        payee: `0x${'22'.repeat(20)}`,
+      },
+      transfer: {
+        token: overrides.token || USDC,
+        from: `0x${'22'.repeat(20)}`,
+        to: buyer.address.toLowerCase(),
+        amount: overrides.amount || '2000',
+        log_index: req.log_index,
       },
       code: overrides.code || '0x',
+      status: 1,
+      receipt: { status: '0x1', blockHash: `0x${'44'.repeat(32)}` },
       payment_block: {
         number: overrides.paymentNumber || 100,
         hash: `0x${'44'.repeat(32)}`,
@@ -272,6 +283,14 @@ test('chain reader fails closed on missing payment, bad hashes, and unsupported 
         amount: '7',
       },
       code: '0x',
+      status: 1,
+      transfer: {
+        token: USDC,
+        from: `0x${'22'.repeat(20)}`,
+        to: buyer.address.toLowerCase(),
+        amount: '7',
+        log_index: 0,
+      },
       payment_block: { number: 100, hash: `0x${'44'.repeat(32)}`, timestamp: 1 },
       finalized: { number: 120, hash: `0x${'55'.repeat(32)}`, timestamp: 2 },
     }),
@@ -402,14 +421,14 @@ test('route rejects receipt mismatch, amount mismatch, and missing possession on
 
   const amountMismatch = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPS_ADMIN_TOKEN}` },
     body: JSON.stringify({
       session: identity.session,
       points_to: written.body.row.row_digest,
       kind: 'reversal',
       amount: '1',
-      tx_hash: TX,
-      log_index: 3,
+      tx_hash: `0x${'cd'.repeat(32)}`,
+      log_index: 1,
     }),
   }));
   assert.strictEqual(amountMismatch.status, 400);

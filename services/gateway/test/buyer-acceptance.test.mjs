@@ -23,6 +23,7 @@ process.env.AGENTS_DIR = path.join(tmp, 'agents');
 process.env.NODE_ENV = 'test';
 process.env.RECEIPT_SIGNING_SECRET = 'test-buyer-acceptance-secret';
 delete process.env.CHIT_BUYER_ACCEPTANCE_ENABLED;
+process.env.OPS_ADMIN_TOKEN = 'test-buyer-acceptance-ops';
 delete process.env.CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED;
 delete process.env.CHIT_UNSETTLED_CLOSURE_ENABLED;
 
@@ -45,6 +46,7 @@ const BLOCK_HASH = `0x${'44'.repeat(32)}`;
 const FINAL_HASH = `0x${'55'.repeat(32)}`;
 const REV_HASH = `0x${'66'.repeat(32)}`;
 const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+const PAYEE = `0x${'22'.repeat(20)}`;
 const BUYER_KEY = `0x${'77'.repeat(32)}`;
 const OTHER_KEY = `0x${'88'.repeat(32)}`;
 
@@ -118,6 +120,7 @@ function installReader() {
     if (live.unfinalized) {
       payment_block = { ...payment_block, number: live.finalized.number + 5 };
     }
+    const reversing = tx === TX_REV || tx === TX_REV2;
     return {
       found: true,
       extracted: {
@@ -125,8 +128,18 @@ function installReader() {
         amount,
         log_index: req.log_index,
         payer: live.auth.authorizer,
+        payee: PAYEE,
+      },
+      transfer: {
+        token: live.auth.token,
+        from: reversing ? PAYEE : live.auth.authorizer,
+        to: reversing ? live.auth.authorizer : PAYEE,
+        amount,
+        log_index: req.log_index,
       },
       code: live.code,
+      status: 1,
+      receipt: { status: '0x1', blockHash: payment_block.hash },
       payment_block,
       finalized: live.finalized,
     };
@@ -139,7 +152,7 @@ function receiptJws(extra = {}) {
   initIssuerKey();
   const claims = {
     task_id: 'task-accept-1',
-    payment: { ref: TX, rail: 'usdc', amount: '2000' },
+    payment: { ref: extra.paymentRef || `base:${TX}`, rail: 'usdc', amount: '2000' },
     route: { hub: 'akash', model: 'xfuel/auto' },
     ...extra,
   };
@@ -191,6 +204,13 @@ async function postAcceptance(agent, body) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   }));
+}
+
+function issuerHeaders() {
+  return {
+    'content-type': 'application/json',
+    authorization: `Bearer ${process.env.OPS_ADMIN_TOKEN}`,
+  };
 }
 
 before(async () => {
@@ -441,6 +461,8 @@ test('unfinalized payment, RPC failure, wrong signer, zero digest, and non-accep
         payer: live.auth.authorizer,
       },
       code: live.code,
+      status: 1,
+      receipt: { status: '0x1', blockHash: live.payment_block.hash },
       payment_block: live.payment_block,
       finalized: live.finalized,
     };
@@ -498,6 +520,12 @@ test('duplicate row_nonce with conflicting fields returns 409 and identical repl
   const replay = await postAcceptance(identity, firstBody);
   assert.equal(replay.status, 200);
   assert.equal(replay.body.idempotent, true);
+  live.finalized = { number: 140, hash: `0x${'77'.repeat(32)}`, timestamp: 1_700_000_800 };
+  const advanced = await postAcceptance(identity, firstBody);
+  assert.equal(advanced.status, 200, advanced.text);
+  assert.equal(advanced.body.idempotent, true);
+  live = liveState();
+  installReader();
 
   const conflict = await postAcceptance(identity, await signedAcceptance({
     fields: { received_digest: '44'.repeat(32) },
@@ -550,7 +578,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const unknown = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/resolution`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: 'ff'.repeat(32),
@@ -592,7 +620,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
   assert.equal(otherDisputed.status, 200, otherDisputed.text);
   const cross = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/resolution`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: otherDisputed.body.row.row_digest,
@@ -605,7 +633,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const resolved = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/resolution`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: disputed.body.row.row_digest,
@@ -624,7 +652,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const badAmount = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: acceptanceDigest,
@@ -639,7 +667,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const reversed = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: acceptanceDigest,
@@ -657,7 +685,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const chained = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: acceptanceDigest,
@@ -673,7 +701,7 @@ test('dispute freezes release, resolution and reversal bind points_to, cross-age
 
   const unknownContinue = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: issuerHeaders(),
     body: JSON.stringify({
       session: identity.session,
       points_to: acceptanceDigest,
@@ -713,6 +741,13 @@ test('possession, invalid agent_id, privacy stripping, and receipt bytes stay un
 
   const jws = receiptJws();
   const before = jws;
+  const malformed = await postAcceptance(identity, {
+    ...(await signedAcceptance({ row_nonce: '17'.repeat(32) })),
+    buyer_sig: '0x1234',
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error, 'signer_scheme_unsupported');
+
   const written = await postAcceptance(identity, await signedAcceptance({ receipt_jws: jws, row_nonce: '15'.repeat(32) }));
   assert.equal(written.status, 200, written.text);
   assert.equal(engine.receiptRefFromJws(before), written.body.row.receipt_ref);
@@ -826,7 +861,33 @@ test('authorizationFromReceipt recomputes authorizer and nonce from logs', () =>
   assert.equal(extracted.authorizationKey.authorizer, authorizer);
   assert.equal(extracted.authorizationKey.nonce, AUTH_NONCE);
   assert.equal(extracted.authorizationKey.chainId, 8453);
+  assert.equal(extracted.authorizationKey.token, USDC);
   assert.equal(extracted.amount, '2000');
+  assert.equal(extracted.payee, `0x${'22'.repeat(20)}`);
+
+  const unpaired = {
+    logs: [
+      receipt.logs[0],
+      {
+        ...receipt.logs[1],
+        topics: [
+          ethers.id('Transfer(address,address,uint256)'),
+          `0x${'0'.repeat(24)}${'99'.repeat(20)}`,
+          `0x${'0'.repeat(24)}${'22'.repeat(20)}`,
+        ],
+      },
+    ],
+  };
+  let unpairedExtracted = 'unset';
+  assert.doesNotThrow(() => {
+    unpairedExtracted = chain.authorizationFromReceipt(unpaired, { log_index: 3 });
+  });
+  assert.equal(unpairedExtracted, null);
+
+  const otherToken = {
+    logs: receipt.logs.map((log) => ({ ...log, address: `0x${'11'.repeat(20)}` })),
+  };
+  assert.equal(chain.authorizationFromReceipt(otherToken, { log_index: 3 }), null);
 });
 
 test('canonical helpers reject illegal shapes used on the money path', () => {
@@ -841,4 +902,159 @@ test('canonical helpers reject illegal shapes used on the money path', () => {
   assert.equal(engine.validateReversalInput({ kind: 'shortfall', amount: '-5', points_to: 'aa'.repeat(32) }).error, 'invalid_amount');
   const digest = crypto.createHash('sha256').update('jws-bytes').digest('hex');
   assert.equal(engine.receiptRefFromJws('jws-bytes'), digest);
+});
+
+test('prefixed receipt refs, bound disputes, unique settlements, and concurrent nonce writes', async () => {
+  enableFlag('1');
+  const prefixedBody = await signedAcceptance({
+    receiptClaims: { paymentRef: `base:${TX}` },
+    row_nonce: '21'.repeat(32),
+  });
+  const prefixed = await postAcceptance(identity, prefixedBody);
+  assert.equal(prefixed.status, 200, prefixed.text);
+
+  const mismatchDisputeFields = {
+    receipt_ref: prefixed.body.row.receipt_ref,
+    payment_ref: { chain_id: 8453, tx_hash: TX_REV, log_index: 1 },
+    points_to: prefixed.body.row.row_digest,
+    reason: 'wrong_model',
+    row_nonce: '22'.repeat(32),
+  };
+  const mismatchSig = await buyer.signTypedData(
+    engine.DISPUTE_DOMAIN,
+    engine.DISPUTE_TYPES,
+    engine.disputeTypedMessage(mismatchDisputeFields),
+  );
+  const mismatched = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/dispute`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: identity.session,
+      ...mismatchDisputeFields,
+      buyer_sig: mismatchSig,
+    }),
+  }));
+  assert.equal(mismatched.status, 400);
+  assert.equal(mismatched.body.error, 'payment_ref_mismatch');
+
+  const reuse = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: prefixed.body.row.row_digest,
+      kind: 'reversal',
+      amount: '2000',
+      tx_hash: TX,
+      log_index: 3,
+    }),
+  }));
+  assert.equal(reuse.status, 400);
+  assert.equal(reuse.body.error, 'reversal_reuses_payment');
+
+  const firstRev = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: prefixed.body.row.row_digest,
+      kind: 'shortfall',
+      amount: '500',
+      tx_hash: TX_REV,
+      log_index: 1,
+      row_nonce: '23'.repeat(32),
+    }),
+  }));
+  assert.equal(firstRev.status, 200, firstRev.text);
+  const dupRev = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: prefixed.body.row.row_digest,
+      kind: 'shortfall',
+      amount: '500',
+      remaining_owed: '1',
+      tx_hash: TX_REV,
+      log_index: 1,
+      row_nonce: '24'.repeat(32),
+    }),
+  }));
+  assert.equal(dupRev.status, 409);
+  assert.equal(dupRev.body.error, 'settlement_already_recorded');
+
+  const [one, two] = await Promise.all([
+    postAcceptance(identity, prefixedBody),
+    postAcceptance(identity, prefixedBody),
+  ]);
+  assert.equal(one.status, 200, one.text);
+  assert.equal(two.status, 200, two.text);
+  assert.equal(store.readBuyerAcceptanceRows(identity.agent_id, storeOpts()).filter((row) => row.row_nonce === '21'.repeat(32)).length, 1);
+});
+
+test('dispute recorded before acceptance keeps the acceptance amount on re-sum', async () => {
+  enableFlag('1');
+  const jws = receiptJws();
+  const receiptRef = engine.receiptRefFromJws(jws);
+  const disputeFields = {
+    receipt_ref: receiptRef,
+    payment_ref: { chain_id: 8453, tx_hash: TX, log_index: 3 },
+    points_to: receiptRef,
+    reason: 'output_missing',
+    row_nonce: '26'.repeat(32),
+  };
+  const disputeSig = await buyer.signTypedData(
+    engine.DISPUTE_DOMAIN,
+    engine.DISPUTE_TYPES,
+    engine.disputeTypedMessage(disputeFields),
+  );
+  const disputed = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/dispute`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      session: identity.session,
+      receipt_jws: jws,
+      ...disputeFields,
+      buyer_sig: disputeSig,
+    }),
+  }));
+  assert.equal(disputed.status, 200, disputed.text);
+
+  const accepted = await postAcceptance(identity, await signedAcceptance({
+    receipt_jws: jws,
+    row_nonce: '27'.repeat(32),
+  }));
+  assert.equal(accepted.status, 200, accepted.text);
+
+  const resolved = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/resolution`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: disputed.body.row.row_digest,
+      resolution: 'rejected',
+      evidence_digest: '13'.repeat(32),
+    }),
+  }));
+  assert.equal(resolved.status, 200, resolved.text);
+
+  const reversed = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance/reversal`, {
+    method: 'POST',
+    headers: issuerHeaders(),
+    body: JSON.stringify({
+      session: identity.session,
+      points_to: accepted.body.row.row_digest,
+      kind: 'shortfall',
+      amount: '500',
+      tx_hash: TX_REV,
+      log_index: 1,
+    }),
+  }));
+  assert.equal(reversed.status, 200, reversed.text);
+
+  const view = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/acceptance`, {
+    headers: { 'x-xfuel-session': identity.session },
+  }));
+  assert.equal(view.status, 200);
+  assert.equal(view.body.acceptance_summary.evaluations[0].remaining_owed, '1500');
 });
