@@ -77,6 +77,15 @@ export function unsettledClosureEnabled(env = process.env) {
   return alias === 'true' || alias === '1';
 }
 
+/**
+ * Buyer acceptance, dispute, resolution, and reversal rows.
+ * Off unless the env value is exactly "1". "true", "yes", and "2" stay off.
+ * Silent on /health.
+ */
+export function buyerAcceptanceEnabled(env = process.env) {
+  return env?.CHIT_BUYER_ACCEPTANCE_ENABLED === '1';
+}
+
 export function allowUnboundFrom(cfg) {
   if (cfg && Object.prototype.hasOwnProperty.call(cfg, 'allowUnboundPayments')) {
     return cfg.allowUnboundPayments === true;
