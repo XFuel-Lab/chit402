@@ -16,6 +16,7 @@ import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin }
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
 import { evaluateVoucherEvidence, parseVoucherEvidenceText, VOUCHER_OFFLINE_LABEL } from './voucher-evidence.js';
+import { evaluateBuyerAcceptance, parseBuyerAcceptanceText, ACCEPTANCE_OFFLINE_LABEL, type BuyerAcceptanceReport } from './buyer-acceptance.js';
 import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
 import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
@@ -55,6 +56,7 @@ Flags:
   --lineage <file>          x402.lineage_bundle.v1. Checked only when this flag is passed. A receipt file, when given, must appear in the bundle.
   --signed-head <file>      Signed tree head used with --lineage when a receipt has no embedded head.
   --voucher-evidence <file> PayAI / x402 batch-settlement voucher-channel evidence. Checked only when this flag is passed.
+  --acceptance-rows <file>  Buyer acceptance, dispute, resolution, and reversal rows. Checked only when this flag is passed.
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
@@ -138,6 +140,12 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--acceptance-rows') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--acceptance-rows needs a file';
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -159,6 +167,7 @@ function parseLocked(argv: string[]): {
   lineageFile: string | null;
   signedHeadFile: string | null;
   voucherEvidenceFile: string | null;
+  acceptanceRowsFile: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -175,6 +184,7 @@ function parseLocked(argv: string[]): {
     lineageFile: null as string | null,
     signedHeadFile: null as string | null,
     voucherEvidenceFile: null as string | null,
+    acceptanceRowsFile: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -201,6 +211,8 @@ function parseLocked(argv: string[]): {
       parsed.signedHeadFile = argv[++i];
     } else if (arg === '--voucher-evidence' && argv[i + 1]) {
       parsed.voucherEvidenceFile = argv[++i];
+    } else if (arg === '--acceptance-rows' && argv[i + 1]) {
+      parsed.acceptanceRowsFile = argv[++i];
     } else if (arg === '--offline') {
       parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
@@ -307,7 +319,7 @@ export async function runCli(): Promise<number> {
   if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file'
     || removed === '--lineage needs a file' || removed === '--signed-head needs a file'
-    || removed === '--voucher-evidence needs a file') {
+    || removed === '--voucher-evidence needs a file' || removed === '--acceptance-rows needs a file') {
     return lockedError(jsonEarly, 1, removed, 'unreadable');
   }
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
@@ -326,7 +338,7 @@ export async function runCli(): Promise<number> {
   if (args.signedHeadFile && !args.lineageFile) {
     return lockedError(args.json, 1, '--signed-head requires --lineage', 'signature_invalid');
   }
-  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile) {
+  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile) {
     console.log(HELP);
     return 1;
   }
@@ -381,6 +393,12 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     voucherText = read.text;
   }
+  let acceptanceText: string | null = null;
+  if (args.acceptanceRowsFile) {
+    const read = readCapped(args.acceptanceRowsFile, 2 * 1024 * 1024, 'acceptance');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    acceptanceText = read.text;
+  }
   let lineageText: string | null = null;
   let signedHeadText: string | null = null;
   if (args.lineageFile) {
@@ -393,7 +411,16 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     signedHeadText = read.text;
   }
-  if (args.positionals.length === 0 && voucherText != null && lineageText == null) {
+  if (args.positionals.length === 0 && acceptanceText != null && voucherText == null && lineageText == null) {
+    const acceptance = await runAcceptanceRows({
+      json: args.json,
+      offline: args.offline,
+      acceptanceText,
+      issuerHistoryBytes,
+    });
+    return acceptance.exit_code;
+  }
+  if (args.positionals.length === 0 && voucherText != null && lineageText == null && acceptanceText == null) {
     const voucher = await runVoucherEvidence({ json: args.json, offline: args.offline, voucherText });
     return voucher.exit_code;
   }
@@ -441,6 +468,31 @@ export async function runCli(): Promise<number> {
       policyText,
     });
   }
+  if (args.positionals.length === 0 && acceptanceText != null) {
+    const acceptance = await runAcceptanceRows({
+      json: args.json && voucherText == null,
+      offline: args.offline,
+      acceptanceText,
+      issuerHistoryBytes,
+      silent: voucherText != null,
+    });
+    if (voucherText == null) return acceptance.exit_code;
+    const voucher = await runVoucherEvidence({ json: false, offline: args.offline, voucherText, silent: true });
+    const combined = worseExit(voucher.exit_code, acceptance.exit_code);
+    if (args.json) {
+      console.log(JSON.stringify({
+        exit_code: combined,
+        result: combined === 0 ? 'verified' : combined === 1 ? 'invalid' : 'could_not_check',
+        reason: acceptance.exit_code === 1 ? acceptance.report.reason : voucher.report.reason,
+        voucher_evidence: voucher.report,
+        acceptance: acceptance.report,
+      }, null, 2));
+    } else {
+      printVoucherReport(voucher.report);
+      printAcceptanceReport(acceptance.report);
+    }
+    return combined;
+  }
   const local = localReceipt(args.positionals[0]);
   if (!rowsText && local.bundleRows) rowsText = local.bundleRows;
 
@@ -460,7 +512,7 @@ export async function runCli(): Promise<number> {
   if (outcome.report === 'stderr') {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
-  if (rowsText == null && policyText == null && lineageText == null && voucherText == null) {
+  if (rowsText == null && policyText == null && lineageText == null && voucherText == null && acceptanceText == null) {
     return printLocked(outcome.verdict, args.json);
   }
 
@@ -505,46 +557,144 @@ export async function runCli(): Promise<number> {
   }
   if (voucherText != null) {
     const voucher = await runVoucherEvidence({ json: false, offline: args.offline, voucherText, silent: true });
-    if (args.json) {
-      const combined = voucher.exit_code === 1 || verdict.exit_code === 1
+    if (acceptanceText == null) {
+      if (args.json) {
+        const combined = voucher.exit_code === 1 || verdict.exit_code === 1
+          ? 1
+          : voucher.exit_code === 2 || verdict.exit_code === 2
+            ? 2
+            : 0;
+        console.log(JSON.stringify({ ...verdict, exit_code: combined, voucher_evidence: voucher.report }, null, 2));
+        return combined;
+      }
+      printLocked(verdict, false);
+      printVoucherReport(voucher.report);
+      return voucher.exit_code === 1 || verdict.exit_code === 1
         ? 1
         : voucher.exit_code === 2 || verdict.exit_code === 2
           ? 2
           : 0;
-      console.log(JSON.stringify({ ...verdict, exit_code: combined, voucher_evidence: voucher.report }, null, 2));
+    }
+    verdict = { ...verdict, exit_code: worseExit(verdict.exit_code, voucher.exit_code) };
+    if (!args.json) printVoucherReport(voucher.report);
+    else verdict = { ...verdict, voucher_evidence: voucher.report } as VerifyVerdict;
+  }
+  if (acceptanceText != null) {
+    const acceptance = await runAcceptanceRows({
+      json: false,
+      offline: args.offline,
+      acceptanceText,
+      issuerHistoryBytes,
+      history,
+      silent: true,
+    });
+    const combined = worseExit(verdict.exit_code, acceptance.exit_code);
+    if (args.json) {
+      console.log(JSON.stringify({ ...verdict, exit_code: combined, acceptance: acceptance.report }, null, 2));
       return combined;
     }
-    printLocked(verdict, false);
-    printVoucherReport(voucher.report);
-    return voucher.exit_code === 1 || verdict.exit_code === 1
-      ? 1
-      : voucher.exit_code === 2 || verdict.exit_code === 2
-        ? 2
-        : 0;
+    printLocked({
+      ...verdict,
+      exit_code: combined,
+      result: combined === 1 ? 'invalid' : combined === 2 && verdict.exit_code === 0 ? 'could_not_check' : verdict.result,
+    }, false);
+    printAcceptanceReport(acceptance.report);
+    return combined;
   }
   return printLocked(verdict, args.json);
 }
 
-function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : 'signed head file';
+    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : kind === 'acceptance' ? 'acceptance rows file' : 'signed head file';
     return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : 'lineage_input_limit_exceeded';
-    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : 'The identity input is too large.';
+    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : kind === 'acceptance' ? 'acceptance_input_limit_exceeded' : 'lineage_input_limit_exceeded';
+    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : kind === 'acceptance' ? 'The acceptance rows file is too large.' : 'The identity input is too large.';
     return { ok: false, reason, message };
   }
   if (utf8WasReplaced(bytes)) {
-    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : 'invalid_row_schema';
-    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : 'The identity file is invalid.';
+    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : kind === 'acceptance' ? 'acceptance_unreadable' : 'invalid_row_schema';
+    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : kind === 'acceptance' ? 'The acceptance rows file is invalid.' : 'The identity file is invalid.';
     return { ok: false, reason, message };
   }
   return { ok: true, text: prepareExternalText(bytes).text };
+}
+
+function worseExit(a: 0 | 1 | 2, b: 0 | 1 | 2): 0 | 1 | 2 {
+  if (a === 1 || b === 1) return 1;
+  if (a === 2 || b === 2) return 2;
+  return 0;
+}
+
+function printAcceptanceReport(report: BuyerAcceptanceReport): void {
+  const headline = report.exit_code === 0 ? 'VERIFIED' : report.exit_code === 1 ? 'INVALID' : 'COULD_NOT_CHECK';
+  console.log(headline);
+  if (report.label) console.log(report.label);
+  if (report.reason) console.log(report.reason);
+}
+
+async function runAcceptanceRows(input: {
+  json: boolean;
+  offline: boolean;
+  acceptanceText: string;
+  issuerHistoryBytes: string | null;
+  history?: IssuerHistoryDocument | null;
+  silent?: boolean;
+}): Promise<{ exit_code: 0 | 1 | 2; report: BuyerAcceptanceReport }> {
+  const parsed = parseBuyerAcceptanceText(input.acceptanceText);
+  const bundled = loadBundledIssuerHistory().document;
+  let history: IssuerHistoryDocument | null = input.history ?? bundled;
+  if (!input.history && input.issuerHistoryBytes) {
+    const preparedHistory = prepareExternalText(input.issuerHistoryBytes);
+    if (preparedHistory.utf8Replaced || preparedHistory.scan.duplicate || preparedHistory.scan.loneSurrogate || preparedHistory.scan.unscannable) {
+      history = bundled;
+    } else {
+      try {
+        const doc = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
+        const signed = verifyIssuerHistoryDocument(doc);
+        if (signed.valid && historyPrefixExtends(bundled, doc)) history = doc;
+      } catch {
+        history = bundled;
+      }
+    }
+  }
+  const report = parsed.ok
+    ? await evaluateBuyerAcceptance({
+      document: parsed.document,
+      history,
+      offline: input.offline,
+    })
+    : {
+      result: 'invalid' as const,
+      exit_code: 1 as const,
+      reason: parsed.reason,
+      label: null,
+      row_count: 0,
+      evaluations: [],
+      remaining_owed: null,
+      remaining_owed_mismatch: false,
+      verified_reversal_sum: null,
+    };
+  if (!input.silent) {
+    if (input.json) {
+      console.log(JSON.stringify({
+        exit_code: report.exit_code,
+        result: report.result,
+        reason: report.reason,
+        label: report.label ?? (report.exit_code === 0 && input.offline ? ACCEPTANCE_OFFLINE_LABEL : report.label),
+        acceptance: report,
+      }, null, 2));
+    } else {
+      printAcceptanceReport(report);
+    }
+  }
+  return { exit_code: report.exit_code, report };
 }
 
 function printVoucherReport(report: Awaited<ReturnType<typeof evaluateVoucherEvidence>>): void {

@@ -73,6 +73,8 @@ export const ISSUER_JWS_TYP = {
   identityPolicy: ['chit402-identity-policy+jwt'],
   /** One signed lineage edge. No other slot accepts this typ. */
   lineageRow: ['chit402-lineage-row+jwt'],
+  /** Issuer receive-time attestation on a buyer-acceptance side row. */
+  buyerAcceptance: ['chit402-buyer-acceptance+jwt'],
 } as const satisfies Record<string, readonly (string | null)[]>;
 
 export type IssuerJwsTyp = string | null;

@@ -60,6 +60,9 @@ npx chit402-verify - < receipt.json
 # Do not use the network. A check that needs it is not checked.
 # An http or https URL is not read, and that run exits 2.
 npx chit402-verify receipt.json --offline
+
+# Buyer acceptance rows are checked only when this flag is passed.
+npx chit402-verify --acceptance-rows acceptance.json --offline
 ```
 
 ## What This Verifies
