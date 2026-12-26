@@ -550,7 +550,7 @@ test('VC-10: 0.5.3 receipts and --lineage stay backward compatible without --vou
   assert.equal(before.status, again.status);
   assert.equal(before.stdout, again.stdout);
   const body = JSON.parse(before.stdout);
-  assert.equal(body.verifier.version, '0.5.4');
+  assert.equal(body.verifier.version, '0.5.5');
   assert.equal(Object.prototype.hasOwnProperty.call(body, 'voucher_evidence'), false);
 
   const lineageMissing = runCli([holderFixture, '--offline', '--json', '--lineage']);
