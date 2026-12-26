@@ -1228,10 +1228,14 @@ export interface CheckReceiptOutcome {
   report: 'lines' | 'stderr';
   message?: string;
   reason?: string;
+  /** Receipt document loaded for this check. The CLI binds acceptance rows to its issuer JWS. */
+  receipt?: unknown;
 }
 
-function linesOutcome(verdict: VerifyVerdict): CheckReceiptOutcome {
-  return { verdict, lines: humanVerdictLines(verdict), report: 'lines' };
+function linesOutcome(verdict: VerifyVerdict, receipt?: unknown): CheckReceiptOutcome {
+  const outcome: CheckReceiptOutcome = { verdict, lines: humanVerdictLines(verdict), report: 'lines' };
+  if (receipt !== undefined) outcome.receipt = receipt;
+  return outcome;
 }
 
 function noteNonPending(verdict: VerifyVerdict, receipt: unknown, options: CheckReceiptOptions): VerifyVerdict {
@@ -1402,6 +1406,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       reason: failure.reason,
     };
   }
+  const loadedOutcome = (verdict: VerifyVerdict): CheckReceiptOutcome => linesOutcome(verdict, receipt);
 
   const trustedKids = options.trustedKids ? [...options.trustedKids] : [...DEFAULT_TRUSTED_ISSUER_KIDS];
   if (isPendingStatementList(receipt)) {
@@ -1420,7 +1425,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       utf8Replaced,
       ...servedCall,
     });
-    return linesOutcome(noteServed(verdict));
+    return loadedOutcome(noteServed(verdict));
   }
   if (pendingSchemaOf(receipt)) {
     const verdict = await verifyPendingDocument(receipt, rawText, {
@@ -1438,7 +1443,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       utf8Replaced,
       ...servedCall,
     });
-    return linesOutcome(noteServed(verdict));
+    return loadedOutcome(noteServed(verdict));
   }
   if (isExactV13Receipt(receipt) || isServedShape(receipt)) {
     const verdict = await verifyV13Document(withoutPendingKey(receipt), carryTestSnapshot(options, {
@@ -1450,12 +1455,12 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       rawText,
       utf8Replaced,
     }));
-    return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
+    return loadedOutcome(noteServed(noteNonPending(verdict, receipt, options)));
   }
   // JSON null has no fields. A bare number, string, or boolean keeps the
   // unsigned-document result from before this guard existed.
   if (receipt === null) {
-    return linesOutcome(noteServed(textVerdict(1, 'unreadable', 'The receipt text is not accepted.')));
+    return loadedOutcome(noteServed(textVerdict(1, 'unreadable', 'The receipt text is not accepted.')));
   }
   let headerScan: JsonScan | null = null;
   let payloadScan: JsonScan | null = null;
@@ -1481,19 +1486,19 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     const refusalDefect = outerFate !== 'ok' || segmentDuplicate || segmentUnscannable
       || headerScan?.loneSurrogate === true || payloadScan?.loneSurrogate === true || payloadUtf8;
     if (refusalDefect) {
-      return linesOutcome(noteServed(textVerdict(1, 'signature_invalid', 'The receipt does not match what the issuer signed.')));
+      return loadedOutcome(noteServed(textVerdict(1, 'signature_invalid', 'The receipt does not match what the issuer signed.')));
     }
   } else {
     if (outerFate === 'duplicate' || segmentDuplicate) {
-      return linesOutcome(noteServed(textVerdict(1, 'claim_mismatch', 'A duplicate member name is not accepted.')));
+      return loadedOutcome(noteServed(textVerdict(1, 'claim_mismatch', 'A duplicate member name is not accepted.')));
     }
     if (outerFate === 'unscannable' || segmentUnscannable) {
-      return linesOutcome(noteServed(textVerdict(2, 'could_not_check', 'The receipt could not be scanned.')));
+      return loadedOutcome(noteServed(textVerdict(2, 'could_not_check', 'The receipt could not be scanned.')));
     }
   }
   const checkPayer = options.checkPayer !== false;
   if (typeof options.issuerHistoryBytes === 'string' && suppliedJsonRejected(options.issuerHistoryBytes)) {
-    return linesOutcome(noteServed(textVerdict(1, 'issuer_history_invalid', 'The issuer-history document is invalid.')));
+    return loadedOutcome(noteServed(textVerdict(1, 'issuer_history_invalid', 'The issuer-history document is invalid.')));
   }
   let resolved: ResolvedIssuerHistory;
   try {
@@ -1515,7 +1520,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     // The bundled snapshot is a server file. Failing to read it does not
     // mean the pasted receipt is invalid.
     if (publicInput) {
-      return linesOutcome(buildVerifyVerdict({
+      return loadedOutcome(buildVerifyVerdict({
         version: packageVersion(),
         absentReason: 'issuer_history_unavailable',
       }));
@@ -1551,7 +1556,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       logInclusion: 'unclaimed',
       anchor: 'unclaimed',
     });
-    return linesOutcome(noteServed(noteNonPending(verdict, receipt, options)));
+    return loadedOutcome(noteServed(noteNonPending(verdict, receipt, options)));
   }
 
   const unsigned = typeof receipt.issuer_signature?.jws !== 'string' || receipt.issuer_signature.jws.length === 0;
@@ -1572,7 +1577,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       trustedKids,
     });
     if (publicResult) {
-      return linesOutcome(noteServed(noteNonPending(applyLegacyDefects(publicResult, {
+      return loadedOutcome(noteServed(noteNonPending(applyLegacyDefects(publicResult, {
         receipt,
         outerScan: scan,
         outerUtf8: utf8Replaced,
@@ -1607,7 +1612,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       anchor: anchorState,
       notInLog: logReason === 'not_in_log',
     });
-    return linesOutcome(noteServed(noteNonPending(applyLegacyDefects(verdict, {
+    return loadedOutcome(noteServed(noteNonPending(applyLegacyDefects(verdict, {
       receipt,
       outerScan: scan,
       outerUtf8: utf8Replaced,
@@ -1725,7 +1730,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
   const servedNote = servedDefect
     ? withPrint(labeled, 'served: not_checked')
     : annotateLegacyServed(labeled, result, options);
-  return linesOutcome(noteNonPending(servedNote, receipt, options));
+  return loadedOutcome(noteNonPending(servedNote, receipt, options));
 }
 
 function annotateLegacyServed(

@@ -200,6 +200,7 @@ test('each non-receipt slot accepts only its own typ', () => {
     identityRow: 'chit402-identity-row+jwt',
     identityPolicy: 'chit402-identity-policy+jwt',
     lineageRow: 'chit402-lineage-row+jwt',
+    buyerAcceptance: 'chit402-buyer-acceptance+jwt',
   };
   for (const [slot, own] of Object.entries(slots)) {
     assert.equal(verifyIssuerJws(signCompact({ a: 1 }, own), key, { expectTyp: ISSUER_JWS_TYP[slot] }).valid, true, slot);

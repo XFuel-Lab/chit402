@@ -3079,6 +3079,45 @@ export {
   VOUCHER_EVIDENCE_SCHEMA,
   VOUCHER_OFFLINE_LABEL,
 } from './voucher-evidence.js';
+export {
+  evaluateBuyerAcceptance,
+  evaluateBuyerAcceptanceOffline,
+  evaluateAcceptanceState,
+  resumsReversalChain,
+  recoverEip712Signer,
+  bindBuyerSignature,
+  acceptanceTypedMessage,
+  disputeTypedMessage,
+  resolutionTypedMessage,
+  parseBuyerAcceptanceText,
+  buyerAcceptanceExitCode,
+  ACCEPTANCE_SCHEMA,
+  DISPUTE_SCHEMA,
+  RESOLUTION_SCHEMA,
+  REVERSAL_SCHEMA,
+  ACCEPTANCE_DOMAIN,
+  DISPUTE_DOMAIN,
+  RESOLUTION_DOMAIN,
+  ACCEPTANCE_TYPES,
+  DISPUTE_TYPES,
+  RESOLUTION_TYPES,
+  ACCEPTANCE_OFFLINE_LABEL,
+  TIMEOUT_LABEL,
+  ISSUER_ACCEPTANCE_TYP,
+} from './buyer-acceptance.js';
+export type {
+  BuyerAcceptanceReport,
+  BuyerAcceptanceInput,
+  AcceptanceEvaluation,
+} from './buyer-acceptance.js';
+export {
+  readFinalizedPayment,
+  readFinalizedSettlement,
+  readFinalizedHead,
+  authorizationFromReceipt,
+  transferFromReceipt,
+  BASE_CHAIN_ID as BUYER_ACCEPTANCE_BASE_CHAIN_ID,
+} from './buyer-acceptance-chain.js';
 export { fetchSolanaTransactionFinalized } from './solana-payer.js';
 export {
   attachIdentityVerdict,
