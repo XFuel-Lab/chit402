@@ -8,7 +8,7 @@
  * fields. It does not count payees or weekly totals from entries.
  */
 import { formatUsd } from './agentBookCore.mjs';
-import { humanTrustLabel } from './accountantPack.mjs';
+import { bookWeekIsPartial, humanTrustLabel } from './accountantPack.mjs';
 
 export const WEEKLY_LIMIT = 200;
 export const PAYEE_LABEL_CAP = 24;
@@ -358,9 +358,7 @@ export function weeklyHumanSummary(book) {
   let recorded = 0;
   let sawEvidence = false;
   const rails = new Set();
-  const universe = readCount(book?.coverage?.universe_count);
-  const truncated = book?.coverage?.truncated === true
-    || (universe != null && universe > entries.length);
+  const truncated = bookWeekIsPartial(book);
   for (const entry of entries) {
     const evidence = evidenceOfEntry(entry);
     if (evidence) sawEvidence = true;

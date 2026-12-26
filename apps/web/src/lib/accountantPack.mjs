@@ -91,15 +91,34 @@ function reportAmount(row) {
   return formatUsd(amount);
 }
 
+/**
+ * A listed page is not the full week when the scan was cut short, the
+ * count is unknown, or coverage says the document is only a window.
+ * An unfinished scan sets complete false, truncated false, and
+ * universe_count null.
+ */
+export function bookWeekIsPartial(book) {
+  const entries = Array.isArray(book?.entries) ? book.entries : [];
+  const coverage = book?.coverage;
+  if (!coverage || typeof coverage !== 'object') return false;
+  if (coverage.truncated === true) return true;
+  if (coverage.complete === false) return true;
+  if (Object.prototype.hasOwnProperty.call(coverage, 'universe_count') && coverage.universe_count == null) {
+    return true;
+  }
+  const universe = coverage.universe_count;
+  return typeof universe === 'number' && Number.isInteger(universe) && universe > entries.length;
+}
+
 function packCoverageNote(book) {
+  if (!bookWeekIsPartial(book)) return '';
   const entries = Array.isArray(book?.entries) ? book.entries : [];
   const coverage = book?.coverage;
   const universe = coverage && typeof coverage === 'object' ? coverage.universe_count : null;
-  const truncated = coverage?.truncated === true
-    || (typeof universe === 'number' && Number.isInteger(universe) && universe > entries.length);
-  if (!truncated) return '';
-  const total = typeof universe === 'number' && Number.isInteger(universe) ? String(universe) : 'more';
-  return `This pack lists ${entries.length} of ${total} rows. It is not the full week.`;
+  if (typeof universe === 'number' && Number.isInteger(universe)) {
+    return `This pack lists ${entries.length} of ${universe} rows. It is not the full week.`;
+  }
+  return `This pack lists ${entries.length} rows. The week count is unavailable, so this is not the full week.`;
 }
 
 function rowPayee(row) {

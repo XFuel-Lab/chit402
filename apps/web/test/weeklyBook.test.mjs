@@ -1029,6 +1029,16 @@ test('plain-English weekly summary keeps trust tiers and currencies apart', () =
   assert.match(truncated, /partial page/);
   assert.equal(truncated.includes('1 checked'), false);
 
+  const unfinished = weeklyHumanSummary({
+    entries: [row({ evidence: 'collected' })],
+    summary: weeklySummary({ payments: 12, payees_distinct: 3, receipts_verified: 9, spend_atomic: '1500000' }),
+    coverage: { complete: false, universe_count: null, truncated: false },
+  });
+  assert.match(unfinished, /12 calls/);
+  assert.match(unfinished, /9 checked/);
+  assert.match(unfinished, /partial page/);
+  assert.equal(unfinished.includes('1 checked'), false);
+
   const noneSelf = weeklyHumanSummary({
     entries: [row({ evidence: 'collected' })],
     summary: weeklySummary({ payments: 1, payees_distinct: 1, receipts_verified: 1 }),
@@ -1091,6 +1101,14 @@ test('Accountant Pack ZIP has the four files, CSV formula safety, and no session
   const truncatedFiles = Object.fromEntries(readZipEntries(truncatedPack).map((entry) => [entry.name, entry.text]));
   assert.match(truncatedFiles['README.txt'], /not the full week/);
   assert.match(truncatedFiles['weekly-report.html'], /not the full week/);
+  const unfinishedPack = buildAccountantPack({
+    ...book,
+    coverage: { complete: false, universe_count: null, truncated: false },
+  }, { apiHost: 'https://api.chit402.com', summaryLine: weeklyHumanSummary(book) });
+  const unfinishedFiles = Object.fromEntries(readZipEntries(unfinishedPack).map((entry) => [entry.name, entry.text]));
+  assert.match(unfinishedFiles['README.txt'], /not the full week/);
+  assert.match(unfinishedFiles['weekly-report.html'], /not the full week/);
+  assert.match(unfinishedFiles['README.txt'], /count is unavailable/);
   const packed = entries.map((entry) => entry.text).join('\n');
   assert.equal(packed.includes(session), false);
   assert.equal(new TextDecoder().decode(zip).includes(session), false);
