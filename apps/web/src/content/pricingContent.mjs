@@ -18,7 +18,7 @@ export function pricingModel(apiV1) {
     h1: 'Pay for a collected hop.',
     kicker: 'Pricing',
     intro: [
-      'Chit is the book — not a router shop. The standard receipt and provider routing are priced separately from hub COGS — quoted, receipted — USDC on Base and Solana. ',
+      'Chit is the book. The standard receipt and provider routing are priced separately from hub COGS, quoted and receipted, USDC on Base and Solana. ',
       link('/products', 'See products → /products', true),
       '.',
     ],

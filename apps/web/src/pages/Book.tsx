@@ -1181,8 +1181,7 @@ function PrincipalBook() {
               <code>GET /refusal/:id</code>.
             </p>
             <p>
-              <strong>Not a router.</strong> {productName} is not a router and not a model shop. The
-              book is the last-N collected rows for the session that holds it. A live example that
+              <strong>The book.</strong> {productName} keeps the last-N collected rows for the session that holds it. A live example that
               returns 200 is{' '}
               <a href="https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15">
                 chit-3155b7d8

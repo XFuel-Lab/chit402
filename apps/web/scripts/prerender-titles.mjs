@@ -37,7 +37,7 @@ export const ROUTE_CONTENT = {
     title: 'Products — Stamp, Private Desk, Attest | Chit402',
     h1: 'Three seats on the possession book.',
     lede:
-      'Book-first products: Stamp ($0.002 signed receipt every hop), Private Desk (vendor-blind routing cost + 1%), Private + Attest. Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected. Who paid which call; hold verify_url and book rows — not a router shop.',
+      'Book-first products: Stamp ($0.002 signed receipt every hop), Private Desk (vendor-blind routing cost + 1%), Private + Attest. Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected. Who paid which call; hold verify_url and book rows.',
   },
   '/docs/chit-in-15-lines': {
     title: 'Chat /v1 wire | Chit402',
@@ -138,7 +138,7 @@ export const ROUTE_CONTENT = {
   '/audit': {
     title: 'Spend audit — Base and Solana USDC out | Chit402',
     h1: 'Spend audit',
-    lede: 'Paste a Base or Solana wallet. This page reads USDC sent from that address in the last seven days and checks each transfer against the public Chit receipt. No signup. The possession book stays private.',
+    lede: 'Paste a Base or Solana wallet. This page reads USDC sent from that address in the last seven days and checks each transfer against the public Chit receipt. No signup. Your private book stays off this page.',
   },
   '/activity': {
     title: 'Activity — door receipts | Chit402',

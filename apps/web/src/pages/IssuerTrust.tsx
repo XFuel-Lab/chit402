@@ -117,14 +117,6 @@ export default function IssuerTrust() {
           </pre>
         </div>
 
-        <div className="docs-panel">
-          <h2>What we never publish</h2>
-          <p>
-            The issuer <strong>private key</strong> is never in git, never on this page, and never in customer
-            payloads. Only the public JWKS and these coordinates appear here.
-          </p>
-        </div>
-
         <p style={{ textAlign: 'center', fontSize: '0.85rem', color: '#8a8a9a', marginTop: '2rem' }}>
           <Link to="/docs/chit-in-15-lines" style={{ color: '#00d4ff' }}>
             Drop-in door

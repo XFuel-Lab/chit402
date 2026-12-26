@@ -1,6 +1,6 @@
 # Intent / retry grouping on the possession book
 
-The book is the product — not the router. When an agent retries a paid hop (402 settle loop,
+The book is the product. When an agent retries a paid hop (402 settle loop,
 transient inference failure, model swap), treasury should see **one intent bill with many
 attempt rows**, not three unrelated charges for one user intent.
 

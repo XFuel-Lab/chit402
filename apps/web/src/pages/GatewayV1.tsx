@@ -79,7 +79,7 @@ export default function GatewayV1() {
         <section className="docs-section">
           <h2>Which models can I pass today?</h2>
           <p style={{ color: '#8a8a9a', lineHeight: 1.7 }}>
-            <code>GET /v1/models</code> is the drop-in model id list (install path, not the product).
+            <code>GET /v1/models</code> lists the model ids you can pass on this drop-in.
             It lists Theta EdgeCloud, Akash, <code>xfuel/auto</code>, and <code>openrouter/…</code> ids
             (including <code>openrouter/fireworks/…</code>). OpenRouter on this host is bring-your-own-key:
             send <code>X-OpenRouter-Key</code>. Chit does not resell that inference. <code>xfuel/auto</code>{' '}

@@ -36,20 +36,30 @@ export default function ChitHome() {
                 <Link to={homeContent.bookHref} className="btn btn-primary">
                   {homeContent.bookLabel}
                 </Link>
-                <a
-                  href={LIVE_RECEIPT_VERIFY_URL}
-                  className="btn btn-secondary"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {homeContent.verifyLabel}
-                </a>
-                <Link to={homeContent.dropInDocsHref} className="btn btn-secondary">
-                  {homeContent.dropInDocsLabel}
+                <Link to={homeContent.checkHref} className="btn btn-secondary">
+                  {homeContent.checkLabel}
+                </Link>
+              </div>
+              <div className="chit-two-doors">
+                <Link to={homeContent.bookHref} className="card chit-two-door">
+                  <h2>{homeContent.bookDoorTitle}</h2>
+                  <p>{homeContent.bookDoorBody}</p>
+                </Link>
+                <Link to={homeContent.checkHref} className="card chit-two-door">
+                  <h2>{homeContent.checkDoorTitle}</h2>
+                  <p>{homeContent.checkDoorBody}</p>
                 </Link>
               </div>
               <p style={styles.checkYourself}>
                 {homeContent.checkYourself}{' '}
+                <a href={LIVE_RECEIPT_VERIFY_URL} style={styles.checkLink} target="_blank" rel="noreferrer">
+                  {homeContent.verifyLabel}
+                </a>
+                {' · '}
+                <Link to={homeContent.dropInDocsHref} style={styles.checkLink}>
+                  {homeContent.dropInDocsLabel}
+                </Link>
+                {' · '}
                 {homeContent.checkLinks.map((link, index) => (
                   <Fragment key={link.href}>
                     {index > 0 ? ' · ' : null}
@@ -63,14 +73,6 @@ export default function ChitHome() {
               </p>
             </div>
             <LiveReceiptCard />
-          </div>
-
-          <div className="chit-ninety-door card">
-            <h2 style={styles.ninetyTitle}>{homeContent.ninetyTitle}</h2>
-            <p style={styles.ninetyLead}>
-              <RichText parts={ninetyLead(LIVE_RECEIPT_VERIFY_URL)} />
-            </p>
-            <DropInSamples apiUrl={resolvedApiV1} />
           </div>
         </div>
       </section>
@@ -118,6 +120,18 @@ export default function ChitHome() {
                 <p>{card.body}</p>
               </div>
             ))}
+          </div>
+        </div>
+      </section>
+
+      <section style={{ padding: '0 0 3rem' }}>
+        <div className="container chit-hero-wrap">
+          <div className="chit-ninety-door card">
+            <h2 style={styles.ninetyTitle}>{homeContent.ninetyTitle}</h2>
+            <p style={styles.ninetyLead}>
+              <RichText parts={ninetyLead(LIVE_RECEIPT_VERIFY_URL)} />
+            </p>
+            <DropInSamples apiUrl={resolvedApiV1} />
           </div>
         </div>
       </section>

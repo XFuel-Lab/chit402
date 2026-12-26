@@ -51,7 +51,7 @@ export default function FrameworkAdapters() {
           <p>
             Swap <code>baseURL</code> to <code>{apiV1}</code>. Keyless x402 first. A partner key
             still works in the adapter snippets. /docs/langchain and /docs/ai-sdk are this page.
-            Chit402 is the book — hub, model, amount — not a cheaper inference router.
+            Chit402 is the book: hub, model, and amount on every paid call.
           </p>
         </header>
 

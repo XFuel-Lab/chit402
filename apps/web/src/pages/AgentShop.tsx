@@ -81,7 +81,7 @@ export default function AgentShop() {
         <section className="docs-section">
           <h2>Which model ids can the till stamp?</h2>
           <p style={{ color: '#8a8a9a', lineHeight: 1.7 }}>
-            <code>GET /v1/models</code> lists drop-in ids for the <code>/v1</code> door — not a GPU shop.
+            <code>GET /v1/models</code> lists the model ids this till can stamp on the <code>/v1</code> door.
             Theta, Akash, <code>xfuel/auto</code>, and <code>openrouter/…</code> (bring-your-own-key via{' '}
             <code>X-OpenRouter-Key</code>; Chit does not resell that inference). The receipt names hub, model, and amount.
           </p>

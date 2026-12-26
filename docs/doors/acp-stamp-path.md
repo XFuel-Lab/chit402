@@ -37,7 +37,7 @@ Helper: `ingestForeignX402ToBook` from `@xfuel/adapters/ingest` (alias `chit402-
 ## Design-partner paste block
 
 ```text
-We use Chit402 as the inference receipt book — not a cheaper model router.
+We use Chit402 as the inference receipt book.
 Point chat-completions at api.chit402.com/v1, pay USDC on Base, hold verify_url.
 ACP can keep its own settle path; Chit stamps hub/model/amount for finance.
 Register once (POST /v1/agents/register) to hold the possession-gated book.

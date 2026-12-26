@@ -15,6 +15,9 @@ export const checkContent = {
   placeholder: 'Paste the receipt JSON, or a receipt id or URL',
   submit: 'Check',
   pending: 'Checking',
+  tryReceiptLabel: 'Try a real receipt',
+  tryReceiptId: 'chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304',
+  tryReceiptHref: '/check?id=chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304',
   verifyHref: '/docs/verify',
   verifyLabel: 'What the verdict means',
   historyHref: '/docs/receipt-check',
@@ -45,8 +48,9 @@ export function checkStaticModel() {
     sections: [
       {
         heading: copy.fieldLabel,
-        paragraphs: [copy.kicker, copy.intro, copy.description, copy.placeholder, copy.submit, copy.pending],
+        paragraphs: [copy.kicker, copy.intro, copy.description, copy.placeholder, copy.submit, copy.pending, copy.tryReceiptLabel],
         links: [
+          { href: copy.tryReceiptHref, label: copy.tryReceiptLabel },
           { href: copy.verifyHref, label: copy.verifyLabel },
           { href: copy.historyHref, label: copy.historyLabel },
         ],

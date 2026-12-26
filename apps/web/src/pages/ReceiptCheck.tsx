@@ -5,6 +5,7 @@ import { getApiHost } from '../apiHost';
 import {
   receiptCheckBody,
   receiptCheckIdFromSearch,
+  receiptCheckQuerySync,
   receiptCheckView,
   receiptFeedbackBody,
   type ReceiptCheckView,
@@ -122,11 +123,11 @@ function CheckFeedback({ view, receipt }: { view: ReceiptCheckView; receipt: str
 }
 
 export default function ReceiptCheck() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [view, setView] = useState<ReceiptCheckView | null>(null);
-  const autoStarted = useRef(false);
+  const appliedQueryId = useRef('');
   const checkSeq = useRef(0);
   const dropSeq = useRef(0);
 
@@ -172,17 +173,37 @@ export default function ReceiptCheck() {
 
   useEffect(() => {
     const id = receiptCheckIdFromSearch(searchParams.toString());
-    if (!id || autoStarted.current) return;
-    autoStarted.current = true;
-    setInput(id);
-    void runCheck(id);
-    // Auto-verify runs once for the landing query. Manual paste stays on submit.
+    const sync = receiptCheckQuerySync(appliedQueryId.current, id);
+    appliedQueryId.current = id;
+    if (sync.action === 'check') {
+      setInput(sync.id);
+      void runCheck(sync.id);
+      return;
+    }
+    if (sync.action === 'reset') {
+      setInput('');
+      setView(null);
+      setPending(false);
+      checkSeq.current += 1;
+      dropSeq.current += 1;
+    }
+    // Query id is the source of truth for landing, Try a real receipt, Back, and Forward.
+    // Manual paste stays on submit and does not rewrite the URL.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     await runCheck(input);
+  }
+
+  function tryRealReceipt() {
+    const id = checkContent.tryReceiptId;
+    const current = receiptCheckIdFromSearch(searchParams.toString());
+    appliedQueryId.current = id;
+    setInput(id);
+    void runCheck(id);
+    if (current !== id) setSearchParams({ id });
   }
 
   function onDrop(event: DragEvent<HTMLTextAreaElement>) {
@@ -248,9 +269,19 @@ export default function ReceiptCheck() {
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
           />
-          <button className="receipt-check-button" type="submit" disabled={pending || input.trim().length === 0}>
-            {pending ? checkContent.pending : checkContent.submit}
-          </button>
+          <div className="receipt-check-actions">
+            <button className="receipt-check-button" type="submit" disabled={pending || input.trim().length === 0}>
+              {pending ? checkContent.pending : checkContent.submit}
+            </button>
+            <button
+              className="receipt-check-try"
+              type="button"
+              onClick={tryRealReceipt}
+              disabled={pending}
+            >
+              {checkContent.tryReceiptLabel}
+            </button>
+          </div>
         </form>
 
         {view && (

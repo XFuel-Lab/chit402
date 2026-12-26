@@ -40,11 +40,17 @@ export const HOME_TITLE = 'Chit402: receipts for what your agents spend';
 export const homeContent = {
   h1: HOME_H1,
   subhead:
-    'Each paid call lands as a row in a book you hold: hub, model, amount, and a link to its receipt. $0.002 per receipt.',
+    'A receipt for everyone, and a book for business. Open one page, know in five seconds what agents spent, and hand your accountant or boss proof that checks out without chasing logs. $0.002 per receipt.',
   pricingHref: '/pricing',
   pricingLabel: '$0.002 per receipt',
   bookHref: '/book',
-  bookLabel: 'Open the book',
+  bookLabel: 'See what your agents spent',
+  checkHref: '/check',
+  checkLabel: 'Verify any receipt',
+  bookDoorTitle: 'See what your agents spent',
+  bookDoorBody: 'Open the book and export an accountant-ready pack.',
+  checkDoorTitle: 'Verify any receipt',
+  checkDoorBody: 'Check any receipt in one click. No account needed.',
   verifyLabel: 'Verify live receipt',
   dropInDocsHref: '/docs/chit-in-15-lines',
   dropInDocsLabel: 'Drop-in docs',
@@ -63,7 +69,7 @@ export const homeContent = {
   payPerCall: 'Pay per call (x402)',
   partnerKey: 'Partner API key',
   alsoWorksTitle: 'Also works',
-  alsoWorksBody: 'Same possession book — secondary adapters and orchestration stacks.',
+  alsoWorksBody: 'The same book works with secondary adapters and orchestration stacks.',
   adapters: [
     { href: '/docs/eliza', label: 'Eliza plugin' },
     { href: '/docs/cloudflare', label: 'Cloudflare' },
@@ -72,19 +78,19 @@ export const homeContent = {
     { href: '/docs/swarm-platforms', label: 'Olas + Theoriq' },
     { href: '/docs/framework-adapters', label: 'Framework adapters' },
   ],
-  rowTitle: 'The row stays with you',
+  rowTitle: 'What you get',
   cards: [
     {
-      heading: 'Spend ledger',
-      body: 'Hub, model, and amount on every collected call — signed and third-party-verifiable.',
+      heading: 'Spend you can see',
+      body: 'Open one page and know in five seconds what your agents spent.',
     },
     {
-      heading: 'Portable',
-      body: 'Move wallets, keep receipts. Register after USDC settle to hold the possession book.',
+      heading: 'Proof you can hand over',
+      body: 'Give your accountant or boss a receipt that checks out without chasing logs.',
     },
     {
-      heading: 'Quoted settle',
-      body: 'HTTP 402 quotes before the call. USDC on Base and Solana. Receipt after settle.',
+      heading: 'A book for the business',
+      body: 'Keep the week of spend in one place and export a pack the books can use.',
     },
   ],
   doorsHref: '/doors',
@@ -100,9 +106,9 @@ export const homeContent = {
 
 export function ninetyLead(verifyUrl) {
   return [
-    'Stamp who paid which call onto the possession book. Pay per call over x402 (HTTP 402, USDC on Base or Solana), or use a partner API key. Either path returns a signed receipt you can ',
+    'Developers can add Chit to a chat client in about 90 seconds. Pay per call over x402 (HTTP 402, USDC on Base and Solana), or use a partner API key. Either path returns a signed receipt you can ',
     { link: { href: verifyUrl, label: homeContent.publicVerifyLabel, blank: true } },
-    '. Install wires (chat clients, Eliza, ACP, MCP, peers): ',
+    '. Install guides for chat clients, Eliza, ACP, MCP, and peers: ',
     { link: { href: homeContent.doorsHref, label: homeContent.doorsLabel, internal: true } },
     '.',
   ];
@@ -117,17 +123,14 @@ export function homeStaticModel({ verifyUrl, githubUrl }) {
         links: [
           { href: homeContent.pricingHref, label: homeContent.pricingLabel },
           { href: homeContent.bookHref, label: homeContent.bookLabel },
+          { href: homeContent.checkHref, label: homeContent.checkLabel },
           { href: verifyUrl, label: homeContent.verifyLabel, blank: true },
           { href: homeContent.dropInDocsHref, label: homeContent.dropInDocsLabel },
           ...homeContent.checkLinks,
         ],
-      },
-      {
-        heading: homeContent.ninetyTitle,
-        paragraphs: [ninetyLead(verifyUrl)],
         cards: [
-          { heading: homeContent.payPerCall, pre: [dropInSnippet] },
-          { heading: homeContent.partnerKey, pre: [partnerKeySnippet] },
+          { heading: homeContent.bookDoorTitle, body: homeContent.bookDoorBody },
+          { heading: homeContent.checkDoorTitle, body: homeContent.checkDoorBody },
         ],
       },
       {
@@ -138,6 +141,14 @@ export function homeStaticModel({ verifyUrl, githubUrl }) {
       {
         heading: homeContent.rowTitle,
         cards: homeContent.cards,
+      },
+      {
+        heading: homeContent.ninetyTitle,
+        paragraphs: [ninetyLead(verifyUrl)],
+        cards: [
+          { heading: homeContent.payPerCall, pre: [dropInSnippet] },
+          { heading: homeContent.partnerKey, pre: [partnerKeySnippet] },
+        ],
       },
       {
         links: [

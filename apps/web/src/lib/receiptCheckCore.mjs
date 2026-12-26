@@ -15,6 +15,18 @@ export function receiptCheckIdFromSearch(search) {
   }
 }
 
+/**
+ * Keep `/check?id=` and the visible receipt in sync across Back and Forward.
+ * `appliedId` is the last query id this page applied. Empty means none.
+ */
+export function receiptCheckQuerySync(appliedId, searchId) {
+  const applied = typeof appliedId === 'string' ? appliedId.trim() : '';
+  const next = typeof searchId === 'string' ? searchId.trim() : '';
+  if (applied === next) return { action: 'keep', id: next };
+  if (next) return { action: 'check', id: next };
+  return { action: 'reset', id: '' };
+}
+
 const INPUT_ERROR_TITLE = "Couldn't read that input.";
 const INPUT_HINT = 'Paste receipt JSON, a chit- or xfuel- id, or a verify link.';
 const EXAMPLE = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';

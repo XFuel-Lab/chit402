@@ -7,6 +7,9 @@ export const checkContent: {
   placeholder: string;
   submit: string;
   pending: string;
+  tryReceiptLabel: string;
+  tryReceiptId: string;
+  tryReceiptHref: string;
   verifyHref: string;
   verifyLabel: string;
   historyHref: string;

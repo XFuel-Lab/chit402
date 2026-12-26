@@ -2,6 +2,11 @@ export function receiptCheckBody(input: string): { input: string; client: 'web' 
 
 export function receiptCheckIdFromSearch(search: string): string;
 
+export function receiptCheckQuerySync(
+  appliedId: string,
+  searchId: string,
+): { action: 'keep' | 'check' | 'reset'; id: string };
+
 export type ReceiptCheckReport = {
   result_code: string | null;
   reason: string | null;
