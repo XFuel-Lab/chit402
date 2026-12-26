@@ -281,6 +281,7 @@ import {
   RECEIPT_HTML_CSP,
 } from './receipt-shell.js';
 import { shortReceiptHexPrefix, uniqueReceiptIdForPrefix } from './receipt-short-id.js';
+import { RECEIPT_COPY_JS, RECEIPT_COPY_SCRIPT_PATH } from './receipt-copy.js';
 import { displayTaskIdForShare } from './receipt-og-meta.js';
 import { createOwnerView, resolveOwnerAudiences, ownerAudienceBootWarning, sendGenericNotFound } from './owner-view.js';
 import { publicHealthBody, publicStatsBody, renderPublicStatsHtml, healthIsDegraded } from './public-metrics.js';
@@ -4887,6 +4888,14 @@ export async function createApp(options = {}) {
       logger.error({ err, slug, reqId: req.id }, 'GET /public/export error');
       return res.status(500).json({ error: 'internal', message: 'Pull-export unavailable' });
     }
+  });
+
+  app.get(RECEIPT_COPY_SCRIPT_PATH, (_req, res) => {
+    res.set('Content-Type', 'application/javascript; charset=utf-8');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.set('Referrer-Policy', 'no-referrer');
+    return res.status(200).send(RECEIPT_COPY_JS);
   });
 
   // Chit402-native icon for directory/search surfaces.

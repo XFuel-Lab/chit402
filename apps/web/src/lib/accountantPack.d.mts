@@ -1,0 +1,23 @@
+export const ACCOUNTANT_PACK_FILES: string[];
+
+export function canonicalShortReceiptId(taskId: string | null | undefined): string | null;
+export function receiptShareUrl(taskId: string | null | undefined, apiHost?: string | null): string;
+export function csvSafeCell(value: unknown): string;
+export function humanTrustLabel(evidence: string | null | undefined): string;
+export function weeklySpendCsv(entries: unknown, apiHost?: string | null): string;
+export function bookAuditJson(book: unknown, opts?: { apiHost?: string | null }): string;
+export function weeklyReportHtml(
+  book: unknown,
+  opts?: { summaryLine?: string; apiHost?: string | null },
+): string;
+export function accountantReadme(): string;
+export function crc32(bytes: Uint8Array | string): number;
+export function buildZipStore(files: Array<{ name: string; data: string | Uint8Array }>): Uint8Array;
+export function listZipNames(zipBytes: Uint8Array | ArrayBuffer): string[];
+export function readZipEntries(
+  zipBytes: Uint8Array | ArrayBuffer,
+): Array<{ name: string; text: string; data: Uint8Array }>;
+export function buildAccountantPack(
+  book: unknown,
+  opts?: { apiHost?: string | null; summaryLine?: string; forbiddenSecrets?: string[] },
+): Uint8Array;

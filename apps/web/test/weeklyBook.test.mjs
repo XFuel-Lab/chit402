@@ -34,7 +34,15 @@ const {
   hasWeeklySummary,
   weeklyPaidCallsLabel,
   weeklySpendLabel,
+  weeklyHumanSummary,
 } = await import('../src/lib/weeklyBook.mjs');
+const {
+  buildAccountantPack,
+  csvSafeCell,
+  humanTrustLabel,
+  readZipEntries,
+  receiptShareUrl,
+} = await import('../src/lib/accountantPack.mjs');
 
 const XSS = '<img src=x onerror=alert(1)>';
 const SESSION = 'sess-dummy-weekly';
@@ -534,11 +542,12 @@ test('a non-200 error is not an empty week, and HTTP 200 with no rows is', async
   assert.match(read('../src/pages/Book.tsx'), /There is no public index — check both values from your register response\./);
 });
 
-test('the default /book page stays the principal dashboard', () => {
+test('the default /book page is the weekly summary', () => {
   assert.equal(isWeeklyBookView('weekly'), true);
-  assert.equal(isWeeklyBookView('Weekly'), false);
-  assert.equal(isWeeklyBookView(null), false);
-  assert.equal(isWeeklyBookView(''), false);
+  assert.equal(isWeeklyBookView('Weekly'), true);
+  assert.equal(isWeeklyBookView(null), true);
+  assert.equal(isWeeklyBookView(''), true);
+  assert.equal(isWeeklyBookView('rows'), false);
   const book = read('../src/pages/Book.tsx');
   const principal = book.slice(book.indexOf('function PrincipalBook'));
   assert.match(book, /isWeeklyBookView\(searchParams\.get\('view'\)\)/);
@@ -546,11 +555,20 @@ test('the default /book page stays the principal dashboard', () => {
   assert.match(principal, /BookKpiStrip/);
   assert.match(principal, /Who paid which call/);
   assert.match(principal, /handleExport\('csv', true\)/);
+  assert.match(principal, /All rows/);
   assert.doesNotMatch(principal, /fetchWeeklyBook/);
   assert.doesNotMatch(principal, /WEEKLY BOOK/);
+  assert.doesNotMatch(book, /GET\|POST \/v1\/agents\/:agent_id\/book/);
+  assert.doesNotMatch(book, /possession-gated/);
+  assert.doesNotMatch(book, /Last-N/);
   const strip = read('../src/components/BookKpiStrip.tsx');
   assert.match(strip, /Vendors paid/);
-  assert.match(strip, /Receipts verified/);
+  assert.match(strip, /Checked/);
+  assert.doesNotMatch(strip, /33\.3%/);
+  const weekly = read('../src/components/WeeklyBook.tsx');
+  assert.match(weekly, /Download Accountant Pack/);
+  assert.match(weekly, /Example week|EXAMPLE_WEEK_LABEL/);
+  assert.match(weekly, /Copy link/);
 });
 
 test('/book and /book/ send Referrer-Policy no-referrer in both vercel configs', () => {
@@ -951,6 +969,94 @@ test('book and export fetches map parse, network, and forbidden without throwing
   }));
   assert.equal(denied.ok, false);
   assert.equal(denied.error, 'forbidden');
+});
+
+test('plain-English weekly summary keeps trust tiers and currencies apart', () => {
+  const mixed = {
+    entries: [
+      row({ evidence: 'collected', payment: { rail: 'usdc', amount: '1500000', ref: 'base:1' } }),
+      row({
+        task_id: 'inflow-1',
+        evidence: 'inflow_claimed',
+        payment: { rail: 'usdc', amount: '1250000', ref: 'patron grant' },
+      }),
+      row({
+        task_id: 'nano-1',
+        evidence: 'collected',
+        payment: { rail: 'nano', amount: '5000', ref: 'nano:1' },
+      }),
+    ],
+    summary: weeklySummary({
+      spend_atomic: '1500000',
+      payments: 2,
+      payees_distinct: 1,
+      receipts: 3,
+      receipts_verified: 2,
+    }),
+  };
+  const line = weeklyHumanSummary(mixed);
+  assert.match(line, /^This week: \$1\.5 across 2 calls to 1 vendor\. 2 checked, 1 self-reported\./);
+  assert.match(line, /Nano payments are listed separately/);
+  assert.equal(line.includes('$2.75'), false);
+  assert.equal(humanTrustLabel('collected'), 'Checked');
+  assert.equal(humanTrustLabel('inflow_claimed'), 'Self-reported');
+  assert.equal(humanTrustLabel('UNVERIFIED'), 'Could not check');
+  assert.equal(humanTrustLabel('ARRIVAL_UNVERIFIED'), 'Could not check');
+
+  const noneSelf = weeklyHumanSummary({
+    entries: [row({ evidence: 'collected' })],
+    summary: weeklySummary({ payments: 1, payees_distinct: 1, receipts_verified: 1 }),
+  });
+  assert.match(noneSelf, /1 checked\./);
+  assert.equal(noneSelf.includes('self-reported'), false);
+
+  const html = renderScreen({ model: weeklyScreenModel(mixed) });
+  assert.match(visibleText(html), /This week: \$1\.5 across 2 calls to 1 vendor/);
+  assert.match(html, /Copy link/);
+  assert.equal(receiptShareUrl('chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 'https://www.chit402.com/r/chit-aaaaaaaa');
+});
+
+test('Accountant Pack ZIP has the four files, CSV formula safety, and no session leak', () => {
+  const session = 'sess-secret-should-never-leak';
+  const book = {
+    agent_id: 7,
+    session,
+    entries: [
+      row({
+        evidence: 'collected',
+        payee: '=1+1',
+        route: { hub: 'Theta', model: 'qwen' },
+        task_id: 'chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      }),
+    ],
+    summary: weeklySummary(),
+  };
+  assert.equal(csvSafeCell('=1+1'), '"\'=1+1"');
+  const zip = buildAccountantPack(book, {
+    apiHost: 'https://api.chit402.com',
+    summaryLine: weeklyHumanSummary(book),
+    forbiddenSecrets: [session],
+  });
+  assert.equal(zip[0], 0x50);
+  assert.equal(zip[1], 0x4b);
+  const entries = readZipEntries(zip);
+  assert.deepEqual(entries.map((entry) => entry.name), [
+    'weekly-spend.csv',
+    'book-audit.json',
+    'weekly-report.html',
+    'README.txt',
+  ]);
+  const byName = Object.fromEntries(entries.map((entry) => [entry.name, entry.text]));
+  assert.match(byName['weekly-spend.csv'], /"'=1\+1"/);
+  assert.equal(byName['weekly-spend.csv'].includes(',=1+1,'), false);
+  assert.match(byName['README.txt'], /npx chit402-verify@latest <receipt-url>/);
+  assert.match(byName['README.txt'], /--offline/);
+  assert.match(byName['book-audit.json'], /"trust": "Checked"/);
+  assert.match(byName['weekly-report.html'], /Checked/);
+  const packed = entries.map((entry) => entry.text).join('\n');
+  assert.equal(packed.includes(session), false);
+  assert.equal(new TextDecoder().decode(zip).includes(session), false);
+  assert.equal(byName['book-audit.json'].includes('session'), false);
 });
 
 test.after(() => {

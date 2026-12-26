@@ -1,0 +1,348 @@
+/**
+ * Client-side Accountant Pack. Builds a ZIP with store-only entries.
+ * Never writes a session token, bearer token, or other secret.
+ */
+import { formatUsd } from './agentBookCore.mjs';
+
+export const ACCOUNTANT_PACK_FILES = [
+  'weekly-spend.csv',
+  'book-audit.json',
+  'weekly-report.html',
+  'README.txt',
+];
+
+const SECRET_KEY_RE = /^(session|session_token|sessionToken|bearer|authorization|token|secret|password|api[_-]?key)$/i;
+const SHARE_ORIGIN = 'https://www.chit402.com';
+const FULL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function canonicalShortReceiptId(taskId) {
+  if (typeof taskId !== 'string' || taskId === '') return null;
+  const display = taskId.startsWith('xfuel-') ? `chit-${taskId.slice(6)}` : taskId;
+  const match = display.match(/^chit-(.+)$/i);
+  if (!match || !FULL_UUID_RE.test(match[1])) return null;
+  return `chit-${match[1].slice(0, 8).toLowerCase()}`;
+}
+
+export function receiptShareUrl(taskId, apiHost) {
+  const shortId = canonicalShortReceiptId(taskId);
+  if (shortId) return `${SHARE_ORIGIN}/r/${shortId}`;
+  const base = String(apiHost || 'https://api.chit402.com').replace(/\/$/, '');
+  return `${base}/receipt/${encodeURIComponent(String(taskId || ''))}`;
+}
+
+export function csvSafeCell(value) {
+  let s = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (/[",\n\r]/.test(s) || s.startsWith("'")) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+function evidenceOf(row) {
+  if (row?.evidence) return String(row.evidence);
+  if (row?.event === 'policy_blocked') return 'policy_blocked';
+  if (row?.inflow_claim) return 'inflow_claimed';
+  if (row?.collected === false && row?.payment?.amount == null) return 'UNVERIFIED';
+  return 'collected';
+}
+
+export function humanTrustLabel(evidence) {
+  switch (String(evidence || '')) {
+    case 'collected':
+    case 'foreign_ingest':
+      return 'Checked';
+    case 'inflow_claimed':
+      return 'Self-reported';
+    case 'policy_blocked':
+      return 'Policy blocked';
+    default:
+      return 'Could not check';
+  }
+}
+
+function stripSecrets(value) {
+  if (Array.isArray(value)) return value.map(stripSecrets);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (SECRET_KEY_RE.test(key)) continue;
+    out[key] = stripSecrets(item);
+  }
+  return out;
+}
+
+function rowAmount(row) {
+  const amount = row?.payment?.amount ?? row?.amount ?? null;
+  if (amount == null || String(amount).trim() === '') return '';
+  return String(amount);
+}
+
+function rowRail(row) {
+  return String(row?.payment?.rail || row?.rail || 'usdc');
+}
+
+function rowPayee(row) {
+  if (row?.payee != null && String(row.payee).trim() !== '') return String(row.payee);
+  if (row?.route?.hub) return String(row.route.hub);
+  return '';
+}
+
+export function weeklySpendCsv(entries, apiHost) {
+  const header = ['time', 'trust', 'payee', 'call', 'amount', 'rail', 'receipt_url'];
+  const lines = [header.join(',')];
+  for (const row of Array.isArray(entries) ? entries : []) {
+    const evidence = evidenceOf(row);
+    const cells = [
+      row?.collected_at || '',
+      humanTrustLabel(evidence),
+      rowPayee(row),
+      row?.route?.model || row?.task_id || '',
+      rowAmount(row),
+      rowRail(row),
+      row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '',
+    ].map(csvSafeCell);
+    lines.push(cells.join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function bookAuditJson(book, { apiHost } = {}) {
+  const clean = stripSecrets(book && typeof book === 'object' ? book : {});
+  const entries = Array.isArray(clean.entries) ? clean.entries : [];
+  return `${JSON.stringify({
+    schema: 'chit402.accountant_pack.v1',
+    agent_id: clean.agent_id ?? null,
+    summary: clean.summary ?? null,
+    coverage: clean.coverage ?? null,
+    rows: entries.map((row) => ({
+      task_id: row?.task_id ?? null,
+      collected_at: row?.collected_at ?? null,
+      evidence: evidenceOf(row),
+      trust: humanTrustLabel(evidenceOf(row)),
+      payee: rowPayee(row) || null,
+      hub: row?.route?.hub ?? null,
+      model: row?.route?.model ?? null,
+      amount: rowAmount(row) || null,
+      rail: rowRail(row),
+      receipt_url: row?.task_id ? receiptShareUrl(row.task_id, apiHost) : null,
+    })),
+  }, null, 2)}\n`;
+}
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
+  const entries = Array.isArray(book?.entries) ? book.entries : [];
+  const rows = entries.map((row) => {
+    const evidence = evidenceOf(row);
+    const url = row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '';
+    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(rowAmount(row) ? formatUsd(rowAmount(row)) : '')}</td><td>${url ? `<a href="${esc(url)}">${esc(url)}</a>` : ''}</td></tr>`;
+  }).join('');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Chit402 weekly spend</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; color: #111; max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  th, td { border-bottom: 1px solid #ddd; padding: 0.4rem 0.35rem; text-align: left; }
+  th { font-size: 0.75rem; text-transform: uppercase; color: #555; }
+</style>
+</head>
+<body>
+<h1>Weekly spend</h1>
+<p>${esc(summaryLine || 'This week.')}</p>
+<table>
+<thead><tr><th>Time</th><th>Trust</th><th>Payee</th><th>Call</th><th>Amount</th><th>Receipt</th></tr></thead>
+<tbody>${rows}</tbody>
+</table>
+<p>Checked means a collected payment. Self-reported means a signed claim with no collected payment. Could not check means the row is not proven. These totals are never mixed.</p>
+</body>
+</html>
+`;
+}
+
+export function accountantReadme() {
+  return `Chit402 Accountant Pack
+
+This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.
+
+Files
+- weekly-spend.csv: one row per call. Amounts stay in the original units. Trust is Checked, Self-reported, or Could not check.
+- book-audit.json: the same period as structured JSON.
+- weekly-report.html: a printable summary. Open it in a browser.
+- README.txt: this note.
+
+Check a receipt
+  npx chit402-verify@latest <receipt-url>
+
+Check a saved receipt file with no network
+  npx chit402-verify@latest <receipt-file> --offline
+
+Do not add the book session to email or to this pack.
+`;
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32(bytes) {
+  let c = 0xffffffff;
+  const data = bytes instanceof Uint8Array ? bytes : new TextEncoder().encode(String(bytes ?? ''));
+  for (let i = 0; i < data.length; i += 1) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function u16(n) {
+  return Uint8Array.of(n & 0xff, (n >>> 8) & 0xff);
+}
+function u32(n) {
+  return Uint8Array.of(n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff);
+}
+
+function concat(parts) {
+  const size = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function dosDateTime(date = new Date('2026-01-01T00:00:00.000Z')) {
+  const year = Math.max(1980, date.getUTCFullYear());
+  const dosTime = ((date.getUTCHours() & 0x1f) << 11) | ((date.getUTCMinutes() & 0x3f) << 5) | ((Math.floor(date.getUTCSeconds() / 2)) & 0x1f);
+  const dosDate = (((year - 1980) & 0x7f) << 9) | (((date.getUTCMonth() + 1) & 0xf) << 5) | (date.getUTCDate() & 0x1f);
+  return { dosTime, dosDate };
+}
+
+/** Store-only ZIP. Returns a Uint8Array. */
+export function buildZipStore(files) {
+  const encoder = new TextEncoder();
+  const { dosTime, dosDate } = dosDateTime();
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const file of files) {
+    const name = encoder.encode(String(file.name));
+    const data = typeof file.data === 'string' ? encoder.encode(file.data) : file.data;
+    const crc = crc32(data);
+    const local = concat([
+      u32(0x04034b50),
+      u16(20),
+      u16(0),
+      u16(0),
+      u16(dosTime),
+      u16(dosDate),
+      u32(crc),
+      u32(data.length),
+      u32(data.length),
+      u16(name.length),
+      u16(0),
+      name,
+      data,
+    ]);
+    const central = concat([
+      u32(0x02014b50),
+      u16(20),
+      u16(20),
+      u16(0),
+      u16(0),
+      u16(dosTime),
+      u16(dosDate),
+      u32(crc),
+      u32(data.length),
+      u32(data.length),
+      u16(name.length),
+      u16(0),
+      u16(0),
+      u16(0),
+      u16(0),
+      u32(0),
+      u32(offset),
+      name,
+    ]);
+    locals.push(local);
+    centrals.push(central);
+    offset += local.length;
+  }
+  const centralDir = concat(centrals);
+  const eocd = concat([
+    u32(0x06054b50),
+    u16(0),
+    u16(0),
+    u16(files.length),
+    u16(files.length),
+    u32(centralDir.length),
+    u32(offset),
+    u16(0),
+  ]);
+  return concat([...locals, centralDir, eocd]);
+}
+
+export function listZipNames(zipBytes) {
+  const bytes = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
+  const names = [];
+  let i = 0;
+  while (i + 30 <= bytes.length) {
+    const sig = bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24);
+    if (sig !== 0x04034b50) break;
+    const nameLen = bytes[i + 26] | (bytes[i + 27] << 8);
+    const extraLen = bytes[i + 28] | (bytes[i + 29] << 8);
+    const size = bytes[i + 18] | (bytes[i + 19] << 8) | (bytes[i + 20] << 16) | (bytes[i + 21] << 24);
+    const name = new TextDecoder().decode(bytes.slice(i + 30, i + 30 + nameLen));
+    names.push(name);
+    i += 30 + nameLen + extraLen + size;
+  }
+  return names;
+}
+
+export function readZipEntries(zipBytes) {
+  const bytes = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
+  const entries = [];
+  let i = 0;
+  while (i + 30 <= bytes.length) {
+    const sig = bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | ((bytes[i + 3] << 24) >>> 0);
+    if (sig !== 0x04034b50) break;
+    const nameLen = bytes[i + 26] | (bytes[i + 27] << 8);
+    const extraLen = bytes[i + 28] | (bytes[i + 29] << 8);
+    const size = (bytes[i + 18] | (bytes[i + 19] << 8) | (bytes[i + 20] << 16) | (bytes[i + 21] << 24)) >>> 0;
+    const name = new TextDecoder().decode(bytes.slice(i + 30, i + 30 + nameLen));
+    const data = bytes.slice(i + 30 + nameLen + extraLen, i + 30 + nameLen + extraLen + size);
+    entries.push({ name, text: new TextDecoder().decode(data), data });
+    i += 30 + nameLen + extraLen + size;
+  }
+  return entries;
+}
+
+export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [] } = {}) {
+  const files = [
+    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost) },
+    { name: 'book-audit.json', data: bookAuditJson(book, { apiHost }) },
+    { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost }) },
+    { name: 'README.txt', data: accountantReadme() },
+  ];
+  const zip = buildZipStore(files);
+  const blobText = new TextDecoder().decode(zip);
+  for (const secret of forbiddenSecrets) {
+    if (secret && blobText.includes(String(secret))) {
+      throw new Error('accountant pack refused: a secret would leak');
+    }
+  }
+  return zip;
+}

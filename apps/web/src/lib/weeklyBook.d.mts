@@ -5,6 +5,9 @@ export const WEEKLY_STAMPS_CAPTION: string;
 export const WEEKLY_EXPORT_LIMIT_COPY: string;
 
 export function isWeeklyBookView(view: string | null | undefined): boolean;
+export const BOOK_OPEN_COPY: string;
+export const EXAMPLE_WEEK_LABEL: string;
+export function weeklyHumanSummary(book: WeeklyBookBody | null | undefined): string;
 
 export function pinWeeklyWindow(now?: number | string): { from: string; to: string };
 
@@ -144,6 +147,7 @@ export interface WeeklyScreenRow {
   payee: PayeeLabel;
   call: string;
   amount: string;
+  trust: string;
 }
 
 export interface WeeklyScreenModel {
@@ -159,6 +163,7 @@ export interface WeeklyScreenModel {
   nano: string | null;
   stamps: string;
   bounds: { from: string; to: string };
+  humanSummary: string;
   empty: boolean;
   rows: WeeklyScreenRow[];
 }

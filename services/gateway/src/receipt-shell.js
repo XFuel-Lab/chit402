@@ -11,6 +11,7 @@ import {
   shortForm,
   shortReceiptIdForShare,
 } from './receipt-og-meta.js';
+import { RECEIPT_COPY_SCRIPT_PATH, receiptShareCopyUrl } from './receipt-copy.js';
 import { VERIFIER_MIN, VERIFIER_UPGRADE_HINT } from './verifier-min.js';
 
 export const SHELL_SCHEMA = 'chit402.receipt_shell.v1';
@@ -203,7 +204,7 @@ export function privateFieldsOf(receipt) {
 }
 
 /** HTML responses only. JSON shells must not carry this header. */
-export const RECEIPT_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+export const RECEIPT_HTML_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const TX_CHAINS = new Set(['base', 'base-sepolia', 'solana', 'solana-devnet']);
 
@@ -427,7 +428,8 @@ function amountsMismatch(card) {
 export function publicReceiptStatus(card, { preLog = false } = {}) {
   if (amountsMismatch(card)) {
     return {
-      tone: 'warn',
+      tone: 'bad',
+      kind: 'bad',
       line: 'The charged amount and the settled amount do not match',
       status: 'Amounts do not match',
     };
@@ -435,6 +437,7 @@ export function publicReceiptStatus(card, { preLog = false } = {}) {
   if (preLog) {
     return {
       tone: 'neutral',
+      kind: 'pending',
       line: 'Not checked: this receipt was issued before the public log began',
       status: 'Not checked',
     };
@@ -443,29 +446,45 @@ export function publicReceiptStatus(card, { preLog = false } = {}) {
   if (recorded && amountsMatch(card)) {
     return {
       tone: 'ok',
+      kind: 'ok',
       line: 'Recorded in the public log, amounts match',
       status: 'Recorded, amount matches',
     };
   }
   if (recorded && card?.amount_settled == null) {
     return {
-      tone: 'neutral',
+      tone: 'pending',
+      kind: 'pending',
       line: 'This payment is recorded. Settlement is not shown on this page.',
       status: 'Recorded',
     };
   }
   if (!recorded) {
     return {
-      tone: 'neutral',
+      tone: 'pending',
+      kind: 'pending',
       line: 'Not checked: this receipt is not in the public log yet',
       status: 'Not in the public log yet',
     };
   }
   return {
-    tone: 'neutral',
+    tone: 'ok',
+    kind: 'ok',
     line: 'This payment is recorded',
     status: 'Recorded',
   };
+}
+
+const STATUS_ICON = {
+  ok: '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="8" fill="#16a34a"/><path d="M5.1 9.2l2.5 2.5 5.4-5.5" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  pending: '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="8" fill="#d97706"/><circle cx="9" cy="9" r="2.1" fill="#fff"/></svg>',
+  bad: '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="8" fill="#dc2626"/><path d="M6.2 6.2l5.6 5.6M11.8 6.2l-5.6 5.6" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>',
+};
+
+function statusBadgeHtml(view) {
+  const kind = view?.kind === 'ok' || view?.kind === 'bad' ? view.kind : 'pending';
+  const icon = STATUS_ICON[kind] || STATUS_ICON.pending;
+  return `<p class="status status-${esc(kind)}">${icon}<span>${esc(view.line)}</span></p>`;
 }
 
 function humanAmount(card, usdc) {
@@ -610,6 +629,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     ? `https://www.chit402.com/check?id=${encodeURIComponent(displayId)}`
     : 'https://www.chit402.com/check';
   const verifyCmd = `npx chit402-verify@latest ${canonical}`;
+  const copyUrl = receiptShareCopyUrl(storedId, canonical.startsWith('http') ? canonical : `https://api.chit402.com${canonical}`);
   const idHtml = displayId ? `<div class="id">${esc(displayId)}</div>` : '';
   const dateText = card.issued_at == null ? 'Not shown' : formatIssuedHuman(card.issued_at);
 
@@ -639,9 +659,12 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   .brand { text-align: center; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-weight: 800; font-size: 20px; letter-spacing: .5px; color: #1d4ed8; }
   .sub { text-align: center; color: #6b7280; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; margin-top: 2px; }
   .id { text-align: center; margin: 14px 0 4px; font-size: 12px; word-break: break-all; color: #374151; }
-  .status { margin: 14px 0 0; padding: 10px 12px; border-radius: 6px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 650; line-height: 1.35; }
-  .status-ok { background: #ecfdf3; color: #166534; }
-  .status-warn { background: #fff7ed; color: #9a3412; }
+  .status { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; padding: 12px 14px; border-radius: 999px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 15px; font-weight: 750; line-height: 1.3; }
+  .status svg { flex: 0 0 auto; }
+  .status-ok { background: #dcfce7; color: #14532d; }
+  .status-pending { background: #fef3c7; color: #92400e; }
+  .status-bad { background: #fee2e2; color: #991b1b; }
+  .status-warn { background: #fee2e2; color: #991b1b; }
   .status-neutral { background: #f3f4f6; color: #374151; }
   hr { border: 0; border-top: 1px dashed #9ca3af; margin: 16px 0; }
   .line { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
@@ -651,9 +674,10 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   a:hover { text-decoration: underline; }
   .note { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; color: #4b5563; line-height: 1.45; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 16px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13px; }
-  .actions a { border: 1px solid #d1d5db; border-radius: 999px; padding: 8px 14px; background: #fff; }
+  .actions a, .actions button { border: 1px solid #d1d5db; border-radius: 999px; padding: 8px 14px; background: #fff; font: inherit; color: #1d4ed8; cursor: pointer; }
   .actions a.primary { background: #1d4ed8; border-color: #1d4ed8; color: #fff; font-weight: 700; }
   .actions a.primary:hover { text-decoration: none; }
+  .actions button.copy-link[data-copied="true"] { background: #dcfce7; border-color: #16a34a; color: #14532d; font-weight: 700; }
   details.proof { margin-top: 16px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
   details.proof summary { cursor: pointer; color: #1d4ed8; font-size: 13px; }
   details.proof .proof-body { margin-top: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
@@ -667,7 +691,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     <div class="brand">Chit402</div>
     <div class="sub">Agent spend receipt</div>
     ${idHtml}
-    <p class="status status-${esc(view.tone)}">${esc(view.line)}</p>
+    ${statusBadgeHtml(view)}
     <hr />
     ${textRow('Amount', humanAmount(card, usdc))}
     ${textRow('Paid to', humanPayee(card))}
@@ -675,7 +699,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     ${textRow('Status', view.status)}
     <div class="actions">
       <a class="primary" href="${esc(checkHref)}">Check this receipt</a>
-      <a href="${esc(canonical)}">Receipt link</a>
+      <button type="button" class="copy-link" data-copy-url="${esc(copyUrl)}">Copy link</button>
       <a href="?format=json">Receipt JSON</a>
     </div>
     <details class="proof">
@@ -699,6 +723,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
       </div>
     </details>
   </main>
+  <script src="${RECEIPT_COPY_SCRIPT_PATH}"></script>
 </body>
 </html>`;
 }

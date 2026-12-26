@@ -44,7 +44,8 @@ import {
   resolveBookCredentials,
   saveBookCredentials,
 } from '../lib/bookStorage';
-import { isWeeklyBookView } from '../lib/weeklyBook.mjs';
+import { BOOK_OPEN_COPY, isWeeklyBookView } from '../lib/weeklyBook.mjs';
+import { receiptShareUrl } from '../lib/accountantPack.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -97,7 +98,7 @@ function CopyVerifyButton({ url }: { url: string }) {
 
   return (
     <button type="button" className="btn btn-secondary btn-sm book-copy-verify" onClick={() => void handleCopy()}>
-      {copied ? 'Copied' : 'Copy link'}
+      {copied ? 'Copied!' : 'Copy link'}
     </button>
   );
 }
@@ -179,6 +180,7 @@ function PrincipalBook() {
       sessionStrippedRef.current = true;
       const next = new URLSearchParams(searchParams);
       next.delete('session');
+      next.set('view', 'rows');
       setSearchParams(next, { replace: true });
     }
 
@@ -477,11 +479,12 @@ function PrincipalBook() {
       <div className="container">
         <header className="page-header">
           <span className="docs-kicker">Principal book</span>
-          <h1>Who paid which call — spend ledger for your agents.</h1>
+          <h1>Who paid which call</h1>
           <p>
-            Last-N collected rows for the treasury desk that funds agents — possession-gated via{' '}
-            <code>GET|POST /v1/agents/:agent_id/book</code>, not a public index. The specimen below
-            shows the shape; your session loads live money.
+            {BOOK_OPEN_COPY}{' '}
+            <Link to="/book">Weekly summary</Link>
+            {' · '}
+            <Link to="/book?view=rows">All rows</Link>
           </p>
         </header>
 
@@ -801,6 +804,7 @@ function PrincipalBook() {
                     <tbody>
                       {book.entries.map((row) => {
                         const verifyUrl = verifyUrlFor(row.task_id, apiHost);
+                        const shareUrl = receiptShareUrl(row.task_id, apiHost);
                         const auditorUrl = auditorVerifyUrlFor(row.task_id, apiHost);
                         const evidence = resolveRowEvidence(row);
                         const amount = row.payment.amount;
@@ -911,7 +915,7 @@ function PrincipalBook() {
                                   <a href={auditorUrl} target="_blank" rel="noopener noreferrer" title="Offline auditor pack (?format=auditor)">
                                     offline
                                   </a>
-                                  <CopyVerifyButton url={verifyUrl} />
+                                  <CopyVerifyButton url={shareUrl} />
                                 </div>
                               )}
                             </td>
