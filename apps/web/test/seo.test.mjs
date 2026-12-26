@@ -196,15 +196,17 @@ test('llms.txt API route does not contain prohibited copy', () => {
   assert.doesNotMatch(chitBlock, /XFuel Lab|Chit is the product|is the parent/i, 'CHIT llms must not parent-brand');
 });
 
-test('README first paragraph leads with the book', () => {
+test('README first paragraph leads with the human outcome', () => {
   const readme = readFileSync(join(root, '../../README.md'), 'utf8').replace(/\r\n/g, '\n');
   const firstPara = readme.split(/\n\n/)[1] ?? '';
-  assert.match(firstPara, /Chit402 is the book/);
-  assert.match(firstPara, /You hold hub, model, and amount/);
+  assert.match(firstPara, /A receipt for everyone, and a book for business/);
+  assert.match(firstPara, /checks out offline/);
   assert.doesNotMatch(firstPara, /best available provider/i);
   assert.doesNotMatch(firstPara, /crypto control plane/i);
   assert.doesNotMatch(firstPara, /Not a smart router/);
   assert.doesNotMatch(firstPara, /Not a model shop/);
+  assert.doesNotMatch(readme, /\u2014/);
+  assert.doesNotMatch(readme, /not a router|not a model shop|not a GPU shop/i);
 });
 
 import { existsSync } from 'node:fs';
