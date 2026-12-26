@@ -162,7 +162,11 @@ after(async () => {
 });
 
 async function fetchText(path, headers) {
-  const res = await fetch(`${base}${path}`, { headers, redirect: 'manual' });
+  // Close each socket so a long later test cannot reuse an idle keep-alive.
+  const res = await fetch(`${base}${path}`, {
+    headers: { ...(headers || {}), connection: 'close' },
+    redirect: 'manual',
+  });
   const text = await res.text();
   return { status: res.status, text, headers: res.headers, type: res.headers.get('content-type') || '' };
 }
@@ -315,23 +319,28 @@ test('T12 USDC label and matches tick follow the shell', () => {
     ...overrides,
   });
   const known = page();
-  assert.match(known, /\$0\.002 <small>USDC<\/small>/);
-  assert.match(known, /✓ matches/);
+  assert.match(known, /\$0\.002 USDC/);
+  assert.match(known, /<span class="k">Amount<\/span>/);
+  assert.match(known, /<span class="k">Paid to<\/span>/);
+  assert.match(known, /<span class="k">Date<\/span>/);
+  assert.match(known, /<span class="k">Status<\/span>/);
+  assert.match(known, /2000 \(6 dp\) matches/);
   const sepolia = page({ chain: 'base-sepolia', asset: BASE_SEPOLIA_USDC });
-  assert.match(sepolia, /\$0\.002 <small>USDC<\/small>/);
+  assert.match(sepolia, /\$0\.002 USDC/);
   const solana = page({ chain: 'solana', asset: SOLANA_USDC, payment_tx: SOL_SIG });
-  assert.match(solana, /\$0\.002 <small>USDC<\/small>/);
+  assert.match(solana, /\$0\.002 USDC/);
   const wrongChain = page({ chain: 'solana', asset: BASE_USDC, payment_tx: SOL_SIG });
   assert.equal(wrongChain.includes('$0.002'), false);
-  assert.match(wrongChain, /2000 <small>0x8335…2913<\/small>/);
+  assert.match(wrongChain, />2000</);
   const unknown = page({ asset: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' });
   assert.equal(unknown.includes('$0.002'), false);
   assert.equal(unknown.includes('>USDC<'), false);
-  assert.match(unknown, /2000 <small>0xdead…beef<\/small>/);
-  assert.match(unknown, /✓ matches/);
+  assert.match(unknown, />2000</);
+  assert.match(unknown, /0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef/);
+  assert.match(unknown, /2000 \(6 dp\) matches|2000 matches/);
   const uneven = page({ amount_settled: '1990' });
   assert.equal(uneven.includes('✓'), false);
-  assert.equal(uneven.includes('matches'), false);
+  assert.match(uneven, /Amounts do not match/);
   const open = page({
     chain: null,
     asset: 'USD',
@@ -421,6 +430,8 @@ test('T3 host header cannot set canonical, og:url, or og:image', () => {
       PUBLIC_HOSTS: 'api.chit402.com,api.xfuel.app',
       HUB_CATALOG_OFFLINE: 'true',
       NODE_ENV: 'test',
+      // Own store: the parent process already sealed issuer history with its key.
+      TASK_STORE_DIR: join(mkdtempSync(join(tmpdir(), 'chit-host-store-')), 'tasks'),
       RECEIPT_ANCHOR_PRIVATE_KEY: '',
       SOLANA_ANCHOR_SECRET_KEY: '',
       SOLANA_RPC_URL: '',
@@ -467,21 +478,23 @@ test('T4 one canonical body for xfuel, chit, trailing slash, and junk format', a
   assert.match(bodies[0], new RegExp(`property="og:url" content\\s*=\\s*"/receipt/${DISPLAY}"`));
 });
 
-test('T6 full chit id is on the page and xfuel stays in the footer and inclusion link', async () => {
+test('T6 full chit id is on the page and xfuel stays in the technical proof drawer', async () => {
   const res = await fetchText(`/receipt/${DISPLAY}`);
   assert.equal(res.status, 200);
   assert.match(res.text, new RegExp(`<div class="id">${DISPLAY}</div>`));
   assert.match(res.text, new RegExp(`<title>Chit402 receipt · ${SHORT}</title>`));
   assert.match(res.text, new RegExp(`property="og:title" content\\s*=\\s*"Chit402 receipt · ${SHORT}"`));
-  assert.match(res.text, new RegExp(`Signed id ${STORED} — use this exact string for JSON, log and verifier checks`));
-  assert.match(res.text, new RegExp(`href="/v1/receipts/${STORED}/inclusion(?:\\?tree_size=\\d+)?"`));
-  const hidden = res.text
-    .replaceAll(`Signed id ${STORED}`, '')
-    .replaceAll(`/v1/receipts/${STORED}/inclusion`, '');
-  assert.equal(hidden.includes(STORED), false);
-  assert.equal(hidden.includes('xfuel-'), false);
+  assert.match(res.text, /<details class="proof">/);
+  assert.match(res.text, /Technical proof/);
+  const drawer = res.text.slice(res.text.indexOf('<details class="proof">'));
+  const above = res.text.slice(0, res.text.indexOf('<details class="proof">'));
+  assert.match(drawer, new RegExp(`Signed id</span><span class="v">${STORED}</span>`));
+  assert.match(drawer, new RegExp(`href="/v1/receipts/${STORED}/inclusion(?:\\?tree_size=\\d+)?"`));
+  assert.equal(above.includes(STORED), false);
+  assert.equal(above.includes('xfuel-'), false);
+  assert.equal(above.includes('Signed id'), false);
   assert.equal(shortReceiptIdForShare(STORED), SHORT);
-  const withoutTitles = hidden
+  const withoutTitles = above
     .replace(/<title>[^<]*<\/title>/, '')
     .replace(/property="og:title" content\s*=\s*"[^"]*"/, '');
   assert.equal(withoutTitles.includes(SHORT), false);
@@ -654,7 +667,6 @@ test('T16 unknown ids return a generic not-found page', async () => {
   const probes = [
     '/receipt/%3Cscript%3E',
     `/receipt/${encodeURIComponent(longId)}`,
-    '/receipt/chit-39af100b',
   ];
   for (const path of probes) {
     const res = await fetchText(path);
@@ -664,6 +676,16 @@ test('T16 unknown ids return a generic not-found page', async () => {
     assert.equal(res.text.includes('ECHO_ME_SENTINEL'), false, path);
     assert.equal(res.text.includes('39af100b'), false, path);
   }
+  const short = await fetchText('/receipt/chit-39af100b');
+  assert.equal(short.status, 404);
+  assert.match(short.text, /Receipt not found/);
+  assert.match(short.text, /https:\/\/www\.chit402\.com\/check/);
+  assert.equal(short.text.includes('39af100b'), false);
+  assert.equal(short.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+  assert.match(short.headers.get('cache-control') || '', /no-store/);
+  const shortJson = await fetchText('/receipt/chit-39af100b?format=json');
+  assert.equal(shortJson.status, 404);
+  assert.deepEqual(JSON.parse(shortJson.text), { error: 'not_found' });
 });
 
 test('T17 verifier accepts the public shell as INCLUDED_SHELL', () => {
@@ -688,13 +710,17 @@ test('T17 verifier accepts the public shell as INCLUDED_SHELL', () => {
   assert.doesNotMatch(plain.stdout, /^VERIFIED\n/);
 });
 
-test('T18 shell footer points at the primary verifier package', () => {
+test('T18 shell technical proof points at the primary verifier package', () => {
   const receipt = JSON.parse(readFileSync(fileURLToPath(new URL('../../../packages/verify/test/fixtures/public/chit-39af100b.json', import.meta.url)), 'utf8'));
   const shell = toPublicShell(receipt);
-  const html = renderReceiptShellHtml(shell);
-  assert.ok(html.includes(`Check it with chit402-verify ${VERIFIER_MIN} or later: <code>run npx chit402-verify@latest</code>.`), 'footer names the advisory minimum');
+  const html = renderReceiptShellHtml(shell, { publicBaseUrl: 'https://api.chit402.com' });
+  const drawer = html.slice(html.indexOf('<details class="proof">'));
+  const above = html.slice(0, html.indexOf('<details class="proof">'));
+  assert.ok(drawer.includes(`Check it with chit402-verify ${VERIFIER_MIN} or later: <code>run npx chit402-verify@latest</code>.`), 'drawer names the advisory minimum');
+  assert.match(drawer, /npx chit402-verify@latest https:\/\/api\.chit402\.com\/receipt\/chit-39af100b-23dd-4d86-a16b-4556ca6796af/);
   assert.doesNotMatch(html, /0\.4\.2 or later/);
-  assert.match(html, /only it can verify/);
+  assert.doesNotMatch(above, /only it can verify/);
+  assert.doesNotMatch(html, /Unsigned shell/);
   assert.doesNotMatch(html, /@xfuel\/verify<\/code> 0\.3\.5 or later/);
 });
 
@@ -709,7 +735,6 @@ test('T19 a Base shell with no attestation on record says it was issued without 
   assert.ok(html.includes(`<p class="note">${PRE_ATTESTATION_NOTE.replace(/'/g, '&#39;')}</p>`) || html.includes(PRE_ATTESTATION_NOTE), 'pre-attestation note shown');
   assert.match(html, /Issued without a public attestation\./);
   assert.doesNotMatch(html, /only it can verify/);
-  assert.doesNotMatch(html, /or later: <code>/);
   assert.doesNotMatch(html, /Public attestation/);
   assert.doesNotMatch(html, /VERIFIED/);
 });
@@ -718,8 +743,9 @@ test('T20 without the server lookup the generic note stays (flag off, or attesta
   const shell = toPublicShell(preShellReceipt());
   for (const opts of [undefined, {}, { noAttestation: false }, { noAttestation: 'true' }, { noAttestation: 1 }]) {
     const html = renderReceiptShellHtml(shell, opts);
-    assert.match(html, /only it can verify/);
+    assert.match(html, /chit402-verify/);
     assert.doesNotMatch(html, /Issued without a public attestation/);
+    assert.doesNotMatch(html.slice(0, html.indexOf('<details class="proof">')), /not signed/);
   }
 });
 
@@ -728,7 +754,7 @@ test('T21 attested and pending shells keep their copy even if noAttestation is p
     const shell = { ...toPublicShell(preShellReceipt()), public_attestation: att };
     const html = renderReceiptShellHtml(shell, { noAttestation: true });
     assert.doesNotMatch(html, /Issued without a public attestation/);
-    assert.match(html, /only it can verify/);
+    assert.match(html, /chit402-verify/);
     assert.match(html, /Public attestation/);
   }
 });
@@ -851,3 +877,58 @@ test('T35 #609 review: attested, pending and withheld attestations get no pre-lo
   assert.ok(!renderReceiptShellHtml(pre, { attestationWithheld: true }).includes(PRE_LOG_NOTE));
   assert.ok(renderReceiptShellHtml(pre, {}).includes(PRE_LOG_NOTE), 'control: same shell, no attestation, gets the note');
 });
+
+test('T36 human-first card keeps forensic fields inside Technical proof', async () => {
+  const res = await fetchText(`/receipt/${DISPLAY}`, { accept: 'text/html' });
+  assert.equal(res.status, 200, res.text.slice(0, 180));
+  const html = res.text;
+  const cut = html.indexOf('<details class="proof">');
+  assert.ok(cut > 0, 'technical proof drawer');
+  const above = html.slice(0, cut);
+  const drawer = html.slice(cut);
+  assert.doesNotMatch(above, /Unsigned shell/i);
+  assert.doesNotMatch(html, /UNSIGNED SHELL/);
+  assert.doesNotMatch(above, /only it can verify/);
+  assert.doesNotMatch(html, /\u2014/);
+  assert.match(above, /Checked: this payment is recorded and matches/);
+  assert.match(above, /<span class="k">Amount<\/span><span class="v">\$0\.002 USDC<\/span>/);
+  assert.match(above, /<span class="k">Paid to<\/span><span class="v">Chit402<\/span>/);
+  assert.match(above, /<span class="k">Date<\/span>/);
+  assert.match(above, /<span class="k">Status<\/span><span class="v">Recorded, amount matches<\/span>/);
+  assert.match(above, new RegExp(`href="https://www\\.chit402\\.com/check\\?id=${DISPLAY}"`));
+  assert.match(above, />Check this receipt</);
+  assert.match(above, />Copy link</);
+  assert.match(above, />Download JSON</);
+  assert.equal(above.includes('Charged'), false);
+  assert.equal(above.includes('Log leaf'), false);
+  assert.equal(above.includes(PAYEE), false);
+  assert.match(drawer, /Charged/);
+  assert.match(drawer, /6 dp/);
+  assert.match(drawer, new RegExp(PAYEE));
+  assert.match(drawer, /Format/);
+  assert.match(drawer, /Log leaf/);
+  assert.match(drawer, /Tree root/);
+  assert.match(drawer, /Head signature/);
+  assert.match(drawer, /Raw JSON/);
+  assert.match(drawer, /Inclusion proof/);
+  assert.match(drawer, /Tree head/);
+  assert.match(drawer, /Issuer keys/);
+  assert.match(drawer, /Trust/);
+  assert.match(drawer, new RegExp(`npx chit402-verify@latest .*/receipt/${DISPLAY}`));
+  assert.doesNotMatch(html, /verified/i);
+});
+
+test('T37 a unique short id redirects HTML to the canonical receipt and JSON stays 404', async () => {
+  const short = await fetchText('/receipt/chit-aaaaaaaa', { accept: 'text/html' });
+  assert.equal(short.status, 302, short.text.slice(0, 180));
+  assert.equal(short.headers.get('location'), `/receipt/${DISPLAY}`);
+  const xfuelShort = await fetchText('/receipt/xfuel-aaaaaaaa', { accept: 'text/html' });
+  assert.equal(xfuelShort.status, 302);
+  assert.equal(xfuelShort.headers.get('location'), `/receipt/${DISPLAY}`);
+  const json = await fetchText('/receipt/chit-aaaaaaaa?format=json');
+  assert.equal(json.status, 404);
+  assert.deepEqual(JSON.parse(json.text), { error: 'not_found' });
+  const followed = await fetchText(`/receipt/${DISPLAY}`, { accept: 'text/html' });
+  assert.equal(followed.status, 200);
+});
+

@@ -275,10 +275,13 @@ import {
   toPublicShell,
   renderReceiptShellHtml,
   renderReceiptShellMissing,
+  renderReceiptShortIdMissing,
   shellPreimageBytes,
   withPreLogNote,
   RECEIPT_HTML_CSP,
 } from './receipt-shell.js';
+import { shortReceiptHexPrefix, uniqueReceiptIdForPrefix } from './receipt-short-id.js';
+import { displayTaskIdForShare } from './receipt-og-meta.js';
 import { createOwnerView, resolveOwnerAudiences, ownerAudienceBootWarning, sendGenericNotFound } from './owner-view.js';
 import { publicHealthBody, publicStatsBody, renderPublicStatsHtml, healthIsDegraded } from './public-metrics.js';
 import {
@@ -3586,12 +3589,59 @@ export async function createApp(options = {}) {
     }));
   }
 
-  function sendPublicMissing(res, wantsJson) {
+  function collectKnownReceiptIds() {
+    const ids = [];
+    const push = (value) => {
+      if (typeof value === 'string' && value) ids.push(value);
+    };
+    const pushMap = (map) => {
+      if (!map || typeof map.keys !== 'function') return;
+      for (const id of map.keys()) push(id);
+    };
+    try {
+      const store = getAIListener()?.activeTasks;
+      if (store && typeof store.allSnapshots === 'function') {
+        for (const snap of store.allSnapshots()) push(snap?.taskId);
+      } else {
+        pushMap(store);
+      }
+    } catch { /* listener may be down in tests */ }
+    pushMap(usageSettled?.byTask);
+    if (Array.isArray(usageSettled?.entries)) {
+      for (const row of usageSettled.entries) push(row?.task_id);
+    }
+    try {
+      const tree = getReceiptMerkleTree();
+      pushMap(tree?.byTask);
+      for (const epoch of tree?.closedEpochs || []) pushMap(epoch?.byTask);
+    } catch { /* tree may be unpublished */ }
+    return ids;
+  }
+
+  function resolveShortReceipt(rawTaskId) {
+    const prefix = shortReceiptHexPrefix(rawTaskId);
+    if (!prefix) return { short: false, match: { kind: 'none' } };
+    return { short: true, match: uniqueReceiptIdForPrefix(prefix, collectKnownReceiptIds()) };
+  }
+
+  function sendPublicMissing(res, wantsJson, { shortId = false } = {}) {
     res.vary('Accept');
     res.set('Cache-Control', 'private, no-store');
     if (wantsJson) return res.status(404).json({ error: 'not_found' });
     res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
-    return res.status(404).type('html').send(renderReceiptShellMissing());
+    return res.status(404).type('html').send(shortId ? renderReceiptShortIdMissing() : renderReceiptShellMissing());
+  }
+
+  function sendShortReceiptMiss(req, res, rawTaskId, wantsJson) {
+    const resolved = resolveShortReceipt(rawTaskId);
+    if (!resolved.short) return sendPublicMissing(res, wantsJson);
+    if (resolved.match.kind === 'one' && !wantsJson) {
+      const displayId = displayTaskIdForShare(resolved.match.id) || resolved.match.id;
+      const fmt = publicFormat(req.query.format);
+      const suffix = fmt && fmt !== 'html' ? `?format=${fmt}` : '';
+      return res.redirect(302, `/receipt/${encodeURIComponent(displayId)}${suffix}`);
+    }
+    return sendPublicMissing(res, wantsJson, { shortId: true });
   }
 
   function sendHoldPage(res, wantsJson, page) {
@@ -4097,7 +4147,7 @@ export async function createApp(options = {}) {
       if (!task) {
         const spendReceipt = spendHoldService?.lookup(taskId) || spendHoldService?.lookup(rawTaskId);
         if (spendReceipt) return await publishShell(spendReceipt, null);
-        return sendPublicMissing(res, wantsJson);
+        return sendShortReceiptMiss(req, res, rawTaskId, wantsJson);
       }
 
       const receipt = await buildReceipt(task, {

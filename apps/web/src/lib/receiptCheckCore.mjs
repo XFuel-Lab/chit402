@@ -3,6 +3,18 @@ export function receiptCheckBody(input) {
   return { input, client: 'web' };
 }
 
+/** Receipt id or URL from `/check?id=`. Empty when the param is absent. */
+export function receiptCheckIdFromSearch(search) {
+  try {
+    const raw = String(search || '');
+    const query = raw.startsWith('?') ? raw.slice(1) : raw;
+    const id = new URLSearchParams(query).get('id');
+    return typeof id === 'string' ? id.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 const INPUT_ERROR_TITLE = "Couldn't read that input.";
 const INPUT_HINT = 'Paste receipt JSON, a chit- or xfuel- id, or a verify link.';
 const EXAMPLE = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
@@ -14,7 +26,7 @@ const NOT_IN_LOG = 'This receipt is not in the public log. The book row is uncha
 const PASTE_SIGNED = 'Paste the signed receipt from the owner view and check it again.';
 const COULD_NOT = 'The check could not be completed.';
 const TRY_AGAIN = 'Try this check again.';
-const SLOW_DOWN = 'Too many requests — slow down.';
+const SLOW_DOWN = 'Too many requests. Slow down.';
 
 /** User-facing check copy. The page and the static HTML both read this. */
 export function receiptCheckExplain() {

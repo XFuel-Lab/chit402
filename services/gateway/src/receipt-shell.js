@@ -382,6 +382,104 @@ function formatIssued(value) {
   return `${match[1]} ${match[2]} UTC`;
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatIssuedHuman(value) {
+  const s = String(value ?? '');
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
+  if (!match) return formatIssued(s);
+  const month = MONTHS[Number(match[2]) - 1];
+  if (!month) return formatIssued(s);
+  return `${month} ${Number(match[3])}, ${match[1]}, ${match[4]} UTC`;
+}
+
+/** Public Chit402 payees. The name is a label; the full address stays in Technical proof. */
+const KNOWN_CHIT_PAYEES = new Set([
+  '0x23f713411c30bbd9a989c9cbc22eb0b55f7f7334',
+]);
+
+function isKnownChitPayee(payTo) {
+  if (payTo == null || payTo === '') return false;
+  const raw = String(payTo);
+  if (KNOWN_CHIT_PAYEES.has(raw.toLowerCase())) return true;
+  const base = String(process.env.X402_PAY_TO || '').trim();
+  if (base && raw.toLowerCase() === base.toLowerCase()) return true;
+  const sol = String(process.env.X402_SOLANA_PAY_TO || '').trim();
+  return Boolean(sol && raw === sol);
+}
+
+function amountsMatch(card) {
+  return card.amount_gross != null
+    && card.amount_settled != null
+    && String(card.amount_gross) === String(card.amount_settled);
+}
+
+function amountsMismatch(card) {
+  return card.amount_gross != null
+    && card.amount_settled != null
+    && String(card.amount_gross) !== String(card.amount_settled);
+}
+
+/**
+ * Plain-English status for the public card. Never claims a cryptographic
+ * check the page did not run. "Not checked" stays separate from a mismatch.
+ */
+export function publicReceiptStatus(card, { preLog = false } = {}) {
+  if (amountsMismatch(card)) {
+    return {
+      tone: 'warn',
+      line: 'The charged amount and the settled amount do not match',
+      status: 'Amounts do not match',
+    };
+  }
+  if (preLog) {
+    return {
+      tone: 'neutral',
+      line: 'Not checked: this receipt was issued before the public log began',
+      status: 'Not checked',
+    };
+  }
+  const recorded = card?.leaf_hash != null;
+  if (recorded && amountsMatch(card)) {
+    return {
+      tone: 'ok',
+      line: 'Checked: this payment is recorded and matches',
+      status: 'Recorded, amount matches',
+    };
+  }
+  if (recorded && card?.amount_settled == null) {
+    return {
+      tone: 'neutral',
+      line: 'This payment is recorded. Settlement is not shown on this page.',
+      status: 'Recorded',
+    };
+  }
+  if (!recorded) {
+    return {
+      tone: 'neutral',
+      line: 'Not checked: this receipt is not in the public log yet',
+      status: 'Not in the public log yet',
+    };
+  }
+  return {
+    tone: 'neutral',
+    line: 'This payment is recorded',
+    status: 'Recorded',
+  };
+}
+
+function humanAmount(card, usdc) {
+  if (card.amount_gross == null) return 'Not signed';
+  if (usdc && usdBody(card.amount_gross) != null) return `$${usdBody(card.amount_gross)} USDC`;
+  return String(card.amount_gross);
+}
+
+function humanPayee(card) {
+  if (card.pay_to == null || card.pay_to === '') return 'Not signed';
+  if (isKnownChitPayee(card.pay_to)) return 'Chit402';
+  return shortForm(card.pay_to);
+}
+
 function textRow(label, value) {
   if (value == null || value === '') return '';
   return `<div class="line"><span class="k">${esc(label)}</span><span class="v">${esc(value)}</span></div>`;
@@ -428,17 +526,8 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   const image = `${canonical}/og.png`;
   const usdc = isKnownUsdcAsset(card.chain, card.asset) && usdBody(card.amount_gross) != null;
   const chainText = chainLabel(card.chain);
-  const chainHtml = `<small>${esc(chainText || 'unsigned')}</small>`;
-
-  let totalHtml = '';
-  if (card.amount_gross != null) {
-    if (usdc) {
-      totalHtml = `<div class="total"><span>$${esc(usdBody(card.amount_gross))} <small>USDC</small></span>${chainHtml}</div>`;
-    } else {
-      const assetHtml = ` <small>${esc(card.asset ? shortForm(card.asset) : '(asset not signed)')}</small>`;
-      totalHtml = `<div class="total"><span>${esc(String(card.amount_gross))}${assetHtml}</span>${chainHtml}</div>`;
-    }
-  }
+  const preLog = preLogNoteFor(shell, { attestationWithheld });
+  const view = publicReceiptStatus(card, { preLog: Boolean(preLog) });
 
   const charged = card.amount_gross == null
     ? ''
@@ -450,15 +539,12 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
       settled = textRow('Settled', 'not settled by Chit402');
     } else {
       const body = usdc ? `${card.amount_settled} (6 dp)` : String(card.amount_settled);
-      const matches = card.amount_gross != null && String(card.amount_gross) === String(card.amount_settled);
-      settled = textRow('Settled', matches ? `${body} ✓ matches` : body);
+      settled = textRow('Settled', amountsMatch(card) ? `${body} matches` : body);
     }
   }
 
   const showChainFacts = TX_CHAINS.has(String(card.chain || ''));
-  const payee = showChainFacts && card.pay_to != null
-    ? textRow('Paid to', shortForm(card.pay_to))
-    : '';
+  const payeeFull = card.pay_to == null ? '' : textRow('Paid to', card.pay_to);
   let txHtml = '';
   if (showChainFacts && card.payment_tx != null) {
     const href = explorerUrlForRef(`${card.chain}:${card.payment_tx}`);
@@ -468,9 +554,10 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   }
   const assetRow = card.asset == null
     ? textRow('Asset', 'not signed')
-    : textRow('Asset', usdc ? `USDC ${shortForm(card.asset)}` : shortForm(card.asset));
-  const issued = card.issued_at == null ? '' : textRow('Issued', formatIssued(card.issued_at));
+    : textRow('Asset', usdc ? `USDC ${card.asset}` : card.asset);
+  const issuedTech = card.issued_at == null ? '' : textRow('Issued', formatIssued(card.issued_at));
   const format = card.payload_version == null ? '' : textRow('Format', `payload v${card.payload_version}`);
+  const chainRow = chainText ? textRow('Chain', chainText) : '';
 
   let logHtml = '';
   if (card.leaf_hash == null) {
@@ -478,9 +565,9 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   } else {
     const rootText = card.root == null
       ? ''
-      : `${shortForm(card.root, 8, 4)}${card.tree_size == null ? '' : ` · size ${card.tree_size}`}`;
+      : `${card.root}${card.tree_size == null ? '' : ` · size ${card.tree_size}`}`;
     logHtml = [
-      textRow('Log leaf', shortForm(card.leaf_hash, 8, 4)),
+      textRow('Log leaf', card.leaf_hash),
       card.root == null
         ? (card.tree_size == null ? '' : textRow('Tree size', String(card.tree_size)))
         : textRow('Tree root', rootText),
@@ -500,21 +587,14 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     }
   }
 
-  // A Base shell with no public attestation on record: issued before the
-  // public attestation signer, or its attestation is stored as failed or
-  // skipped (the store serves only signed rows). The page says no public
-  // attestation exists instead of pointing at the verifier. Copy only: no verdict.
-  // A receipt from before the public log gets the pre-log note instead: the
-  // attestation note promises a log inclusion check that cannot pass for it.
-  const preLog = preLogNoteFor(shell, { attestationWithheld });
   const preSigner = !preLog && isPreAttestationBaseShell(shell, card, noAttestation);
   const noteHtml = preLog
     ? `<p class="note">${esc(preLog)}</p>`
     : preSigner
     ? `<p class="note">${esc(PRE_ATTESTATION_NOTE)}</p>`
-    : `<p class="note">This public page shows payment and log facts only. It is not signed. The signed receipt is on the owner view, and only it can verify. Check it with chit402-verify ${VERIFIER_MIN} or later: <code>${VERIFIER_UPGRADE_HINT}</code>.</p>`;
+    : `<p class="note">This public page shows payment and log facts. The signed receipt is on the owner view. Check it with chit402-verify ${VERIFIER_MIN} or later: <code>${VERIFIER_UPGRADE_HINT}</code>.</p>`;
 
-  const links = [anchor('?format=json', 'JSON')];
+  const links = [anchor('?format=json', 'Raw JSON')];
   const pair = shellProofLinks(storedId, inclusion);
   if (card.leaf_hash != null && storedId && pair.inclusion) {
     links.push(anchor(pair.inclusion, 'Inclusion proof'));
@@ -523,10 +603,15 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   links.push(anchor('/.well-known/jwks.json', 'Issuer keys'));
   links.push(anchor('https://www.chit402.com/trust', 'Trust', { external: true }));
 
-  const footer = storedId
-    ? `<div class="foot">Signed id ${esc(storedId)} — use this exact string for JSON, log and verifier checks</div>`
-    : '';
+  const signedIdNote = storedId && storedId !== displayId
+    ? textRow('Signed id', storedId)
+    : (storedId ? textRow('Receipt id', storedId) : '');
+  const checkHref = displayId
+    ? `https://www.chit402.com/check?id=${encodeURIComponent(displayId)}`
+    : 'https://www.chit402.com/check';
+  const verifyCmd = `npx chit402-verify@latest ${canonical}`;
   const idHtml = displayId ? `<div class="id">${esc(displayId)}</div>` : '';
+  const dateText = card.issued_at == null ? 'Not signed' : formatIssuedHuman(card.issued_at);
 
   return `<!doctype html>
 <html lang="en">
@@ -554,46 +639,65 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
   .brand { text-align: center; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-weight: 800; font-size: 20px; letter-spacing: .5px; color: #1d4ed8; }
   .sub { text-align: center; color: #6b7280; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; margin-top: 2px; }
   .id { text-align: center; margin: 14px 0 4px; font-size: 12px; word-break: break-all; color: #374151; }
-  .stamp { display: block; width: max-content; margin: 10px auto 0; padding: 3px 12px; border: 2px solid #b45309; color: #b45309; border-radius: 4px;
-           font-size: 11px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; transform: rotate(-3deg); }
+  .status { margin: 14px 0 0; padding: 10px 12px; border-radius: 6px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 650; line-height: 1.35; }
+  .status-ok { background: #ecfdf3; color: #166534; }
+  .status-warn { background: #fff7ed; color: #9a3412; }
+  .status-neutral { background: #f3f4f6; color: #374151; }
   hr { border: 0; border-top: 1px dashed #9ca3af; margin: 16px 0; }
   .line { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
   .line .k { color: #6b7280; }
   .line .v { text-align: right; word-break: break-all; }
-  .total { font-size: 22px; font-weight: 700; display: flex; justify-content: space-between; align-items: baseline; }
-  .total small { font-size: 12px; color: #6b7280; font-weight: 400; }
   a { color: #1d4ed8; text-decoration: none; }
   a:hover { text-decoration: underline; }
   .note { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; color: #4b5563; line-height: 1.45; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 16px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13px; }
+  .actions a { border: 1px solid #d1d5db; border-radius: 999px; padding: 8px 14px; background: #fff; }
+  .actions a.primary { background: #1d4ed8; border-color: #1d4ed8; color: #fff; font-weight: 700; }
+  .actions a.primary:hover { text-decoration: none; }
+  details.proof { margin-top: 16px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  details.proof summary { cursor: pointer; color: #1d4ed8; font-size: 13px; }
+  details.proof .proof-body { margin-top: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .links { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; }
   .links a { border: 1px solid #d1d5db; border-radius: 999px; padding: 4px 10px; background: #fff; }
-  .foot { text-align: center; color: #9ca3af; font-size: 10.5px; margin-top: 14px; }
+  .cmd { display: block; margin-top: 10px; padding: 8px; background: #fff; border: 1px solid #d1d5db; border-radius: 6px; word-break: break-all; font-size: 11px; }
 </style>
 </head>
 <body>
-  <main class="paper" aria-label="Chit402 receipt shell">
+  <main class="paper" aria-label="Chit402 receipt">
     <div class="brand">Chit402</div>
-    <div class="sub">Agent spend receipt · public view</div>
+    <div class="sub">Agent spend receipt</div>
     ${idHtml}
-    <span class="stamp">Unsigned shell</span>
+    <p class="status status-${esc(view.tone)}">${esc(view.line)}</p>
     <hr />
-    ${totalHtml}
+    ${textRow('Amount', humanAmount(card, usdc))}
+    ${textRow('Paid to', humanPayee(card))}
+    ${textRow('Date', dateText)}
+    ${textRow('Status', view.status)}
+    <div class="actions">
+      <a class="primary" href="${esc(checkHref)}">Check this receipt</a>
+      <a href="${esc(canonical)}">Copy link</a>
+      <a href="?format=json">Download JSON</a>
+    </div>
+    <details class="proof">
+      <summary>Technical proof</summary>
+      <div class="proof-body">
     ${charged}
     ${settled}
-    <hr />
-    ${payee}
+    ${payeeFull}
     ${txHtml}
     ${assetRow}
-    ${issued}
+    ${chainRow}
+    ${issuedTech}
     ${format}
-    <hr />
     ${logHtml}${attestationHtml ? `\n    ${attestationHtml}` : ''}
-    <hr />
+    ${signedIdNote}
     ${noteHtml}
+    <code class="cmd">${esc(verifyCmd)}</code>
     <div class="links">
       ${links.join('\n      ')}
     </div>
-    ${footer}
+      </div>
+    </details>
   </main>
 </body>
 </html>`;
@@ -604,6 +708,35 @@ export function renderReceiptShellMissing() {
 <html lang="en">
 <head><meta charset="utf-8" /><title>Chit402</title></head>
 <body><h1>Not found</h1></body>
+</html>`;
+}
+
+/** Friendly HTML for a short or unknown receipt id. The requested id is not echoed. */
+export function renderReceiptShortIdMissing() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content = "width=device-width, initial-scale=1" />
+<meta name="robots" content = "noindex" />
+<title>Chit402 receipt not found</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0b0e14; color: #e6e9ef; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 80px 20px; text-align: center; }
+  .brand { font-weight: 700; font-size: 18px; margin-bottom: 24px; color: #6ea8fe; }
+  .muted { color: #8b95a7; }
+  a { color: #6ea8fe; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand">Chit402</div>
+    <h1>Receipt not found</h1>
+    <p class="muted">Use the full receipt id from the receipt link. Short ids only open a receipt when they match exactly one known payment.</p>
+    <p><a href="https://www.chit402.com/check">Check a receipt</a></p>
+  </div>
+</body>
 </html>`;
 }
 

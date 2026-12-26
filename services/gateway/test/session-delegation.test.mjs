@@ -583,7 +583,8 @@ describe('HTTP session status + revoke + child handoff', () => {
     assert.match(mergeReceiptView(receipt).session.agent_pubkey, /^0x/i);
 
     const html = await (await fetch(`${base}/receipt/${task.taskId}`)).text();
-    assert.match(html, /Unsigned shell/);
+    assert.match(html, /Check this receipt/);
+    assert.doesNotMatch(html, /Unsigned shell/);
     assert.equal(html.includes(AGENT.address), false);
 
     const revokeTd = buildRevokeTypedData({

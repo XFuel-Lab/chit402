@@ -569,7 +569,8 @@ test('BYOK forwards the caller key, charges only the receipt, and redacts the ke
   assert.equal(storedClaims.openrouter.reported_cost_usd, '0.00000083');
   const page = await fetch(`${base}/receipt/${paidBody.xfuel.task_id}`);
   const html = await page.text();
-  assert.match(html, /Unsigned shell/);
+  assert.match(html, /Check this receipt/);
+  assert.doesNotMatch(html, /Unsigned shell/);
   assert.equal(html.includes('0.00000083'), false);
   assert.equal(html.includes('8.3e-7'), false);
   assert.equal(html.includes('gen-http-1'), false);

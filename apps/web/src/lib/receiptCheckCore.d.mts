@@ -1,5 +1,7 @@
 export function receiptCheckBody(input: string): { input: string; client: 'web' };
 
+export function receiptCheckIdFromSearch(search: string): string;
+
 export type ReceiptCheckReport = {
   result_code: string | null;
   reason: string | null;
