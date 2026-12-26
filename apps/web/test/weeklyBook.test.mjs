@@ -42,6 +42,7 @@ const {
   humanTrustLabel,
   readZipEntries,
   receiptShareUrl,
+  weeklyReportHtml,
 } = await import('../src/lib/accountantPack.mjs');
 
 const XSS = '<img src=x onerror=alert(1)>';
@@ -569,6 +570,20 @@ test('the default /book page is the weekly summary', () => {
   assert.match(weekly, /Download Accountant Pack/);
   assert.match(weekly, /Example week|EXAMPLE_WEEK_LABEL/);
   assert.match(weekly, /Copy link/);
+  const exampleHtml = renderScreen({
+    loadState: 'idle',
+    model: null,
+    specimenModel: weeklyScreenModel({
+      entries: [
+        row({ task_id: 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15', evidence: 'collected' }),
+        row({ task_id: 'chit-specimen-02-policy-block', evidence: 'policy_blocked' }),
+      ],
+      summary: weeklySummary(),
+    }),
+  });
+  assert.match(exampleHtml, /chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
+  assert.equal(exampleHtml.includes('chit-specimen-02-policy-block'), false);
+  assert.match(exampleHtml, /specimen row/);
 });
 
 test('/book and /book/ send Referrer-Policy no-referrer in both vercel configs', () => {
@@ -1002,6 +1017,17 @@ test('plain-English weekly summary keeps trust tiers and currencies apart', () =
   assert.equal(humanTrustLabel('inflow_claimed'), 'Self-reported');
   assert.equal(humanTrustLabel('UNVERIFIED'), 'Could not check');
   assert.equal(humanTrustLabel('ARRIVAL_UNVERIFIED'), 'Could not check');
+  assert.equal(humanTrustLabel('RECORDED_BY_SETTLE'), 'Recorded');
+
+  const truncated = weeklyHumanSummary({
+    entries: [row({ evidence: 'collected' })],
+    summary: weeklySummary({ payments: 250, payees_distinct: 4, receipts_verified: 240, spend_atomic: '1500000' }),
+    coverage: { truncated: true, universe_count: 250 },
+  });
+  assert.match(truncated, /250 calls/);
+  assert.match(truncated, /240 checked/);
+  assert.match(truncated, /partial page/);
+  assert.equal(truncated.includes('1 checked'), false);
 
   const noneSelf = weeklyHumanSummary({
     entries: [row({ evidence: 'collected' })],
@@ -1053,6 +1079,18 @@ test('Accountant Pack ZIP has the four files, CSV formula safety, and no session
   assert.match(byName['README.txt'], /--offline/);
   assert.match(byName['book-audit.json'], /"trust": "Checked"/);
   assert.match(byName['weekly-report.html'], /Checked/);
+  const nanoHtml = weeklyReportHtml({
+    entries: [row({ payment: { rail: 'nano', amount: '5000', ref: 'nano:1' } })],
+  });
+  assert.match(nanoHtml, /5000 nano/);
+  assert.equal(nanoHtml.includes('$0.005'), false);
+  const truncatedPack = buildAccountantPack({
+    ...book,
+    coverage: { truncated: true, universe_count: 250 },
+  }, { apiHost: 'https://api.chit402.com', summaryLine: weeklyHumanSummary(book) });
+  const truncatedFiles = Object.fromEntries(readZipEntries(truncatedPack).map((entry) => [entry.name, entry.text]));
+  assert.match(truncatedFiles['README.txt'], /not the full week/);
+  assert.match(truncatedFiles['weekly-report.html'], /not the full week/);
   const packed = entries.map((entry) => entry.text).join('\n');
   assert.equal(packed.includes(session), false);
   assert.equal(new TextDecoder().decode(zip).includes(session), false);

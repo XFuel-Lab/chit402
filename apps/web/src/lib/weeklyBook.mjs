@@ -355,18 +355,23 @@ export function weeklyHumanSummary(book) {
   let checked = 0;
   let selfReported = 0;
   let couldNotCheck = 0;
+  let recorded = 0;
   let sawEvidence = false;
   const rails = new Set();
+  const universe = readCount(book?.coverage?.universe_count);
+  const truncated = book?.coverage?.truncated === true
+    || (universe != null && universe > entries.length);
   for (const entry of entries) {
     const evidence = evidenceOfEntry(entry);
     if (evidence) sawEvidence = true;
     if (evidence === 'inflow_claimed') selfReported += 1;
     else if (evidence === 'collected' || evidence === 'foreign_ingest' || (!evidence && entry?.payment?.amount)) checked += 1;
+    else if (evidence === 'RECORDED_BY_SETTLE') recorded += 1;
     else if (evidence) couldNotCheck += 1;
     const rail = String(entry?.payment?.rail || 'usdc').toLowerCase();
     if (rail) rails.add(rail);
   }
-  if (!sawEvidence) {
+  if (!sawEvidence || truncated) {
     const verified = readCount(summary?.receipts_verified);
     if (verified != null) checked = verified;
   }
@@ -380,10 +385,16 @@ export function weeklyHumanSummary(book) {
   const callWord = plural(callCount, 'call', 'calls');
   const vendorWord = plural(vendorCount, 'vendor', 'vendors');
   let line = `This week: ${spend} across ${callCount} ${callWord} to ${vendorCount} ${vendorWord}. ${checked} checked`;
-  if (selfReported > 0) line += `, ${selfReported} self-reported`;
+  if (!truncated && selfReported > 0) line += `, ${selfReported} self-reported`;
   line += '.';
-  if (couldNotCheck > 0) {
+  if (!truncated && recorded > 0) {
+    line += ` ${recorded} recorded.`;
+  }
+  if (!truncated && couldNotCheck > 0) {
     line += ` ${couldNotCheck} could not check.`;
+  }
+  if (truncated) {
+    line += ' Listed rows are a partial page of this week.';
   }
   if (rails.has('nano') && rails.has('usdc')) {
     line += ' Nano payments are listed separately and are not added to USDC spend.';

@@ -23,6 +23,7 @@ import {
   type WeeklyScreenModel,
 } from '../lib/weeklyBook.mjs';
 import { WEEKLY_SPECIMEN_BOOK } from '../lib/bookSpecimen';
+import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
@@ -385,7 +386,7 @@ export function WeeklyBookScreen({
           <h1 className="weekly-title">Last 7 days</h1>
           <p className="weekly-status">{BOOK_OPEN_COPY}</p>
           <p className="weekly-owed" data-testid="weekly-human-summary">{shown.humanSummary}</p>
-          <WeeklyRows model={shown} receiptHref={receiptHref} shareHref={shareHref} />
+          <WeeklyRows model={shown} receiptHref={receiptHref} shareHref={shareHref} example />
         </div>
       )}
 
@@ -470,10 +471,12 @@ function WeeklyRows({
   model,
   receiptHref,
   shareHref,
+  example = false,
 }: {
   model: WeeklyScreenModel;
   receiptHref: (taskId: string) => string;
   shareHref?: (taskId: string) => string;
+  example?: boolean;
 }) {
   return (
     <div className="weekly-table-wrap">
@@ -499,7 +502,7 @@ function WeeklyRows({
               <td data-label="CALL">{row.call}</td>
               <td data-label="AMOUNT">{row.amount}</td>
               <td data-label="RECEIPT">
-                {row.taskId ? (
+                {row.taskId && (!example || row.taskId === LIVE_RECEIPT_TASK_ID) ? (
                   <span>
                     <a href={receiptHref(row.taskId)} target="_blank" rel="noopener noreferrer">
                       verify
@@ -507,6 +510,8 @@ function WeeklyRows({
                     {' '}
                     <CopyShareButton url={(shareHref || receiptHref)(row.taskId)} />
                   </span>
+                ) : example ? (
+                  'specimen row'
                 ) : (
                   'unavailable'
                 )}

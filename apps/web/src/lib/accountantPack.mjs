@@ -54,6 +54,8 @@ export function humanTrustLabel(evidence) {
       return 'Self-reported';
     case 'policy_blocked':
       return 'Policy blocked';
+    case 'RECORDED_BY_SETTLE':
+      return 'Recorded';
     default:
       return 'Could not check';
   }
@@ -78,6 +80,26 @@ function rowAmount(row) {
 
 function rowRail(row) {
   return String(row?.payment?.rail || row?.rail || 'usdc');
+}
+
+function reportAmount(row) {
+  const amount = rowAmount(row);
+  if (!amount) return '';
+  const rail = rowRail(row).toLowerCase();
+  if (rail === 'nano') return `${amount} nano`;
+  if (rail && rail !== 'usdc') return `${amount} ${rail}`;
+  return formatUsd(amount);
+}
+
+function packCoverageNote(book) {
+  const entries = Array.isArray(book?.entries) ? book.entries : [];
+  const coverage = book?.coverage;
+  const universe = coverage && typeof coverage === 'object' ? coverage.universe_count : null;
+  const truncated = coverage?.truncated === true
+    || (typeof universe === 'number' && Number.isInteger(universe) && universe > entries.length);
+  if (!truncated) return '';
+  const total = typeof universe === 'number' && Number.isInteger(universe) ? String(universe) : 'more';
+  return `This pack lists ${entries.length} of ${total} rows. It is not the full week.`;
 }
 
 function rowPayee(row) {
@@ -141,8 +163,9 @@ export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
   const rows = entries.map((row) => {
     const evidence = evidenceOf(row);
     const url = row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '';
-    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(rowAmount(row) ? formatUsd(rowAmount(row)) : '')}</td><td>${url ? `<a href="${esc(url)}">${esc(url)}</a>` : ''}</td></tr>`;
+    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${url ? `<a href="${esc(url)}">${esc(url)}</a>` : ''}</td></tr>`;
   }).join('');
+  const coverageNote = packCoverageNote(book);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -158,8 +181,9 @@ export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
 <body>
 <h1>Weekly spend</h1>
 <p>${esc(summaryLine || 'This week.')}</p>
+${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 <table>
-<thead><tr><th>Time</th><th>Trust</th><th>Payee</th><th>Call</th><th>Amount</th><th>Receipt</th></tr></thead>
+<thead><tr><th>Time</th><th>Trust</th><th>Payee</th><th>Call</th><th>Amount</th><th>Rail</th><th>Receipt</th></tr></thead>
 <tbody>${rows}</tbody>
 </table>
 <p>Checked means a collected payment. Self-reported means a signed claim with no collected payment. Could not check means the row is not proven. These totals are never mixed.</p>
@@ -168,10 +192,12 @@ export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
 `;
 }
 
-export function accountantReadme() {
+export function accountantReadme(book) {
+  const coverageNote = packCoverageNote(book);
   return `Chit402 Accountant Pack
 
 This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.
+${coverageNote ? `\n${coverageNote}\n` : ''}
 
 Files
 - weekly-spend.csv: one row per call. Amounts stay in the original units. Trust is Checked, Self-reported, or Could not check.
@@ -335,7 +361,7 @@ export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecre
     { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost) },
     { name: 'book-audit.json', data: bookAuditJson(book, { apiHost }) },
     { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost }) },
-    { name: 'README.txt', data: accountantReadme() },
+    { name: 'README.txt', data: accountantReadme(book) },
   ];
   const zip = buildZipStore(files);
   const blobText = new TextDecoder().decode(zip);

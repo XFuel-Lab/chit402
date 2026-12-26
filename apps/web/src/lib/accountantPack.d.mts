@@ -10,7 +10,7 @@ export function weeklyReportHtml(
   book: unknown,
   opts?: { summaryLine?: string; apiHost?: string | null },
 ): string;
-export function accountantReadme(): string;
+export function accountantReadme(book?: unknown): string;
 export function crc32(bytes: Uint8Array | string): number;
 export function buildZipStore(files: Array<{ name: string; data: string | Uint8Array }>): Uint8Array;
 export function listZipNames(zipBytes: Uint8Array | ArrayBuffer): string[];

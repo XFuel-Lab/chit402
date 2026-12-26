@@ -211,7 +211,7 @@ test('human trust labels stay on the existing tiers', async () => {
   assert.equal(humanTrustLabel('foreign_ingest'), 'Checked');
   assert.equal(humanTrustLabel('inflow_claimed'), 'Self-reported');
   assert.equal(humanTrustLabel('UNVERIFIED'), 'Could not check');
-  assert.equal(humanTrustLabel('RECORDED_BY_SETTLE'), 'Could not check');
+  assert.equal(humanTrustLabel('RECORDED_BY_SETTLE'), 'Recorded');
   const chip = readFileSync(new URL('../src/components/BookEvidenceChip.tsx', import.meta.url), 'utf8');
   assert.match(chip, /humanTrustLabel/);
 });
