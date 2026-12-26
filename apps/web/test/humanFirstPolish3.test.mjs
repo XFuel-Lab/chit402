@@ -103,13 +103,16 @@ test('/check Try a real receipt loads the live public receipt id', () => {
   const page = read('src/pages/ReceiptCheck.tsx');
   assert.equal(page.includes('function tryRealReceipt()'), true);
   assert.equal(page.includes('const id = checkContent.tryReceiptId;'), true);
-  assert.equal(page.includes('setSearchParams({ id });'), true);
+  assert.equal(page.includes('setSearchParams({ id })'), true);
   assert.equal(page.includes('setInput(id);'), true);
   assert.equal(page.includes('void runCheck(id);'), true);
   assert.equal(page.includes('onClick={tryRealReceipt}'), true);
   assert.equal(page.includes('{checkContent.tryReceiptLabel}'), true);
   assert.equal(page.includes('className="receipt-check-try"'), true);
   assert.equal(page.includes('useSearchParams()'), true);
+  assert.equal(page.includes('receiptCheckQuerySync'), true);
+  assert.equal(page.includes("sync.action === 'reset'"), true);
+  assert.equal(page.includes('autoStarted'), false);
 
   const model = checkStaticModel();
   const links = model.sections.flatMap((section) => section.links || []);

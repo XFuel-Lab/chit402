@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { receiptCheckBody, receiptCheckIdFromSearch, receiptCheckView, receiptFeedbackBody } from '../src/lib/receiptCheckCore.mjs';
+import { receiptCheckBody, receiptCheckIdFromSearch, receiptCheckQuerySync, receiptCheckView, receiptFeedbackBody } from '../src/lib/receiptCheckCore.mjs';
 
 const MARKER = 'paste-marker-9f3c2a-do-not-store';
 
@@ -172,6 +172,25 @@ test('the check page auto-fills and auto-verifies ?id= on load', () => {
   assert.match(src, /onSubmit=\{onSubmit\}/);
   assert.match(src, /checkSeq/);
   assert.equal(src.includes('if (!value || pending) return'), false);
+});
+
+test('Back and Forward keep /check?id= in sync with the visible receipt', () => {
+  const tryId = 'chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304';
+  assert.deepEqual(receiptCheckQuerySync('', ''), { action: 'keep', id: '' });
+  assert.deepEqual(receiptCheckQuerySync('', tryId), { action: 'check', id: tryId });
+  assert.deepEqual(receiptCheckQuerySync(tryId, tryId), { action: 'keep', id: tryId });
+  assert.deepEqual(receiptCheckQuerySync(tryId, ''), { action: 'reset', id: '' });
+  assert.deepEqual(receiptCheckQuerySync('', tryId), { action: 'check', id: tryId });
+  assert.deepEqual(receiptCheckQuerySync('  ', ` ${tryId} `), { action: 'check', id: tryId });
+
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(src.includes('receiptCheckQuerySync'), true);
+  assert.equal(src.includes('appliedQueryId'), true);
+  assert.equal(src.includes("sync.action === 'check'"), true);
+  assert.equal(src.includes("sync.action === 'reset'"), true);
+  assert.equal(src.includes("setInput('')"), true);
+  assert.equal(src.includes('autoStarted'), false);
+  assert.match(src, /if \(current !== id\) setSearchParams\(\{ id \}\)/);
 });
 
 test('editing the check box clears a stale verdict and ignores an older in-flight check', () => {
