@@ -61,7 +61,9 @@ export default function App() {
         <Route path="/docs/receipt-check" element={<ReceiptCheckDocs />} />
         <Route path="/check" element={<ReceiptCheck />} />
         <Route path="/r/:id" element={<ReceiptShareRedirect />} />
+        <Route path="/r/:id/" element={<ReceiptShareRedirect />} />
         <Route path="/receipt/:id" element={<ReceiptShareRedirect />} />
+        <Route path="/receipt/:id/" element={<ReceiptShareRedirect />} />
         <Route path="/docs/verify" element={<VerifyDocs />} />
         <Route path="/docs/swarm-platforms" element={<SwarmPlatforms />} />
         <Route path="/docs/olas" element={<SwarmPlatforms />} />

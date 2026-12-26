@@ -3600,8 +3600,8 @@ export async function createApp(options = {}) {
     };
     try {
       const store = getAIListener()?.activeTasks;
-      if (store && typeof store.allSnapshots === 'function') {
-        for (const snap of store.allSnapshots()) push(snap?.taskId);
+      if (store && typeof store.listTaskIds === 'function') {
+        for (const id of store.listTaskIds()) push(id);
       } else {
         pushMap(store);
       }
@@ -3618,12 +3618,6 @@ export async function createApp(options = {}) {
     return ids;
   }
 
-  function resolveShortReceipt(rawTaskId) {
-    const prefix = shortReceiptHexPrefix(rawTaskId);
-    if (!prefix) return { short: false, match: { kind: 'none' } };
-    return { short: true, match: uniqueReceiptIdForPrefix(prefix, collectKnownReceiptIds()) };
-  }
-
   function sendPublicMissing(res, wantsJson, { shortId = false } = {}) {
     res.vary('Accept');
     res.set('Cache-Control', 'private, no-store');
@@ -3632,16 +3626,23 @@ export async function createApp(options = {}) {
     return res.status(404).type('html').send(shortId ? renderReceiptShortIdMissing() : renderReceiptShellMissing());
   }
 
+  function receiptQuerySuffix(req) {
+    const raw = typeof req?.url === 'string' ? req.url : '';
+    const q = raw.indexOf('?');
+    return q >= 0 ? raw.slice(q) : '';
+  }
+
   function sendShortReceiptMiss(req, res, rawTaskId, wantsJson) {
-    const resolved = resolveShortReceipt(rawTaskId);
-    if (!resolved.short) return sendPublicMissing(res, wantsJson);
-    if (resolved.match.kind === 'one' && !wantsJson) {
-      const displayId = displayTaskIdForShare(resolved.match.id) || resolved.match.id;
-      const fmt = publicFormat(req.query.format);
-      const suffix = fmt && fmt !== 'html' ? `?format=${fmt}` : '';
-      return res.redirect(302, `/receipt/${encodeURIComponent(displayId)}${suffix}`);
+    const prefix = shortReceiptHexPrefix(rawTaskId);
+    if (!prefix) return sendPublicMissing(res, wantsJson);
+    // JSON short ids stay 404. Do not scan the store for a body this route will not return.
+    if (wantsJson) return sendPublicMissing(res, true, { shortId: true });
+    const match = uniqueReceiptIdForPrefix(prefix, collectKnownReceiptIds());
+    if (match.kind === 'one') {
+      const displayId = displayTaskIdForShare(match.id) || match.id;
+      return res.redirect(302, `/receipt/${encodeURIComponent(displayId)}${receiptQuerySuffix(req)}`);
     }
-    return sendPublicMissing(res, wantsJson, { shortId: true });
+    return sendPublicMissing(res, false, { shortId: true });
   }
 
   function sendHoldPage(res, wantsJson, page) {

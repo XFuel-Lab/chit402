@@ -369,6 +369,34 @@ export class PersistentTaskStore extends Map {
   }
 
   /**
+   * Task ids known to this store, including snapshots retained after hot-map
+   * eviction. Reads directory names only, so a public short-id lookup does not
+   * parse every retained receipt.
+   * @returns {string[]}
+   */
+  listTaskIds() {
+    const ids = new Set(super.keys());
+    for (const id of this._pinnedReads.keys()) ids.add(id);
+    if (!this.persist) return [...ids];
+    let files = [];
+    try {
+      files = fs.readdirSync(this.dir);
+    } catch {
+      return [...ids];
+    }
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.includes('.tmp-')) continue;
+      try {
+        const id = decodeURIComponent(f.slice(0, -5));
+        if (id) ids.add(id);
+      } catch {
+        // Skip a name that is not a stored task id.
+      }
+    }
+    return [...ids];
+  }
+
+  /**
    * Prune non-receipt scratch older than `maxAgeMs` (by updatedAt/createdAt).
    * Public receipt snapshots are kept at any age. `TASK_STORE_RETENTION_MS`
    * does not apply to them.

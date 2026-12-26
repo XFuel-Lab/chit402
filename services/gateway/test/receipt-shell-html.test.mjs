@@ -928,6 +928,11 @@ test('T37 a unique short id redirects HTML to the canonical receipt and JSON sta
   const json = await fetchText('/receipt/chit-aaaaaaaa?format=json');
   assert.equal(json.status, 404);
   assert.deepEqual(JSON.parse(json.text), { error: 'not_found' });
+  const withTx = await fetchText(`/receipt/chit-aaaaaaaa?tx=${encodeURIComponent(`base:${TX}`)}`, { accept: 'text/html' });
+  assert.equal(withTx.status, 302, withTx.text.slice(0, 180));
+  assert.equal(withTx.headers.get('location'), `/receipt/${DISPLAY}?tx=${encodeURIComponent(`base:${TX}`)}`);
+  const wrongTx = await fetchText(`/receipt/${DISPLAY}?tx=${encodeURIComponent(`base:0x${'cd'.repeat(32)}`)}`, { accept: 'text/html' });
+  assert.equal(wrongTx.status, 404);
   const followed = await fetchText(`/receipt/${DISPLAY}`, { accept: 'text/html' });
   assert.equal(followed.status, 200);
 });

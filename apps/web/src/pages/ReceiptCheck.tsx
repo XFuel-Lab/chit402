@@ -127,10 +127,12 @@ export default function ReceiptCheck() {
   const [pending, setPending] = useState(false);
   const [view, setView] = useState<ReceiptCheckView | null>(null);
   const autoStarted = useRef(false);
+  const checkSeq = useRef(0);
 
   async function runCheck(pasted: string) {
     const value = pasted.trim();
-    if (!value || pending) return;
+    if (!value) return;
+    const seq = ++checkSeq.current;
     setPending(true);
     setView(null);
     try {
@@ -146,8 +148,10 @@ export default function ReceiptCheck() {
       } catch {
         payload = null;
       }
+      if (seq !== checkSeq.current) return;
       setView(receiptCheckView(res.status, payload));
     } catch {
+      if (seq !== checkSeq.current) return;
       setView({
         kind: 'verdict',
         overall: 'COULD_NOT_CHECK',
@@ -161,7 +165,7 @@ export default function ReceiptCheck() {
         report: null,
       });
     } finally {
-      setPending(false);
+      if (seq === checkSeq.current) setPending(false);
     }
   }
 

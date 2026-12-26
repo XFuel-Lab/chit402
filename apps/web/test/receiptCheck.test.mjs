@@ -170,21 +170,29 @@ test('the check page auto-fills and auto-verifies ?id= on load', () => {
   assert.match(src, /void runCheck\(id\)/);
   assert.match(src, /onDrop=\{onDrop\}/);
   assert.match(src, /onSubmit=\{onSubmit\}/);
+  assert.match(src, /checkSeq/);
+  assert.equal(src.includes('if (!value || pending) return'), false);
 });
 
 test('public site receipt share paths redirect to the API receipt page', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const redirect = readFileSync(new URL('../src/pages/ReceiptShareRedirect.tsx', import.meta.url), 'utf8');
   assert.match(app, /path="\/r\/:id"/);
+  assert.match(app, /path="\/r\/:id\/"/);
   assert.match(app, /path="\/receipt\/:id"/);
+  assert.match(app, /path="\/receipt\/:id\/"/);
   assert.match(redirect, /https:\/\/api\.chit402\.com\/receipt\//);
   for (const file of ['../vercel.json', '../../../vercel.json']) {
     const vercel = JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
     const sources = (vercel.redirects || []).map((row) => row.source);
     assert.ok(sources.includes('/r/:id'), file);
+    assert.ok(sources.includes('/r/:id/'), file);
     assert.ok(sources.includes('/receipt/:id'), file);
+    assert.ok(sources.includes('/receipt/:id/'), file);
     const hit = vercel.redirects.find((row) => row.source === '/receipt/:id');
     assert.equal(hit.destination, 'https://api.chit402.com/receipt/:id');
+    const slash = vercel.redirects.find((row) => row.source === '/receipt/:id/');
+    assert.equal(slash.destination, 'https://api.chit402.com/receipt/:id');
   }
 });
 

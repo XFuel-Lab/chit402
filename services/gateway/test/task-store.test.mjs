@@ -182,6 +182,18 @@ test('serializes BigInt task fields without throwing', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('listTaskIds includes retained disk ids without reading snapshot bodies', () => {
+  const dir = tmpDir();
+  const store = new PersistentTaskStore({ dir, autoFlushMs: 0 });
+  store.set('xfuel-disk-only', sampleTask('xfuel-disk-only', { status: 'fee_collected' }));
+  store.delete('xfuel-disk-only');
+  store.set('xfuel-live', sampleTask('xfuel-live', { status: 'completed' }));
+  const ids = store.listTaskIds().sort();
+  assert.deepEqual(ids, ['xfuel-disk-only', 'xfuel-live']);
+  store.destroy();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('allSnapshots unions disk + live tasks (live wins) and survives restart', () => {
   const dir = tmpDir();
   const a = new PersistentTaskStore({ dir, autoFlushMs: 0 });

@@ -6,7 +6,17 @@
       "permanent": false
     },
     {
+      "source": "/r/:id/",
+      "destination": "https://api.chit402.com/receipt/:id",
+      "permanent": false
+    },
+    {
       "source": "/receipt/:id",
+      "destination": "https://api.chit402.com/receipt/:id",
+      "permanent": false
+    },
+    {
+      "source": "/receipt/:id/",
       "destination": "https://api.chit402.com/receipt/:id",
       "permanent": false
     },
