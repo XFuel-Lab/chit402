@@ -1,10 +1,10 @@
 import {
   evidenceBadgeTone,
   evidenceHint,
-  evidenceLabel,
   resolveRowEvidence,
   type BookEntry,
 } from '../lib/agentBook';
+import { humanTrustLabel } from '../lib/accountantPack.mjs';
 
 interface BookEvidenceChipProps {
   row: BookEntry;
@@ -19,7 +19,7 @@ export default function BookEvidenceChip({ row }: BookEvidenceChipProps) {
 
   return (
     <span className={className} title={evidenceHint(evidence)}>
-      {evidenceLabel(evidence)}
+      {humanTrustLabel(evidence)}
     </span>
   );
 }

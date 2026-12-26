@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { openStore } from '../../chit-store/store.js';
-import { RECEIPT_HTML_CSP } from '../src/receipt-shell.js';
+import { PUBLIC_HTML_CSP } from '../src/receipt-shell.js';
 import { publicAnchorClaim, releasedReceipt, renderPublicAnchorPage, setV13Runtime } from '../src/v13-issue.js';
 import { peekIssuerSigner, resetIssuerSigner } from '../src/issuer-signer-state.js';
 import { _setIssuerSignerForTest } from '../src/issuer-signer.js';
@@ -411,7 +411,8 @@ test('G7 page and JSON carry private no-store, vary, CSP, and no referrer', asyn
       assert.match(String(res.headers.get('vary')), /Accept/);
       assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
     }
-    assert.equal(page.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+    assert.equal(page.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+    assert.equal((page.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
     assert.equal(json.headers.get('content-security-policy'), null);
   } finally {
     setV13Runtime(null);
@@ -694,7 +695,8 @@ test('public claim guards return null and a retired id stays 410', async () => {
     assert.equal(Object.hasOwn(held.body, 'receipt_url'), true);
     assert.equal(page.status, 410);
     assert.equal(page.text, '<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
-    assert.equal(page.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+    assert.equal(page.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+    assert.equal((page.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
   } finally {
     setV13Runtime(null);
     rmSync(box.root, { recursive: true, force: true });

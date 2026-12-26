@@ -7,6 +7,7 @@ import {
 } from './liveReceiptSpecimen';
 
 export const BOOK_SPECIMEN_BANNER = 'Specimen — not live money';
+export const BOOK_EXAMPLE_WEEK_BANNER = 'Example week';
 
 /** Static last-N rows for first paint on /book — only row 0 is a live verify link. */
 export const BOOK_SPECIMEN_ENTRIES: BookEntry[] = [
@@ -54,4 +55,44 @@ export const BOOK_SPECIMEN_STATS = {
   remaining: '48748000',
   window: 'specimen ceiling',
   rowCount: BOOK_SPECIMEN_ENTRIES.length,
+};
+
+/** Example week shown before sign-in. Checked spend stays apart from the self-reported inflow. */
+export const WEEKLY_SPECIMEN_BOOK = {
+  agent_id: 42,
+  entries: [
+    {
+      ...BOOK_SPECIMEN_ENTRIES[0],
+      payee: 'Chit402',
+      route: { hub: 'akash-network', model: 'llama' },
+    },
+    {
+      ...BOOK_SPECIMEN_ENTRIES[1],
+      payee: 'openrouter',
+    },
+    {
+      ...BOOK_SPECIMEN_ENTRIES[2],
+      payee: 'patron',
+    },
+  ],
+  summary: {
+    from: '2026-10-12T02:23:00.000Z',
+    to: '2026-10-19T02:23:00.000Z',
+    spend_atomic: '2000',
+    payments: 1,
+    vendors_paid: 1,
+    receipts: 3,
+    receipts_verified: 1,
+    verified_percent: 33.3,
+    top_payees: [{ payee: 'Chit402', spend_atomic: '2000', payments: 1, nano_payments: 0 }],
+    payees_distinct: 1,
+    payees_unlabeled: 0,
+    payees_new: 1,
+    payees_repeat: 0,
+    owed_count: 0,
+    owed_atomic: '0',
+    owed_amount_unavailable_count: 0,
+    blocked_count: 1,
+  },
+  coverage: { complete: true, universe_count: 3, truncated: false },
 };

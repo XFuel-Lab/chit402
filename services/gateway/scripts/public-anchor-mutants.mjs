@@ -209,7 +209,7 @@ const mutants = [
     name: 'drop CSP on the page',
     file: 'src/server.js',
     from: `        if (claim.retryAfter != null) res.set('Retry-After', String(claim.retryAfter));
-        res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+        res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
         return res.type('html').send(html);`,
     to: `        if (claim.retryAfter != null) res.set('Retry-After', String(claim.retryAfter));
         return res.type('html').send(html);`,

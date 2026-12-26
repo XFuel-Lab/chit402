@@ -300,6 +300,9 @@ test('Book page shows specimen banner and rows before possession', () => {
   const specimenPanel = readFileSync(join(root, 'src/components/BookSpecimenPanel.tsx'), 'utf8');
   const specimen = readFileSync(join(root, 'src/lib/bookSpecimen.ts'), 'utf8');
   assert.match(book, /BookSpecimenPanel/, 'Book renders specimen panel');
+  const weekly = readFileSync(join(root, 'src/components/WeeklyBook.tsx'), 'utf8');
+  assert.match(weekly, /EXAMPLE_WEEK_LABEL/, 'Weekly book labels the example week');
+  assert.match(weekly, /BOOK_OPEN_COPY/, 'Weekly book uses the plain-English open copy');
   assert.match(specimen, /Specimen — not live money/, 'Specimen banner copy locked');
   assert.match(specimen, /LIVE_RECEIPT_COLLECTED_AT/, 'Specimen time comes from the public shell');
   assert.match(specimen, /LIVE_RECEIPT_PAYMENT_REF/, 'Specimen payment comes from the public shell');
@@ -341,7 +344,7 @@ test('Book principal dashboard v1 wires live API beats', () => {
   assert.match(strip, /Spend/, 'KPI tile: Spend');
   assert.match(strip, /Payments/, 'KPI tile: Payments');
   assert.match(strip, /Vendors paid/, 'KPI tile: Vendors paid');
-  assert.match(strip, /Receipts verified/, 'KPI tile: Receipts verified');
+  assert.match(strip, /Checked/, 'KPI tile: Checked');
   assert.match(book, /Export CSV/, 'Receipts list surfaces Export CSV');
   assert.match(book, /handleExport\('csv', true\)/, 'Receipts list Export CSV is windowed');
   assert.match(book, /handleExport\('csv'\)/, 'Audit pack CSV is not windowed');

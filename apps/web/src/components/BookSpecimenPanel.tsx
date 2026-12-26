@@ -1,10 +1,12 @@
 import { Link } from 'react-router-dom';
 import { getApiHost } from '../apiHost';
 import {
+  BOOK_EXAMPLE_WEEK_BANNER,
   BOOK_SPECIMEN_BANNER,
   BOOK_SPECIMEN_ENTRIES,
   BOOK_SPECIMEN_STATS,
 } from '../lib/bookSpecimen';
+import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
 import {
   computeBookSummary,
   computeBurnRate,
@@ -35,11 +37,9 @@ export default function BookSpecimenPanel() {
   return (
     <section className="card book-specimen-panel" aria-label="Specimen principal book">
       <div className="book-specimen-banner" role="status">
-        <span className="badge badge-orange">{BOOK_SPECIMEN_BANNER}</span>
+        <span className="badge badge-orange">{BOOK_EXAMPLE_WEEK_BANNER}</span>
         <p>
-          Example spend ledger for a treasury desk — same row shape as{' '}
-          <code>GET|POST /v1/agents/:agent_id/book</code>. Paste your possession session below to
-          load <em>your</em> gated book (fail-closed for live money).
+          {BOOK_OPEN_COPY} This {BOOK_SPECIMEN_BANNER.toLowerCase()} shows the same shape as your own book.
         </p>
       </div>
 

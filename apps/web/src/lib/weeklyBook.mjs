@@ -8,6 +8,7 @@
  * fields. It does not count payees or weekly totals from entries.
  */
 import { formatUsd } from './agentBookCore.mjs';
+import { bookWeekIsPartial, humanTrustLabel } from './accountantPack.mjs';
 
 export const WEEKLY_LIMIT = 200;
 export const PAYEE_LABEL_CAP = 24;
@@ -31,8 +32,11 @@ const EXPORT_LIMIT_COPY = 'CSV, JSON and HTML export hold up to the newest 200 r
 const EMPTY_WEEK = 'No paid calls in the last 7 days.';
 
 export function isWeeklyBookView(view) {
-  return view === 'weekly';
+  return view !== 'rows';
 }
+
+export const BOOK_OPEN_COPY = 'Enter your agent ID and session token from your first paid call to open your own book.';
+export const EXAMPLE_WEEK_LABEL = 'Example week';
 
 /** Pinned rolling last-7-days window. Both instants are UTC and end in Z. */
 export function pinWeeklyWindow(now = Date.now()) {
@@ -330,6 +334,74 @@ export function weeklyBoundsLabel(summary) {
   return { from, to };
 }
 
+function evidenceOfEntry(entry) {
+  if (entry?.evidence) return String(entry.evidence);
+  if (entry?.event === 'policy_blocked') return 'policy_blocked';
+  if (entry?.inflow_claim) return 'inflow_claimed';
+  return '';
+}
+
+function plural(n, one, many) {
+  return n === 1 ? one : many;
+}
+
+/**
+ * Plain-English weekly line. Checked spend stays in USDC. Self-reported
+ * amounts and Nano stay in their own clauses. Trust tiers are never added.
+ */
+export function weeklyHumanSummary(book) {
+  const summary = book?.summary;
+  const entries = Array.isArray(book?.entries) ? book.entries : [];
+  let checked = 0;
+  let selfReported = 0;
+  let couldNotCheck = 0;
+  let recorded = 0;
+  let sawEvidence = false;
+  const rails = new Set();
+  const truncated = bookWeekIsPartial(book);
+  for (const entry of entries) {
+    const evidence = evidenceOfEntry(entry);
+    if (evidence) sawEvidence = true;
+    if (evidence === 'inflow_claimed') selfReported += 1;
+    else if (evidence === 'collected' || evidence === 'foreign_ingest' || (!evidence && entry?.payment?.amount)) checked += 1;
+    else if (evidence === 'RECORDED_BY_SETTLE') recorded += 1;
+    else if (evidence) couldNotCheck += 1;
+    const rail = String(entry?.payment?.rail || 'usdc').toLowerCase();
+    if (rail) rails.add(rail);
+  }
+  if (!sawEvidence || truncated) {
+    const verified = readCount(summary?.receipts_verified);
+    if (verified != null) checked = verified;
+  }
+  const payments = readCount(summary?.payments);
+  const vendors = hasWeeklySummary(summary)
+    ? readCount(summary.payees_distinct)
+    : readCount(summary?.vendors_paid);
+  const spend = weeklySpendLabel(summary);
+  const callCount = payments == null ? entries.length : payments;
+  const vendorCount = vendors == null ? 0 : vendors;
+  const callWord = plural(callCount, 'call', 'calls');
+  const vendorWord = plural(vendorCount, 'vendor', 'vendors');
+  let line = `This week: ${spend} across ${callCount} ${callWord} to ${vendorCount} ${vendorWord}. ${checked} checked`;
+  if (!truncated && selfReported > 0) line += `, ${selfReported} self-reported`;
+  line += '.';
+  if (!truncated && recorded > 0) {
+    line += ` ${recorded} recorded.`;
+  }
+  if (!truncated && couldNotCheck > 0) {
+    line += ` ${couldNotCheck} could not check.`;
+  }
+  if (truncated) {
+    line += ' Listed rows are a partial page of this week.';
+  }
+  if (rails.has('nano') && rails.has('usdc')) {
+    line += ' Nano payments are listed separately and are not added to USDC spend.';
+  } else if (rails.size > 1) {
+    line += ' Amounts in different currencies are listed separately.';
+  }
+  return line;
+}
+
 export function weeklyScreenModel(book) {
   const summary = book?.summary;
   const weekly = hasWeeklySummary(summary);
@@ -347,6 +419,7 @@ export function weeklyScreenModel(book) {
     nano: weeklyNanoCaption(book),
     stamps: STAMPS_CAPTION,
     bounds: weeklyBoundsLabel(summary),
+    humanSummary: weeklyHumanSummary(book),
     empty: Array.isArray(book?.entries) && book.entries.length === 0,
     rows: entries.map((entry, index) => ({
       key: entry?.task_id != null ? String(entry.task_id) : `row-${index}`,
@@ -355,6 +428,7 @@ export function weeklyScreenModel(book) {
       payee: weeklyPayeeCell(entry, weekly),
       call: weeklyCallLabel(entry),
       amount: weeklyAmountLabel(entry),
+      trust: humanTrustLabel(evidenceOfEntry(entry) || (entry?.payment?.amount ? 'collected' : 'UNVERIFIED')),
     })),
   };
 }

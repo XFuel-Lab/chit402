@@ -5,6 +5,10 @@ import {
   shortReceiptHexPrefix,
   uniqueReceiptIdForPrefix,
 } from '../src/receipt-short-id.js';
+import {
+  canonicalShortReceiptId,
+  receiptShareCopyUrl,
+} from '../src/receipt-copy.js';
 
 const FULL = 'xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
@@ -73,4 +77,25 @@ test('a prefix inside the UUID does not match unless it starts the hex', () => {
   assert.equal(receiptUuidHex(FULL), 'aaaaaaaabbbb4ccc8dddeeeeeeeeeeee');
   assert.deepEqual(uniqueReceiptIdForPrefix('bbbb4ccc', [FULL]), { kind: 'none' });
   assert.deepEqual(uniqueReceiptIdForPrefix('aaaaaaaa', [FULL]), { kind: 'one', id: FULL });
+});
+
+test('share URLs shorten UUID receipts and fall back for every other id', () => {
+  assert.equal(canonicalShortReceiptId(FULL), 'chit-aaaaaaaa');
+  assert.equal(
+    receiptShareCopyUrl('chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'https://api.chit402.com/receipt/full'),
+    'https://www.chit402.com/r/chit-aaaaaaaa',
+  );
+  assert.equal(
+    receiptShareCopyUrl('CHIT-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE', 'https://api.chit402.com/receipt/full'),
+    'https://www.chit402.com/r/chit-aaaaaaaa',
+  );
+  assert.equal(canonicalShortReceiptId('chit-not-a-uuid'), null);
+  assert.equal(
+    receiptShareCopyUrl('chit-not-a-uuid', 'https://api.chit402.com/receipt/chit-not-a-uuid'),
+    'https://api.chit402.com/receipt/chit-not-a-uuid',
+  );
+  assert.equal(
+    receiptShareCopyUrl('openrouter-abcdef', 'https://api.chit402.com/receipt/openrouter-abcdef'),
+    'https://api.chit402.com/receipt/openrouter-abcdef',
+  );
 });

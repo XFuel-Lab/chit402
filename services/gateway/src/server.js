@@ -279,8 +279,10 @@ import {
   shellPreimageBytes,
   withPreLogNote,
   RECEIPT_HTML_CSP,
+  PUBLIC_HTML_CSP,
 } from './receipt-shell.js';
 import { shortReceiptHexPrefix, uniqueReceiptIdForPrefix } from './receipt-short-id.js';
+import { RECEIPT_COPY_JS, RECEIPT_COPY_SCRIPT_PATH } from './receipt-copy.js';
 import { displayTaskIdForShare } from './receipt-og-meta.js';
 import { createOwnerView, resolveOwnerAudiences, ownerAudienceBootWarning, sendGenericNotFound } from './owner-view.js';
 import { publicHealthBody, publicStatsBody, renderPublicStatsHtml, healthIsDegraded } from './public-metrics.js';
@@ -3622,7 +3624,7 @@ export async function createApp(options = {}) {
     res.vary('Accept');
     res.set('Cache-Control', 'private, no-store');
     if (wantsJson) return res.status(404).json({ error: 'not_found' });
-    res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+    res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
     return res.status(404).type('html').send(shortId ? renderReceiptShortIdMissing() : renderReceiptShellMissing());
   }
 
@@ -3650,7 +3652,7 @@ export async function createApp(options = {}) {
     res.set('Cache-Control', 'private, no-store');
     const payload = holdPagePayload(page);
     if (wantsJson) return res.status(200).json(payload.json);
-    res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+    res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
     return res.status(200).type('html').send(payload.html);
   }
 
@@ -3658,7 +3660,7 @@ export async function createApp(options = {}) {
     res.vary('Accept');
     res.set('Cache-Control', 'private, no-store');
     if (wantsJson) return res.status(409).type('application/json').send(TRACK_ORPHAN_JSON);
-    res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+    res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
     return res.status(409).type('html').send(TRACK_ORPHAN_HTML);
   }
 
@@ -4042,12 +4044,12 @@ export async function createApp(options = {}) {
         if (!html) {
           if (!claim || claim.kind !== 'retired') return sendPublicMissing(res, false);
           res.status(housePending.status);
-          res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+          res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
           return res.type('html').send('<!doctype html><title>Chit402 receipt</title><p>state retired</p>');
         }
         res.status(claim.status);
         if (claim.retryAfter != null) res.set('Retry-After', String(claim.retryAfter));
-        res.set('Content-Security-Policy', RECEIPT_HTML_CSP);
+        res.set('Content-Security-Policy', PUBLIC_HTML_CSP);
         return res.type('html').send(html);
       }
       const solanaHold = serveSolanaHold(rawTaskId, null, extractPaymentHeader(req).header);
@@ -4887,6 +4889,14 @@ export async function createApp(options = {}) {
       logger.error({ err, slug, reqId: req.id }, 'GET /public/export error');
       return res.status(500).json({ error: 'internal', message: 'Pull-export unavailable' });
     }
+  });
+
+  app.get(RECEIPT_COPY_SCRIPT_PATH, (_req, res) => {
+    res.set('Content-Type', 'application/javascript; charset=utf-8');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.set('Referrer-Policy', 'no-referrer');
+    return res.status(200).send(RECEIPT_COPY_JS);
   });
 
   // Chit402-native icon for directory/search surfaces.

@@ -16,12 +16,6 @@ const EMPTY_SUMMARY: BookSummary = {
   verified_percent: 0,
 };
 
-function formatPercent(pct: number): string {
-  if (!Number.isFinite(pct)) return '0%';
-  const rounded = Math.round(pct * 10) / 10;
-  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
-}
-
 export default function BookKpiStrip({
   summary,
   windowLabel,
@@ -41,7 +35,6 @@ export default function BookKpiStrip({
   const vendors = Number.isFinite(tiles.vendors_paid) ? tiles.vendors_paid : 0;
   const verified = Number.isFinite(tiles.receipts_verified) ? tiles.receipts_verified : 0;
   const receipts = Number.isFinite(tiles.receipts) ? tiles.receipts : 0;
-  const percent = formatPercent(tiles.verified_percent);
 
   return (
     <section className="book-kpi" aria-label="Spend summary">
@@ -80,9 +73,9 @@ export default function BookKpiStrip({
           <div className="book-kpi-caption">Distinct payees</div>
         </div>
         <div className="card book-stat-card book-kpi-card">
-          <div className="stat-label">Receipts verified</div>
+          <div className="stat-label">Checked</div>
           <div className="book-stat-value">{pending ? '…' : verified}</div>
-          <div className="book-kpi-caption">{pending ? 'Updating' : `${percent} of ${receipts}`}</div>
+          <div className="book-kpi-caption">{pending ? 'Updating' : `${verified} of ${receipts} receipts`}</div>
         </div>
       </div>
     </section>

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
+import vm from 'node:vm';
 
 process.env.NODE_ENV = process.env.NODE_ENV || 'test';
 process.env.HUB_CATALOG_OFFLINE = 'true';
@@ -30,7 +31,13 @@ const {
   renderReceiptShortIdMissing,
   publicReceiptStatus,
   RECEIPT_HTML_CSP,
+  PUBLIC_HTML_CSP,
 } = await import('../src/receipt-shell.js');
+const {
+  RECEIPT_COPY_JS,
+  canonicalShortReceiptId,
+  receiptShareCopyUrl,
+} = await import('../src/receipt-copy.js');
 const {
   displayTaskIdForShare,
   shortReceiptIdForShare,
@@ -219,6 +226,12 @@ function attributeValues(html) {
   return values;
 }
 
+const COPY_SCRIPT = '<script src="/assets/receipt-copy.js"></script>';
+
+function htmlWithoutCopyScript(html) {
+  return String(html).split(COPY_SCRIPT).join('');
+}
+
 function svgTexts(svg) {
   return [...svg.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map((match) => match[1]
     .replace(/&amp;/g, '&')
@@ -268,7 +281,7 @@ test('T2 quote escape: attributes have no raw quotes and no script handlers', ()
     assert.equal(value.includes('"'), false, value);
     assert.equal(value.includes("'"), false, value);
   }
-  assert.equal(html.includes('<script'), false);
+  assert.equal(htmlWithoutCopyScript(html).includes('<script'), false);
   assert.equal(html.includes('onerror='), false);
   assert.equal(html.includes('javascript:'), false);
   assert.equal(html.includes(PAYER), false);
@@ -368,9 +381,10 @@ test('T1 route HTML hides private sentinels for every HTML accept', async () => 
     const res = await pending;
     assert.equal(res.status, 200, res.text.slice(0, 180));
     assert.match(res.type, /html/);
-    for (const secret of [PAYER, MODEL, PROVIDER, PROMPT, OUTPUT, MEMO, AGENT, BOOK, TOKENS, '<script', 'eyJ']) {
+    for (const secret of [PAYER, MODEL, PROVIDER, PROMPT, OUTPUT, MEMO, AGENT, BOOK, TOKENS, 'eyJ']) {
       assert.equal(res.text.includes(secret), false, `leaked ${secret}`);
     }
+    assert.equal(htmlWithoutCopyScript(res.text).includes('<script'), false);
     assert.equal(res.text.includes('jws'), false);
     assert.doesNotMatch(res.text, /verified/i);
   }
@@ -589,12 +603,16 @@ test('T13 HTML has no script, CSP is HTML-only, and cache headers stay', async (
   const star = await fetchText(`/receipt/${DISPLAY}`, { accept: '*/*' });
   const json = await fetchText(`/receipt/${DISPLAY}?format=json`, { accept: 'text/html' });
   assert.match(html.type, /html/);
-  assert.equal(html.text.includes('<script'), false);
+  assert.match(html.text, /<script src="\/assets\/receipt-copy.js"><\/script>/);
+  assert.equal(htmlWithoutCopyScript(html.text).includes('<script'), false);
   assert.equal(html.text.includes('onerror='), false);
   assert.doesNotMatch(html.text, /on\w+=/);
   assert.equal(html.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+  assert.match(RECEIPT_HTML_CSP, /script-src 'self'/);
+  assert.equal(RECEIPT_HTML_CSP.includes("script-src 'unsafe-inline'"), false);
   assert.equal(star.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
   assert.equal(json.headers.get('content-security-policy'), null);
+  assert.equal(json.text.includes('<script'), false);
   for (const res of [html, star, json]) {
     const cache = res.headers.get('cache-control') || '';
     assert.match(cache, /private/);
@@ -685,7 +703,8 @@ test('T16 unknown ids return a generic not-found page', async () => {
   assert.equal(short.text.toLowerCase().includes('<script'), false);
   assert.match(short.text, /<meta name="referrer" content\s*=\s*"no-referrer" \/>/);
   assert.equal(short.text.includes('39af100b'), false);
-  assert.equal(short.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+  assert.equal(short.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+  assert.equal((short.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
   assert.match(short.headers.get('cache-control') || '', /no-store/);
   const shortJson = await fetchText('/receipt/chit-39af100b?format=json');
   assert.equal(shortJson.status, 404);
@@ -901,9 +920,12 @@ test('T36 human-first card keeps forensic fields inside Technical proof', async 
   assert.match(above, /<span class="k">Status<\/span><span class="v">Recorded, amount matches<\/span>/);
   assert.match(above, new RegExp(`href="https://www\\.chit402\\.com/check\\?id=${DISPLAY}"`));
   assert.match(above, />Check this receipt</);
-  assert.match(above, />Receipt link</);
+  assert.match(above, /data-copy-url="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa"/);
+  assert.match(above, />Copy link</);
   assert.match(above, />Receipt JSON</);
-  assert.equal(above.includes('Copy link'), false);
+  assert.equal(above.includes('Receipt link'), false);
+  assert.match(above, /<svg aria-hidden="true"/);
+  assert.match(above, /class="status status-ok"/);
   assert.equal(above.includes('Download JSON'), false);
   assert.equal(above.includes('Not signed'), false);
   assert.equal(above.includes('Charged'), false);
@@ -1035,7 +1057,7 @@ test('T42 hostile receipt ids and card fields stay HTML-escaped', () => {
       signed_head: { root: '"><script>alert(3)</script>', tree_size: 2 },
     },
   }, { publicBaseUrl: 'https://api.chit402.com' });
-  assert.equal(html.toLowerCase().includes('<script'), false);
+  assert.equal(htmlWithoutCopyScript(html).toLowerCase().includes('<script'), false);
   assert.equal(html.includes(hostileId), false);
   assert.match(html, /&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(html, /0xdead&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
@@ -1057,7 +1079,9 @@ test('T43 a pre-log receipt shows the exact unchecked status in a neutral tone',
   assert.equal(view.line, 'Not checked: this receipt was issued before the public log began');
   assert.equal(view.status, 'Not checked');
   const html = renderReceiptShellHtml(shell, {});
-  assert.match(html, /<p class="status status-neutral">Not checked: this receipt was issued before the public log began<\/p>/);
+  assert.match(html, /class="status status-pending"/);
+  assert.match(html, /Not checked: this receipt was issued before the public log began/);
+  assert.match(html, /<svg aria-hidden="true"/);
   assert.equal(html.includes('class="status status-ok"'), false);
 });
 
@@ -1096,4 +1120,189 @@ test('T46 a missing amount, payee, or date on the human card says Not shown', ()
   assert.match(above, /<span class="k">Date<\/span><span class="v">Not shown<\/span>/);
   assert.equal(above.includes('Not signed'), false);
 });
+
+test('T47 copy-link uses the canonical short share URL and falls back without a UUID', () => {
+  const html = renderReceiptShellHtml({
+    receipt_id: STORED,
+    chain: 'base',
+    amount_gross: '2000',
+    amount_settled: '2000',
+    inclusion: { leaf_hash: 'ab'.repeat(32) },
+  }, { publicBaseUrl: 'https://api.chit402.com' });
+  assert.match(html, /<button type="button" class="copy-link" data-copy-url="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa">Copy link<\/button>/);
+  assert.match(html, /<noscript><a href="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa">Copy link<\/a><\/noscript>/);
+  const odd = renderReceiptShellHtml({
+    receipt_id: 'openrouter-abcdef0123456789abcdef0123456789',
+    chain: 'base',
+  }, { publicBaseUrl: 'https://api.chit402.com' });
+  assert.match(odd, /data-copy-url="https:\/\/api\.chit402\.com\/receipt\/openrouter-abcdef0123456789abcdef0123456789"/);
+  assert.match(odd, /<noscript><a href="https:\/\/api\.chit402\.com\/receipt\/openrouter-abcdef0123456789abcdef0123456789">Copy link<\/a><\/noscript>/);
+  assert.equal(odd.includes('https://www.chit402.com/r/'), false);
+});
+
+test('T48 receipt HTML CSP allows self scripts and the copy asset is served with the required headers', async () => {
+  const html = await fetchText(`/receipt/${DISPLAY}`, { accept: 'text/html' });
+  assert.equal(html.status, 200);
+  assert.match(html.headers.get('content-security-policy') || '', /script-src 'self'/);
+  assert.equal((html.headers.get('content-security-policy') || '').includes('unsafe-inline'), true);
+  assert.equal((html.headers.get('content-security-policy') || '').includes("script-src 'unsafe-inline'"), false);
+  assert.match(html.text, /<script src="\/assets\/receipt-copy.js"><\/script>/);
+  const json = await fetchText(`/receipt/${DISPLAY}?format=json`);
+  assert.equal(json.text.includes('<script'), false);
+  assert.equal(json.headers.get('content-security-policy'), null);
+  const missing = await fetchText('/receipt/chit-deadbeef', { accept: 'text/html' });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.text.toLowerCase().includes('<script'), false);
+  assert.equal(missing.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+  assert.equal((missing.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
+  assert.equal(html.headers.get('content-security-policy'), "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  assert.equal(RECEIPT_HTML_CSP, "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  assert.match(RECEIPT_HTML_CSP, /frame-ancestors 'none'/);
+  assert.match(RECEIPT_HTML_CSP, /base-uri 'none'/);
+  assert.equal(RECEIPT_HTML_CSP.includes("script-src 'unsafe-inline'"), false);
+
+  const asset = await fetchText('/assets/receipt-copy.js');
+  assert.equal(asset.status, 200);
+  assert.equal(asset.headers.get('content-type'), 'application/javascript; charset=utf-8');
+  assert.equal(asset.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(asset.headers.get('cache-control'), 'public, max-age=3600');
+  assert.equal(asset.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(asset.text, /data-copy-url/);
+  assert.match(asset.text, /navigator\.clipboard\.writeText/);
+  assert.match(asset.text, /document\.execCommand\('copy'\)/);
+  assert.match(asset.text, /Copied!/);
+  assert.match(asset.text, /data-copied/);
+  assert.equal(asset.text.includes('unsafe-inline'), false);
+});
+
+test('T49 status badges use green, amber, and red icons for good, pending, and mismatch', () => {
+  const good = renderReceiptShellHtml({
+    receipt_id: STORED,
+    amount_gross: '2000',
+    amount_settled: '2000',
+    inclusion: { leaf_hash: 'ab'.repeat(32) },
+  });
+  assert.match(good, /class="status status-ok"/);
+  assert.match(good, /fill="#16a34a"/);
+  assert.match(good, /Recorded, amount matches/);
+
+  const pending = renderReceiptShellHtml({
+    receipt_id: STORED,
+    amount_gross: '2000',
+    amount_settled: '2000',
+  });
+  assert.match(pending, /class="status status-pending"/);
+  assert.match(pending, /fill="#d97706"/);
+  assert.match(pending, /not in the public log yet/);
+
+  const bad = renderReceiptShellHtml({
+    receipt_id: STORED,
+    amount_gross: '2000',
+    amount_settled: '1990',
+    inclusion: { leaf_hash: 'ab'.repeat(32) },
+  });
+  assert.match(bad, /class="status status-bad"/);
+  assert.match(bad, /fill="#dc2626"/);
+  assert.match(bad, /Amounts do not match/);
+  assert.doesNotMatch(good, /verified/i);
+
+  const settlementHidden = renderReceiptShellHtml({
+    receipt_id: STORED,
+    amount_gross: '2000',
+    inclusion: { leaf_hash: 'ab'.repeat(32) },
+  });
+  assert.match(settlementHidden, /Settlement is not shown on this page/);
+  assert.match(settlementHidden, /class="status status-pending"/);
+  assert.equal(settlementHidden.includes('class="status status-ok"'), false);
+  assert.equal(bad.includes('class="status status-ok"'), false);
+  assert.equal(pending.includes('class="status status-ok"'), false);
+});
+
+test('T50 copy script reads data-copy-url and only says Copied when the copy succeeds', async () => {
+  assert.equal(canonicalShortReceiptId('chit-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'), 'chit-aaaaaaaa');
+  assert.equal(
+    receiptShareCopyUrl('xfuel-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE', 'https://api.chit402.com/receipt/full'),
+    'https://www.chit402.com/r/chit-aaaaaaaa',
+  );
+  assert.equal(canonicalShortReceiptId('openrouter-not-a-uuid'), null);
+  assert.equal(
+    receiptShareCopyUrl('openrouter-not-a-uuid', 'https://api.chit402.com/receipt/openrouter-not-a-uuid'),
+    'https://api.chit402.com/receipt/openrouter-not-a-uuid',
+  );
+
+  async function runCopy({ clipboard, execResult }) {
+    const written = [];
+    let click = null;
+    const btn = {
+      textContent: 'Copy link',
+      attrs: { 'data-copy-url': 'https://www.chit402.com/r/chit-aaaaaaaa' },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      removeAttribute(name) { delete this.attrs[name]; },
+      closest(sel) { return sel === '[data-copy-url]' ? this : null; },
+    };
+    const document = {
+      body: {
+        nodes: [],
+        appendChild(node) { this.nodes.push(node); },
+        removeChild(node) { this.nodes = this.nodes.filter((item) => item !== node); },
+      },
+      createElement() {
+        return { value: '', style: {}, setAttribute() {}, select() {} };
+      },
+      execCommand(command) {
+        written.push(`exec:${command}`);
+        return execResult;
+      },
+      addEventListener(type, fn) { if (type === 'click') click = fn; },
+    };
+    const navigator = clipboard === 'empty'
+      ? { clipboard: {} }
+      : clipboard
+        ? { clipboard: { writeText(url) { written.push(url); return clipboard(url); } } }
+        : {};
+    const window = { setTimeout() {} };
+    vm.runInNewContext(RECEIPT_COPY_JS, { document, navigator, window });
+    click({ target: btn, preventDefault() {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    return { btn, written };
+  }
+
+  const viaClipboard = await runCopy({
+    clipboard: async () => {},
+    execResult: false,
+  });
+  assert.deepEqual(viaClipboard.written, ['https://www.chit402.com/r/chit-aaaaaaaa']);
+  assert.equal(viaClipboard.btn.textContent, 'Copied!');
+  assert.equal(viaClipboard.btn.attrs['data-copied'], 'true');
+
+  const missingClipboard = await runCopy({ clipboard: null, execResult: true });
+  assert.deepEqual(missingClipboard.written, ['exec:copy']);
+  assert.equal(missingClipboard.btn.textContent, 'Copied!');
+
+  const clipboardWithoutWriteText = await runCopy({ clipboard: 'empty', execResult: true });
+  assert.deepEqual(clipboardWithoutWriteText.written, ['exec:copy']);
+  assert.equal(clipboardWithoutWriteText.btn.textContent, 'Copied!');
+  assert.equal(clipboardWithoutWriteText.btn.attrs['data-copied'], 'true');
+
+  const failedFallback = await runCopy({ clipboard: null, execResult: false });
+  assert.equal(failedFallback.btn.textContent, 'Copy link');
+  assert.equal(failedFallback.btn.attrs['data-copied'], undefined);
+
+  const rejected = await runCopy({
+    clipboard: () => Promise.reject(new Error('denied')),
+    execResult: true,
+  });
+  assert.equal(rejected.written.includes('exec:copy'), true);
+  assert.equal(rejected.btn.textContent, 'Copied!');
+
+  const rejectedAndFailed = await runCopy({
+    clipboard: () => Promise.reject(new Error('denied')),
+    execResult: false,
+  });
+  assert.equal(rejectedAndFailed.btn.textContent, 'Copy link');
+  assert.equal(rejectedAndFailed.btn.attrs['data-copied'], undefined);
+});
+
 

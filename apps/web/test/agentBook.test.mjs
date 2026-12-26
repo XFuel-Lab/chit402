@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const {
   formatUsdc,
@@ -202,6 +203,17 @@ test('evidenceLabel and evidenceBadgeTone map known statuses', () => {
   assert.equal(evidenceBadgeTone(BOOK_EVIDENCE.COLLECTED), 'green');
   assert.equal(evidenceBadgeTone(BOOK_EVIDENCE.POLICY_BLOCKED), 'danger');
   assert.ok(evidenceHint(BOOK_EVIDENCE.INFLOW_CLAIMED).includes('bucket'));
+});
+
+test('human trust labels stay on the existing tiers', async () => {
+  const { humanTrustLabel } = await import('../src/lib/accountantPack.mjs');
+  assert.equal(humanTrustLabel('collected'), 'Checked');
+  assert.equal(humanTrustLabel('foreign_ingest'), 'Checked');
+  assert.equal(humanTrustLabel('inflow_claimed'), 'Self-reported');
+  assert.equal(humanTrustLabel('UNVERIFIED'), 'Could not check');
+  assert.equal(humanTrustLabel('RECORDED_BY_SETTLE'), 'Recorded');
+  const chip = readFileSync(new URL('../src/components/BookEvidenceChip.tsx', import.meta.url), 'utf8');
+  assert.match(chip, /humanTrustLabel/);
 });
 
 test('specimen payable rows match the cap, spent, and remaining constants', () => {

@@ -10,6 +10,8 @@ import {
   saveBookCredentials,
 } from '../lib/bookStorage';
 import {
+  BOOK_OPEN_COPY,
+  EXAMPLE_WEEK_LABEL,
   bookErrorCopy,
   fetchWeeklyBook,
   fetchWeeklyExport,
@@ -20,6 +22,9 @@ import {
   type WeeklyFetchError,
   type WeeklyScreenModel,
 } from '../lib/weeklyBook.mjs';
+import { WEEKLY_SPECIMEN_BOOK } from '../lib/bookSpecimen';
+import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
+import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type ExportFormat = 'csv' | 'json' | 'html';
@@ -30,12 +35,29 @@ function allowedBookSearch(current: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams();
   const agent = current.get('agent_id');
   if (agent) next.set('agent_id', agent);
-  next.set('view', 'weekly');
   for (const key of URL_KEEP) {
     const value = current.get(key);
     if (value) next.set(key, value);
   }
   return next;
+}
+
+function CopyShareButton({ url }: { url: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="btn btn-secondary btn-sm"
+      onClick={() => {
+        void navigator.clipboard.writeText(url).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 2000);
+        }).catch(() => {});
+      }}
+    >
+      {copied ? 'Copied!' : 'Copy link'}
+    </button>
+  );
 }
 
 export default function WeeklyBook() {
@@ -122,8 +144,8 @@ export default function WeeklyBook() {
       setLoadState('idle');
       setBook(null);
       setFetchError(null);
-      if (!session) setCredentialHint('Paste the possession session from POST /v1/agents/register.');
-      else setCredentialHint('Enter a valid agent_id (positive integer from register).');
+      if (!session) setCredentialHint('Paste the session token from your first paid call.');
+      else setCredentialHint('Enter a valid agent ID from your first paid call.');
       return;
     }
     saveBookCredentials({ agentId: String(agentId), session });
@@ -169,11 +191,33 @@ export default function WeeklyBook() {
     setExportMessage(format === 'csv' ? 'CSV downloaded.' : 'JSON audit pack downloaded.');
   };
 
+  const handleAccountantPack = () => {
+    if (!book) return;
+    const model = weeklyScreenModel(book);
+    const zip = buildAccountantPack(book, {
+      apiHost,
+      summaryLine: model.humanSummary,
+      forbiddenSecrets: [sessionInput.trim()],
+    });
+    const bytes = new Uint8Array(zip.byteLength);
+    bytes.set(zip);
+    const blob = new Blob([bytes], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `chit402-accountant-pack-${book.agent_id || 'book'}.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportMessage('Accountant Pack downloaded.');
+  };
+
   const model = loadState === 'ready' && book ? weeklyScreenModel(book) : null;
+  const specimenModel = weeklyScreenModel(WEEKLY_SPECIMEN_BOOK);
   const access = (
     <form onSubmit={handleSubmit} className="weekly-access">
+      <p className="weekly-status">{BOOK_OPEN_COPY}</p>
       <label className="weekly-field">
-        <span className="weekly-field-label">agent_id</span>
+        <span className="weekly-field-label">Agent ID</span>
         <input
           className="input"
           type="number"
@@ -189,12 +233,12 @@ export default function WeeklyBook() {
         />
       </label>
       <label className="weekly-field">
-        <span className="weekly-field-label">session (possession)</span>
+        <span className="weekly-field-label">Session token</span>
         <div className="weekly-session-row">
           <input
             className="input"
             type={showSession ? 'text' : 'password'}
-            placeholder="from register response"
+            placeholder="from your first paid call"
             value={sessionInput}
             onChange={(event) => {
               setSessionInput(event.target.value);
@@ -210,7 +254,7 @@ export default function WeeklyBook() {
       </label>
       <div className="weekly-access-actions">
         <button type="submit" className="btn btn-primary btn-sm" disabled={loadState === 'loading'}>
-          {loadState === 'loading' ? 'Loading' : 'Load book'}
+          {loadState === 'loading' ? 'Loading' : 'Open my book'}
         </button>
         <button
           type="button"
@@ -239,11 +283,14 @@ export default function WeeklyBook() {
         <WeeklyBookScreen
           agentId={book?.agent_id != null ? String(book.agent_id) : agentIdInput.trim()}
           model={model}
+          specimenModel={loadState === 'ready' ? null : specimenModel}
           loadState={loadState}
           error={fetchError}
           exportMessage={exportMessage}
           onExport={(format) => void handleExport(format)}
+          onAccountantPack={handleAccountantPack}
           receiptHref={(taskId) => verifyUrlFor(taskId, apiHost)}
+          shareHref={(taskId) => receiptShareUrl(taskId, apiHost)}
           showAccess={loadState !== 'ready' || showAccess}
           onToggleAccess={() => setShowAccess((value) => !value)}
           access={access}
@@ -256,28 +303,36 @@ export default function WeeklyBook() {
 export function WeeklyBookScreen({
   agentId,
   model,
+  specimenModel = null,
   loadState,
   error,
   exportMessage,
   onExport,
+  onAccountantPack,
   receiptHref,
+  shareHref,
   showAccess = false,
   onToggleAccess,
   access,
 }: {
   agentId: string;
   model: WeeklyScreenModel | null;
+  specimenModel?: WeeklyScreenModel | null;
   loadState: LoadState;
   error: WeeklyFetchError | null;
   exportMessage: string | null;
   onExport: (format: ExportFormat) => void;
+  onAccountantPack?: () => void;
   receiptHref: (taskId: string) => string;
+  shareHref?: (taskId: string) => string;
   showAccess?: boolean;
   onToggleAccess?: () => void;
   access?: ReactNode;
 }) {
   const errorCopy = error ? bookErrorCopy(error) : null;
   const ready = loadState === 'ready' && model != null;
+  const example = !ready && specimenModel != null;
+  const shown = ready ? model : specimenModel;
 
   return (
     <article className="weekly-stub">
@@ -287,10 +342,15 @@ export function WeeklyBookScreen({
           <p className="weekly-tagline">who paid which call</p>
         </div>
         <div className="weekly-head-actions">
+          <Link to="/book" className="btn btn-secondary btn-sm">Weekly summary</Link>
+          <Link to="/book?view=rows" className="btn btn-secondary btn-sm">All rows</Link>
           {agentId ? <span className="weekly-agent">agent {agentId}</span> : null}
           {ready && (
             <>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => onExport('csv')}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => onAccountantPack?.()}>
+                Download Accountant Pack
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => onExport('csv')}>
                 Export CSV
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => onExport('json')}>
@@ -320,10 +380,21 @@ export function WeeklyBookScreen({
         </section>
       )}
 
+      {example && shown && (
+        <div data-testid="weekly-example">
+          <p className="weekly-kicker">{EXAMPLE_WEEK_LABEL}</p>
+          <h1 className="weekly-title">Last 7 days</h1>
+          <p className="weekly-status">{BOOK_OPEN_COPY}</p>
+          <p className="weekly-owed" data-testid="weekly-human-summary">{shown.humanSummary}</p>
+          <WeeklyRows model={shown} receiptHref={receiptHref} shareHref={shareHref} example />
+        </div>
+      )}
+
       {ready && model && (
         <div data-testid="weekly-ready">
           <p className="weekly-kicker">WEEKLY BOOK</p>
           <h1 className="weekly-title">Last 7 days</h1>
+          <p className="weekly-owed" data-testid="weekly-human-summary">{model.humanSummary}</p>
           <p className="weekly-bounds" data-testid="weekly-bounds">
             <span>{model.bounds.from}</span>
             <span className="weekly-bounds-sep">to</span>
@@ -334,7 +405,7 @@ export function WeeklyBookScreen({
             <section className="weekly-tile" data-testid="weekly-spend">
               <div className="weekly-tile-k">SPEND</div>
               <div className="weekly-tile-v">{model.spend}</div>
-              <div className="weekly-tile-sub">Collected USDC</div>
+              <div className="weekly-tile-sub">Checked USDC</div>
             </section>
             <section className="weekly-tile" data-testid="weekly-paid">
               <div className="weekly-tile-k">PAID CALLS</div>
@@ -347,7 +418,7 @@ export function WeeklyBookScreen({
               <div className="weekly-tile-sub">{model.payees.caption}</div>
             </section>
             <section className="weekly-tile" data-testid="weekly-receipts">
-              <div className="weekly-tile-k">COLLECTED OR INGESTED RECEIPTS</div>
+              <div className="weekly-tile-k">CHECKED RECEIPTS</div>
               <div className="weekly-tile-v">{model.receipts}</div>
             </section>
           </div>
@@ -384,40 +455,7 @@ export function WeeklyBookScreen({
               <Link to="/docs/chit-in-15-lines">Quickstart</Link>
             </p>
           ) : (
-            <div className="weekly-table-wrap">
-              <table className="weekly-table">
-                <thead>
-                  <tr>
-                    <th>TIME</th>
-                    <th>{model.column}</th>
-                    <th>CALL</th>
-                    <th>AMOUNT</th>
-                    <th>RECEIPT</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {model.rows.map((row) => (
-                    <tr key={row.key}>
-                      <td data-label="TIME">{row.time}</td>
-                      <td data-label={model.column}>
-                        <span className="weekly-payee" title={row.payee.title}>{row.payee.display}</span>
-                      </td>
-                      <td data-label="CALL">{row.call}</td>
-                      <td data-label="AMOUNT">{row.amount}</td>
-                      <td data-label="RECEIPT">
-                        {row.taskId ? (
-                          <a href={receiptHref(row.taskId)} target="_blank" rel="noopener noreferrer">
-                            verify
-                          </a>
-                        ) : (
-                          'unavailable'
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <WeeklyRows model={model} receiptHref={receiptHref} shareHref={shareHref} />
           )}
 
           <p className="weekly-caption" data-testid="weekly-stamps">{model.stamps}</p>
@@ -426,5 +464,62 @@ export function WeeklyBookScreen({
         </div>
       )}
     </article>
+  );
+}
+
+function WeeklyRows({
+  model,
+  receiptHref,
+  shareHref,
+  example = false,
+}: {
+  model: WeeklyScreenModel;
+  receiptHref: (taskId: string) => string;
+  shareHref?: (taskId: string) => string;
+  example?: boolean;
+}) {
+  return (
+    <div className="weekly-table-wrap">
+      <table className="weekly-table">
+        <thead>
+          <tr>
+            <th>TIME</th>
+            <th>TRUST</th>
+            <th>{model.column}</th>
+            <th>CALL</th>
+            <th>AMOUNT</th>
+            <th>RECEIPT</th>
+          </tr>
+        </thead>
+        <tbody>
+          {model.rows.map((row) => (
+            <tr key={row.key}>
+              <td data-label="TIME">{row.time}</td>
+              <td data-label="TRUST">{row.trust}</td>
+              <td data-label={model.column}>
+                <span className="weekly-payee" title={row.payee.title}>{row.payee.display}</span>
+              </td>
+              <td data-label="CALL">{row.call}</td>
+              <td data-label="AMOUNT">{row.amount}</td>
+              <td data-label="RECEIPT">
+                {row.taskId && (!example || row.taskId === LIVE_RECEIPT_TASK_ID) ? (
+                  <span>
+                    <a href={receiptHref(row.taskId)} target="_blank" rel="noopener noreferrer">
+                      verify
+                    </a>
+                    {' '}
+                    <CopyShareButton url={(shareHref || receiptHref)(row.taskId)} />
+                  </span>
+                ) : example ? (
+                  'specimen row'
+                ) : (
+                  'unavailable'
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
