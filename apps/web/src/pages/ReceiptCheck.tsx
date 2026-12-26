@@ -128,6 +128,7 @@ export default function ReceiptCheck() {
   const [view, setView] = useState<ReceiptCheckView | null>(null);
   const autoStarted = useRef(false);
   const checkSeq = useRef(0);
+  const dropSeq = useRef(0);
 
   async function runCheck(pasted: string) {
     const value = pasted.trim();
@@ -188,8 +189,10 @@ export default function ReceiptCheck() {
     event.preventDefault();
     const file = event.dataTransfer.files && event.dataTransfer.files[0];
     if (file) {
+      const seq = ++dropSeq.current;
       const reader = new FileReader();
       reader.onload = () => {
+        if (seq !== dropSeq.current) return;
         const text = typeof reader.result === 'string' ? reader.result : '';
         setInput(text);
         void runCheck(text);
@@ -199,6 +202,7 @@ export default function ReceiptCheck() {
     }
     const text = event.dataTransfer.getData('text');
     if (text) {
+      dropSeq.current += 1;
       setInput(text);
       void runCheck(text);
     }
@@ -231,7 +235,13 @@ export default function ReceiptCheck() {
             id="receipt-check-input"
             className="receipt-check-input"
             value={input}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              setInput(event.target.value);
+              setView(null);
+              checkSeq.current += 1;
+              dropSeq.current += 1;
+              setPending(false);
+            }}
             placeholder={checkContent.placeholder}
             spellCheck={false}
             rows={8}

@@ -39,3 +39,38 @@ test('two receipts with the same prefix are ambiguous', () => {
   ];
   assert.deepEqual(uniqueReceiptIdForPrefix('aaaaaaaa', ids), { kind: 'many' });
 });
+
+test('uppercase short ids and stored UUIDs still resolve', () => {
+  assert.equal(shortReceiptHexPrefix('CHIT-AAAAAAAA'), 'aaaaaaaa');
+  assert.equal(shortReceiptHexPrefix('XFUEL-77976D36'), '77976d36');
+  assert.equal(receiptUuidHex('CHIT-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'), 'aaaaaaaabbbb4ccc8dddeeeeeeeeeeee');
+  assert.deepEqual(
+    uniqueReceiptIdForPrefix('aaaaaaaa', ['CHIT-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE']),
+    { kind: 'one', id: 'CHIT-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE' },
+  );
+});
+
+test('non chit or xfuel prefixes and leading junk are not short ids', () => {
+  assert.equal(shortReceiptHexPrefix('late-aaaaaaaa'), null);
+  assert.equal(shortReceiptHexPrefix('zzchit-aaaaaaaa'), null);
+  assert.equal(shortReceiptHexPrefix('chit-aaaaaaaa-extra'), null);
+});
+
+test('non-UUID chit and xfuel ids are ignored by the matcher', () => {
+  assert.equal(receiptUuidHex('chit-not-a-uuid'), null);
+  assert.equal(receiptUuidHex('xfuel-not-a-uuid'), null);
+  assert.deepEqual(
+    uniqueReceiptIdForPrefix('aaaaaaaa', ['chit-not-a-uuid', 'xfuel-not-a-uuid', FULL]),
+    { kind: 'one', id: FULL },
+  );
+  assert.deepEqual(
+    uniqueReceiptIdForPrefix('aaaaaaaa', ['chit-not-a-uuid']),
+    { kind: 'none' },
+  );
+});
+
+test('a prefix inside the UUID does not match unless it starts the hex', () => {
+  assert.equal(receiptUuidHex(FULL), 'aaaaaaaabbbb4ccc8dddeeeeeeeeeeee');
+  assert.deepEqual(uniqueReceiptIdForPrefix('bbbb4ccc', [FULL]), { kind: 'none' });
+  assert.deepEqual(uniqueReceiptIdForPrefix('aaaaaaaa', [FULL]), { kind: 'one', id: FULL });
+});

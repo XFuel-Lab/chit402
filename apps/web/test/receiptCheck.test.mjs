@@ -174,6 +174,18 @@ test('the check page auto-fills and auto-verifies ?id= on load', () => {
   assert.equal(src.includes('if (!value || pending) return'), false);
 });
 
+test('editing the check box clears a stale verdict and ignores an older in-flight check', () => {
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /onChange=\{\(event\) => \{\s*setInput\(event\.target\.value\);\s*setView\(null\);\s*checkSeq\.current \+= 1;\s*dropSeq\.current \+= 1;\s*setPending\(false\);\s*\}\}/);
+});
+
+test('dropping a second file ignores the first file if it finishes later', () => {
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /const dropSeq = useRef\(0\)/);
+  assert.match(src, /const seq = \+\+dropSeq\.current;\s*const reader = new FileReader\(\);\s*reader\.onload = \(\) => \{\s*if \(seq !== dropSeq\.current\) return;/);
+  assert.match(src, /reader\.readAsText\(file\)/);
+});
+
 test('public site receipt share paths redirect to the API receipt page', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const redirect = readFileSync(new URL('../src/pages/ReceiptShareRedirect.tsx', import.meta.url), 'utf8');

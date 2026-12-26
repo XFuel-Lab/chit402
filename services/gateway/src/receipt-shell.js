@@ -443,7 +443,7 @@ export function publicReceiptStatus(card, { preLog = false } = {}) {
   if (recorded && amountsMatch(card)) {
     return {
       tone: 'ok',
-      line: 'Checked: this payment is recorded and matches',
+      line: 'Recorded in the public log, amounts match',
       status: 'Recorded, amount matches',
     };
   }
@@ -469,13 +469,13 @@ export function publicReceiptStatus(card, { preLog = false } = {}) {
 }
 
 function humanAmount(card, usdc) {
-  if (card.amount_gross == null) return 'Not signed';
+  if (card.amount_gross == null) return 'Not shown';
   if (usdc && usdBody(card.amount_gross) != null) return `$${usdBody(card.amount_gross)} USDC`;
   return String(card.amount_gross);
 }
 
 function humanPayee(card) {
-  if (card.pay_to == null || card.pay_to === '') return 'Not signed';
+  if (card.pay_to == null || card.pay_to === '') return 'Not shown';
   if (isKnownChitPayee(card.pay_to)) return 'Chit402';
   return shortForm(card.pay_to);
 }
@@ -611,7 +611,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     : 'https://www.chit402.com/check';
   const verifyCmd = `npx chit402-verify@latest ${canonical}`;
   const idHtml = displayId ? `<div class="id">${esc(displayId)}</div>` : '';
-  const dateText = card.issued_at == null ? 'Not signed' : formatIssuedHuman(card.issued_at);
+  const dateText = card.issued_at == null ? 'Not shown' : formatIssuedHuman(card.issued_at);
 
   return `<!doctype html>
 <html lang="en">
@@ -675,8 +675,8 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     ${textRow('Status', view.status)}
     <div class="actions">
       <a class="primary" href="${esc(checkHref)}">Check this receipt</a>
-      <a href="${esc(canonical)}">Copy link</a>
-      <a href="?format=json">Download JSON</a>
+      <a href="${esc(canonical)}">Receipt link</a>
+      <a href="?format=json">Receipt JSON</a>
     </div>
     <details class="proof">
       <summary>Technical proof</summary>
@@ -718,6 +718,7 @@ export function renderReceiptShortIdMissing() {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content = "width=device-width, initial-scale=1" />
+<meta name="referrer" content = "no-referrer" />
 <meta name="robots" content = "noindex" />
 <title>Chit402 receipt not found</title>
 <style>

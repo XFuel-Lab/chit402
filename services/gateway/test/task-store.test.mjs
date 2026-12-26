@@ -182,6 +182,14 @@ test('serializes BigInt task fields without throwing', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('listTaskIds includes an id present only in pinned reads', () => {
+  const store = new PersistentTaskStore({ persist: false });
+  store._pinnedReads.set('xfuel-pinned-only', { taskId: 'xfuel-pinned-only' });
+  assert.equal([...store.keys()].includes('xfuel-pinned-only'), false);
+  assert.equal(store.listTaskIds().includes('xfuel-pinned-only'), true);
+  store.destroy();
+});
+
 test('listTaskIds includes retained disk ids without reading snapshot bodies', () => {
   const dir = tmpDir();
   const store = new PersistentTaskStore({ dir, autoFlushMs: 0 });
