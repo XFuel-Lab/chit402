@@ -60,7 +60,7 @@ function rootInner(html) {
 }
 
 const LOCKED_H1 = 'Your agents spent money this week. On what, and with whom?';
-const LOCKED_SUBHEAD = 'Each paid call lands as a row in a book you hold: hub, model, amount, and a link to its receipt. $0.002 per receipt.';
+const LOCKED_SUBHEAD = 'A receipt for everyone, and a book for business. Open one page, know in five seconds what agents spent, and hand your accountant or boss proof that checks out without chasing logs. $0.002 per receipt.';
 const LOCKED_TIER2_OFF = 'Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected.';
 const TIER2_PRICE_LINE = 'Tier-2 settlement proof: +$0.10 per proof. Currently unavailable while we upgrade the proving system; standard $0.002 receipts are unaffected.';
 const CLARITY_PRICE = 'Tier-2 settlement proof: +$0.10 per proof. Currently unavailable while we upgrade the proving system.';
@@ -545,7 +545,7 @@ test('the edge matcher is /, /v1, and /v1/*', () => {
 test('home and the book say third-party-verifiable', () => {
   const home = readNorm(new URL('../src/content/homeContent.mjs', import.meta.url));
   const book = readNorm(new URL('../src/pages/Book.tsx', import.meta.url));
-  assert.ok(/third-party-verifiable/.test(home), 'home card says third-party-verifiable');
+  assert.ok(/accountant-ready pack/.test(home), 'home book door says accountant-ready pack');
   assert.ok(/third-party-verifiable receipt page/.test(book), 'book says third-party-verifiable receipt page');
 });
 

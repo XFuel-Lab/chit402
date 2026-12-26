@@ -1,6 +1,6 @@
 # Principal policy v2 and book audit export
 
-Products that sit **beside** the book — not inside the router.
+Products that sit **beside** the book.
 
 ## Policy v2 (`GET|POST /v1/agents/:agent_id/book/policy`)
 
@@ -23,7 +23,7 @@ Enforcement runs on the paid `POST /v1/chat/completions` path via `enforcePolicy
 
 The principal sees the block on `GET|POST /v1/agents/:agent_id/book` and `/book` — no SSH or PID required.
 
-Caps are limits set with the book session, enforced on spends made under that session, not signed, and changeable by the session holder. They sit beside the book, not inside the router.
+Caps are limits set with the book session, enforced on spends made under that session, not signed, and changeable by the session holder. They sit beside the book.
 
 ## Audit export (`GET|POST /v1/agents/:agent_id/book/export`)
 

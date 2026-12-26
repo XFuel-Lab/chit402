@@ -235,7 +235,7 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   const receiptCard = readFileSync(join(root, 'src/components/LiveReceiptCard.tsx'), 'utf8');
   const liveSpecimen = readFileSync(join(root, 'src/lib/liveReceiptSpecimen.ts'), 'utf8');
   assert.ok(/Your agents spent money this week\. On what, and with whom\?/.test(chitHome), 'ChitHome leads with the funder question');
-  assert.ok(/Each paid call lands as a row in a book you hold: hub, model, amount, and a link to its receipt\. \$0\.002 per receipt\./.test(chitHome), 'ChitHome subhead');
+  assert.ok(/A receipt for everyone, and a book for business\. Open one page, know in five seconds what agents spent, and hand your accountant or boss proof that checks out without chasing logs\. \$0\.002 per receipt\./.test(chitHome), 'ChitHome subhead');
   assert.ok(/^(?![\s\S]*Who paid which call — and you still hold it\.)[\s\S]*$/.test(chitHome), 'ChitHome drops the old h1');
   assert.ok(/^(?![\s\S]*Treasury desk and spend ledger for agent teams)[\s\S]*$/.test(chitHome), 'ChitHome drops the old lead');
   assert.ok(/^(?![\s\S]*Every collected inference returns hub, model, amount, and a verify link you can export, policy, and evidence-pack\.)[\s\S]*$/.test(chitHome), 'ChitHome drops the old description');
@@ -247,7 +247,9 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   assert.match(receiptCard, /owner view/, 'Live receipt card points hub and model at the owner view');
   assert.doesNotMatch(receiptCard, /LIVE_RECEIPT_HUB/, 'Live receipt card does not publish the hub');
   assert.match(receiptCard, /Verify receipt/, 'Live receipt card links verify');
-  assert.match(chitHome, /Open the book/, 'ChitHome primary CTA opens book');
+  assert.match(chitHome, /See what your agents spent/, 'ChitHome primary CTA opens book');
+  assert.match(chitHome, /Verify any receipt/, 'ChitHome second door verifies a receipt');
+  assert.match(chitHome, /accountant-ready pack/, 'ChitHome book door names the accountant pack');
   assert.match(chitHome, /Audit a wallet/);
   assert.match(chitHome, /published on Base and Solana/);
   assert.match(chitHome, /receipts\/tree\/head/);
@@ -257,11 +259,11 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   assert.match(chitHome, /90-second drop-in/, 'ChitHome surfaces 90s drop-in above fold');
   assert.match(
     chitHome,
-    /Stamp who paid which call onto the possession book/,
-    'ChitHome 90s block leads with stamp/book',
+    /Developers can add Chit to a chat client in about 90 seconds/,
+    'ChitHome 90s block leads with the drop-in',
   );
   assert.match(chitHome, /signed receipt/, 'ChitHome 90s block names signed receipt');
-  assert.match(chitHome, /Install wires/, 'ChitHome 90s block points to install wires');
+  assert.match(chitHome, /Install guides/, 'ChitHome 90s block points to install guides');
   assert.match(chitHome, /to="\/doors"|doorsHref: '\/doors'/, 'ChitHome links install doors from 90s section');
   const ninetyBlock = chitHome.match(/chit-ninety-door[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? '';
   assert.doesNotMatch(ninetyBlock, /OpenAI/i, 'ChitHome 90s lead block stays book-first (no vendor wire branding)');
@@ -623,7 +625,8 @@ test('issuer trust page publishes JWKS URLs, kid, and rotation policy', () => {
   assert.match(page, /IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q/);
   assert.match(page, /RFC 7638/);
   assert.match(page, /issuer_jwk.*not an independent trust root/is);
-  assert.match(page, /private key.*never/i);
+  assert.doesNotMatch(page, /What we never publish/);
+  assert.match(page, /The key is not\s+in the gateway environment/);
 });
 
 test('llms.txt API route links issuer trust page', () => {

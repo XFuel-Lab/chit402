@@ -122,7 +122,7 @@ function CheckFeedback({ view, receipt }: { view: ReceiptCheckView; receipt: str
 }
 
 export default function ReceiptCheck() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [view, setView] = useState<ReceiptCheckView | null>(null);
@@ -183,6 +183,14 @@ export default function ReceiptCheck() {
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     await runCheck(input);
+  }
+
+  function tryRealReceipt() {
+    const id = checkContent.tryReceiptId;
+    autoStarted.current = true;
+    setSearchParams({ id });
+    setInput(id);
+    void runCheck(id);
   }
 
   function onDrop(event: DragEvent<HTMLTextAreaElement>) {
@@ -248,9 +256,19 @@ export default function ReceiptCheck() {
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
           />
-          <button className="receipt-check-button" type="submit" disabled={pending || input.trim().length === 0}>
-            {pending ? checkContent.pending : checkContent.submit}
-          </button>
+          <div className="receipt-check-actions">
+            <button className="receipt-check-button" type="submit" disabled={pending || input.trim().length === 0}>
+              {pending ? checkContent.pending : checkContent.submit}
+            </button>
+            <button
+              className="receipt-check-try"
+              type="button"
+              onClick={tryRealReceipt}
+              disabled={pending}
+            >
+              {checkContent.tryReceiptLabel}
+            </button>
+          </div>
         </form>
 
         {view && (

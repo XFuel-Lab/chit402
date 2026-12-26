@@ -20,7 +20,7 @@ Doors that share the same beachhead — no deep protocol fork:
 3. Return `verify_url` to the principal — hub, model, amount on the receipt page
 4. Optional: `POST /v1/agents/register` then hold the possession-gated book
 
-Do not lead with floor pricing. Chit402 is the receipt book, not a cheaper inference router.
+Do not lead with floor pricing. Chit402 is the receipt book.
 
 ## npm publish (manual)
 

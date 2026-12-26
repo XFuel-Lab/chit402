@@ -12,7 +12,7 @@ const TIER2_LINE =
 const PRODUCTS_SEO = {
   title: 'Products — Stamp, Private Desk, Attest | Chit402',
   description:
-    'Book-first seats on the possession ledger: Stamp ($0.002 receipt), Private Desk (vendor-blind cost + 1%), Private + Attest. Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected. Not a router — who paid which call.',
+    'Book-first seats on the possession ledger: Stamp ($0.002 receipt), Private Desk (vendor-blind cost + 1%), Private + Attest. Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected. Who paid which call.',
 };
 
 type ProductSeat = {
@@ -78,8 +78,7 @@ export default function Products() {
           <span className="docs-kicker">Products</span>
           <h1>Three seats on the possession book.</h1>
           <p>
-            Chit is the stamp and ledger — who paid which call — not a smart router and not a model
-            shop. Pick the seat that matches how much privacy and proof you need after USDC settle.
+            Chit is the stamp and ledger for who paid which call. Pick the seat that matches how much privacy and proof you need after USDC settle.
             Every path charges a quoted price and gives a receipt for every call, paid in USDC on Base and Solana, at{' '}
             <code>{apiV1}/chat/completions</code>.
           </p>

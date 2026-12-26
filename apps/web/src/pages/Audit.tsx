@@ -148,9 +148,7 @@ export default function Audit() {
           <span className="docs-kicker">Audit</span>
           <h1>Spend audit</h1>
           <p>
-            Paste a Base or Solana wallet. This page reads USDC sent from that address in the last
-            seven days and checks each transfer against the public Chit receipt. No signup. The
-            possession book stays private.
+            Paste a Base or Solana wallet. This page reads USDC sent from that address in the last seven days and checks each transfer against the public Chit receipt. No signup. Your private book stays off this page.
           </p>
         </header>
 
@@ -187,10 +185,10 @@ export default function Audit() {
               className="btn btn-secondary btn-sm"
               onClick={() => submit(SAMPLE_BASE_ADDRESS)}
             >
-              Use the 1F916 specimen funder
+              Try a sample wallet
             </button>
             {' '}
-            Public sample from the 1F916 link doc. About seven days of Base USDC out.
+            Load a real public wallet to see how the spend audit looks.
           </p>
         </form>
 
@@ -210,9 +208,7 @@ export default function Audit() {
           <section className="card" style={{ padding: '1.25rem' }}>
             <h2 style={{ fontSize: '1.15rem', marginBottom: '0.5rem' }}>What you get</h2>
             <p style={{ color: '#8a8a9a' }}>
-              USDC out per counterparty, x402 when a public receipt or a Base
-              {' '}<code>transferWithAuthorization</code> call shows it, and which sends have no
-              public Chit receipt. Caps stay on the <Link to="/book">possession book</Link>.
+              See USDC sent to each person or service, which sends have a public Chit receipt, and which sends have none. Spending limits stay on your <Link to="/book">private book</Link>.
             </p>
           </section>
         )}

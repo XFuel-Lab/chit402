@@ -13,6 +13,12 @@ export const homeContent: {
   pricingLabel: string;
   bookHref: string;
   bookLabel: string;
+  checkHref: string;
+  checkLabel: string;
+  bookDoorTitle: string;
+  bookDoorBody: string;
+  checkDoorTitle: string;
+  checkDoorBody: string;
   verifyLabel: string;
   dropInDocsHref: string;
   dropInDocsLabel: string;

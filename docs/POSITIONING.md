@@ -4,9 +4,9 @@ Locked story for site, README, and agents. Theta / EdgeCloud appears only as an 
 
 ## One line
 
-Chit402 is the book. This agent spent Y on this job. You hold hub, model, and amount.
+A receipt for everyone, and a book for business. Open one page, know in five seconds what agents spent, and hand your accountant or boss proof that checks out without chasing logs.
 
-Not a smart router. Not a model shop.
+Chit402 is the book. This agent spent Y on this job. You hold hub, model, and amount.
 
 Privacy add (when Private Spend v0 is live): Spend without briefing the frontier lab.
 
@@ -41,8 +41,7 @@ Crypto-native agent teams on Base (USDC / x402).
 cheaper" — measured against live rates, DePIN beats hyperscalers and loses to the cheapest aggregator
 routes. Cheapness is not ours to claim and it is not defensible if it were: anyone can reprice.
 
-What is ours is that you can show "this agent spent Y on this job" with hub, model, and amount — not
-a smart-router scoreboard and not a model shop catalog. A call which fails on one hub can complete
+What is ours is that you can show "this agent spent Y on this job" with hub, model, and amount. A call which fails on one hub can complete
 on another, and the book names which one actually ran. Provider capacity failures are not
 hypothetical — ~2.5% of calls in our own model evaluation returned HTTP 504 `queue_timeout`, across
 two different models. Every other vendor in this
@@ -50,8 +49,7 @@ space shows spend and declines to show provenance.
 
 ## Guardrails
 
-Say: Chit402 is the book; this agent spent Y on this job; you hold hub, model, and amount; not a smart
-router; not a model shop; $0.002 standard receipt, routing cost + 1%, USDC on Base and Solana; possession-gated book; register fail-closed;
+Say: Chit402 is the book; this agent spent Y on this job; you hold hub, model, and amount; a receipt for everyone and a book for business; $0.002 standard receipt, routing cost + 1%, USDC on Base and Solana; possession-gated book; register fail-closed;
 signed receipt is table stakes (ES256); money on Base and Solana; Tier-2 settlement proofs are off while we upgrade the proving system; standard $0.002 receipts are unaffected; budgets instead of API keys.  
 Do not say: best available provider; smart router; crypto control plane as the lead; swap one
 baseURL as the hero; Theta-centric / DePIN hub as identity; **DePIN / Chit is cheaper** (it is not the price
