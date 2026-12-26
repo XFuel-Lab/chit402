@@ -48,7 +48,7 @@ const {
   getHook,
   PartnerHookManager,
   REPUTATION_PRIORITY_THRESHOLD,
-} = loadCJSModule('../../partner-hooks.js');
+} = loadCJSModule('../partner-hooks.js');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
