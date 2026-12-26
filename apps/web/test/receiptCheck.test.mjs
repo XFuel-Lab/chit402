@@ -182,6 +182,13 @@ test('Back and Forward keep /check?id= in sync with the visible receipt', () => 
   assert.deepEqual(receiptCheckQuerySync(tryId, ''), { action: 'reset', id: '' });
   assert.deepEqual(receiptCheckQuerySync('', tryId), { action: 'check', id: tryId });
   assert.deepEqual(receiptCheckQuerySync('  ', ` ${tryId} `), { action: 'check', id: tryId });
+  assert.deepEqual(receiptCheckQuerySync('  ', ''), { action: 'keep', id: '' });
+  assert.deepEqual(receiptCheckQuerySync('abc ', 'abc'), { action: 'keep', id: 'abc' });
+  assert.deepEqual(receiptCheckQuerySync(' abc', 'abc'), { action: 'keep', id: 'abc' });
+  assert.deepEqual(receiptCheckQuerySync(null, ''), { action: 'keep', id: '' });
+  assert.deepEqual(receiptCheckQuerySync(undefined, 'x'), { action: 'check', id: 'x' });
+  assert.deepEqual(receiptCheckQuerySync('', null), { action: 'keep', id: '' });
+  assert.deepEqual(receiptCheckQuerySync('x', null), { action: 'reset', id: '' });
 
   const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(src.includes('receiptCheckQuerySync'), true);

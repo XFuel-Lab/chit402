@@ -74,14 +74,6 @@ export default function ChitHome() {
             </div>
             <LiveReceiptCard />
           </div>
-
-          <div className="chit-ninety-door card">
-            <h2 style={styles.ninetyTitle}>{homeContent.ninetyTitle}</h2>
-            <p style={styles.ninetyLead}>
-              <RichText parts={ninetyLead(LIVE_RECEIPT_VERIFY_URL)} />
-            </p>
-            <DropInSamples apiUrl={resolvedApiV1} />
-          </div>
         </div>
       </section>
 
@@ -128,6 +120,18 @@ export default function ChitHome() {
                 <p>{card.body}</p>
               </div>
             ))}
+          </div>
+        </div>
+      </section>
+
+      <section style={{ padding: '0 0 3rem' }}>
+        <div className="container chit-hero-wrap">
+          <div className="chit-ninety-door card">
+            <h2 style={styles.ninetyTitle}>{homeContent.ninetyTitle}</h2>
+            <p style={styles.ninetyLead}>
+              <RichText parts={ninetyLead(LIVE_RECEIPT_VERIFY_URL)} />
+            </p>
+            <DropInSamples apiUrl={resolvedApiV1} />
           </div>
         </div>
       </section>

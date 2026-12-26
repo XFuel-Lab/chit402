@@ -256,7 +256,11 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   assert.match(chitHome, /Pin our issuer key/);
   assert.doesNotMatch(chitHome, /proven inclusion|independently verify inclusion/i);
   assert.match(chitHome, /Verify live receipt/, 'ChitHome links live verify');
-  assert.match(chitHome, /90-second drop-in/, 'ChitHome surfaces 90s drop-in above fold');
+  assert.match(chitHome, /90-second drop-in/, 'ChitHome still surfaces the 90s drop-in');
+  assert.ok(
+    chitHome.indexOf('<DropInSamples') > chitHome.indexOf('{homeContent.rowTitle}'),
+    'ChitHome keeps the 90s drop-in below What you get',
+  );
   assert.match(
     chitHome,
     /Developers can add Chit to a chat client in about 90 seconds/,

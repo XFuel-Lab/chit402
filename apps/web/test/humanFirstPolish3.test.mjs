@@ -91,6 +91,13 @@ test('homepage two doors name /book and /check in plain English', () => {
   assert.equal(page.includes('{homeContent.bookDoorBody}'), true);
   assert.equal(page.includes('{homeContent.checkDoorBody}'), true);
   assert.equal(page.includes('Open the book'), false);
+
+  const hero = page.slice(page.indexOf('<section style={styles.hero}>'), page.indexOf('</section>'));
+  assert.equal(hero.includes('DropInSamples'), false);
+  assert.equal(hero.includes('chit-ninety-door'), false);
+  assert.equal(page.indexOf('<DropInSamples') > page.indexOf('{homeContent.rowTitle}'), true);
+  assert.equal(page.includes("model: 'xfuel/auto'") || read('src/content/homeContent.mjs').includes("model: 'xfuel/auto'"), true);
+  assert.equal(read('src/content/homeContent.mjs').includes('paid.xfuel.verify_url'), true);
 });
 
 test('/check Try a real receipt loads the live public receipt id', () => {
@@ -136,6 +143,12 @@ test('/audit uses Try a sample wallet and jargon-free intro copy', () => {
   assert.equal(page.includes('Spending limits stay on your'), true);
   assert.equal(page.includes('submit(SAMPLE_BASE_ADDRESS)'), true);
   assert.equal('Load a real public wallet to see how the spend audit looks.'.includes(EM), false);
+
+  const prerender = read('scripts/prerender-titles.mjs');
+  const auditBlock = prerender.slice(prerender.indexOf("'/audit':"), prerender.indexOf("'/activity':"));
+  assert.equal(auditBlock.includes("'/audit':"), true);
+  assert.equal(auditBlock.includes('possession book'), false);
+  assert.equal(auditBlock.includes('Your private book stays off this page.'), true);
 });
 
 test('IssuerTrust drops the What we never publish block', () => {

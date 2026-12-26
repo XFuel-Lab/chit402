@@ -138,7 +138,7 @@ export const ROUTE_CONTENT = {
   '/audit': {
     title: 'Spend audit — Base and Solana USDC out | Chit402',
     h1: 'Spend audit',
-    lede: 'Paste a Base or Solana wallet. This page reads USDC sent from that address in the last seven days and checks each transfer against the public Chit receipt. No signup. The possession book stays private.',
+    lede: 'Paste a Base or Solana wallet. This page reads USDC sent from that address in the last seven days and checks each transfer against the public Chit receipt. No signup. Your private book stays off this page.',
   },
   '/activity': {
     title: 'Activity — door receipts | Chit402',

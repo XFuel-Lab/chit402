@@ -134,14 +134,6 @@ export function homeStaticModel({ verifyUrl, githubUrl }) {
         ],
       },
       {
-        heading: homeContent.ninetyTitle,
-        paragraphs: [ninetyLead(verifyUrl)],
-        cards: [
-          { heading: homeContent.payPerCall, pre: [dropInSnippet] },
-          { heading: homeContent.partnerKey, pre: [partnerKeySnippet] },
-        ],
-      },
-      {
         heading: homeContent.alsoWorksTitle,
         paragraphs: [homeContent.alsoWorksBody],
         links: homeContent.adapters,
@@ -149,6 +141,14 @@ export function homeStaticModel({ verifyUrl, githubUrl }) {
       {
         heading: homeContent.rowTitle,
         cards: homeContent.cards,
+      },
+      {
+        heading: homeContent.ninetyTitle,
+        paragraphs: [ninetyLead(verifyUrl)],
+        cards: [
+          { heading: homeContent.payPerCall, pre: [dropInSnippet] },
+          { heading: homeContent.partnerKey, pre: [partnerKeySnippet] },
+        ],
       },
       {
         links: [
