@@ -1167,6 +1167,8 @@ test('CSV formula cells, partial-week comments, and row pluralization', () => {
   assert.equal(csvSafeCell('@sum'), '"\'@sum"');
   assert.equal(csvSafeCell('\t=1'), '"\'\t=1"');
   assert.equal(csvSafeCell('\r=1'), '"\'\r=1"');
+  assert.equal(csvSafeCell('\tplain'), '"\'\tplain"');
+  assert.equal(csvSafeCell('\rplain'), '"\'\rplain"');
   assert.equal(csvSafeCell(' =1+1'), '"\' =1+1"');
   assert.equal(csvSafeCell('say "hi"'), '"say ""hi"""');
   assert.equal(csvSafeCell('a,b'), '"a,b"');
@@ -1180,6 +1182,22 @@ test('CSV formula cells, partial-week comments, and row pluralization', () => {
   assert.equal(csv.includes('xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee,'), false);
   const dataLine = csv.trim().split('\n')[2];
   assert.equal(dataLine.split(',')[3], '');
+
+  for (const coverage of [
+    { truncated: true, complete: true, universe_count: 1 },
+    { truncated: false, complete: false, universe_count: 1 },
+    { truncated: false, complete: true, universe_count: null },
+  ]) {
+    const pack = buildAccountantPack({
+      entries: [row({ evidence: 'collected' })],
+      summary: weeklySummary({ payments: 1, payees_distinct: 1, receipts: 1, receipts_verified: 1 }),
+      coverage,
+    }, { apiHost: 'https://api.chit402.com' });
+    const files = Object.fromEntries(readZipEntries(pack).map((entry) => [entry.name, entry.text]));
+    assert.match(files['weekly-spend.csv'], /^# /);
+    assert.match(files['weekly-spend.csv'], /not the full week/);
+    assert.match(files['README.txt'], /not the full week/);
+  }
 });
 
 test('book-audit allowlist drops secrets in summary, coverage, and nested arrays', () => {
@@ -1196,6 +1214,7 @@ test('book-audit allowlist drops secrets in summary, coverage, and nested arrays
       top_payees: [
         { payee: 'ok', spend_atomic: '1', payments: 1, nano_payments: 0, session: secret },
         { payee: `https://pay.example/?session=${secret}`, spend_atomic: '1', payments: 1, nano_payments: 0 },
+        { payee: `https://pay.example/?token=${secret}`, spend_atomic: '1', payments: 1, nano_payments: 0 },
       ],
     },
     coverage: {
@@ -1204,14 +1223,16 @@ test('book-audit allowlist drops secrets in summary, coverage, and nested arrays
       truncated: false,
       order: 'collected_at,task_id',
       row_commitment: 'sha256(task_id|evidence|amount|payment_ref|collected_at)',
+      enumerated_hash: 'enum-hash-safe',
+      universe_hash: 'univ-hash-safe',
       hash_covers: 'universe',
       subject_task_id: null,
       subject_in_universe: false,
       token: secret,
       cookie: secret,
       proves: `Bearer ${secret}`,
-      issuer_signature: { alg: 'ES256', jws: 'header.payload.sig', kid: 'k1', payload_version: 1 },
-      scope: { book_id: 7, from: null, to: null, limit: 200, session: secret, filters: { evidence: null, intent_id: null, token: secret } },
+      issuer_signature: { alg: 'ES256', jws: 'header.payload.sig', kid: 'k1', payload_version: 1, issuer_jwk: { kty: 'EC' } },
+      scope: { book_id: 7, from: null, to: null, limit: 200, extra: 'drop-scope-extra', session: secret, filters: { evidence: null, intent_id: null, extra: 'drop-filters-extra', token: secret } },
     },
     entries: [row({ evidence: 'collected' })],
   };
@@ -1226,9 +1247,18 @@ test('book-audit allowlist drops secrets in summary, coverage, and nested arrays
   assert.match(json, /"order": "collected_at,task_id"/);
   assert.match(json, /"row_commitment": "sha256\(task_id\|evidence\|amount\|payment_ref\|collected_at\)"/);
   assert.match(json, /"hash_covers": "universe"/);
+  assert.match(json, /"enumerated_hash": "enum-hash-safe"/);
+  assert.match(json, /"universe_hash": "univ-hash-safe"/);
+  assert.match(json, /"filters": \{/);
+  assert.match(json, /"evidence": null/);
+  assert.match(json, /"intent_id": null/);
   assert.match(json, /"subject_task_id": null/);
   assert.match(json, /"subject_in_universe": false/);
   assert.match(json, /"jws": "header.payload.sig"/);
+  assert.equal(json.includes('drop-scope-extra'), false);
+  assert.equal(json.includes('drop-filters-extra'), false);
+  assert.equal(json.includes('issuer_jwk'), false);
+  assert.equal(json.includes(`https://pay.example/?token=${secret}`), false);
   assert.throws(
     () => buildAccountantPack({
       entries: [row({ payee: 'plain' })],
@@ -1294,6 +1324,12 @@ test('pack rows keep rails, partial coverage, share URLs, and escaped HTML', () 
   assert.equal(hostile.includes('<script>'), false);
   assert.match(hostile, /&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(hostile, /href="https:\/\/api\.chit402\.com\/receipt\/id%22%3E%3Cscript%3Ealert\(1\)%3C%2Fscript%3E"/);
+
+  const quotedHost = weeklyReportHtml({
+    entries: [row({ task_id: 'openrouter-not-a-uuid' })],
+  }, { apiHost: 'https://evil.example/"onclick="x' });
+  assert.match(quotedHost, /href="https:\/\/evil\.example\/&quot;onclick=&quot;x\/receipt\/openrouter-not-a-uuid"/);
+  assert.equal(quotedHost.includes('href="https://evil.example/"'), false);
 
   const recorded = weeklyHumanSummary({
     entries: [row({ evidence: 'RECORDED_BY_SETTLE' })],

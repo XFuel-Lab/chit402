@@ -1256,9 +1256,11 @@ test('T50 copy script reads data-copy-url and only says Copied when the copy suc
       },
       addEventListener(type, fn) { if (type === 'click') click = fn; },
     };
-    const navigator = clipboard
-      ? { clipboard: { writeText(url) { written.push(url); return clipboard(url); } } }
-      : {};
+    const navigator = clipboard === 'empty'
+      ? { clipboard: {} }
+      : clipboard
+        ? { clipboard: { writeText(url) { written.push(url); return clipboard(url); } } }
+        : {};
     const window = { setTimeout() {} };
     vm.runInNewContext(RECEIPT_COPY_JS, { document, navigator, window });
     click({ target: btn, preventDefault() {} });
@@ -1278,6 +1280,11 @@ test('T50 copy script reads data-copy-url and only says Copied when the copy suc
   const missingClipboard = await runCopy({ clipboard: null, execResult: true });
   assert.deepEqual(missingClipboard.written, ['exec:copy']);
   assert.equal(missingClipboard.btn.textContent, 'Copied!');
+
+  const clipboardWithoutWriteText = await runCopy({ clipboard: 'empty', execResult: true });
+  assert.deepEqual(clipboardWithoutWriteText.written, ['exec:copy']);
+  assert.equal(clipboardWithoutWriteText.btn.textContent, 'Copied!');
+  assert.equal(clipboardWithoutWriteText.btn.attrs['data-copied'], 'true');
 
   const failedFallback = await runCopy({ clipboard: null, execResult: false });
   assert.equal(failedFallback.btn.textContent, 'Copy link');
