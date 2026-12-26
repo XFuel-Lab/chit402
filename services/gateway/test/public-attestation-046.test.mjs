@@ -615,7 +615,8 @@ test('serve flag off: no field; on: the stored JWS or pending; reads never sign'
   const offCache = off.res.headers.get('cache-control');
   const offVary = off.res.headers.get('vary');
   const offPage = await readShell('html');
-  assert.match(offPage.text, /only it can verify/, 'flag off: generic note');
+  assert.match(offPage.text, /chit402-verify/, 'flag off: generic note');
+  assert.doesNotMatch(offPage.text, /Unsigned shell/);
   assert.doesNotMatch(offPage.text, /Issued without a public attestation/, 'flag off: absence is not evidence');
 
   process.env.PUBLIC_ATTESTATION_SERVE = 'true';
@@ -626,7 +627,7 @@ test('serve flag off: no field; on: the stored JWS or pending; reads never sign'
   assert.match(unknownPage.text, /Issued without a public attestation\./, 'no row: pre-attestation copy');
   const { PRE_ATTESTATION_NOTE } = await import('../src/receipt-shell.js');
   assert.ok(unknownPage.text.includes(PRE_ATTESTATION_NOTE), 'served page carries the exact note text the shell module defines');
-  assert.doesNotMatch(unknownPage.text, /only it can verify/);
+  assert.match(unknownPage.text, /Issued without a public attestation/);
   assert.equal(JSON.parse((await readShell()).text).unsigned, true, 'JSON unchanged by the copy');
 
   await store.enqueue({ taskId: TASK_APP, ref: `base:${TX}` });
@@ -680,7 +681,8 @@ test('serve flag off: no field; on: the stored JWS or pending; reads never sign'
   const driftPage = await readShell('html');
   assert.doesNotMatch(driftPage.text, /Issued without a public attestation/, 'drift: withheld, not reported as absent');
   assert.ok(!driftPage.text.includes(PRE_ATTESTATION_NOTE), 'drift: exact note absent');
-  assert.match(driftPage.text, /only it can verify/, 'drift: old note kept on the page');
+  assert.match(driftPage.text, /chit402-verify/, 'drift: generic note kept on the page');
+  assert.doesNotMatch(driftPage.text, /Issued without a public attestation/);
   assert.equal(pa.attestationShellDrift(goodJws, shellNow), null);
   store._cacheSet(TASK_APP, { jws: goodJws });
   assert.deepEqual(JSON.parse((await readShell()).text).public_attestation, { jws: goodJws });

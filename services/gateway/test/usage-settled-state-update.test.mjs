@@ -648,7 +648,7 @@ test('T20 pinned-files', () => {
     'src/receipt.js': '28ce1aabd3454f2c289d8a006788ace94670bf430af6400e849a82b5847a9aaa',
     'src/book-seq.js': 'ef8f814d11f3394919104c5d61a6d60206e11497a7835b4f15970fdf99ca2e4c',
     'src/v11-seal.js': 'bd73d4d217cdf6e5d7d51e1c6507faf2b7f9da4b3642ea8aaaeae3da6b768d62',
-    'src/task-store.js': '56cac8607b73866e5632b8f1b3b9e644ef974f5a666f8f4193d69536e652bebb',
+    'src/task-store.js': 'f367c3a2e3e92e068e8fa2213713fb49cbe7ec0263cb056d79ff886512ecdd48',
     'src/agent-registry.js': '5c7819a8fc3b0e2f95325513f8a59596c46ef6e4aa1736a3debeb4f96eae22b2',
   };
   const root = path.join(HERE, '..');

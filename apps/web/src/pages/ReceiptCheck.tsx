@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import SeoHead from '../components/SeoHead';
 import { getApiHost } from '../apiHost';
 import {
   receiptCheckBody,
+  receiptCheckIdFromSearch,
   receiptCheckView,
   receiptFeedbackBody,
   type ReceiptCheckView,
@@ -121,14 +122,18 @@ function CheckFeedback({ view, receipt }: { view: ReceiptCheckView; receipt: str
 }
 
 export default function ReceiptCheck() {
+  const [searchParams] = useSearchParams();
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [view, setView] = useState<ReceiptCheckView | null>(null);
+  const autoStarted = useRef(false);
+  const checkSeq = useRef(0);
+  const dropSeq = useRef(0);
 
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault();
-    const pasted = input.trim();
-    if (!pasted || pending) return;
+  async function runCheck(pasted: string) {
+    const value = pasted.trim();
+    if (!value) return;
+    const seq = ++checkSeq.current;
     setPending(true);
     setView(null);
     try {
@@ -136,7 +141,7 @@ export default function ReceiptCheck() {
       const res = await fetch(checkUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(receiptCheckBody(pasted)),
+        body: JSON.stringify(receiptCheckBody(value)),
       });
       let payload: unknown = null;
       try {
@@ -144,8 +149,10 @@ export default function ReceiptCheck() {
       } catch {
         payload = null;
       }
+      if (seq !== checkSeq.current) return;
       setView(receiptCheckView(res.status, payload));
     } catch {
+      if (seq !== checkSeq.current) return;
       setView({
         kind: 'verdict',
         overall: 'COULD_NOT_CHECK',
@@ -159,7 +166,45 @@ export default function ReceiptCheck() {
         report: null,
       });
     } finally {
-      setPending(false);
+      if (seq === checkSeq.current) setPending(false);
+    }
+  }
+
+  useEffect(() => {
+    const id = receiptCheckIdFromSearch(searchParams.toString());
+    if (!id || autoStarted.current) return;
+    autoStarted.current = true;
+    setInput(id);
+    void runCheck(id);
+    // Auto-verify runs once for the landing query. Manual paste stays on submit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
+  async function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    await runCheck(input);
+  }
+
+  function onDrop(event: DragEvent<HTMLTextAreaElement>) {
+    event.preventDefault();
+    const file = event.dataTransfer.files && event.dataTransfer.files[0];
+    if (file) {
+      const seq = ++dropSeq.current;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (seq !== dropSeq.current) return;
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        setInput(text);
+        void runCheck(text);
+      };
+      reader.readAsText(file);
+      return;
+    }
+    const text = event.dataTransfer.getData('text');
+    if (text) {
+      dropSeq.current += 1;
+      setInput(text);
+      void runCheck(text);
     }
   }
 
@@ -190,10 +235,18 @@ export default function ReceiptCheck() {
             id="receipt-check-input"
             className="receipt-check-input"
             value={input}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              setInput(event.target.value);
+              setView(null);
+              checkSeq.current += 1;
+              dropSeq.current += 1;
+              setPending(false);
+            }}
             placeholder={checkContent.placeholder}
             spellCheck={false}
             rows={8}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={onDrop}
           />
           <button className="receipt-check-button" type="submit" disabled={pending || input.trim().length === 0}>
             {pending ? checkContent.pending : checkContent.submit}

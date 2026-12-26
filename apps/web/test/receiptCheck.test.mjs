@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { receiptCheckBody, receiptCheckView, receiptFeedbackBody } from '../src/lib/receiptCheckCore.mjs';
+import { receiptCheckBody, receiptCheckIdFromSearch, receiptCheckView, receiptFeedbackBody } from '../src/lib/receiptCheckCore.mjs';
 
 const MARKER = 'paste-marker-9f3c2a-do-not-store';
 
@@ -155,3 +155,56 @@ test('issuer history docs use the CLI exit', () => {
   const src = readFileSync(new URL('../src/pages/VerifyDocs.tsx', import.meta.url), 'utf8');
   assert.match(src, /id: 'issuer_history_unavailable'[\s\S]{0,160}Exit 1, matching the CLI/);
 });
+
+test('check?id= is read from the query and empty when absent', () => {
+  assert.equal(receiptCheckIdFromSearch('?id=chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15'), 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15');
+  assert.equal(receiptCheckIdFromSearch('id=https%3A%2F%2Fapi.chit402.com%2Freceipt%2Fchit-abc'), 'https://api.chit402.com/receipt/chit-abc');
+  assert.equal(receiptCheckIdFromSearch(''), '');
+  assert.equal(receiptCheckIdFromSearch('?foo=1'), '');
+});
+
+test('the check page auto-fills and auto-verifies ?id= on load', () => {
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /useSearchParams/);
+  assert.match(src, /receiptCheckIdFromSearch/);
+  assert.match(src, /void runCheck\(id\)/);
+  assert.match(src, /onDrop=\{onDrop\}/);
+  assert.match(src, /onSubmit=\{onSubmit\}/);
+  assert.match(src, /checkSeq/);
+  assert.equal(src.includes('if (!value || pending) return'), false);
+});
+
+test('editing the check box clears a stale verdict and ignores an older in-flight check', () => {
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /onChange=\{\(event\) => \{\s*setInput\(event\.target\.value\);\s*setView\(null\);\s*checkSeq\.current \+= 1;\s*dropSeq\.current \+= 1;\s*setPending\(false\);\s*\}\}/);
+});
+
+test('dropping a second file ignores the first file if it finishes later', () => {
+  const src = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(src, /const dropSeq = useRef\(0\)/);
+  assert.match(src, /const seq = \+\+dropSeq\.current;\s*const reader = new FileReader\(\);\s*reader\.onload = \(\) => \{\s*if \(seq !== dropSeq\.current\) return;/);
+  assert.match(src, /reader\.readAsText\(file\)/);
+});
+
+test('public site receipt share paths redirect to the API receipt page', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const redirect = readFileSync(new URL('../src/pages/ReceiptShareRedirect.tsx', import.meta.url), 'utf8');
+  assert.match(app, /path="\/r\/:id"/);
+  assert.match(app, /path="\/r\/:id\/"/);
+  assert.match(app, /path="\/receipt\/:id"/);
+  assert.match(app, /path="\/receipt\/:id\/"/);
+  assert.match(redirect, /https:\/\/api\.chit402\.com\/receipt\//);
+  for (const file of ['../vercel.json', '../../../vercel.json']) {
+    const vercel = JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
+    const sources = (vercel.redirects || []).map((row) => row.source);
+    assert.ok(sources.includes('/r/:id'), file);
+    assert.ok(sources.includes('/r/:id/'), file);
+    assert.ok(sources.includes('/receipt/:id'), file);
+    assert.ok(sources.includes('/receipt/:id/'), file);
+    const hit = vercel.redirects.find((row) => row.source === '/receipt/:id');
+    assert.equal(hit.destination, 'https://api.chit402.com/receipt/:id');
+    const slash = vercel.redirects.find((row) => row.source === '/receipt/:id/');
+    assert.equal(slash.destination, 'https://api.chit402.com/receipt/:id');
+  }
+});
+
