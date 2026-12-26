@@ -1202,9 +1202,15 @@ test('book-audit allowlist drops secrets in summary, coverage, and nested arrays
       complete: true,
       universe_count: 1,
       truncated: false,
+      order: 'collected_at,task_id',
+      row_commitment: 'sha256(task_id|evidence|amount|payment_ref|collected_at)',
+      hash_covers: 'universe',
+      subject_task_id: null,
+      subject_in_universe: false,
       token: secret,
       cookie: secret,
       proves: `Bearer ${secret}`,
+      issuer_signature: { alg: 'ES256', jws: 'header.payload.sig', kid: 'k1', payload_version: 1 },
       scope: { book_id: 7, from: null, to: null, limit: 200, session: secret, filters: { evidence: null, intent_id: null, token: secret } },
     },
     entries: [row({ evidence: 'collected' })],
@@ -1217,6 +1223,12 @@ test('book-audit allowlist drops secrets in summary, coverage, and nested arrays
   assert.equal(json.includes('token='), false);
   assert.equal(json.includes('Bearer '), false);
   assert.match(json, /"spend_atomic": "1500000"/);
+  assert.match(json, /"order": "collected_at,task_id"/);
+  assert.match(json, /"row_commitment": "sha256\(task_id\|evidence\|amount\|payment_ref\|collected_at\)"/);
+  assert.match(json, /"hash_covers": "universe"/);
+  assert.match(json, /"subject_task_id": null/);
+  assert.match(json, /"subject_in_universe": false/);
+  assert.match(json, /"jws": "header.payload.sig"/);
   assert.throws(
     () => buildAccountantPack({
       entries: [row({ payee: 'plain' })],
