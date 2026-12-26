@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
+import vm from 'node:vm';
 
 process.env.NODE_ENV = process.env.NODE_ENV || 'test';
 process.env.HUB_CATALOG_OFFLINE = 'true';
@@ -30,7 +31,13 @@ const {
   renderReceiptShortIdMissing,
   publicReceiptStatus,
   RECEIPT_HTML_CSP,
+  PUBLIC_HTML_CSP,
 } = await import('../src/receipt-shell.js');
+const {
+  RECEIPT_COPY_JS,
+  canonicalShortReceiptId,
+  receiptShareCopyUrl,
+} = await import('../src/receipt-copy.js');
 const {
   displayTaskIdForShare,
   shortReceiptIdForShare,
@@ -696,7 +703,8 @@ test('T16 unknown ids return a generic not-found page', async () => {
   assert.equal(short.text.toLowerCase().includes('<script'), false);
   assert.match(short.text, /<meta name="referrer" content\s*=\s*"no-referrer" \/>/);
   assert.equal(short.text.includes('39af100b'), false);
-  assert.equal(short.headers.get('content-security-policy'), RECEIPT_HTML_CSP);
+  assert.equal(short.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+  assert.equal((short.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
   assert.match(short.headers.get('cache-control') || '', /no-store/);
   const shortJson = await fetchText('/receipt/chit-39af100b?format=json');
   assert.equal(shortJson.status, 404);
@@ -1122,11 +1130,13 @@ test('T47 copy-link uses the canonical short share URL and falls back without a 
     inclusion: { leaf_hash: 'ab'.repeat(32) },
   }, { publicBaseUrl: 'https://api.chit402.com' });
   assert.match(html, /<button type="button" class="copy-link" data-copy-url="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa">Copy link<\/button>/);
+  assert.match(html, /<noscript><a href="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa">Copy link<\/a><\/noscript>/);
   const odd = renderReceiptShellHtml({
     receipt_id: 'openrouter-abcdef0123456789abcdef0123456789',
     chain: 'base',
   }, { publicBaseUrl: 'https://api.chit402.com' });
   assert.match(odd, /data-copy-url="https:\/\/api\.chit402\.com\/receipt\/openrouter-abcdef0123456789abcdef0123456789"/);
+  assert.match(odd, /<noscript><a href="https:\/\/api\.chit402\.com\/receipt\/openrouter-abcdef0123456789abcdef0123456789">Copy link<\/a><\/noscript>/);
   assert.equal(odd.includes('https://www.chit402.com/r/'), false);
 });
 
@@ -1143,6 +1153,13 @@ test('T48 receipt HTML CSP allows self scripts and the copy asset is served with
   const missing = await fetchText('/receipt/chit-deadbeef', { accept: 'text/html' });
   assert.equal(missing.status, 404);
   assert.equal(missing.text.toLowerCase().includes('<script'), false);
+  assert.equal(missing.headers.get('content-security-policy'), PUBLIC_HTML_CSP);
+  assert.equal((missing.headers.get('content-security-policy') || '').includes("script-src 'self'"), false);
+  assert.equal(html.headers.get('content-security-policy'), "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  assert.equal(RECEIPT_HTML_CSP, "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  assert.match(RECEIPT_HTML_CSP, /frame-ancestors 'none'/);
+  assert.match(RECEIPT_HTML_CSP, /base-uri 'none'/);
+  assert.equal(RECEIPT_HTML_CSP.includes("script-src 'unsafe-inline'"), false);
 
   const asset = await fetchText('/assets/receipt-copy.js');
   assert.equal(asset.status, 200);
@@ -1188,6 +1205,97 @@ test('T49 status badges use green, amber, and red icons for good, pending, and m
   assert.match(bad, /fill="#dc2626"/);
   assert.match(bad, /Amounts do not match/);
   assert.doesNotMatch(good, /verified/i);
+
+  const settlementHidden = renderReceiptShellHtml({
+    receipt_id: STORED,
+    amount_gross: '2000',
+    inclusion: { leaf_hash: 'ab'.repeat(32) },
+  });
+  assert.match(settlementHidden, /Settlement is not shown on this page/);
+  assert.match(settlementHidden, /class="status status-pending"/);
+  assert.equal(settlementHidden.includes('class="status status-ok"'), false);
+  assert.equal(bad.includes('class="status status-ok"'), false);
+  assert.equal(pending.includes('class="status status-ok"'), false);
+});
+
+test('T50 copy script reads data-copy-url and only says Copied when the copy succeeds', async () => {
+  assert.equal(canonicalShortReceiptId('chit-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'), 'chit-aaaaaaaa');
+  assert.equal(
+    receiptShareCopyUrl('xfuel-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE', 'https://api.chit402.com/receipt/full'),
+    'https://www.chit402.com/r/chit-aaaaaaaa',
+  );
+  assert.equal(canonicalShortReceiptId('openrouter-not-a-uuid'), null);
+  assert.equal(
+    receiptShareCopyUrl('openrouter-not-a-uuid', 'https://api.chit402.com/receipt/openrouter-not-a-uuid'),
+    'https://api.chit402.com/receipt/openrouter-not-a-uuid',
+  );
+
+  async function runCopy({ clipboard, execResult }) {
+    const written = [];
+    let click = null;
+    const btn = {
+      textContent: 'Copy link',
+      attrs: { 'data-copy-url': 'https://www.chit402.com/r/chit-aaaaaaaa' },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      removeAttribute(name) { delete this.attrs[name]; },
+      closest(sel) { return sel === '[data-copy-url]' ? this : null; },
+    };
+    const document = {
+      body: {
+        nodes: [],
+        appendChild(node) { this.nodes.push(node); },
+        removeChild(node) { this.nodes = this.nodes.filter((item) => item !== node); },
+      },
+      createElement() {
+        return { value: '', style: {}, setAttribute() {}, select() {} };
+      },
+      execCommand(command) {
+        written.push(`exec:${command}`);
+        return execResult;
+      },
+      addEventListener(type, fn) { if (type === 'click') click = fn; },
+    };
+    const navigator = clipboard
+      ? { clipboard: { writeText(url) { written.push(url); return clipboard(url); } } }
+      : {};
+    const window = { setTimeout() {} };
+    vm.runInNewContext(RECEIPT_COPY_JS, { document, navigator, window });
+    click({ target: btn, preventDefault() {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    return { btn, written };
+  }
+
+  const viaClipboard = await runCopy({
+    clipboard: async () => {},
+    execResult: false,
+  });
+  assert.deepEqual(viaClipboard.written, ['https://www.chit402.com/r/chit-aaaaaaaa']);
+  assert.equal(viaClipboard.btn.textContent, 'Copied!');
+  assert.equal(viaClipboard.btn.attrs['data-copied'], 'true');
+
+  const missingClipboard = await runCopy({ clipboard: null, execResult: true });
+  assert.deepEqual(missingClipboard.written, ['exec:copy']);
+  assert.equal(missingClipboard.btn.textContent, 'Copied!');
+
+  const failedFallback = await runCopy({ clipboard: null, execResult: false });
+  assert.equal(failedFallback.btn.textContent, 'Copy link');
+  assert.equal(failedFallback.btn.attrs['data-copied'], undefined);
+
+  const rejected = await runCopy({
+    clipboard: () => Promise.reject(new Error('denied')),
+    execResult: true,
+  });
+  assert.equal(rejected.written.includes('exec:copy'), true);
+  assert.equal(rejected.btn.textContent, 'Copied!');
+
+  const rejectedAndFailed = await runCopy({
+    clipboard: () => Promise.reject(new Error('denied')),
+    execResult: false,
+  });
+  assert.equal(rejectedAndFailed.btn.textContent, 'Copy link');
+  assert.equal(rejectedAndFailed.btn.attrs['data-copied'], undefined);
 });
 
 

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { crc32 } from 'node:zlib';
 
 const root = fileUrl('..');
 const {
@@ -37,12 +38,14 @@ const {
   weeklyHumanSummary,
 } = await import('../src/lib/weeklyBook.mjs');
 const {
+  bookAuditJson,
   buildAccountantPack,
   csvSafeCell,
   humanTrustLabel,
   readZipEntries,
   receiptShareUrl,
   weeklyReportHtml,
+  weeklySpendCsv,
 } = await import('../src/lib/accountantPack.mjs');
 
 const XSS = '<img src=x onerror=alert(1)>';
@@ -1113,6 +1116,180 @@ test('Accountant Pack ZIP has the four files, CSV formula safety, and no session
   assert.equal(packed.includes(session), false);
   assert.equal(new TextDecoder().decode(zip).includes(session), false);
   assert.equal(byName['book-audit.json'].includes('session'), false);
+});
+
+function zipU16(bytes, at) {
+  return bytes[at] | (bytes[at + 1] << 8);
+}
+
+function zipU32(bytes, at) {
+  return (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0;
+}
+
+function verifyZipIndependently(zipBytes) {
+  const bytes = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
+  const eocd = bytes.length - 22;
+  assert.equal(zipU32(bytes, eocd), 0x06054b50);
+  const count = zipU16(bytes, eocd + 10);
+  const centralSize = zipU32(bytes, eocd + 12);
+  const centralOffset = zipU32(bytes, eocd + 16);
+  assert.equal(zipU16(bytes, eocd + 8), count);
+  assert.equal(centralOffset + centralSize, eocd);
+  const names = [];
+  let at = centralOffset;
+  for (let i = 0; i < count; i += 1) {
+    assert.equal(zipU32(bytes, at), 0x02014b50);
+    const crc = zipU32(bytes, at + 16);
+    const size = zipU32(bytes, at + 24);
+    const nameLen = zipU16(bytes, at + 28);
+    const extraLen = zipU16(bytes, at + 30);
+    const commentLen = zipU16(bytes, at + 32);
+    const localOffset = zipU32(bytes, at + 42);
+    const name = new TextDecoder().decode(bytes.slice(at + 46, at + 46 + nameLen));
+    assert.equal(zipU32(bytes, localOffset), 0x04034b50);
+    const localNameLen = zipU16(bytes, localOffset + 26);
+    const localExtra = zipU16(bytes, localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtra;
+    const data = bytes.slice(dataStart, dataStart + size);
+    assert.equal(crc32(data) >>> 0, crc);
+    assert.equal(zipU32(bytes, localOffset + 14), crc);
+    names.push(name);
+    at += 46 + nameLen + extraLen + commentLen;
+  }
+  assert.equal(at, eocd);
+  return names;
+}
+
+test('CSV formula cells, partial-week comments, and row pluralization', () => {
+  assert.equal(csvSafeCell('=1+1'), '"\'=1+1"');
+  assert.equal(csvSafeCell('+1'), '"\'+1"');
+  assert.equal(csvSafeCell('-1'), '"\'-1"');
+  assert.equal(csvSafeCell('@sum'), '"\'@sum"');
+  assert.equal(csvSafeCell('\t=1'), '"\'\t=1"');
+  assert.equal(csvSafeCell('\r=1'), '"\'\r=1"');
+  assert.equal(csvSafeCell(' =1+1'), '"\' =1+1"');
+  assert.equal(csvSafeCell('say "hi"'), '"say ""hi"""');
+  assert.equal(csvSafeCell('a,b'), '"a,b"');
+
+  const one = {
+    entries: [row({ route: { hub: 'Theta' }, task_id: 'xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' })],
+    coverage: { complete: false, universe_count: null, truncated: false },
+  };
+  const csv = weeklySpendCsv(one.entries, 'https://api.chit402.com', one);
+  assert.match(csv, /^# This pack lists 1 row\. The week count is unavailable, so this is not the full week\./);
+  assert.equal(csv.includes('xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee,'), false);
+  const dataLine = csv.trim().split('\n')[2];
+  assert.equal(dataLine.split(',')[3], '');
+});
+
+test('book-audit allowlist drops secrets in summary, coverage, and nested arrays', () => {
+  const secret = 'leak-secret-value';
+  const book = {
+    agent_id: 7,
+    summary: {
+      ...weeklySummary(),
+      session: secret,
+      authorization: `Bearer ${secret}`,
+      token: secret,
+      cookie: secret,
+      note: `https://example.test/?token=${secret}`,
+      top_payees: [
+        { payee: 'ok', spend_atomic: '1', payments: 1, nano_payments: 0, session: secret },
+        { payee: `https://pay.example/?session=${secret}`, spend_atomic: '1', payments: 1, nano_payments: 0 },
+      ],
+    },
+    coverage: {
+      complete: true,
+      universe_count: 1,
+      truncated: false,
+      token: secret,
+      cookie: secret,
+      proves: `Bearer ${secret}`,
+      scope: { book_id: 7, from: null, to: null, limit: 200, session: secret, filters: { evidence: null, intent_id: null, token: secret } },
+    },
+    entries: [row({ evidence: 'collected' })],
+  };
+  const json = bookAuditJson(book, { apiHost: 'https://api.chit402.com' });
+  assert.equal(json.includes(secret), false);
+  assert.equal(json.includes('session'), false);
+  assert.equal(json.includes('authorization'), false);
+  assert.equal(json.includes('cookie'), false);
+  assert.equal(json.includes('token='), false);
+  assert.equal(json.includes('Bearer '), false);
+  assert.match(json, /"spend_atomic": "1500000"/);
+  assert.throws(
+    () => buildAccountantPack({
+      entries: [row({ payee: 'plain' })],
+      summary: weeklySummary({ from: secret }),
+    }, { forbiddenSecrets: [secret] }),
+    /secret would leak/,
+  );
+});
+
+test('Accountant Pack ZIP headers and CRCs verify without the pack reader', () => {
+  const zip = buildAccountantPack({
+    agent_id: 7,
+    entries: [row({ evidence: 'collected' })],
+    summary: weeklySummary(),
+  });
+  assert.deepEqual(verifyZipIndependently(zip), [
+    'weekly-spend.csv',
+    'book-audit.json',
+    'weekly-report.html',
+    'README.txt',
+  ]);
+});
+
+test('pack rows keep rails, partial coverage, share URLs, and escaped HTML', () => {
+  const other = weeklyReportHtml({
+    entries: [row({ payment: { rail: 'sol', amount: '5000', ref: 'sol:1' } })],
+  });
+  assert.match(other, /5000 sol/);
+  assert.equal(other.includes('$'), false);
+
+  for (const coverage of [
+    { truncated: true, universe_count: 250, complete: false },
+    { complete: false, universe_count: null, truncated: false },
+    { complete: true, truncated: false, universe_count: 4 },
+  ]) {
+    const pack = buildAccountantPack({
+      entries: [row({ evidence: 'collected' })],
+      summary: weeklySummary(),
+      coverage,
+    });
+    const files = Object.fromEntries(readZipEntries(pack).map((entry) => [entry.name, entry.text]));
+    assert.match(files['weekly-spend.csv'], /^# /);
+    assert.match(files['README.txt'], /not the full week/);
+  }
+
+  assert.equal(
+    receiptShareUrl('xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'),
+    'https://www.chit402.com/r/chit-aaaaaaaa',
+  );
+  assert.equal(
+    receiptShareUrl('weird id/with space', 'https://api.chit402.com'),
+    'https://api.chit402.com/receipt/weird%20id%2Fwith%20space',
+  );
+
+  const hostile = weeklyReportHtml({
+    entries: [row({
+      payee: '"><img src=x onerror=alert(1)>',
+      task_id: 'id"><script>alert(1)</script>',
+      route: { hub: 'Theta', model: '"><b>' },
+    })],
+  }, { apiHost: 'https://api.chit402.com' });
+  assert.equal(hostile.includes('<img'), false);
+  assert.equal(hostile.includes('<script>'), false);
+  assert.match(hostile, /&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(hostile, /href="https:\/\/api\.chit402\.com\/receipt\/id%22%3E%3Cscript%3Ealert\(1\)%3C%2Fscript%3E"/);
+
+  const recorded = weeklyHumanSummary({
+    entries: [row({ evidence: 'RECORDED_BY_SETTLE' })],
+    summary: weeklySummary({ payments: 1, payees_distinct: 1, receipts_verified: 0 }),
+  });
+  assert.match(recorded, /0 checked/);
+  assert.match(recorded, /1 recorded/);
+  assert.equal(recorded.includes('1 checked'), false);
 });
 
 test.after(() => {

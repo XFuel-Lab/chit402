@@ -5,7 +5,7 @@ export function receiptShareUrl(taskId: string | null | undefined, apiHost?: str
 export function csvSafeCell(value: unknown): string;
 export function humanTrustLabel(evidence: string | null | undefined): string;
 export function bookWeekIsPartial(book: unknown): boolean;
-export function weeklySpendCsv(entries: unknown, apiHost?: string | null): string;
+export function weeklySpendCsv(entries: unknown, apiHost?: string | null, book?: unknown): string;
 export function bookAuditJson(book: unknown, opts?: { apiHost?: string | null }): string;
 export function weeklyReportHtml(
   book: unknown,

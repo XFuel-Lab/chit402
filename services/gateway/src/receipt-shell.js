@@ -205,6 +205,8 @@ export function privateFieldsOf(receipt) {
 
 /** HTML responses only. JSON shells must not carry this header. */
 export const RECEIPT_HTML_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/** HTML pages that do not load the receipt copy script. */
+export const PUBLIC_HTML_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const TX_CHAINS = new Set(['base', 'base-sepolia', 'solana', 'solana-devnet']);
 
@@ -700,6 +702,7 @@ export function renderReceiptShellHtml(shell, { publicBaseUrl = '', inclusion = 
     <div class="actions">
       <a class="primary" href="${esc(checkHref)}">Check this receipt</a>
       <button type="button" class="copy-link" data-copy-url="${esc(copyUrl)}">Copy link</button>
+      <noscript><a href="${esc(copyUrl)}">Copy link</a></noscript>
       <a href="?format=json">Receipt JSON</a>
     </div>
     <details class="proof">

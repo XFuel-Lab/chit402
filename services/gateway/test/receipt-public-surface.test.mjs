@@ -385,6 +385,15 @@ test('a version 2 row list is not served as an unsigned stub', () => {
   assert.equal(JSON.stringify(served).includes('withheld'), false);
 });
 
+test('HTML 404 pages do not allow receipt copy scripts', async () => {
+  const missing = await fetchText('/receipt/xfuel-does-not-exist', { Accept: 'text/html' });
+  assert.equal(missing.status, 404);
+  const csp = missing.headers.get('content-security-policy') || '';
+  assert.equal(csp.includes("script-src 'self'"), false);
+  assert.match(csp, /script-src 'none'/);
+  assert.equal(missing.text.toLowerCase().includes('<script'), false);
+});
+
 test('?tx= cannot serve another receipt under this id', async () => {
   const swapped = await fetchText(`/receipt/${A}?format=json&tx=${TX_B}`);
   assert.equal(swapped.status, 404, swapped.text.slice(0, 180));

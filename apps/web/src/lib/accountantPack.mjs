@@ -32,7 +32,8 @@ export function receiptShareUrl(taskId, apiHost) {
 
 export function csvSafeCell(value) {
   let s = String(value ?? '');
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  const trimmed = s.replace(/^[ \t\r\n]+/, '');
+  if (/^[=+\-@\t\r]/.test(s) || /^[=+\-@]/.test(trimmed)) s = `'${s}`;
   if (/[",\n\r]/.test(s) || s.startsWith("'")) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
@@ -68,6 +69,94 @@ function stripSecrets(value) {
   for (const [key, item] of Object.entries(value)) {
     if (SECRET_KEY_RE.test(key)) continue;
     out[key] = stripSecrets(item);
+  }
+  return out;
+}
+
+const SUMMARY_KEYS = [
+  'from',
+  'to',
+  'spend_atomic',
+  'payments',
+  'vendors_paid',
+  'receipts',
+  'receipts_verified',
+  'verified_percent',
+  'payees_distinct',
+  'payees_unlabeled',
+  'payees_new',
+  'payees_repeat',
+  'owed_count',
+  'owed_atomic',
+  'owed_amount_unavailable_count',
+  'blocked_count',
+];
+const TOP_PAYEE_KEYS = ['payee', 'spend_atomic', 'payments', 'nano_payments'];
+const COVERAGE_KEYS = [
+  'schema',
+  'payload_version',
+  'book_id',
+  'enumerated_count',
+  'universe_count',
+  'enumerated_hash',
+  'universe_hash',
+  'complete',
+  'truncated',
+  'empty_reason',
+  'omitted_by_policy_count',
+  'filtered_out_count',
+  'proves',
+  'does_not_prove',
+];
+const COVERAGE_SCOPE_KEYS = ['book_id', 'from', 'to', 'limit'];
+const COVERAGE_FILTER_KEYS = ['evidence', 'intent_id'];
+const ISSUER_SIGNATURE_KEYS = ['alg', 'jws', 'kid', 'payload_version'];
+
+function secretString(value) {
+  return typeof value === 'string' && (value.includes('token=') || value.includes('session=') || value.includes('Bearer '));
+}
+
+function safeScalar(value) {
+  if (value == null) return value;
+  if (typeof value === 'string') return secretString(value) ? null : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  return null;
+}
+
+function pickAllowed(source, keys) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const out = {};
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+    const item = source[key];
+    if (Array.isArray(item) || (item && typeof item === 'object')) continue;
+    const safe = safeScalar(item);
+    if (safe !== null || item == null) out[key] = safe;
+  }
+  return out;
+}
+
+function allowSummary(summary) {
+  const out = pickAllowed(summary, SUMMARY_KEYS);
+  if (!out) return null;
+  if (Array.isArray(summary.top_payees)) {
+    out.top_payees = summary.top_payees.map((row) => pickAllowed(row, TOP_PAYEE_KEYS)).filter(Boolean);
+  }
+  return out;
+}
+
+function allowCoverage(coverage) {
+  const out = pickAllowed(coverage, COVERAGE_KEYS);
+  if (!out) return null;
+  if (coverage.scope && typeof coverage.scope === 'object' && !Array.isArray(coverage.scope)) {
+    const scope = pickAllowed(coverage.scope, COVERAGE_SCOPE_KEYS) || {};
+    if (coverage.scope.filters && typeof coverage.scope.filters === 'object') {
+      scope.filters = pickAllowed(coverage.scope.filters, COVERAGE_FILTER_KEYS);
+    }
+    out.scope = scope;
+  }
+  if (coverage.issuer_signature && typeof coverage.issuer_signature === 'object') {
+    out.issuer_signature = pickAllowed(coverage.issuer_signature, ISSUER_SIGNATURE_KEYS);
   }
   return out;
 }
@@ -115,10 +204,13 @@ function packCoverageNote(book) {
   const entries = Array.isArray(book?.entries) ? book.entries : [];
   const coverage = book?.coverage;
   const universe = coverage && typeof coverage === 'object' ? coverage.universe_count : null;
+  const listed = entries.length;
+  const rowWord = listed === 1 ? 'row' : 'rows';
   if (typeof universe === 'number' && Number.isInteger(universe)) {
-    return `This pack lists ${entries.length} of ${universe} rows. It is not the full week.`;
+    const totalWord = universe === 1 ? 'row' : 'rows';
+    return `This pack lists ${listed} of ${universe} ${totalWord}. It is not the full week.`;
   }
-  return `This pack lists ${entries.length} rows. The week count is unavailable, so this is not the full week.`;
+  return `This pack lists ${listed} ${rowWord}. The week count is unavailable, so this is not the full week.`;
 }
 
 function rowPayee(row) {
@@ -127,16 +219,18 @@ function rowPayee(row) {
   return '';
 }
 
-export function weeklySpendCsv(entries, apiHost) {
+export function weeklySpendCsv(entries, apiHost, book = null) {
   const header = ['time', 'trust', 'payee', 'call', 'amount', 'rail', 'receipt_url'];
-  const lines = [header.join(',')];
+  const lines = [];
+  if (book && bookWeekIsPartial(book)) lines.push(`# ${packCoverageNote(book)}`);
+  lines.push(header.join(','));
   for (const row of Array.isArray(entries) ? entries : []) {
     const evidence = evidenceOf(row);
     const cells = [
       row?.collected_at || '',
       humanTrustLabel(evidence),
       rowPayee(row),
-      row?.route?.model || row?.task_id || '',
+      row?.route?.model || '',
       rowAmount(row),
       rowRail(row),
       row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '',
@@ -152,8 +246,8 @@ export function bookAuditJson(book, { apiHost } = {}) {
   return `${JSON.stringify({
     schema: 'chit402.accountant_pack.v1',
     agent_id: clean.agent_id ?? null,
-    summary: clean.summary ?? null,
-    coverage: clean.coverage ?? null,
+    summary: allowSummary(clean.summary),
+    coverage: allowCoverage(clean.coverage),
     rows: entries.map((row) => ({
       task_id: row?.task_id ?? null,
       collected_at: row?.collected_at ?? null,
@@ -377,7 +471,7 @@ export function readZipEntries(zipBytes) {
 
 export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [] } = {}) {
   const files = [
-    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost) },
+    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost, book) },
     { name: 'book-audit.json', data: bookAuditJson(book, { apiHost }) },
     { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost }) },
     { name: 'README.txt', data: accountantReadme(book) },

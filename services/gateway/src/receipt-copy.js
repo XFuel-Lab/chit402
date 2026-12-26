@@ -18,8 +18,10 @@ export const RECEIPT_COPY_JS = `(function () {
     ta.style.top = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand('copy') === true; } catch (e) { copied = false; }
     document.body.removeChild(ta);
+    return copied;
   }
   function markCopied(btn) {
     btn.textContent = 'Copied!';
@@ -34,13 +36,11 @@ export const RECEIPT_COPY_JS = `(function () {
       navigator.clipboard.writeText(url).then(function () {
         markCopied(btn);
       }, function () {
-        fallbackCopy(url);
-        markCopied(btn);
+        if (fallbackCopy(url)) markCopied(btn);
       });
       return;
     }
-    fallbackCopy(url);
-    markCopied(btn);
+    if (fallbackCopy(url)) markCopied(btn);
   }
   document.addEventListener('click', function (event) {
     var btn = event.target && event.target.closest ? event.target.closest('[data-copy-url]') : null;
