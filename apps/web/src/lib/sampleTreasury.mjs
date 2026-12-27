@@ -275,6 +275,7 @@ export function isVerifiedRow(row) {
 }
 
 export function isPendingRow(row) {
+  if (!row) return false;
   if (isVerifiedRow(row)) return false;
   const evidence = rowEvidence(row);
   return evidence === 'UNVERIFIED'
@@ -299,6 +300,23 @@ export function rowHidesAmount(row) {
 
 export function rowHidesReceipt(row) {
   return rowEvidence(row) === BOOK_EVIDENCE.POLICY_BLOCKED;
+}
+
+export function proofDetailsForRow(row) {
+  if (!row || typeof row !== 'object') return row ?? null;
+  if (!rowHidesAmount(row)) return row;
+  const copy = { ...row };
+  if (copy.payment && typeof copy.payment === 'object') {
+    copy.payment = { ...copy.payment, amount: null };
+  }
+  if (Object.prototype.hasOwnProperty.call(copy, 'amount')) copy.amount = null;
+  for (const field of ['lineage', 'hops', 'delegation']) {
+    if (!Array.isArray(copy[field])) continue;
+    copy[field] = copy[field].map((hop) => (
+      hop && typeof hop === 'object' ? { ...hop, amount: null } : hop
+    ));
+  }
+  return copy;
 }
 
 export function sumSpendAtomic(entries) {
@@ -381,6 +399,7 @@ export function sparklineBuckets(entries, preset, now = Date.now(), buckets = 7)
   const span = Math.max(1, now - fromMs);
   const values = Array.from({ length: count }, () => 0n);
   for (const row of Array.isArray(entries) ? entries : []) {
+    if (rowHidesAmount(row)) continue;
     const ts = Date.parse(row?.collected_at || '');
     if (!Number.isFinite(ts) || ts < fromMs || ts > now) continue;
     const idx = Math.min(count - 1, Math.floor(((ts - fromMs) / span) * count));

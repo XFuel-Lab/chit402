@@ -44,11 +44,13 @@ import BookDetailDrawer from '../components/BookDetailDrawer';
 import BookAgentTree from '../components/BookAgentTree';
 import BookActionBar from '../components/BookActionBar';
 import {
+  BOOK_SESSION_EVENT,
   clearBookCredentials,
   loadBookCredentials,
   resolveBookCredentials,
   saveBookCredentials,
 } from '../lib/bookStorage';
+import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
 import { BOOK_OPEN_COPY, isWeeklyBookView } from '../lib/weeklyBook.mjs';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
@@ -58,6 +60,7 @@ import {
   nextPolicyGeneration,
   pauseFailureMessage,
   shouldApplyPolicyLoad,
+  shouldApplyPolicyRead,
 } from '../lib/bookPolicyControl.mjs';
 import {
   SAMPLE_AGENTS,
@@ -165,14 +168,14 @@ export default function Book() {
   return (
     <>
       <div hidden={weekly} aria-hidden={weekly}>
-        <PrincipalBook />
+        <PrincipalBook active={!weekly} />
       </div>
       {weekly ? <WeeklyBook /> : null}
     </>
   );
 }
 
-function PrincipalBook() {
+function PrincipalBook({ active }: { active: boolean }) {
   const config = getHostConfig();
   const productName = config.name;
   const apiHost = getApiHost();
@@ -213,17 +216,27 @@ function PrincipalBook() {
   windowPresetRef.current = windowPreset;
   const sampleNow = useMemo(() => Date.now(), []);
   const tab = tabFromView(searchParams.get('view'));
+  const [sessionEpoch, setSessionEpoch] = useState(0);
 
   useEffect(() => {
+    if (!active) return;
     document.title = `Principal book spend dashboard | ${productName}`;
-  }, [productName]);
+  }, [active, productName]);
 
-  const policyGen = useRef(0);
+  useEffect(() => {
+    const sync = () => setSessionEpoch((value) => value + 1);
+    window.addEventListener(BOOK_SESSION_EVENT, sync);
+    return () => window.removeEventListener(BOOK_SESSION_EVENT, sync);
+  }, []);
+
+  const policyReadGen = useRef(0);
+  const policyWriteGen = useRef(0);
   const loadPolicy = useCallback(async (agentId: number, session: string) => {
-    const gen = nextPolicyGeneration(policyGen.current);
-    policyGen.current = gen;
+    const readGen = nextPolicyGeneration(policyReadGen.current);
+    policyReadGen.current = readGen;
+    const writeGen = policyWriteGen.current;
     const result = await fetchBookPolicy(apiV1, { agentId, session });
-    if (!shouldApplyPolicyLoad(policyGen.current, gen)) return;
+    if (!shouldApplyPolicyRead(policyReadGen.current, readGen, policyWriteGen.current, writeGen)) return;
     if (!result.ok) return;
     const p = result.data.policy;
     setPolicy(p);
@@ -255,9 +268,32 @@ function PrincipalBook() {
     const id = Number(resolved.agentId.trim());
     const session = resolved.session.trim();
     const loadKey = `${id}:${session}`;
-    if (Number.isInteger(id) && id >= 1 && session && autoLoadKeyRef.current !== loadKey) {
+    if (!resolved.agentId.trim() || !session) {
+      if (autoLoadKeyRef.current) {
+        autoLoadKeyRef.current = null;
+        loadGen.current += 1;
+        setBook(null);
+        setLoadState('idle');
+        setFetchError(null);
+        setPolicy(null);
+        setKillSwitch(false);
+        setSelectedRow(null);
+        setAgentIdInput('');
+        setSessionInput('');
+      }
+      return;
+    }
+    if (!bookCredentialsReady(resolved.agentId, session)) {
+      setLoadState('idle');
+      setBook(null);
+      setFetchError(null);
+      setCredentialHint('Enter a valid agent ID from your first paid call.');
+      return;
+    }
+    if (autoLoadKeyRef.current !== loadKey) {
       autoLoadKeyRef.current = loadKey;
       void (async () => {
+        const gen = ++loadGen.current;
         setLoadState('loading');
         setFetchError(null);
         setCredentialHint(null);
@@ -269,10 +305,12 @@ function PrincipalBook() {
           from: range.from,
           to: range.to,
         });
+        if (gen !== loadGen.current) return;
         if (!result.ok) {
           setBook(null);
           setFetchError(result.error);
           setLoadState('error');
+          setSignInOpen(true);
           return;
         }
         saveBookCredentials({ agentId: String(id), session });
@@ -286,7 +324,7 @@ function PrincipalBook() {
         void loadPolicy(id, session);
       })();
     }
-  }, [apiV1, loadPolicy, searchParams, setSearchParams]);
+  }, [apiV1, loadPolicy, searchParams, sessionEpoch, setSearchParams]);
 
   const loadGen = useRef(0);
   const loadBook = useCallback(async (opts?: { budget?: string | null; quiet?: boolean }) => {
@@ -499,7 +537,8 @@ function PrincipalBook() {
       }
       setPolicy(result.data.policy);
       if (u.type === 'kill_switch') {
-        policyGen.current = nextPolicyGeneration(policyGen.current);
+        policyWriteGen.current = nextPolicyGeneration(policyWriteGen.current);
+        policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
         setKillSwitch(!!result.data.policy?.kill_switch);
       }
     }
@@ -548,9 +587,8 @@ function PrincipalBook() {
     setExportMessage(format === 'csv' ? 'CSV downloaded.' : 'JSON audit pack downloaded.');
   };
 
-  const hasCredentials = Boolean(agentIdInput.trim() && sessionInput.trim());
   const liveReady = loadState === 'ready' && book != null;
-  const liveLoading = hasCredentials && (loadState === 'loading' || loadState === 'idle');
+  const liveLoading = bookCredentialsReady(agentIdInput, sessionInput) && (loadState === 'loading' || loadState === 'idle');
   useEffect(() => {
     if (!liveReady) setLoadedPreset(windowPreset);
   }, [liveReady, windowPreset]);
@@ -559,7 +597,7 @@ function PrincipalBook() {
     && (book.coverage?.filtered_out_count ?? 0) === 0
     && (book.totals?.count ?? 0) === 0;
   const liveEmpty = liveReady && book.entries.length === 0;
-  const sampleMode = (!liveReady && !liveLoading) || (liveBookEmpty && showSampleOnEmpty);
+  const sampleMode = loadState !== 'error' && ((!liveReady && !liveLoading) || (liveBookEmpty && showSampleOnEmpty));
   const sampleRows = useMemo(() => sampleTreasuryEntries(sampleNow), [sampleNow]);
   const liveRows = useMemo(
     () => (book ? liveEntriesToTreasuryRows(book.entries, book.agent_id) : []),
@@ -716,8 +754,10 @@ function PrincipalBook() {
             setApprovalTtlDraft('');
             setBudgetDraft('');
             setPolicyMessage(null);
-            policyGen.current = nextPolicyGeneration(policyGen.current);
+            policyWriteGen.current = nextPolicyGeneration(policyWriteGen.current);
+            policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
             autoLoadKeyRef.current = null;
+            loadGen.current += 1;
           }}
           showSampleToggle={liveBookEmpty}
           sampleOn={showSampleOnEmpty}
@@ -747,6 +787,9 @@ function PrincipalBook() {
           onClose={() => {
             setSignInOpen(false);
             if (loadState === 'error') {
+              clearBookCredentials();
+              autoLoadKeyRef.current = null;
+              loadGen.current += 1;
               setFetchError(null);
               setLoadState('idle');
               setAgentIdInput('');
@@ -788,6 +831,10 @@ function PrincipalBook() {
             </p>
           </section>
         )}
+
+        {credentialHint && !signInOpen ? (
+          <p className="book-empty-teach" role="alert">{credentialHint}</p>
+        ) : null}
 
         {loadState === 'loading' && (
           <p className="book-empty-teach">Loading your live book.</p>
@@ -844,10 +891,11 @@ function PrincipalBook() {
               const session = sessionInput.trim();
               if (!Number.isInteger(agentId) || agentId < 1 || !session) return;
               const previous = killSwitch;
-              const pauseGen = nextPolicyGeneration(policyGen.current);
-              policyGen.current = pauseGen;
+              const pauseGen = nextPolicyGeneration(policyWriteGen.current);
+              policyWriteGen.current = pauseGen;
+              policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
               void setBookPolicy(apiV1, { agentId, session, policyType: 'kill_switch', value: paused }).then((result) => {
-                if (!shouldApplyPolicyLoad(policyGen.current, pauseGen)) return;
+                if (!shouldApplyPolicyLoad(policyWriteGen.current, pauseGen)) return;
                 const next = killSwitchAfterPause({ previous, requested: paused, ok: result.ok });
                 setKillSwitch(next);
                 if (!result.ok) {
@@ -856,8 +904,9 @@ function PrincipalBook() {
                 }
                 setPolicy(result.data.policy);
                 setPolicyMessage(null);
+                policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
               }).catch(() => {
-                if (!shouldApplyPolicyLoad(policyGen.current, pauseGen)) return;
+                if (!shouldApplyPolicyLoad(policyWriteGen.current, pauseGen)) return;
                 setKillSwitch(previous);
                 setPolicyMessage(pauseFailureMessage(''));
               });

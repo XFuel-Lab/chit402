@@ -65,6 +65,7 @@ function makeNode(partial) {
     verified: partial.verified ?? null,
     status: partial.status || null,
     taskId: partial.taskId || null,
+    amountHidden: partial.amountHidden === true,
     children: [],
   };
 }
@@ -83,7 +84,8 @@ function ensureChild(node, partial) {
 }
 
 function attachLeaf(parent, row) {
-  const amount = rowHidesAmount(row) ? '0' : payableAmount(row).toString();
+  const hidden = rowHidesAmount(row);
+  const amount = hidden ? '0' : payableAmount(row).toString();
   const leaf = makeNode({
     id: `task:${row.task_id}`,
     kind: 'call',
@@ -92,6 +94,7 @@ function attachLeaf(parent, row) {
     verified: spendStatusLabel(row) === 'Verified',
     status: spendStatusLabel(row),
     taskId: row.task_id,
+    amountHidden: hidden,
   });
   leaf.spendAtomic = amount;
   parent.children.push(leaf);
@@ -122,6 +125,25 @@ function hasLineage(rows) {
 
 function hopId(hop, index) {
   return text(hop?.agent_id || hop?.id || hop?.name) || `hop-${index}`;
+}
+
+function cyclicAgentIds(agents, parentOf) {
+  const cyclic = new Set();
+  for (const id of agents.keys()) {
+    const path = [];
+    const index = new Map();
+    let cur = id;
+    while (cur && parentOf.has(cur)) {
+      if (index.has(cur)) {
+        for (let i = index.get(cur); i < path.length; i += 1) cyclic.add(path[i]);
+        break;
+      }
+      index.set(cur, path.length);
+      path.push(cur);
+      cur = parentOf.get(cur);
+    }
+  }
+  return cyclic;
 }
 
 function buildFromLineage(rows, rootName, rootCap) {
@@ -194,14 +216,18 @@ function buildFromLineage(rows, rootName, rootCap) {
     }
   }
 
+  const cyclic = cyclicAgentIds(agents, parentOf);
   for (const [id, node] of agents) {
     const parentId = parentOf.get(id);
-    if (parentId && agents.get(parentId) && parentId !== id) {
+    if (!cyclic.has(id) && parentId && agents.get(parentId) && parentId !== id) {
       const parent = agents.get(parentId);
       if (!findChild(parent, node.id)) parent.children.push(node);
     } else if (!findTreeNode(root, node.id)) {
       root.children.push(node);
     }
+  }
+  for (const [id, node] of agents) {
+    if (!findTreeNode(root, node.id)) root.children.push(node);
   }
 
   for (const row of rows) {

@@ -1,5 +1,14 @@
 const AGENT_KEY = 'chit402-book-agent-id';
 const SESSION_KEY = 'chit402-book-session';
+export const BOOK_SESSION_EVENT = 'chit402-book-session';
+
+function notifyBookSession(): void {
+  try {
+    window.dispatchEvent(new Event(BOOK_SESSION_EVENT));
+  } catch {
+    /* non-browser */
+  }
+}
 
 import { resolveBookCredentials as resolveBookCredentialsCore } from './bookStorageCore.mjs';
 
@@ -34,6 +43,7 @@ export function saveBookCredentials(creds: BookCredentials): void {
   } catch {
     /* private mode / quota */
   }
+  notifyBookSession();
 }
 
 export function clearBookCredentials(): void {
@@ -43,4 +53,5 @@ export function clearBookCredentials(): void {
   } catch {
     /* ignore */
   }
+  notifyBookSession();
 }

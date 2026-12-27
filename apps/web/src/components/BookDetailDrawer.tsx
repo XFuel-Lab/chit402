@@ -3,6 +3,7 @@ import {
   compactWhen,
   formatSpendUsd,
   railLabel,
+  proofDetailsForRow,
   rowHidesAmount,
   rowHidesReceipt,
   spendStatusLabel,
@@ -105,7 +106,7 @@ export default function BookDetailDrawer({
           <summary>Proof details</summary>
           <p>Receipt ID: {row.task_id}</p>
           <p>Payment ref: {row.payment?.ref || 'None'}</p>
-          <pre>{JSON.stringify(row, null, 2)}</pre>
+          <pre>{JSON.stringify(proofDetailsForRow(row), null, 2)}</pre>
         </details>
       </aside>
     </div>

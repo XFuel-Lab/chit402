@@ -25,6 +25,7 @@ import {
   payableAmount,
   periodPresetFromLabel,
   periodWindow,
+  proofDetailsForRow,
   railLabel,
   railsInEntries,
   remainingAtomic,
@@ -55,8 +56,11 @@ import {
   nextPolicyGeneration,
   pauseFailureMessage,
   shouldApplyPolicyLoad,
+  shouldApplyPolicyRead,
 } from '../src/lib/bookPolicyControl.mjs';
+import { bookAuditJson, receiptShareUrl } from '../src/lib/accountantPack.mjs';
 import { retainBookSearch } from '../src/lib/weeklyBook.mjs';
+import { bookCredentialsReady } from '../src/lib/bookStorageCore.mjs';
 
 const PUBLIC_RECEIPT_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
@@ -454,7 +458,7 @@ test('sample period windows, caps, and spend totals use exact values', () => {
   assert.equal(railLabel('eip155:8453'), 'Base');
   assert.equal(periodPresetFromLabel('24h'), '24h');
   assert.equal(periodPresetFromLabel('Today'), '24h');
-  assert.deepEqual(sparklineBuckets(rows, '7d', NOW, 7).map((bar) => bar.atomic), ['0', '0', '8600000', '0', '6400000', '12500000', '6004000']);
+  assert.deepEqual(sparklineBuckets(rows, '7d', NOW, 7).map((bar) => bar.atomic), ['0', '0', '8600000', '0', '0', '12500000', '6004000']);
   assert.deepEqual(sparklineBuckets([], '7d', NOW, 3).map((bar) => bar.height), [0, 0, 0]);
   assert.deepEqual(applySampleAgentState(null, { id: 'agent-a', paused: true }), []);
   assert.equal(applySampleAgentState(SAMPLE_AGENTS, { id: 'missing', paused: true })[0].paused, false);
@@ -616,7 +620,7 @@ test('policy guards and book source keep pause, sign-in, and sample invariants',
   assert.equal(kept.get('foo'), null);
   assert.equal(kept.get('session'), null);
   const book = read('src/pages/Book.tsx');
-  assert.match(book, /sampleMode = \(!liveReady && !liveLoading\) \|\| \(liveBookEmpty && showSampleOnEmpty\)/);
+  assert.match(book, /sampleMode = loadState !== 'error' && \(\(!liveReady && !liveLoading\) \|\| \(liveBookEmpty && showSampleOnEmpty\)\)/);
   assert.match(book, /showSampleToggle=\{liveBookEmpty\}/);
   assert.match(book, /sampleAgentRollup\(sampleAgents, sampleRows\)/);
   assert.match(book, /downloadDisabled=\{liveLoading\}/);
@@ -821,4 +825,281 @@ test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
   assert.match(weekly, /const next = allowedBookSearch\(searchParams\);/);
   assert.equal(retainBookSearch('view=weekly&session=secret').get('view'), 'weekly');
   assert.equal(retainBookSearch('view=weekly&session=secret').get('session'), null);
+});
+
+test('hidden spend stays out of the sparkline and proof details', () => {
+  const hidden = {
+    task_id: 'hidden-1',
+    evidence: 'UNVERIFIED',
+    collected_at: new Date(NOW).toISOString(),
+    payment: { amount: '6400000', rail: 'stripe' },
+    lineage: [{ agent_id: 'agent-c', amount: '6400000' }],
+  };
+  const visible = {
+    task_id: 'visible-1',
+    evidence: 'collected',
+    collected_at: new Date(NOW).toISOString(),
+    payment: { amount: '2000', rail: 'base' },
+  };
+  const zero = {
+    task_id: 'zero-1',
+    evidence: 'collected',
+    collected_at: new Date(NOW).toISOString(),
+    payment: { amount: '0', rail: 'base' },
+  };
+  assert.equal(sparklineBuckets([hidden, visible], '7d', NOW, 1)[0].atomic, '2000');
+  assert.equal(sumSpendAtomic([hidden, visible]), '2000');
+  const proof = proofDetailsForRow(hidden);
+  assert.equal(proof.payment.amount, null);
+  assert.equal(proof.lineage[0].amount, null);
+  assert.equal(proofDetailsForRow(visible).payment.amount, '2000');
+  const tree = buildAgentTree([hidden, zero], { forceFlat: true });
+  assert.equal(findTreeNode(tree, 'task:hidden-1').amountHidden, true);
+  assert.equal(findTreeNode(tree, 'task:hidden-1').spendAtomic, '0');
+  assert.equal(findTreeNode(tree, 'task:zero-1').amountHidden, false);
+  assert.equal(findTreeNode(tree, 'task:zero-1').spendAtomic, '0');
+  const drawer = read('src/components/BookDetailDrawer.tsx');
+  assert.match(drawer, /proofDetailsForRow\(row\)/);
+  const treeView = read('src/components/BookAgentTree.tsx');
+  assert.match(treeView, /node\.amountHidden/);
+  assert.doesNotMatch(treeView, /spendAtomic === '0'/);
+});
+
+test('cyclic lineage stays reachable from the root without dropping spend', () => {
+  const tree = buildAgentTree([
+    {
+      task_id: 'cycle-a',
+      agent_id: 'agent-a',
+      parent_agent_id: 'agent-b',
+      evidence: 'collected',
+      payment: { amount: '100', rail: 'base' },
+    },
+    {
+      task_id: 'cycle-b',
+      agent_id: 'agent-b',
+      parent_agent_id: 'agent-a',
+      evidence: 'collected',
+      payment: { amount: '40', rail: 'solana' },
+    },
+  ]);
+  assert.equal(findTreeNode(tree, 'agent:agent-a') != null, true);
+  assert.equal(findTreeNode(tree, 'agent:agent-b') != null, true);
+  assert.equal(findTreeNode(tree, 'task:cycle-a') != null, true);
+  assert.equal(findTreeNode(tree, 'task:cycle-b') != null, true);
+  assert.equal(uniqueCallSpendAtomic(tree), '140');
+  assert.equal(tree.spendAtomic, '140');
+});
+
+test('book load guards reject bad credentials and ignore a stale auto-load', () => {
+  assert.equal(bookCredentialsReady('12', 'session'), true);
+  assert.equal(bookCredentialsReady('abc', 'session'), false);
+  assert.equal(bookCredentialsReady('1.5', 'session'), false);
+  assert.equal(bookCredentialsReady('0', 'session'), false);
+  assert.equal(bookCredentialsReady('12', ''), false);
+  const book = read('src/pages/Book.tsx');
+  assert.match(book, /bookCredentialsReady\(agentIdInput, sessionInput\)/);
+  assert.match(book, /loadState !== 'error'/);
+  assert.match(book, /if \(gen !== loadGen\.current\) return;/);
+  assert.match(book, /setSignInOpen\(true\)/);
+  assert.match(book, /BOOK_SESSION_EVENT/);
+  assert.match(book, /active=\{!weekly\}/);
+  assert.match(book, /shouldApplyPolicyRead/);
+  assert.match(book, /policyWriteGen/);
+  assert.doesNotMatch(book, /policyGen/);
+  const weekly = read('src/components/WeeklyBook.tsx');
+  assert.match(weekly, /clearBookCredentials\(\)/);
+  const storage = read('src/lib/bookStorage.ts');
+  assert.match(storage, /chit402-book-session/);
+  const treeView = read('src/components/BookAgentTree.tsx');
+  assert.match(treeView, /node\.kind === 'call' && node\.taskId/);
+  assert.doesNotMatch(treeView, /firstTaskId/);
+});
+
+test('mutation survivors stay pinned by strict assertions', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(isPendingRow(null), false);
+  assert.equal(isPendingRow(undefined), false);
+  assert.equal(isPendingRow({ evidence: 'UNVERIFIED' }), true);
+
+  const insideAll = {
+    task_id: 'all-in',
+    evidence: 'collected',
+    collected_at: new Date(NOW - 20 * day).toISOString(),
+    payment: { amount: '5' },
+  };
+  const outsideAll = {
+    task_id: 'all-out',
+    evidence: 'collected',
+    collected_at: new Date(NOW - 31 * day).toISOString(),
+    payment: { amount: '9' },
+  };
+  assert.deepEqual(sparklineBuckets([insideAll], 'all', NOW, 1).map((bar) => bar.atomic), ['5']);
+  assert.deepEqual(sparklineBuckets([outsideAll], 'all', NOW, 1).map((bar) => bar.atomic), ['0']);
+  assert.deepEqual(sparklineBuckets([insideAll], '7d', NOW, 1).map((bar) => bar.atomic), ['0']);
+
+  const fromMs = NOW - 7 * day;
+  const before = {
+    evidence: 'collected',
+    collected_at: new Date(fromMs - 1).toISOString(),
+    payment: { amount: '11' },
+  };
+  const after = {
+    evidence: 'collected',
+    collected_at: new Date(NOW + 1).toISOString(),
+    payment: { amount: '13' },
+  };
+  const edge = {
+    evidence: 'collected',
+    collected_at: new Date(fromMs).toISOString(),
+    payment: { amount: '17' },
+  };
+  assert.deepEqual(sparklineBuckets([before, after, edge], '7d', NOW, 2).map((bar) => bar.atomic), ['17', '0']);
+
+  const untouched = applySampleAgentState(SAMPLE_AGENTS, null);
+  assert.equal(untouched[0].capAtomic, SAMPLE_AGENTS[0].capAtomic);
+  assert.equal(untouched[0].paused, SAMPLE_AGENTS[0].paused);
+  assert.equal(applySampleAgentState(SAMPLE_AGENTS, { paused: true })[0].paused, SAMPLE_AGENTS[0].paused);
+  assert.deepEqual(applySampleAgentState(null, null), []);
+
+  const hiddenPending = sampleAccountantBook([
+    { task_id: 'paid', evidence: 'collected', payment: { amount: '100' }, payee: 'A' },
+    { task_id: 'pending-hidden', evidence: 'UNVERIFIED', payment: { amount: '50' }, payee: 'B' },
+  ], NOW);
+  const shownPending = sampleAccountantBook([
+    { task_id: 'paid', evidence: 'collected', payment: { amount: '100' }, payee: 'A' },
+    { task_id: 'pending-shown', evidence: 'RECORDED_BY_SETTLE', payment: { amount: '50' }, payee: 'B' },
+  ], NOW);
+  assert.equal(hiddenPending.summary.spend_atomic, '100');
+  assert.equal(shownPending.summary.spend_atomic, '150');
+
+  const malformed = buildAgentTree([{
+    task_id: 'malformed',
+    agent_id: 'solo',
+    evidence: 'collected',
+    payment: { amount: '4' },
+    lineage: 'not-an-array',
+    hops: { agent_id: 'nope' },
+    parent_agent_id: 12,
+  }]);
+  assert.equal(findTreeNode(malformed, 'agent:solo') != null, true);
+  assert.equal(findTreeNode(malformed, 'agent:12') != null, true);
+  assert.equal(findTreeNode(malformed, 'agent:12').children.some((child) => child.id === 'agent:solo'), true);
+
+  const missingParent = buildAgentTree([{
+    task_id: 'root-child',
+    agent_id: 'solo',
+    evidence: 'collected',
+    payment: { amount: '4' },
+    parent_agent_id: '',
+  }]);
+  assert.equal(missingParent.children.some((child) => child.id === 'agent:solo'), true);
+  const cycle = buildAgentTree([
+    { task_id: 'c1', agent_id: 'left', parent_agent_id: 'right', evidence: 'collected', payment: { amount: '2' } },
+    { task_id: 'c2', agent_id: 'right', parent_agent_id: 'left', evidence: 'collected', payment: { amount: '3' } },
+  ]);
+  assert.equal(cycle.children.some((child) => child.id === 'agent:left'), true);
+  assert.equal(cycle.children.some((child) => child.id === 'agent:right'), true);
+  assert.equal(uniqueCallSpendAtomic(cycle), '5');
+
+  const flat = buildAgentTree([{
+    task_id: 'flat-1',
+    evidence: 'collected',
+    payment: { amount: '8' },
+  }], { forceFlat: true });
+  assert.equal(flat.children[0].id, 'agent:agent');
+  const flatNamed = buildAgentTree([{
+    task_id: 'flat-2',
+    evidence: 'collected',
+    payment: { amount: '8' },
+  }], { forceFlat: true, agentId: 42 });
+  assert.equal(flatNamed.children[0].name, 'Agent 42');
+
+  const deep = buildAgentTree([{
+    task_id: 'deep-call',
+    evidence: 'collected',
+    payment: { amount: '1' },
+    lineage: [
+      { agent_id: 'coord', name: 'Coord' },
+      { agent_id: 'spec', name: 'Spec' },
+    ],
+  }]);
+  const depths = Object.fromEntries(flattenAgentTree(deep).map((node) => [node.id, node.depth]));
+  assert.equal(depths['root-budget'], 0);
+  assert.equal(depths['agent:coord'], 1);
+  assert.equal(depths['agent:spec'], 2);
+  assert.equal(depths['task:deep-call'], 3);
+
+  const directed = buildAgentTree([{
+    task_id: 'dir-1',
+    agent_id: 'child',
+    parent_agent_id: 'parent',
+    evidence: 'collected',
+    payment: { amount: '6' },
+  }]);
+  const parentNode = findTreeNode(directed, 'agent:parent');
+  const childNode = findTreeNode(directed, 'agent:child');
+  assert.equal(parentNode.children.some((child) => child.id === 'agent:child'), true);
+  assert.equal(childNode.children.some((child) => child.id === 'agent:parent'), false);
+  assert.equal(directed.children.some((child) => child.id === 'agent:child'), false);
+
+  const livePack = JSON.parse(bookAuditJson({
+    entries: [{ task_id: 'live-task-1', payment: { amount: '1' } }],
+  }, { apiHost: 'https://api.example.test' }));
+  assert.equal(livePack.rows[0].receipt_url, receiptShareUrl('live-task-1', 'https://api.example.test'));
+  assert.equal(livePack.rows[0].receipt_url, 'https://api.example.test/receipt/live-task-1');
+
+  const hiddenRow = {
+    task_id: 'hide-me',
+    evidence: 'policy_blocked',
+    collected_at: new Date(NOW).toISOString(),
+    payment: { amount: '77', rail: 'base' },
+    amount: '77',
+  };
+  assert.deepEqual(sparklineBuckets([hiddenRow], '7d', NOW, 1).map((bar) => bar.atomic), ['0']);
+  const redacted = proofDetailsForRow(hiddenRow);
+  assert.equal(redacted.payment.amount, null);
+  assert.equal(redacted.amount, null);
+  assert.equal(shouldApplyPolicyRead(2, 2, 4, 4), true);
+  assert.equal(shouldApplyPolicyRead(3, 2, 4, 4), false);
+  assert.equal(shouldApplyPolicyRead(2, 2, 5, 4), false);
+
+  assert.equal(proofDetailsForRow(null), null);
+  assert.equal(proofDetailsForRow('row'), 'row');
+  const nullPayment = proofDetailsForRow({ evidence: 'UNVERIFIED', payment: null, lineage: ['keep', { amount: '9' }] });
+  assert.equal(nullPayment.payment, null);
+  assert.equal(nullPayment.lineage[0], 'keep');
+  assert.equal(nullPayment.lineage[1].amount, null);
+
+  assert.equal(buildAgentTree([]).name, 'Root Budget');
+  assert.equal(buildAgentTree([], { rootName: '' }).name, 'Root Budget');
+  const named = buildAgentTree([{
+    task_id: 'named',
+    agentName: 'Named agent',
+    evidence: 'collected',
+    payment: { amount: '2', rail: 'base' },
+  }], { forceFlat: true });
+  assert.equal(named.children[0].name, 'Named agent');
+  const twice = buildAgentTree([
+    { task_id: 'same-a', agent_id: 'solo', evidence: 'collected', payment: { amount: '1' } },
+    { task_id: 'same-b', agent_id: 'solo', evidence: 'collected', payment: { amount: '2' } },
+  ], { forceFlat: true });
+  assert.equal(twice.children.length, 1);
+  assert.equal(twice.children[0].children.length, 2);
+
+  const pendingLine = lineageForRow({
+    task_id: 'pend-line',
+    evidence: 'UNVERIFIED',
+    payment: { amount: '3' },
+    lineage: [{ agent_id: 'coord', name: 'Coord', verified: true }],
+  });
+  assert.equal(pendingLine[0].verified, false);
+  assert.equal(pendingLine[0].rail, null);
+  const firstHop = buildAgentTree([{
+    task_id: 'hop0',
+    evidence: 'collected',
+    payment: { amount: '1' },
+    lineage: [{ agent_id: 'only', name: 'Only' }],
+  }]);
+  assert.equal(firstHop.children.some((child) => child.id === 'agent:only'), true);
+  assert.equal(findTreeNode(firstHop, 'agent:undefined'), null);
 });

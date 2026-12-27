@@ -62,6 +62,7 @@ export function isPendingRow(row: TreasuryRow | null | undefined): boolean;
 export function spendStatusLabel(row: TreasuryRow | null | undefined): string;
 export function rowHidesAmount(row: TreasuryRow | null | undefined): boolean;
 export function rowHidesReceipt(row: TreasuryRow | null | undefined): boolean;
+export function proofDetailsForRow(row: TreasuryRow | null | undefined): TreasuryRow | null;
 export function sumSpendAtomic(entries: TreasuryRow[]): string;
 export function verifiedCoverage(entries: TreasuryRow[]): {
   receipts: number;

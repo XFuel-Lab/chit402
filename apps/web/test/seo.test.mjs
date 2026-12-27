@@ -361,8 +361,8 @@ test('Book principal dashboard v1 wires live API beats', () => {
   assert.match(book, /bookExportBounds\(windowed, windowPreset\)/, 'Export bounds follow the windowed flag');
   assert.equal(
     (book.match(/const gen = \+\+loadGen\.current/g) || []).length,
-    2,
-    'Budget save and book load share the generation guard',
+    3,
+    'Budget save, book load, and auto-load share the generation guard',
   );
   assert.match(book, /loadedPreset === windowPreset/, 'KPI totals follow the loaded preset, not a fresh timestamp');
   assert.match(book, /pending=\{!summaryCurrent\}/, 'KPI strip waits for the selected window');

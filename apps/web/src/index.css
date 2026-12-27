@@ -1243,6 +1243,7 @@ select.input {
   padding: 0.65rem 0.8rem;
   cursor: pointer;
 }
+.book-tree-card-static { cursor: default; }
 .book-tree-name { font-weight: 600; }
 .book-tree-spend { color: #00d4ff; font-family: var(--font-mono); }
 .book-classic-specimen { margin-bottom: 1rem; }

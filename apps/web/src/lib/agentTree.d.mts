@@ -10,6 +10,7 @@ export interface AgentTreeNode {
   verified: boolean | null;
   status: string | null;
   taskId: string | null;
+  amountHidden?: boolean;
   capAtomic?: string;
   children: AgentTreeNode[];
 }

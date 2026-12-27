@@ -17,15 +17,33 @@ export default function BookAgentTree({
   );
 }
 
-function firstTaskId(node: AgentTreeNode): string | null {
-  if (node.taskId) return node.taskId;
-  const direct = node.children.find((child) => child.taskId);
-  if (direct?.taskId) return direct.taskId;
-  for (const child of node.children) {
-    const found = firstTaskId(child);
-    if (found) return found;
+function TreeCard({
+  node,
+  onInspect,
+}: {
+  node: AgentTreeNode;
+  onInspect: (taskId: string) => void;
+}) {
+  const body = (
+    <>
+      <span className="book-tree-name">{node.name}</span>
+      <span className="book-tree-spend">{node.kind === 'call' && node.amountHidden ? 'Hidden' : formatSpendUsd(node.spendAtomic)}</span>
+      {node.railLabel ? <span className="book-rail-chip">{node.railLabel}</span> : null}
+      {node.status ? (
+        <span className={`badge ${node.status === 'Verified' ? 'badge-green' : 'badge-orange'}`}>
+          {node.status}
+        </span>
+      ) : null}
+    </>
+  );
+  if (node.kind === 'call' && node.taskId) {
+    return (
+      <button type="button" className="book-tree-card" onClick={() => onInspect(node.taskId as string)}>
+        {body}
+      </button>
+    );
   }
-  return null;
+  return <div className="book-tree-card book-tree-card-static">{body}</div>;
 }
 
 function TreeNode({
@@ -37,23 +55,7 @@ function TreeNode({
 }) {
   return (
     <div className={`book-tree-node book-tree-${node.kind}`}>
-      <button
-        type="button"
-        className="book-tree-card"
-        onClick={() => {
-          const taskId = firstTaskId(node);
-          if (taskId) onInspect(taskId);
-        }}
-      >
-        <span className="book-tree-name">{node.name}</span>
-        <span className="book-tree-spend">{node.kind === 'call' && node.spendAtomic === '0' ? 'Hidden' : formatSpendUsd(node.spendAtomic)}</span>
-        {node.railLabel ? <span className="book-rail-chip">{node.railLabel}</span> : null}
-        {node.status ? (
-          <span className={`badge ${node.status === 'Verified' ? 'badge-green' : 'badge-orange'}`}>
-            {node.status}
-          </span>
-        ) : null}
-      </button>
+      <TreeCard node={node} onInspect={onInspect} />
       {node.children.length > 0 ? (
         <div className="book-tree-children">
           {node.children.map((child) => (
