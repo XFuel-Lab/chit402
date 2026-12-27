@@ -24,6 +24,7 @@ import {
   verifyIssuerJws,
   type Es256Jwk,
 } from './jws.js';
+import { withOffline } from './offline.js';
 import { parsePublicAttestation, verifyPublicAttestationTrust } from './public-attestation.js';
 import { isReceiptShell } from './shell.js';
 import { hasLoneSurrogate, prepareExternalText, strictTextRefuse } from './v13/json-keys.js';
@@ -956,12 +957,25 @@ function unsignedParentWarning(receipt: Record<string, unknown>, edges: LineageR
   return named.some((parent) => !signed.includes(parent.replace(/^0x/, '').toLowerCase()));
 }
 
+/**
+ * The unsigned outer fields against the signed attestation, by the same
+ * comparison a shell passed on its own gets. It runs offline because it needs
+ * only the document. Other results of that check are not a lineage result.
+ */
+async function shellClaimsMismatch(receipt: Record<string, unknown>, history: IssuerHistoryDocument): Promise<boolean> {
+  const { verifyPublicShell } = await import('./check-input.js');
+  // A `payment` block is refused before the comparison. Lineage reports it itself.
+  const { payment: _payment, ...shell } = receipt;
+  const verdict = await withOffline(true, () => verifyPublicShell(shell, { history }));
+  return verdict?.reason === 'claim_mismatch';
+}
+
 async function verifyCarriedReceipt(
   receipt: Record<string, unknown>,
   trust: Trust,
   allow: readonly string[] | null,
   offline: boolean,
-): Promise<{ exit: 0 | 1 | 2 }> {
+): Promise<{ exit: 0 | 1 | 2; reason?: string }> {
   const issuer = plain(receipt.issuer_signature) ? receipt.issuer_signature : null;
   if (isReceiptShell(receipt)) {
     if (!plain(receipt.public_attestation) || typeof receipt.public_attestation.jws !== 'string') {
@@ -974,6 +988,7 @@ async function verifyCarriedReceipt(
     if (allow && (!kid || !allow.includes(kid))) return { exit: 1 };
     const trusted = verifyPublicAttestationTrust(parsed, trust.history);
     if (!trusted.ok) return { exit: 1 };
+    if (await shellClaimsMismatch(receipt, trust.history)) return { exit: 1, reason: 'claim_mismatch' };
     return { exit: 0 };
   }
   if (typeof issuer?.jws !== 'string') return { exit: 2 };
@@ -1336,7 +1351,7 @@ export async function evaluateLineage(input: LineageEvaluationInput): Promise<Li
     const receipt = wrap.receipt;
     const checked = await verifyCarriedReceipt(receipt, trust, allow, offline);
     view.exit = checked.exit;
-    if (checked.exit === 1 && !fail) fail = { exit: 1, reason: 'signature_invalid' };
+    if (checked.exit === 1 && !fail) fail = { exit: 1, reason: checked.reason ?? 'signature_invalid' };
     if (checked.exit === 2 && !gap) gap = { exit: 2, reason: 'receipt_hash_unavailable' };
 
     const embedded = plain(receipt.inclusion) ? receipt.inclusion.signed_head : null;

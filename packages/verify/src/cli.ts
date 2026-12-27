@@ -248,9 +248,14 @@ function loopbackRpcList(raw: string | undefined): string[] | null {
   return parts;
 }
 
-function printLocked(verdict: VerifyVerdict, json: boolean, receipt?: unknown): number {
+function printLocked(verdict: VerifyVerdict, json: boolean, receipt?: unknown, receiptFailed = false): number {
   if (json) {
     console.log(JSON.stringify(verdict, null, 2));
+    return verdict.exit_code;
+  }
+  if (receiptFailed && verdict.lineage?.result === 'verified') {
+    for (const line of humanCliLines({ ...verdict, lineage: undefined }, receipt)) console.log(line);
+    console.log('The lineage bundle passes on its own. The receipt file beside it does not.');
     return verdict.exit_code;
   }
   for (const line of humanCliLines(verdict, receipt)) console.log(line);
@@ -595,6 +600,7 @@ export async function runCli(): Promise<number> {
   }
   const history = identityTrustHistory(loadBundledIssuerHistory().document, suppliedHistory);
   let verdict = outcome.verdict;
+  let receiptFailed = false;
   if (rowsText != null || policyText != null) {
     const identity = evaluateIdentity({
       rowsText,
@@ -614,6 +620,7 @@ export async function runCli(): Promise<number> {
       offline: args.offline,
     });
     verdict = attachLineageVerdict(verdict, lineage);
+    receiptFailed = outcome.verdict.exit_code === 1;
   }
   if (voucherText != null) {
     const voucher = await runVoucherEvidence({ json: false, offline: args.offline, voucherText, silent: true });
@@ -627,7 +634,7 @@ export async function runCli(): Promise<number> {
         console.log(JSON.stringify({ ...verdict, exit_code: combined, voucher_evidence: voucher.report }, null, 2));
         return combined;
       }
-      printLocked(verdict, false, local.receipt ?? outcome.receipt);
+      printLocked(verdict, false, local.receipt ?? outcome.receipt, receiptFailed);
       printVoucherReport(voucher.report);
       return voucher.exit_code === 1 || verdict.exit_code === 1
         ? 1
@@ -670,11 +677,11 @@ export async function runCli(): Promise<number> {
       ...verdict,
       exit_code: combined,
       result,
-    }, false, local.receipt ?? outcome.receipt);
+    }, false, local.receipt ?? outcome.receipt, receiptFailed);
     printAcceptanceReport(acceptance.report);
     return combined;
   }
-  return printLocked(verdict, args.json, local.receipt ?? outcome.receipt);
+  return printLocked(verdict, args.json, local.receipt ?? outcome.receipt, receiptFailed);
 }
 
 function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
