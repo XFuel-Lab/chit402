@@ -1,0 +1,755 @@
+/**
+ * MPP evidence rows: a Tempo tx_hash checked on chain, or a Stripe
+ * psp_reference the holder declared. Flag default OFF. Possession-gated. Side
+ * store only. Tempo RPC is injected; nothing here uses the network.
+ */
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import pino from 'pino';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mpp-evidence-'));
+process.env.HUB_CATALOG_OFFLINE = 'true';
+process.env.X402_ENABLED = 'true';
+process.env.X402_METER_V1 = 'true';
+process.env.X402_PAY_TO = '0xBasetreasury';
+process.env.X402_NETWORK = 'base';
+process.env.X402_USDC_PRICE_DEFAULT = '2000';
+process.env.TASK_STORE_PERSIST = 'true';
+process.env.TASK_STORE_DIR = path.join(tmp, 'tasks');
+process.env.AGENTS_DIR = path.join(tmp, 'agents');
+process.env.NODE_ENV = 'test';
+process.env.LOG_LEVEL = 'trace';
+process.env.M2M_RATE_MAX_HITS = '100000';
+process.env.RECEIPT_SIGNING_SECRET = 'test-mpp-evidence-secret';
+for (const name of [
+  'CHIT_MPP_ADAPTER_ENABLED',
+  'CHIT_VOUCHER_CHANNEL_EVIDENCE_ENABLED',
+  'CHIT_UNSETTLED_CLOSURE_ENABLED',
+  'UNSETTLED_CLOSURE_ENABLED',
+  'CHIT_BUYER_ACCEPTANCE_ENABLED',
+]) delete process.env[name];
+
+const { createApp } = await import('../src/server.js');
+const { initAIListener, getAIListener } = await import('../src/ai-listener.js');
+const { default: logger } = await import('../src/logger.js');
+const { buildReceipt } = await import('../src/receipt.js');
+const { mppAdapterEnabled } = await import('../src/x402-flags.js');
+const { mppEvidenceFile, mppStoreOpenCount, readMppEvidenceRows, resetMppStoreOpenCount } = await import('../src/mpp-evidence-store.js');
+
+const FLAG = 'CHIT_MPP_ADAPTER_ENABLED';
+const OUSD = '0x20c0000000000000000000006a37da5c996874be';
+const OTHER_TOKEN = `0x20c0${'0'.repeat(35)}1`;
+const FEE_MANAGER = '0xfeec000000000000000000000000000000000000';
+const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const TRANSFER_WITH_MEMO = '0x57bc7354aa85aed339e000bccffabbc529466af35f0772c8f8ee1145927de7f0';
+const TX = `0x${'a1'.repeat(32)}`;
+const TX_B = `0x${'b2'.repeat(32)}`;
+const PAYER = `0x${'11'.repeat(20)}`;
+const PAY_TO = `0x${'22'.repeat(20)}`;
+const SPONSOR = `0x${'33'.repeat(20)}`;
+const OTHER = `0x${'44'.repeat(20)}`;
+const MEMO = `0x${'5e'.repeat(32)}`;
+const PI = 'pi_3NSECRETvalue0001';
+const PI_B = 'pi_3NSECRETvalue0002';
+const IDEMPOTENCY = 'idem-SECRETkey';
+const PROOF = 'proof-SECRETvalue';
+const ZERO_CHAIN = { ousd_atomic: '0', count: 0 };
+
+let server;
+let base;
+let app;
+let logs = '';
+
+const word = (address) => `0x${'0'.repeat(24)}${address.slice(2)}`;
+const uint = (n) => `0x${BigInt(n).toString(16).padStart(64, '0')}`;
+const hex = (n) => `0x${n.toString(16)}`;
+
+function transfer(logIndex, { from = PAYER, to = PAY_TO, amount = 250000, address = OUSD, ...rest } = {}) {
+  return { address, topics: [TRANSFER, word(from), word(to)], data: uint(amount), logIndex: hex(logIndex), removed: false, ...rest };
+}
+
+function memoTransfer(logIndex, rest = {}) {
+  const row = transfer(logIndex, rest);
+  return { ...row, topics: [TRANSFER_WITH_MEMO, row.topics[1], row.topics[2], MEMO] };
+}
+
+const FEE = transfer(9, { to: FEE_MANAGER, amount: 312 });
+
+/** Install a Tempo RPC. A function answer builds the whole response. */
+function tempo(answers = {}, { logs: eventLogs = [transfer(3), FEE], receipt = {}, timeoutMs } = {}) {
+  const calls = [];
+  app.locals.mppTempoRpc = {
+    timeoutMs,
+    fetchImpl: async (_url, init) => {
+      const { method, params } = JSON.parse(init.body);
+      calls.push(method);
+      const table = {
+        eth_chainId: '0x1079',
+        eth_getTransactionReceipt: {
+          transactionHash: params?.[0], status: '0x1', blockNumber: '0x64', from: SPONSOR, feePayer: SPONSOR, logs: eventLogs, ...receipt,
+        },
+        eth_getBlockByNumber: { number: '0x65' },
+        ...answers,
+      };
+      const answer = table[method];
+      if (typeof answer === 'function') return answer(init);
+      return Response.json({ jsonrpc: '2.0', id: 1, result: answer });
+    },
+  };
+  return calls;
+}
+
+const receiptHeader = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const storeOpts = () => ({ env: process.env, ledgerDir: process.env.AGENTS_DIR });
+const newBook = () => app.locals.__test.agentRegistry.allocate({ taskId: `mpp-${crypto.randomUUID()}` });
+
+function tempoBody(patch = {}) {
+  return { network: 'eip155:4217', reference: { type: 'tx_hash', value: TX }, payTo: PAY_TO, amount: '250000', ...patch };
+}
+
+function stripeBody(patch = {}, reference = {}) {
+  return { reference: { type: 'psp_reference', issuer: 'stripe', value: PI, ...reference }, amount: '250000', ...patch };
+}
+
+const withPi = (value = PI) => ({ secondary_refs: [{ type: 'psp_reference', issuer: 'stripe', value }] });
+
+async function http(method, route, body, headers = {}) {
+  const res = await fetch(`${base}${route}`, {
+    method,
+    headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+    body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    // An HTML page is compared as text.
+  }
+  return { status: res.status, text, body: parsed, headers: res.headers };
+}
+
+const submit = (book, body) => http('POST', `/v1/agents/${book.agent_id}/book/mpp`, { session: book.session, ...body });
+
+async function accept(book, body) {
+  const res = await submit(book, body);
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.body.ok, true);
+  return res.body;
+}
+
+const readBook = (book, body = {}) => http('POST', `/v1/agents/${book.agent_id}/book`, { session: book.session, ...body });
+const readExport = (book, query = '') => http('GET', `/v1/agents/${book.agent_id}/book/export?format=json${query}`, undefined, { 'x-xfuel-session': book.session });
+
+async function buckets(book) {
+  const res = await readBook(book);
+  assert.equal(res.status, 200, res.text);
+  const { chain_checked_tempo_total: chain, declared_psp_total: declared } = res.body.totals_by_trust;
+  return { chain, declared, rows: res.body.mpp_rows };
+}
+
+function pushLedgerRow(book, over = {}) {
+  const at = new Date().toISOString();
+  const taskId = `mpp-ledger-${crypto.randomUUID()}`;
+  const row = {
+    task_id: taskId, payment_ref: `base:${taskId}`, agent_id: book.agent_id, collected: true, evidence: 'collected',
+    rail: 'usdc', amount: '1000', collected_at: at, recorded_at: at, model: 'xfuel/auto', hub: 'mock', ...over,
+  };
+  const ledger = app.locals.__test.usageSettled;
+  ledger.entries.push(row);
+  ledger.byTask.set(row.task_id, row);
+  return row;
+}
+
+/** ES256 signatures are randomized. With the clock held still, nothing else may differ. */
+const stableText = (text) => text.replace(/"jws":"[^"]*"/g, '"jws":""');
+
+before(async () => {
+  logger[pino.symbols.streamSym].write = (line) => {
+    logs += line;
+    return true;
+  };
+  await initAIListener();
+  app = await createApp();
+  await new Promise((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => {
+      base = `http://127.0.0.1:${server.address().port}`;
+      resolve();
+    });
+  });
+});
+
+after(async () => {
+  delete process.env[FLAG];
+  if (!server) return;
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+  getAIListener().activeTasks.destroy();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  process.env[FLAG] = 'true';
+  delete app.locals.mppTempoRpc;
+  logs = '';
+});
+
+// Flag
+
+test('the flag is on only for exact true or 1', () => {
+  for (const value of [undefined, '', '0', 'false', 'TRUE', 'True', ' true', 'yes', 'on']) {
+    assert.equal(mppAdapterEnabled({ [FLAG]: value }), false, String(value));
+  }
+  assert.equal(mppAdapterEnabled({ [FLAG]: 'true' }), true);
+  assert.equal(mppAdapterEnabled({ [FLAG]: '1' }), true);
+});
+
+test('flag OFF: the route is the unknown-path 404 and never opens the store', async () => {
+  delete process.env[FLAG];
+  resetMppStoreOpenCount();
+  const book = newBook();
+  const unknown = await http('POST', `/v1/agents/${book.agent_id}/book/no-such-route`, { session: book.session });
+  const off = await submit(book, tempoBody());
+  assert.equal(off.status, 404);
+  assert.equal(off.text, unknown.text);
+  const names = (res) => [...res.headers.keys()].filter((name) => !/^x-ratelimit|^ratelimit/.test(name));
+  assert.deepEqual(names(off), names(unknown));
+  assert.equal(off.headers.get('cache-control'), unknown.headers.get('cache-control'));
+  const anonymous = await http('POST', `/v1/agents/${book.agent_id}/book/mpp`, {});
+  assert.equal(anonymous.status, 404);
+  await readBook(book);
+  await readExport(book);
+  assert.equal(fs.existsSync(mppEvidenceFile(book.agent_id, storeOpts())), false);
+  assert.equal(mppStoreOpenCount(), 0);
+});
+
+test('/health does not change with the flag', async () => {
+  const on = await http('GET', '/health');
+  delete process.env[FLAG];
+  const off = await http('GET', '/health');
+  assert.deepEqual(Object.keys(on.body), Object.keys(off.body));
+  assert.doesNotMatch(on.text, /mpp|tempo|psp/i);
+});
+
+test('flag OFF: book and export bytes are the same before and after rows exist on disk', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const book = newBook();
+  pushLedgerRow(book);
+  const window = { from: '2026-01-01T00:00:00.000Z', to: '2099-01-01T00:00:00.000Z' };
+  const query = `&from=${window.from}&to=${window.to}`;
+  const reads = async () => ({ book: await readBook(book, window), exported: await readExport(book, query) });
+
+  delete process.env[FLAG];
+  const first = await reads();
+  process.env[FLAG] = 'true';
+  tempo();
+  await accept(book, tempoBody(withPi()));
+  assert.equal((await readBook(book)).body.mpp_rows.length, 1);
+  delete process.env[FLAG];
+  const second = await reads();
+
+  for (const name of ['book', 'exported']) {
+    assert.equal(first[name].status, 200);
+    assert.equal(stableText(second[name].text), stableText(first[name].text), name);
+    assert.equal('mpp_rows' in second[name].body, false);
+    assert.equal('totals_by_trust' in second[name].body, false);
+  }
+});
+
+// Auth and limits
+
+test('no possession is 401 and failed possession is 403; neither writes', async () => {
+  const book = newBook();
+  const calls = tempo();
+  const route = `/v1/agents/${book.agent_id}/book/mpp`;
+  assert.equal((await http('POST', route, tempoBody())).status, 401);
+  assert.equal((await http('POST', route, { ...tempoBody(), session: 'wrong-session' })).status, 403);
+  assert.equal((await http('POST', route, { ...tempoBody(), proof: PROOF })).status, 403);
+  const stranger = newBook();
+  assert.equal((await http('POST', route, { ...tempoBody(), session: stranger.session })).status, 403);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(readMppEvidenceRows(book.agent_id, storeOpts()), []);
+  assert.ok(!logs.includes(PROOF));
+});
+
+test('an oversized body is 413 before possession or a reference is read', async () => {
+  const book = newBook();
+  const calls = tempo();
+  const res = await http('POST', `/v1/agents/${book.agent_id}/book/mpp`, { ...tempoBody(), pad: 'x'.repeat(1_100_000) });
+  assert.equal(res.status, 413);
+  assert.equal(res.body.error, 'payload_too_large');
+  assert.deepEqual(calls, []);
+});
+
+// Tempo: accepted
+
+test('a finalized OUSD Transfer is chain_checked with its log index; the fee Transfer is ignored', async () => {
+  const book = newBook();
+  tempo();
+  const { row, idempotent } = await accept(book, tempoBody({
+    payment_receipt: receiptHeader({ method: 'tempo', status: 'success', reference: TX }),
+    receipt_ref: 'xfuel-receipt-1',
+  }));
+  assert.equal(idempotent, false);
+  const { row_id: rowId, recorded_at: recordedAt, check, ...rest } = row;
+  assert.match(rowId, /^mpp_[0-9a-f]{32}$/);
+  assert.ok(Number.isFinite(Date.parse(recordedAt)));
+  assert.ok(Number.isFinite(Date.parse(check.checked_at)));
+  assert.equal(check.state, 'chain_checked');
+  assert.equal(Number(check.finalized_block), 0x65);
+  assert.deepEqual(rest, {
+    schema: 'chit402.mpp_evidence.v1',
+    evidence: 'mpp_tempo_chain_checked',
+    network: 'eip155:4217',
+    reference: { type: 'tx_hash', value: TX },
+    log_index: 3,
+    asset: OUSD,
+    amount_atomic: '250000',
+    payer: PAYER,
+    payTo: PAY_TO,
+    fee_payer: SPONSOR,
+    declared: { amount_atomic: '250000' },
+    link_basis: 'holder_declared',
+    receipt_ref: 'xfuel-receipt-1',
+    mpp_receipt_signed: false,
+  });
+  const totals = await buckets(book);
+  assert.deepEqual(totals.chain, { ousd_atomic: '250000', count: 1 });
+  assert.deepEqual(totals.declared, ZERO_CHAIN);
+  assert.deepEqual(totals.rows, [row]);
+});
+
+test('TransferWithMemo and its Transfer are one payment, with the memo recorded', async () => {
+  const book = newBook();
+  tempo({}, { logs: [transfer(3), memoTransfer(4), FEE] });
+  const { row } = await accept(book, tempoBody());
+  assert.equal(row.check.state, 'chain_checked');
+  assert.equal(row.memo, MEMO);
+  assert.equal(row.amount_atomic, '250000');
+  assert.deepEqual((await buckets(book)).chain, { ousd_atomic: '250000', count: 1 });
+});
+
+test('two matching transfers are ambiguous until log_index names one; both can then be booked', async () => {
+  const book = newBook();
+  tempo({}, { logs: [transfer(3), transfer(5), FEE] });
+  const first = await accept(book, tempoBody());
+  assert.equal(first.row.check.state, 'ambiguous_transfer');
+  assert.equal(first.row.evidence, 'mpp_tempo_unchecked');
+  assert.equal(first.row.log_index, null);
+  let totals = await buckets(book);
+  assert.deepEqual([totals.chain, totals.declared], [ZERO_CHAIN, ZERO_CHAIN]);
+
+  const named = await accept(book, tempoBody({ log_index: 3 }));
+  assert.equal(named.row.row_id, first.row.row_id);
+  assert.equal(named.row.log_index, 3);
+  const second = await accept(book, tempoBody({ log_index: 5 }));
+  assert.notEqual(second.row.row_id, first.row.row_id);
+  totals = await buckets(book);
+  assert.deepEqual(totals.chain, { ousd_atomic: '500000', count: 2 });
+
+  const unnamed = await submit(book, tempoBody());
+  assert.equal(unnamed.status, 409);
+  assert.equal(unnamed.body.field, 'log_index');
+  assert.equal((await buckets(book)).rows.length, 2);
+});
+
+// Tempo: not chain_checked
+
+const reply = (status) => () => new Response('{}', { status });
+for (const [name, setup, body, state, reason] of [
+  ['wrong chain id', [{ eth_chainId: '0x2105' }], {}, 'mismatch', 'chain_id_mismatch'],
+  ['reverted transaction', [{}, { receipt: { status: '0x0' } }], {}, 'mismatch', 'transaction_reverted'],
+  ['wrong token', [{}, { logs: [transfer(3, { address: OTHER_TOKEN }), FEE] }], {}, 'mismatch', 'token_mismatch'],
+  ['wrong payTo', [{}, { logs: [transfer(3, { to: OTHER }), FEE] }], {}, 'mismatch', 'pay_to_mismatch'],
+  ['wrong amount', [], { amount: '250001' }, 'mismatch', 'amount_mismatch'],
+  ['wrong payer', [], { payer: OTHER }, 'mismatch', 'payer_mismatch'],
+  ['RPC timeout', [{ eth_chainId: () => new Promise(() => {}) }, { timeoutMs: 25 }], {}, 'could_not_check', 'rpc_timeout'],
+  ['rate limit', [{ eth_getTransactionReceipt: reply(429) }], {}, 'could_not_check', 'rpc_rate_limited'],
+  ['RPC failure', [{ eth_getTransactionReceipt: reply(500) }], {}, 'could_not_check', 'rpc_error'],
+  ['transaction not found', [{ eth_getTransactionReceipt: null }], {}, 'could_not_check', 'transaction_not_found'],
+  ['not finalized', [{ eth_getBlockByNumber: { number: '0x63' } }], {}, 'could_not_check', 'not_finalized'],
+  ['removed log', [{}, { logs: [transfer(3, { removed: true }), FEE] }], {}, 'could_not_check', 'log_removed'],
+]) {
+  test(`${name} is ${state}, counted nowhere, and a good check later completes the same row`, async () => {
+    const book = newBook();
+    tempo(...setup);
+    const { row } = await accept(book, tempoBody(body));
+    assert.equal(row.check.state, state);
+    assert.equal(row.check.reason, reason);
+    assert.equal(row.evidence, 'mpp_tempo_unchecked');
+    const totals = await buckets(book);
+    assert.deepEqual([totals.chain, totals.declared], [ZERO_CHAIN, ZERO_CHAIN]);
+
+    tempo();
+    const checked = await accept(book, tempoBody());
+    assert.equal(checked.row.row_id, row.row_id);
+    assert.equal(checked.row.recorded_at, row.recorded_at);
+    assert.equal(checked.row.check.state, 'chain_checked');
+    assert.equal(checked.row.log_index, 3);
+    const settled = await buckets(book);
+    assert.deepEqual(settled.chain, { ousd_atomic: '250000', count: 1 });
+    assert.equal(settled.rows.length, 1);
+  });
+}
+
+test('a chain_checked row is never downgraded and contradicting fields are refused', async () => {
+  const book = newBook();
+  tempo();
+  const { row } = await accept(book, tempoBody());
+  for (const [patch, field] of [[{ amount: '1' }, 'amount'], [{ payer: OTHER }, 'reference']]) {
+    const res = await submit(book, tempoBody(patch));
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.body.field, field);
+  }
+  tempo({ eth_getTransactionReceipt: reply(500) });
+  const repeat = await accept(book, tempoBody());
+  assert.equal(repeat.idempotent, true);
+  assert.deepEqual(repeat.row, row);
+  assert.equal((await submit(book, tempoBody(withPi()))).status, 502);
+  assert.deepEqual((await buckets(book)).rows, [row]);
+});
+
+// Stripe
+
+test('a pi_ alone is reported by the holder and leaves the x402 total alone', async () => {
+  const book = newBook();
+  pushLedgerRow(book, { amount: '1000' });
+  const calls = tempo();
+  const { row } = await accept(book, stripeBody());
+  assert.equal(row.evidence, 'mpp_psp_reported');
+  assert.deepEqual(row.reference, { type: 'psp_reference', issuer: 'stripe', value: PI });
+  assert.deepEqual(row.declared, { amount_atomic: '250000' });
+  for (const key of ['network', 'log_index', 'asset', 'amount_atomic', 'payer', 'payTo', 'fee_payer', 'check', 'payment']) {
+    assert.equal(key in row, false, key);
+  }
+  assert.deepEqual(calls, []);
+  const res = await readBook(book);
+  assert.deepEqual(res.body.totals_by_trust, {
+    signed_x402_total: { usdc_atomic: '1000', count: 1 },
+    reported_openrouter_total: { usd_micro: '0', count: 0, provider_matched_count: 0 },
+    other_rows_count: 0,
+    scope: 'window',
+    chain_checked_tempo_total: ZERO_CHAIN,
+    declared_psp_total: { ousd_atomic: '250000', count: 1 },
+  });
+  const other = await submit(book, stripeBody({ amount: '99' }));
+  assert.equal(other.status, 409);
+  const corrected = await accept(book, stripeBody({ amount: '99', supersedes: row.row_id }));
+  assert.equal(corrected.row.row_id, row.row_id);
+  assert.deepEqual((await buckets(book)).declared, { ousd_atomic: '99', count: 1 });
+});
+
+// Both references
+
+test('tx_hash and pi_ together are one row, counted once by the chain', async () => {
+  const book = newBook();
+  tempo();
+  const { row } = await accept(book, tempoBody(withPi()));
+  assert.deepEqual(row.reference, { type: 'tx_hash', value: TX });
+  assert.deepEqual(row.secondary_refs, [{ type: 'psp_reference', issuer: 'stripe', value: PI }]);
+  assert.equal(row.link_basis, 'holder_declared');
+  const totals = await buckets(book);
+  assert.equal(totals.rows.length, 1);
+  assert.deepEqual(totals.chain, { ousd_atomic: '250000', count: 1 });
+  assert.deepEqual(totals.declared, ZERO_CHAIN);
+
+  const alone = await accept(book, stripeBody());
+  assert.equal(alone.idempotent, true);
+  assert.equal(alone.row.row_id, row.row_id);
+});
+
+test('pi_ first, then its tx_hash: the same row moves to the chain total', async () => {
+  const book = newBook();
+  const first = await accept(book, stripeBody());
+  assert.deepEqual((await buckets(book)).declared, { ousd_atomic: '250000', count: 1 });
+  tempo();
+  const linked = await accept(book, tempoBody({ amount: undefined, ...withPi() }));
+  assert.equal(linked.row.row_id, first.row.row_id);
+  assert.equal(linked.row.recorded_at, first.row.recorded_at);
+  assert.equal(linked.row.evidence, 'mpp_tempo_chain_checked');
+  assert.deepEqual(linked.row.reference, { type: 'tx_hash', value: TX });
+  const totals = await buckets(book);
+  assert.equal(totals.rows.length, 1);
+  assert.deepEqual(totals.chain, { ousd_atomic: '250000', count: 1 });
+  assert.deepEqual(totals.declared, ZERO_CHAIN);
+  const journal = fs.readFileSync(mppEvidenceFile(book.agent_id, storeOpts()), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(journal.map((record) => record.record), ['row', 'link']);
+});
+
+test('pi_ first and an RPC that cannot answer: still one declared payment until the chain check passes', async () => {
+  const book = newBook();
+  await accept(book, stripeBody());
+  tempo({ eth_getTransactionReceipt: reply(429) });
+  const open = await accept(book, tempoBody(withPi()));
+  assert.equal(open.row.evidence, 'mpp_tempo_unchecked');
+  let totals = await buckets(book);
+  assert.deepEqual([totals.chain, totals.declared], [ZERO_CHAIN, { ousd_atomic: '250000', count: 1 }]);
+  tempo();
+  await accept(book, tempoBody(withPi()));
+  totals = await buckets(book);
+  assert.deepEqual([totals.chain, totals.declared], [{ ousd_atomic: '250000', count: 1 }, ZERO_CHAIN]);
+  assert.equal(totals.rows.length, 1);
+});
+
+test('a chain amount that disagrees with the declared amount is held until a correction names the row', async () => {
+  for (const order of ['together', 'pi_first']) {
+    const book = newBook();
+    tempo();
+    if (order === 'pi_first') await accept(book, stripeBody({ amount: '99' }));
+    const wrong = tempoBody({ amount: order === 'pi_first' ? undefined : '99', ...withPi() });
+    const { row } = await accept(book, wrong);
+    assert.equal(row.check.state, 'declared_amount_mismatch', order);
+    assert.equal(row.evidence, 'mpp_tempo_unchecked');
+    assert.equal(row.amount_atomic, '250000');
+    assert.equal(row.log_index, 3);
+    assert.deepEqual(row.declared, { amount_atomic: '99' });
+    const inNeither = async () => {
+      const totals = await buckets(book);
+      assert.equal(totals.rows.length, 1);
+      assert.deepEqual([totals.chain, totals.declared], [ZERO_CHAIN, ZERO_CHAIN]);
+    };
+    await inNeither();
+
+    for (const repeat of [wrong, tempoBody(withPi()), stripeBody({ amount: '99' })]) {
+      const again = await accept(book, repeat);
+      assert.equal(again.row.check.state, 'declared_amount_mismatch', 'a repeat does not clear the hold');
+    }
+    await inNeither();
+
+    tempo({ eth_getTransactionReceipt: reply(500) });
+    const correction = tempoBody({ ...withPi(), supersedes: row.row_id });
+    assert.equal((await submit(book, correction)).status, 502);
+    await inNeither();
+
+    tempo();
+    const fixed = await accept(book, correction);
+    assert.equal(fixed.row.row_id, row.row_id);
+    assert.equal(fixed.row.check.state, 'chain_checked');
+    const totals = await buckets(book);
+    assert.deepEqual([totals.chain, totals.declared], [{ ousd_atomic: '250000', count: 1 }, ZERO_CHAIN]);
+  }
+});
+
+test('a tx row and a pi_ row booked apart become one row when they are linked', async () => {
+  const book = newBook();
+  tempo();
+  const chain = await accept(book, tempoBody({ receipt_ref: 'xfuel-receipt-2' }));
+  const declared = await accept(book, stripeBody());
+  assert.equal((await buckets(book)).rows.length, 2);
+  const linked = await accept(book, tempoBody(withPi()));
+  assert.equal(linked.row.row_id, declared.row.row_id);
+  assert.notEqual(linked.row.row_id, chain.row.row_id);
+  assert.equal(linked.row.receipt_ref, 'xfuel-receipt-2');
+  const totals = await buckets(book);
+  assert.equal(totals.rows.length, 1);
+  assert.deepEqual([totals.chain, totals.declared], [{ ousd_atomic: '250000', count: 1 }, ZERO_CHAIN]);
+});
+
+test('one pi_ cannot be linked to two transfers, nor one transfer to two pi_', async () => {
+  const book = newBook();
+  tempo();
+  await accept(book, tempoBody(withPi()));
+  const second = await submit(book, tempoBody({ reference: { type: 'tx_hash', value: TX_B }, ...withPi() }));
+  assert.equal(second.status, 409);
+  const otherPi = await submit(book, tempoBody(withPi(PI_B)));
+  assert.equal(otherPi.status, 409);
+  for (const res of [second, otherPi]) assert.doesNotMatch(res.text, /pi_|SECRET|0x/);
+  assert.equal((await buckets(book)).rows.length, 1);
+});
+
+// Idempotency and storage
+
+test('a repeat returns the stored row and appends nothing, also when requests race', async () => {
+  for (const body of [tempoBody(), stripeBody(), tempoBody(withPi())]) {
+    const book = newBook();
+    tempo();
+    const raced = await Promise.all(Array.from({ length: 5 }, () => accept(book, body)));
+    assert.equal(new Set(raced.map((res) => res.row.row_id)).size, 1);
+    assert.equal(raced.filter((res) => !res.idempotent).length, 1);
+    const file = mppEvidenceFile(book.agent_id, storeOpts());
+    const bytes = fs.readFileSync(file, 'utf8');
+    const again = await accept(book, body);
+    assert.equal(again.idempotent, true);
+    assert.deepEqual(again.row, raced[0].row);
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    const totals = await buckets(book);
+    assert.equal(totals.chain.count + totals.declared.count, 1);
+  }
+});
+
+test('books are isolated, files are private, and a torn line does not lose the next record', async () => {
+  const [one, two] = [newBook(), newBook()];
+  tempo();
+  await accept(one, tempoBody());
+  assert.deepEqual((await buckets(two)).rows, []);
+  await accept(two, tempoBody());
+  assert.equal((await buckets(two)).chain.count, 1);
+
+  const file = mppEvidenceFile(one.agent_id, storeOpts());
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  fs.appendFileSync(file, '{"schema":"chit402.mpp_evid');
+  await accept(one, stripeBody());
+  assert.equal((await buckets(one)).rows.length, 2);
+  const stored = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(stored, /auth_nonce|"payment"|"ref"|session|proof/);
+  assert.ok(!stored.includes(one.session));
+});
+
+// Book and export scope
+
+test('export carries the same rows and totals, and both follow the read filters', async () => {
+  const book = newBook();
+  pushLedgerRow(book);
+  pushLedgerRow(book);
+  tempo();
+  await accept(book, tempoBody());
+  await accept(book, stripeBody());
+  const exported = await readExport(book);
+  assert.equal(exported.status, 200, exported.text);
+  assert.equal(exported.body.mpp_rows.length, 2);
+  assert.deepEqual(exported.body.totals_by_trust, (await readBook(book)).body.totals_by_trust);
+  assert.equal(exported.body.totals_by_trust.signed_x402_total.usdc_atomic, '2000');
+  assert.equal(exported.body.totals.usdc_sum, '2000');
+
+  const limited = await readBook(book, { limit: 1 });
+  assert.equal(limited.body.totals_by_trust.scope, 'returned_entries');
+  assert.equal(limited.body.totals_by_trust.signed_x402_total.count, 1);
+  const past = await readBook(book, { from: '2020-01-01T00:00:00.000Z', to: '2020-01-02T00:00:00.000Z' });
+  assert.deepEqual(past.body.mpp_rows, []);
+  assert.deepEqual(past.body.totals_by_trust.chain_checked_tempo_total, ZERO_CHAIN);
+  const filtered = await readExport(book, '&evidence=mpp_psp_reported');
+  assert.deepEqual(filtered.body.mpp_rows.map((row) => row.evidence), ['mpp_psp_reported']);
+  assert.deepEqual(filtered.body.totals_by_trust.chain_checked_tempo_total, ZERO_CHAIN);
+});
+
+// Held input
+
+test('malformed and unknown input is held, stores nothing, and echoes nothing', async () => {
+  const book = newBook();
+  const calls = tempo();
+  const tx = (value, extra = {}) => ({ reference: { type: 'tx_hash', value, ...extra } });
+  const paid = (patch) => receiptHeader({ method: 'tempo', status: 'success', reference: TX, ...patch });
+  const cases = [
+    ['uppercase hash', tempoBody(tx(`0x${'A1'.repeat(32)}`)), 'reference.value'],
+    ['short hash', tempoBody(tx(`0x${'a1'.repeat(31)}`)), 'reference.value'],
+    ['pi_ in tx_hash', tempoBody(tx(PI)), 'reference.value'],
+    ['other network', tempoBody({ network: 'eip155:8453' }), 'network'],
+    ['no network', tempoBody({ network: undefined }), 'network'],
+    ['no payTo', tempoBody({ payTo: undefined }), 'payTo'],
+    ['number amount', tempoBody({ amount: 250000 }), 'amount'],
+    ['bad log_index', tempoBody({ log_index: '3' }), 'log_index'],
+    ['short pi_', stripeBody({}, { value: 'pi_SECRET' }), 'reference.value'],
+    ['pi_ with a symbol', stripeBody({}, { value: `${PI}-x` }), 'reference.value'],
+    ['checkout session id', stripeBody({}, { value: 'cs_live_SECRETsession' }), 'reference.value'],
+    ['no issuer', stripeBody({}, { issuer: undefined }), 'reference.issuer'],
+    ['other issuer', stripeBody({}, { issuer: 'adyen' }), 'reference.issuer'],
+    ['qualified issuer', stripeBody({}, { issuer: 'stripe/acct_SECRET' }), 'reference.issuer'],
+    ['qualified secondary issuer', tempoBody({ secondary_refs: [{ type: 'psp_reference', issuer: 'stripe/acct_SECRET', value: PI }] }), 'secondary_reference.issuer'],
+    ['no amount on pi_', stripeBody({ amount: undefined }), 'amount'],
+    ['currency on pi_', stripeBody({ currency: 'usd' }), 'currency'],
+    ['other asset on pi_', stripeBody({ asset: OTHER_TOKEN }), 'asset'],
+    ['omitted type', stripeBody({}, { type: undefined }), 'reference.type'],
+    ['unlisted type', stripeBody({}, { type: 'SECRETtype' }), 'reference.type'],
+    ['type none', { reference: { type: 'none' } }, 'reference.type'],
+    ['no reference', { amount: '1' }, 'reference'],
+    ['two secondary references', tempoBody({ secondary_refs: [...withPi().secondary_refs, ...withPi(PI_B).secondary_refs] }), 'secondary_refs'],
+    ['session method', tempoBody({ method: 'tempo/session' }), 'method'],
+    ['session channel', tempoBody({ channelId: TX }), 'method'],
+    ['session channel in reference', tempoBody(tx(TX, { channelId: TX })), 'method'],
+    ['failed receipt', tempoBody({ payment_receipt: paid({ status: 'failed-SECRET' }) }), 'payment_receipt.status'],
+    ['receipt with no status', tempoBody({ payment_receipt: paid({ status: undefined }) }), 'payment_receipt.status'],
+    ['receipt for another payment', tempoBody({ payment_receipt: paid({ reference: TX_B }) }), 'payment_receipt.reference'],
+    ['receipt that is not base64url', tempoBody({ payment_receipt: '{"SECRET"}' }), 'payment_receipt'],
+    ['receipt_ref with a path', tempoBody({ receipt_ref: '../SECRET' }), 'receipt_ref'],
+    ['supersedes that is not a row id', tempoBody({ supersedes: 'SECRET' }), 'supersedes'],
+  ];
+  for (const [name, body, field] of cases) {
+    const res = await submit(book, { ...body, idempotency_key: IDEMPOTENCY, payer: PAYER });
+    assert.equal(res.status, 400, `${name}: ${res.text}`);
+    assert.deepEqual(Object.keys(res.body), ['error', 'reason', 'field', 'rule'], name);
+    assert.equal(res.body.error, 'mpp_evidence_held', name);
+    assert.equal(res.body.field, field, name);
+    assert.doesNotMatch(res.text, /pi_|SECRET|0x[0-9a-fA-F]{8}|cs_/, name);
+    assert.ok(!res.text.includes(book.session), name);
+  }
+  const twice = JSON.stringify({ session: book.session, ...tempoBody() }).replace('"amount":"250000"', '"amount":"1","amount":"250000"');
+  const duplicate = await http('POST', `/v1/agents/${book.agent_id}/book/mpp`, twice);
+  assert.equal(duplicate.status, 400);
+  assert.equal(duplicate.body.field, 'document');
+  assert.deepEqual(calls, []);
+  assert.equal(fs.existsSync(mppEvidenceFile(book.agent_id, storeOpts())), false);
+});
+
+test('logs never carry references, addresses, idempotency keys, or possession', async () => {
+  const book = newBook();
+  tempo();
+  const secretBody = { idempotency_key: IDEMPOTENCY, payer: PAYER, proof: PROOF };
+  await submit(book, tempoBody({ ...withPi(), ...secretBody }));
+  await submit(book, stripeBody({ ...secretBody }, { value: `${PI}-x` }));
+  await submit(book, tempoBody({ ...withPi(PI_B), ...secretBody }));
+  tempo({ eth_getTransactionReceipt: reply(500) });
+  await submit(book, tempoBody({ reference: { type: 'tx_hash', value: TX_B }, ...withPi(PI_B), ...secretBody }));
+  await readBook(book);
+
+  // A storage fault reaches the route's own error log.
+  const broken = newBook();
+  fs.mkdirSync(mppEvidenceFile(broken.agent_id, storeOpts()), { recursive: true });
+  const failed = await submit(broken, stripeBody(secretBody));
+  assert.equal(failed.status, 500);
+  assert.deepEqual(failed.body, { error: 'internal', code: 'mpp_submit_failed' });
+  assert.match(logs, /POST book\/mpp error/, 'the log capture works');
+  for (const secret of ['pi_', 'SECRET', PAYER, PAY_TO, TX, TX_B, book.session, broken.session]) {
+    assert.ok(!logs.includes(secret), `the log repeats ${secret.slice(0, 6)}`);
+  }
+});
+
+// Public surfaces
+
+test('public and unauthenticated reads never show MPP rows', async () => {
+  const book = newBook();
+  const taskId = `xfuel-${crypto.randomUUID()}`;
+  const at = '2026-09-26T17:27:32.000Z';
+  const task = {
+    taskId,
+    status: 'completed',
+    createdAt: at,
+    updatedAt: at,
+    intent: { type: 'inference_request', paymentRail: 'usdc', paymentRef: `base:0x${'cd'.repeat(32)}`, amount: '2000', modelId: 'theta/qwen3' },
+    meta: { payerWallet: OTHER, payTo: SPONSOR, provider: 'theta-edgecloud', chain: 'base' },
+    result: { provider: 'theta-edgecloud', model: 'theta/qwen3' },
+  };
+  task.issuerSignature = (await buildReceipt(task, { baseUrl: base, persistSignature: true, agentId: book.agent_id })).issuer_signature;
+  getAIListener().activeTasks.set(taskId, task);
+  const entry = pushLedgerRow(book, { task_id: taskId });
+  const probes = async () => Promise.all([
+    http('GET', `/receipt/${taskId}?format=json`),
+    http('GET', `/receipt/${taskId}`, undefined, { accept: 'text/html' }),
+    http('GET', `/receipt/${taskId}/preimage`),
+    http('GET', '/public/export/hemei-treasury?format=json'),
+    http('GET', `/v1/agents/${book.agent_id}/book`),
+    http('POST', `/v1/agents/${book.agent_id}/book`, {}),
+    http('POST', `/v1/agents/${book.agent_id}/book`, { session: 'wrong-session' }),
+    http('GET', `/v1/agents/${book.agent_id}/book/export?format=json`),
+    http('GET', '/health'),
+    http('GET', '/v1/models'),
+  ]);
+  const earlier = await probes();
+  assert.equal(earlier[0].status, 200, earlier[0].text);
+  assert.equal(earlier[1].status, 200);
+  assert.equal(earlier[2].status, 200, earlier[2].text);
+  const frozen = JSON.stringify([entry, getAIListener().activeTasks.get(taskId)]);
+  tempo({}, { logs: [transfer(3), memoTransfer(4), FEE] });
+  await accept(book, tempoBody({ ...withPi(), receipt_ref: taskId }));
+  assert.equal(JSON.stringify([entry, getAIListener().activeTasks.get(taskId)]), frozen, 'the ledger row and the receipt are not touched');
+  const later = await probes();
+  later.forEach((res, index) => {
+    assert.equal(res.status, earlier[index].status, `probe ${index}`);
+    assert.doesNotMatch(res.text, /mpp_|chit402\.mpp|psp_reference|declared_psp|chain_checked_tempo|pi_3N|totals_by_trust/, `probe ${index}`);
+    for (const value of [TX, PAYER, PAY_TO, MEMO]) assert.ok(!res.text.includes(value), `probe ${index}`);
+  });
+  assert.deepEqual(Object.keys(later[0].body), Object.keys(earlier[0].body));
+});
