@@ -373,6 +373,7 @@ test('Book principal dashboard v1 wires live API beats', () => {
   assert.match(book, /if \(!opts\?\.quiet\) \{\s*setLoadState\('loading'\);\s*policyReadyRef\.current = false;/, 'A new credential load clears the previous policy-ready flag');
   assert.match(book, /bookRef\.current\?\.agent_id !== agentId/, 'A same-book reload keeps the current pause state');
   assert.match(book, /sessionStripKeepsHintRef/, 'Stripping a possession session keeps an invalid agent ID hint');
+  assert.match(book, /const keepHint = sessionStripKeepsHintRef\.current && Boolean\(savedCredentialHintRef\.current\)/, 'A later credential clear still drops the invalid agent ID hint');
   assert.match(client, /qs\.set\('from', params\.from\)/, 'Export client forwards from');
   assert.match(
     book,

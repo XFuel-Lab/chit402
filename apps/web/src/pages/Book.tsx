@@ -274,13 +274,12 @@ function PrincipalBook({ active }: { active: boolean }) {
     const session = resolved.session.trim();
     const loadKey = `${id}:${session}`;
     if (!resolved.agentId.trim() || !session) {
-      if (sessionStripKeepsHintRef.current && savedCredentialHintRef.current) {
-        sessionStripKeepsHintRef.current = false;
-        return;
-      }
+      const keepHint = sessionStripKeepsHintRef.current && Boolean(savedCredentialHintRef.current);
       sessionStripKeepsHintRef.current = false;
-      savedCredentialHintRef.current = null;
-      setCredentialHint(null);
+      if (!keepHint) {
+        savedCredentialHintRef.current = null;
+        setCredentialHint(null);
+      }
       if (autoLoadKeyRef.current) {
         autoLoadKeyRef.current = null;
         policyReadyRef.current = false;
@@ -297,7 +296,11 @@ function PrincipalBook({ active }: { active: boolean }) {
       }
       return;
     }
+    if (!resolved.sessionFromUrl) {
+      sessionStripKeepsHintRef.current = false;
+    }
     if (!bookCredentialsReady(resolved.agentId, session)) {
+      autoLoadKeyRef.current = null;
       setLoadState('idle');
       setBook(null);
       setFetchError(null);

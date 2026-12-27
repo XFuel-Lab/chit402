@@ -917,6 +917,8 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /savedCredentialHintRef\.current = null;\s*setCredentialHint\(null\);\s*setFetchError\(null\);/);
   assert.match(book, /bookRef\.current\?\.agent_id !== agentId/);
   assert.match(book, /sessionStripKeepsHintRef/);
+  assert.match(book, /const keepHint = sessionStripKeepsHintRef\.current && Boolean\(savedCredentialHintRef\.current\)/);
+  assert.match(book, /autoLoadKeyRef\.current = null;\s*setLoadState\('idle'\);\s*setBook\(null\);/);
   assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/);
   assert.match(book, /policyReadyRef\.current = false/);
   const weekly = read('src/components/WeeklyBook.tsx');
