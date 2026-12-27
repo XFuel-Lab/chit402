@@ -1258,8 +1258,8 @@ test('T11 bound_later, order anomalies, mixed bases, and text defects', async ()
     }),
     history: s.history,
   });
-  assert.equal(editedOrder.exit_code, 2, JSON.stringify(editedOrder));
-  assert.equal(editedOrder.reason, 'lineage_order_anomaly');
+  assert.equal(editedOrder.exit_code, 1, JSON.stringify(editedOrder));
+  assert.equal(editedOrder.reason, 'claim_mismatch');
 
   const headPayload = {
     schema: 'chit402.tree_head.v1',
