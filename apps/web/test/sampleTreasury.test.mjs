@@ -912,7 +912,10 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /onClose=\{closeSignIn\}/);
   assert.match(book, /setWindowError\(null\)/);
   assert.match(book, /setCredentialHint\(null\)/);
+  assert.match(book, /savedCredentialHintRef/);
+  assert.match(book, /setCredentialHint\(savedCredentialHintRef\.current\)/);
   assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/);
+  assert.match(book, /policyReadyRef\.current = false/);
   const weekly = read('src/components/WeeklyBook.tsx');
   assert.match(weekly, /clearBookCredentials\(\)/);
   const storage = read('src/lib/bookStorage.ts');

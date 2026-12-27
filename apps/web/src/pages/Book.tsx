@@ -184,6 +184,7 @@ function PrincipalBook({ active }: { active: boolean }) {
   const sessionStrippedRef = useRef(false);
   const autoLoadKeyRef = useRef<string | null>(null);
   const policyReadyRef = useRef(false);
+  const savedCredentialHintRef = useRef<string | null>(null);
 
   const [agentIdInput, setAgentIdInput] = useState('');
   const [sessionInput, setSessionInput] = useState('');
@@ -283,6 +284,7 @@ function PrincipalBook({ active }: { active: boolean }) {
         setSelectedRow(null);
         setAgentIdInput('');
         setSessionInput('');
+        savedCredentialHintRef.current = null;
       }
       return;
     }
@@ -290,16 +292,21 @@ function PrincipalBook({ active }: { active: boolean }) {
       setLoadState('idle');
       setBook(null);
       setFetchError(null);
-      setCredentialHint('Enter a valid agent ID from your first paid call.');
+      savedCredentialHintRef.current = 'Enter a valid agent ID from your first paid call.';
+      setCredentialHint(savedCredentialHintRef.current);
       return;
     }
     if (autoLoadKeyRef.current !== loadKey) {
       autoLoadKeyRef.current = loadKey;
+      policyReadyRef.current = false;
+      savedCredentialHintRef.current = null;
       void (async () => {
         const gen = ++loadGen.current;
         setLoadState('loading');
         setFetchError(null);
         setCredentialHint(null);
+        setPolicy(null);
+        setKillSwitch(false);
         const range = bookWindowQuery(windowPresetRef.current);
         const result = await fetchAgentBook(apiV1, {
           agentId: id,
@@ -349,8 +356,14 @@ function PrincipalBook({ active }: { active: boolean }) {
     }
 
     setCredentialHint(null);
+    savedCredentialHintRef.current = null;
     const gen = ++loadGen.current;
-    if (!opts?.quiet) setLoadState('loading');
+    if (!opts?.quiet) {
+      setLoadState('loading');
+      policyReadyRef.current = false;
+      setPolicy(null);
+      setKillSwitch(false);
+    }
     setFetchError(null);
     if (!opts?.quiet) setBudgetMessage(null);
 
@@ -697,18 +710,21 @@ function PrincipalBook({ active }: { active: boolean }) {
 
   const closeSignIn = () => {
     setSignInOpen(false);
-    setCredentialHint(null);
     if (loadState === 'error') {
       clearBookCredentials();
       autoLoadKeyRef.current = null;
       policyReadyRef.current = false;
+      savedCredentialHintRef.current = null;
       loadGen.current += 1;
       setFetchError(null);
       setWindowError(null);
+      setCredentialHint(null);
       setLoadState('idle');
       setAgentIdInput('');
       setSessionInput('');
+      return;
     }
+    setCredentialHint(savedCredentialHintRef.current);
   };
 
   useEffect(() => {
@@ -789,6 +805,7 @@ function PrincipalBook({ active }: { active: boolean }) {
             policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
             autoLoadKeyRef.current = null;
             policyReadyRef.current = false;
+            savedCredentialHintRef.current = null;
             setWindowError(null);
             loadGen.current += 1;
           }}
