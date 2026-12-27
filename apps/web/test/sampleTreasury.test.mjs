@@ -910,10 +910,15 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /loadStateRef\.current === 'loading'/);
   assert.match(book, /else if \(signInOpen\) closeSignIn\(\)/);
   assert.match(book, /onClose=\{closeSignIn\}/);
+  assert.match(book, /setWindowError\(null\)/);
+  assert.match(book, /setCredentialHint\(null\)/);
+  assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/);
   const weekly = read('src/components/WeeklyBook.tsx');
   assert.match(weekly, /clearBookCredentials\(\)/);
   const storage = read('src/lib/bookStorage.ts');
   assert.match(storage, /chit402-book-session/);
+  assert.match(storage, /return \{ \.\.\.memoryCredentials \}/);
+  assert.match(storage, /notifyBookSession\(\);\s*return true;/);
   const treeView = read('src/components/BookAgentTree.tsx');
   assert.match(treeView, /node\.kind === 'call' && node\.taskId/);
   assert.doesNotMatch(treeView, /firstTaskId/);

@@ -183,6 +183,7 @@ function PrincipalBook({ active }: { active: boolean }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const sessionStrippedRef = useRef(false);
   const autoLoadKeyRef = useRef<string | null>(null);
+  const policyReadyRef = useRef(false);
 
   const [agentIdInput, setAgentIdInput] = useState('');
   const [sessionInput, setSessionInput] = useState('');
@@ -271,10 +272,12 @@ function PrincipalBook({ active }: { active: boolean }) {
     if (!resolved.agentId.trim() || !session) {
       if (autoLoadKeyRef.current) {
         autoLoadKeyRef.current = null;
+        policyReadyRef.current = false;
         loadGen.current += 1;
         setBook(null);
         setLoadState('idle');
         setFetchError(null);
+        setWindowError(null);
         setPolicy(null);
         setKillSwitch(false);
         setSelectedRow(null);
@@ -321,6 +324,7 @@ function PrincipalBook({ active }: { active: boolean }) {
         if (result.data.cap != null) {
           setBudgetDraft(formatUsdc(result.data.cap));
         }
+        policyReadyRef.current = true;
         void loadPolicy(id, session);
       })();
     }
@@ -364,13 +368,14 @@ function PrincipalBook({ active }: { active: boolean }) {
 
     if (!result.ok) {
       if (opts?.quiet) {
-        setWindowError(errorCopy(result.error).body);
         if (loadStateRef.current === 'loading') {
           setBook(null);
           setFetchError(result.error);
           setLoadState('error');
           setSignInOpen(true);
+          return;
         }
+        setWindowError(errorCopy(result.error).body);
         return;
       }
       setBook(null);
@@ -387,12 +392,13 @@ function PrincipalBook({ active }: { active: boolean }) {
     setWindowError(null);
     setLoadState('ready');
     setSignInOpen(false);
-    if (opts?.quiet) return;
+    if (opts?.quiet && policyReadyRef.current) return;
     if (result.data.cap != null) {
       setBudgetDraft(formatUsdc(result.data.cap));
     } else {
       setBudgetDraft('');
     }
+    policyReadyRef.current = true;
     void loadPolicy(agentId, session);
   }, [agentIdInput, apiV1, loadPolicy, sessionInput, windowPreset]);
 
@@ -691,11 +697,14 @@ function PrincipalBook({ active }: { active: boolean }) {
 
   const closeSignIn = () => {
     setSignInOpen(false);
+    setCredentialHint(null);
     if (loadState === 'error') {
       clearBookCredentials();
       autoLoadKeyRef.current = null;
+      policyReadyRef.current = false;
       loadGen.current += 1;
       setFetchError(null);
+      setWindowError(null);
       setLoadState('idle');
       setAgentIdInput('');
       setSessionInput('');
@@ -779,6 +788,8 @@ function PrincipalBook({ active }: { active: boolean }) {
             policyWriteGen.current = nextPolicyGeneration(policyWriteGen.current);
             policyReadGen.current = nextPolicyGeneration(policyReadGen.current);
             autoLoadKeyRef.current = null;
+            policyReadyRef.current = false;
+            setWindowError(null);
             loadGen.current += 1;
           }}
           showSampleToggle={liveBookEmpty}

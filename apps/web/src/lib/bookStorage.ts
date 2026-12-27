@@ -2,6 +2,13 @@ const AGENT_KEY = 'chit402-book-agent-id';
 const SESSION_KEY = 'chit402-book-session';
 export const BOOK_SESSION_EVENT = 'chit402-book-session';
 
+export interface BookCredentials {
+  agentId: string;
+  session: string;
+}
+
+let memoryCredentials: BookCredentials = { agentId: '', session: '' };
+
 function notifyBookSession(): void {
   try {
     window.dispatchEvent(new Event(BOOK_SESSION_EVENT));
@@ -11,11 +18,6 @@ function notifyBookSession(): void {
 }
 
 import { resolveBookCredentials as resolveBookCredentialsCore } from './bookStorageCore.mjs';
-
-export interface BookCredentials {
-  agentId: string;
-  session: string;
-}
 
 /** Prefer URL query params over sessionStorage (possession links use ?agent_id=&session=). */
 export function resolveBookCredentials(
@@ -27,26 +29,35 @@ export function resolveBookCredentials(
 
 export function loadBookCredentials(): BookCredentials {
   try {
-    return {
+    const stored = {
       agentId: sessionStorage.getItem(AGENT_KEY) ?? '',
       session: sessionStorage.getItem(SESSION_KEY) ?? '',
     };
+    if (stored.agentId || stored.session) {
+      memoryCredentials = stored;
+      return stored;
+    }
+    return { ...memoryCredentials };
   } catch {
-    return { agentId: '', session: '' };
+    return { ...memoryCredentials };
   }
 }
 
-export function saveBookCredentials(creds: BookCredentials): void {
+export function saveBookCredentials(creds: BookCredentials): boolean {
+  memoryCredentials = { agentId: creds.agentId, session: creds.session };
   try {
     sessionStorage.setItem(AGENT_KEY, creds.agentId);
     sessionStorage.setItem(SESSION_KEY, creds.session);
   } catch {
     /* private mode / quota */
+    return false;
   }
   notifyBookSession();
+  return true;
 }
 
 export function clearBookCredentials(): void {
+  memoryCredentials = { agentId: '', session: '' };
   try {
     sessionStorage.removeItem(AGENT_KEY);
     sessionStorage.removeItem(SESSION_KEY);
