@@ -311,7 +311,7 @@ test('Book page shows specimen banner and rows before possession', () => {
   const weekly = readFileSync(join(root, 'src/components/WeeklyBook.tsx'), 'utf8');
   assert.match(weekly, /EXAMPLE_WEEK_LABEL/, 'Weekly book labels the example week');
   assert.match(weekly, /BOOK_OPEN_COPY/, 'Weekly book uses the plain-English open copy');
-  assert.match(specimen, /Specimen — not live money/, 'Specimen banner copy locked');
+  assert.match(specimen, /Specimen, not live money/, 'Specimen banner copy locked');
   assert.match(specimen, /LIVE_RECEIPT_COLLECTED_AT/, 'Specimen time comes from the public shell');
   assert.match(specimen, /LIVE_RECEIPT_PAYMENT_REF/, 'Specimen payment comes from the public shell');
   assert.doesNotMatch(specimen, /2026-09-05T18:14:09|0xf63e|0x2536|LIVE_RECEIPT_HUB|LIVE_RECEIPT_MODEL/, 'Specimen row does not keep the previous receipt');
@@ -361,13 +361,19 @@ test('Book principal dashboard v1 wires live API beats', () => {
   assert.match(book, /bookExportBounds\(windowed, windowPreset\)/, 'Export bounds follow the windowed flag');
   assert.equal(
     (book.match(/const gen = \+\+loadGen\.current/g) || []).length,
-    2,
-    'Budget save and book load share the generation guard',
+    3,
+    'Budget save, book load, and auto-load share the generation guard',
   );
   assert.match(book, /loadedPreset === windowPreset/, 'KPI totals follow the loaded preset, not a fresh timestamp');
   assert.match(book, /pending=\{!summaryCurrent\}/, 'KPI strip waits for the selected window');
-  assert.match(book, /if \(opts\?\.quiet\) \{\s*setWindowError/, 'A failed window refetch keeps the loaded book');
-  assert.match(book, /if \(opts\?\.quiet\) return;/, 'A window refetch does not reload policy or the budget draft');
+  assert.match(book, /if \(opts\?\.quiet\) \{\s*if \(loadStateRef\.current === 'loading'\)/, 'A failed first load does not keep a window error');
+  assert.match(book, /setWindowError\(errorCopy\(result\.error\)\.body\)/, 'A failed window refetch keeps the loaded book');
+  assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/, 'A window refetch does not reload policy or the budget draft');
+  assert.match(book, /policyReadyRef\.current = true/, 'The first successful live load records that policy was requested');
+  assert.match(book, /if \(!opts\?\.quiet\) \{\s*setLoadState\('loading'\);\s*policyReadyRef\.current = false;/, 'A new credential load clears the previous policy-ready flag');
+  assert.match(book, /bookRef\.current\?\.agent_id !== agentId/, 'A same-book reload keeps the current pause state');
+  assert.match(book, /sessionStripKeepsHintRef/, 'Stripping a possession session keeps an invalid agent ID hint');
+  assert.match(book, /const keepHint = sessionStripKeepsHintRef\.current && Boolean\(savedCredentialHintRef\.current\)/, 'A later credential clear still drops the invalid agent ID hint');
   assert.match(client, /qs\.set\('from', params\.from\)/, 'Export client forwards from');
   assert.match(
     book,

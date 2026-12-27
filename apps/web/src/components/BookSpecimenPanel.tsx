@@ -2,7 +2,6 @@ import { Link } from 'react-router-dom';
 import { getApiHost } from '../apiHost';
 import {
   BOOK_EXAMPLE_WEEK_BANNER,
-  BOOK_SPECIMEN_BANNER,
   BOOK_SPECIMEN_ENTRIES,
   BOOK_SPECIMEN_STATS,
 } from '../lib/bookSpecimen';
@@ -39,12 +38,20 @@ export default function BookSpecimenPanel() {
       <div className="book-specimen-banner" role="status">
         <span className="badge badge-orange">{BOOK_EXAMPLE_WEEK_BANNER}</span>
         <p>
-          {BOOK_OPEN_COPY} This {BOOK_SPECIMEN_BANNER.toLowerCase()} shows the same shape as your own book.
+          {BOOK_OPEN_COPY} This specimen is not live money. It shows the same shape as your own book.
         </p>
       </div>
 
       <div style={{ marginTop: '1.25rem' }}>
-        <BookKpiStrip summary={specimenSummary} windowLabel="Specimen rows" />
+        <BookKpiStrip
+          summary={specimenSummary}
+          windowLabel="Specimen rows"
+          remainingAtomic={remainingAtomic}
+          capAtomic={capAtomic}
+          remainingPct={Number((BigInt(remainingAtomic) * 10000n) / BigInt(capAtomic)) / 100}
+          agentCount={1}
+          rails={['Base']}
+        />
       </div>
 
       <div className="book-budget-strip">
@@ -82,7 +89,7 @@ export default function BookSpecimenPanel() {
               </div>
               <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.5rem' }}>
                 Specimen math from {burnRate.rowCount} row{burnRate.rowCount === 1 ? '' : 's'} in the last {burnRate.windowHours}h
-                (${formatUsdc(burnRate.spentUnits)} total)
+                ($${formatUsdc(burnRate.spentUnits)} total)
               </p>
             </>
           ) : (
@@ -143,16 +150,16 @@ export default function BookSpecimenPanel() {
 
               return (
                 <tr key={row.task_id}>
-                  <td data-label="Time">{formatCollectedAt(row.collected_at)}</td>
+                  <td data-label="Time">{row.collected_at ? formatCollectedAt(row.collected_at) : 'Unknown time'}</td>
                   <td data-label="Evidence">
                     <BookEvidenceChip row={row} />
                   </td>
-                  <td data-label="Hub">{row.route?.hub ?? '—'}</td>
+                  <td data-label="Hub">{row.route?.hub ?? 'None'}</td>
                   <td data-label="Model" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
-                    {row.route?.model ?? '—'}
+                    {row.route?.model ?? 'None'}
                   </td>
                   <td data-label="Amount" style={{ fontFamily: 'var(--font-mono)' }}>
-                    {hideAmount ? '—' : amount ? `$${formatUsdc(amount)}` : '—'}
+                    {hideAmount ? 'Hidden' : amount ? `$${formatUsdc(amount)}` : 'Amount unavailable'}
                   </td>
                   <td data-label="Receipt">
                     {verifyUrl ? (

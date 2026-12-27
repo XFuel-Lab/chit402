@@ -6,7 +6,7 @@ import {
   LIVE_RECEIPT_TASK_ID,
 } from './liveReceiptSpecimen';
 
-export const BOOK_SPECIMEN_BANNER = 'Specimen — not live money';
+export const BOOK_SPECIMEN_BANNER = 'Specimen, not live money';
 export const BOOK_EXAMPLE_WEEK_BANNER = 'Example week';
 
 /** Static last-N rows for first paint on /book — only row 0 is a live verify link. */

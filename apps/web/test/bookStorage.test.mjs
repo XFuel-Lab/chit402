@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { resolveBookCredentials } = await import('../src/lib/bookStorageCore.mjs');
+const { bookCredentialsReady, resolveBookCredentials } = await import('../src/lib/bookStorageCore.mjs');
+
+test('bookCredentialsReady accepts only a positive integer agent id and a session', () => {
+  assert.equal(bookCredentialsReady('149', 'session-token'), true);
+  assert.equal(bookCredentialsReady('abc', 'session-token'), false);
+  assert.equal(bookCredentialsReady('149', '  '), false);
+});
 
 test('resolveBookCredentials prefers URL session over sessionStorage', () => {
   const saved = { agentId: '1', session: 'stored-session' };
