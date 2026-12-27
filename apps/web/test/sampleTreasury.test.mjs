@@ -906,6 +906,10 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /shouldApplyPolicyRead/);
   assert.match(book, /policyWriteGen/);
   assert.doesNotMatch(book, /policyGen/);
+  assert.match(book, /autoLoadKeyRef\.current = `\$\{agentId\}:\$\{session\}`/);
+  assert.match(book, /loadStateRef\.current === 'loading'/);
+  assert.match(book, /else if \(signInOpen\) closeSignIn\(\)/);
+  assert.match(book, /onClose=\{closeSignIn\}/);
   const weekly = read('src/components/WeeklyBook.tsx');
   assert.match(weekly, /clearBookCredentials\(\)/);
   const storage = read('src/lib/bookStorage.ts');

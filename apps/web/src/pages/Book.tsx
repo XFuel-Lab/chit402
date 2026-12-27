@@ -365,6 +365,12 @@ function PrincipalBook({ active }: { active: boolean }) {
     if (!result.ok) {
       if (opts?.quiet) {
         setWindowError(errorCopy(result.error).body);
+        if (loadStateRef.current === 'loading') {
+          setBook(null);
+          setFetchError(result.error);
+          setLoadState('error');
+          setSignInOpen(true);
+        }
         return;
       }
       setBook(null);
@@ -374,6 +380,7 @@ function PrincipalBook({ active }: { active: boolean }) {
       return;
     }
 
+    autoLoadKeyRef.current = `${agentId}:${session}`;
     saveBookCredentials({ agentId: String(agentId), session });
     setBook(result.data);
     setLoadedPreset(windowPreset);
@@ -395,6 +402,8 @@ function PrincipalBook({ active }: { active: boolean }) {
 
   const loadBookRef = useRef(loadBook);
   loadBookRef.current = loadBook;
+  const loadStateRef = useRef(loadState);
+  loadStateRef.current = loadState;
   const skipWindowFetch = useRef(true);
   useEffect(() => {
     if (skipWindowFetch.current) {
@@ -680,15 +689,28 @@ function PrincipalBook({ active }: { active: boolean }) {
     ? 'Copies the sample treasury link. It does not open a private live book.'
     : 'Copies this book link. The recipient still needs the book key to open a live book.';
 
+  const closeSignIn = () => {
+    setSignInOpen(false);
+    if (loadState === 'error') {
+      clearBookCredentials();
+      autoLoadKeyRef.current = null;
+      loadGen.current += 1;
+      setFetchError(null);
+      setLoadState('idle');
+      setAgentIdInput('');
+      setSessionInput('');
+    }
+  };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (selectedRow) setSelectedRow(null);
-      else if (signInOpen) setSignInOpen(false);
+      else if (signInOpen) closeSignIn();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedRow, signInOpen]);
+  }, [selectedRow, signInOpen, loadState]);
 
   const setTab = (next: TreasuryTab | 'weekly') => {
     const params = new URLSearchParams(searchParams);
@@ -784,18 +806,7 @@ function PrincipalBook({ active }: { active: boolean }) {
           }}
           onToggleShow={() => setShowSession((value) => !value)}
           onSubmit={handleSubmit}
-          onClose={() => {
-            setSignInOpen(false);
-            if (loadState === 'error') {
-              clearBookCredentials();
-              autoLoadKeyRef.current = null;
-              loadGen.current += 1;
-              setFetchError(null);
-              setLoadState('idle');
-              setAgentIdInput('');
-              setSessionInput('');
-            }
-          }}
+          onClose={closeSignIn}
         />
 
         <header className="page-header">
