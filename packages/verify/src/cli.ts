@@ -15,6 +15,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
+import { evaluateMppEvidence, mppEvidenceLines, parseMppEvidenceText, type MppEvidenceReport } from './mpp-reference.js';
 import { evaluateVoucherEvidence, parseVoucherEvidenceText, VOUCHER_OFFLINE_LABEL } from './voucher-evidence.js';
 import { evaluateBuyerAcceptance, parseBuyerAcceptanceText, receiptRefFromJws, ACCEPTANCE_OFFLINE_LABEL, type BuyerAcceptanceReport } from './buyer-acceptance.js';
 import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
@@ -66,6 +67,9 @@ Flags:
   --signed-head <file>      Signed tree head used with --lineage when a receipt has no embedded head.
   --voucher-evidence <file> PayAI / x402 batch-settlement voucher-channel evidence. Checked only when this flag is passed.
   --acceptance-rows <file>  Buyer acceptance, dispute, resolution, and reversal rows. Checked only when this flag is passed.
+  --mpp-evidence <file>     chit402.mpp_evidence.v1: a Tempo tx_hash or a Stripe psp_reference. Checked only when this flag is passed, alone or beside one receipt.
+                            A Stripe reference is VERIFIED_DECLARED: the holder declared it, and it is not checked on chain or with the processor. A receipt keeps its own verdict.
+  --tempo-rpc <url>         Tempo JSON-RPC used with --mpp-evidence. Default https://rpc.tempo.xyz
   --json                    Print the verdict JSON
   --offline                 Do not use the network. A check that needs it is not checked. An http or https URL or a receipt id exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
@@ -155,6 +159,18 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--mpp-evidence') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--mpp-evidence needs a file';
+      i += 1;
+      continue;
+    }
+    if (arg === '--tempo-rpc') {
+      const value = argv[i + 1];
+      if (!value || !/^https?:\/\//i.test(value) || !URL.canParse(value)) return '--tempo-rpc needs an http or https URL';
+      i += 1;
+      continue;
+    }
     if (arg === '--json' || arg === '--offline' || arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') continue;
     const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     return `removed in 0.4: ${name} is not a verifier flag`;
@@ -177,6 +193,8 @@ function parseLocked(argv: string[]): {
   signedHeadFile: string | null;
   voucherEvidenceFile: string | null;
   acceptanceRowsFile: string | null;
+  mppEvidenceFile: string | null;
+  tempoRpcUrl: string | null;
   positionals: string[];
 } {
   const parsed = {
@@ -194,6 +212,8 @@ function parseLocked(argv: string[]): {
     signedHeadFile: null as string | null,
     voucherEvidenceFile: null as string | null,
     acceptanceRowsFile: null as string | null,
+    mppEvidenceFile: null as string | null,
+    tempoRpcUrl: null as string | null,
     positionals: [] as string[],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -222,6 +242,10 @@ function parseLocked(argv: string[]): {
       parsed.voucherEvidenceFile = argv[++i];
     } else if (arg === '--acceptance-rows' && argv[i + 1]) {
       parsed.acceptanceRowsFile = argv[++i];
+    } else if (arg === '--mpp-evidence' && argv[i + 1]) {
+      parsed.mppEvidenceFile = argv[++i];
+    } else if (arg === '--tempo-rpc' && argv[i + 1]) {
+      parsed.tempoRpcUrl = argv[++i];
     } else if (arg === '--offline') {
       parsed.offline = true;
     } else if (!arg.startsWith('-') || arg === '-') {
@@ -333,7 +357,8 @@ export async function runCli(): Promise<number> {
   if (removed === '--served-salt needs 64 hex characters') return lockedError(jsonEarly, 2, removed, 'could_not_check');
   if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file'
     || removed === '--lineage needs a file' || removed === '--signed-head needs a file'
-    || removed === '--voucher-evidence needs a file' || removed === '--acceptance-rows needs a file') {
+    || removed === '--voucher-evidence needs a file' || removed === '--acceptance-rows needs a file'
+    || removed === '--mpp-evidence needs a file' || removed === '--tempo-rpc needs an http or https URL') {
     return lockedError(jsonEarly, 1, removed, 'unreadable');
   }
   if (removed) return lockedError(jsonEarly, 1, removed, 'removed_flag');
@@ -352,7 +377,13 @@ export async function runCli(): Promise<number> {
   if (args.signedHeadFile && !args.lineageFile) {
     return lockedError(args.json, 1, '--signed-head requires --lineage', 'signature_invalid');
   }
-  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile) {
+  if (args.tempoRpcUrl && !args.mppEvidenceFile) {
+    return lockedError(args.json, 1, '--tempo-rpc requires --mpp-evidence', 'mpp_flags_invalid');
+  }
+  if (args.mppEvidenceFile && (args.lineageFile || args.voucherEvidenceFile || args.acceptanceRowsFile)) {
+    return lockedError(args.json, 1, '--mpp-evidence is checked alone or beside one receipt', 'mpp_flags_invalid');
+  }
+  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile && !args.mppEvidenceFile) {
     console.log(HELP);
     return 1;
   }
@@ -420,6 +451,12 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     acceptanceText = read.text;
   }
+  let mppText: string | null = null;
+  if (args.mppEvidenceFile) {
+    const read = readCapped(args.mppEvidenceFile, 256 * 1024, 'mpp');
+    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
+    mppText = read.text;
+  }
   let lineageText: string | null = null;
   let signedHeadText: string | null = null;
   if (args.lineageFile) {
@@ -431,6 +468,13 @@ export async function runCli(): Promise<number> {
     const read = readCapped(args.signedHeadFile, 128 * 1024, 'signed-head');
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     signedHeadText = read.text;
+  }
+  const mppCheck = mppText == null ? null : { text: mppText, offline: args.offline, rpcUrl: args.tempoRpcUrl };
+  if (args.positionals.length === 0 && mppCheck) {
+    const report = await runMppEvidence(mppCheck);
+    if (args.json) console.log(JSON.stringify(report, null, 2));
+    else for (const line of mppEvidenceLines(report)) console.log(line);
+    return report.exit_code;
   }
   if (args.positionals.length === 0 && acceptanceText != null && voucherText == null && lineageText == null) {
     const acceptance = await runAcceptanceRows({
@@ -578,6 +622,7 @@ export async function runCli(): Promise<number> {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
   if (rowsText == null && policyText == null && lineageText == null && voucherText == null && acceptanceText == null) {
+    if (mppCheck) return printWithMpp(outcome.verdict, args.json, outcome.receipt ?? local.receipt, await runMppEvidence(mppCheck));
     return printLocked(outcome.verdict, args.json, outcome.receipt ?? local.receipt);
   }
 
@@ -681,26 +726,49 @@ export async function runCli(): Promise<number> {
     printAcceptanceReport(acceptance.report);
     return combined;
   }
+  if (mppCheck) return printWithMpp(verdict, args.json, local.receipt ?? outcome.receipt, await runMppEvidence(mppCheck));
   return printLocked(verdict, args.json, local.receipt ?? outcome.receipt, receiptFailed);
 }
 
-function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+async function runMppEvidence(input: { text: string; offline: boolean; rpcUrl: string | null }): Promise<MppEvidenceReport> {
+  const parsed = parseMppEvidenceText(input.text);
+  return evaluateMppEvidence({
+    document: parsed.ok ? parsed.document : null,
+    offline: input.offline,
+    rpcUrl: input.rpcUrl ?? undefined,
+  });
+}
+
+/** The receipt verdict, unchanged, then the evidence. The two are not bound to each other. */
+function printWithMpp(verdict: VerifyVerdict, json: boolean, receipt: unknown, report: MppEvidenceReport): number {
+  const combined = worseExit(verdict.exit_code, report.exit_code);
+  if (json) {
+    console.log(JSON.stringify({ ...verdict, exit_code: combined, mpp_evidence: report }, null, 2));
+    return combined;
+  }
+  printLocked(verdict, false, receipt);
+  for (const line of mppEvidenceLines(report)) console.log(line);
+  console.log('The MPP evidence is separate from the receipt. The receipt does not vouch for it.');
+  return combined;
+}
+
+function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' | 'mpp' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : kind === 'acceptance' ? 'acceptance rows file' : 'signed head file';
+    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : kind === 'acceptance' ? 'acceptance rows file' : kind === 'mpp' ? 'MPP evidence file' : 'signed head file';
     return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : kind === 'acceptance' ? 'acceptance_input_limit_exceeded' : 'lineage_input_limit_exceeded';
-    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : kind === 'acceptance' ? 'The acceptance rows file is too large.' : 'The identity input is too large.';
+    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : kind === 'acceptance' ? 'acceptance_input_limit_exceeded' : kind === 'mpp' ? 'mpp_input_limit_exceeded' : 'lineage_input_limit_exceeded';
+    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : kind === 'acceptance' ? 'The acceptance rows file is too large.' : kind === 'mpp' ? 'The MPP evidence file is too large.' : 'The identity input is too large.';
     return { ok: false, reason, message };
   }
   if (utf8WasReplaced(bytes)) {
-    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : kind === 'acceptance' ? 'acceptance_unreadable' : 'invalid_row_schema';
-    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : kind === 'acceptance' ? 'The acceptance rows file is invalid.' : 'The identity file is invalid.';
+    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : kind === 'acceptance' ? 'acceptance_unreadable' : kind === 'mpp' ? 'mpp_unreadable' : 'invalid_row_schema';
+    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : kind === 'acceptance' ? 'The acceptance rows file is invalid.' : kind === 'mpp' ? 'The MPP evidence file is invalid.' : 'The identity file is invalid.';
     return { ok: false, reason, message };
   }
   return { ok: true, text: prepareExternalText(bytes).text };
