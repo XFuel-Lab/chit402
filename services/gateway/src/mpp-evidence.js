@@ -461,7 +461,9 @@ export function mppTrustTotals(rows) {
 /**
  * Side fields for one possession-gated book read or JSON export. The rows and
  * totals follow the read's own window and filters, taken from its coverage.
- * The ledger totals and `scope` come from the shared book projection.
+ * The ledger totals and `scope` come from the shared book projection. When
+ * `scope` is `returned_entries`, the read's limit also bounds these rows. The
+ * newest rows stay, as they do in the ledger, and the totals count only them.
  */
 export function projectMppBookFields(rows, body) {
   const scope = body.coverage?.scope ?? {};
@@ -472,8 +474,11 @@ export function projectMppBookFields(rows, body) {
     intentId: scope.filters?.intent_id,
   }));
   const project = Array.isArray(body.rows) ? projectBookExport : projectWeeklyBook;
+  const totals = project(body, {}).totals_by_trust;
+  const bounded = totals.scope === 'returned_entries' && Number.isInteger(scope.limit);
+  const rowsInRead = bounded ? inScope.slice(Math.max(0, inScope.length - scope.limit)) : inScope;
   return {
-    mpp_rows: inScope,
-    totals_by_trust: { ...project(body, {}).totals_by_trust, ...mppTrustTotals(inScope) },
+    mpp_rows: rowsInRead,
+    totals_by_trust: { ...totals, ...mppTrustTotals(rowsInRead) },
   };
 }

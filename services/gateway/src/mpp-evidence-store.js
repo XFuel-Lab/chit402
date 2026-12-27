@@ -21,6 +21,8 @@ import {
 const AGENT_ID = /^[1-9][0-9]*$/;
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
+const APPEND_FLAGS = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT
+  | (fs.constants.O_NOFOLLOW ?? 0);
 
 let openCount = 0;
 
@@ -73,13 +75,19 @@ export function readMppEvidenceRows(agentId, opts = {}) {
   return foldMppRecords(records);
 }
 
+/** Append one record. A symlink in place of the journal is an error, never a write to its target. */
 function appendRecord(agentId, record, opts) {
   const file = mppEvidenceFile(agentId, opts);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE });
-  const text = readJournal(file);
-  // A torn last line has no newline. Without one here, this record would join it and be lost.
-  const lead = text && !text.endsWith('\n') ? '\n' : '';
-  fs.appendFileSync(file, `${lead}${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: FILE_MODE });
+  const fd = fs.openSync(file, APPEND_FLAGS, FILE_MODE);
+  try {
+    const text = readJournal(file);
+    // A torn last line has no newline. Without one here, this record would join it and be lost.
+    const lead = text && !text.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(fd, `${lead}${JSON.stringify(record)}\n`, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
