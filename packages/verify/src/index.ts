@@ -3085,6 +3085,7 @@ export {
   decodePaymentReceipt,
   normalizeMppMovement,
   evaluateMppEvidence,
+  mppHoldReport,
   MPP_EVIDENCE_SCHEMA,
   MPP_REFERENCE_TYPES,
   MPP_DECLARED_LABEL,

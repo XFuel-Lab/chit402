@@ -260,6 +260,9 @@ function receiptHold(header: unknown, reference: MppReference): MppHold | null {
   const session = (receipt.intent != null && receipt.intent !== 'charge') || own(receipt, 'channelId')
     || (receipt.method != null && !methodType(receipt));
   if (session) return ungraded('payment_receipt.method', 'is not a known charge method', 'method_unknown');
+  if (receipt.method != null && methodType(receipt) !== reference.type) {
+    return malformed('payment_receipt.method', 'does not match reference.type', 'payment_receipt_method_mismatch');
+  }
   if (typeof receipt.reference !== 'string' || receipt.reference !== reference.value) {
     return malformed('payment_receipt.reference', 'does not equal reference.value', 'payment_receipt_reference_mismatch');
   }
@@ -352,7 +355,8 @@ function report(
   };
 }
 
-function holdReport(hold: MppHold): MppEvidenceReport {
+/** The report for evidence that is held before any check runs. */
+export function mppHoldReport(hold: MppHold): MppEvidenceReport {
   return report(hold.grade, hold.grade === 'malformed' ? 1 : 2, `${hold.field} ${hold.rule}.`, {
     held: true,
     reason: hold.reason,
@@ -417,7 +421,7 @@ function tempoReport(
 export function evaluateMppEvidence(input: MppEvidenceInput): Promise<MppEvidenceReport> {
   return withOffline(input.offline, async () => {
     const normalized = normalizeMppMovement(input.document);
-    if (!normalized.ok) return holdReport(normalized);
+    if (!normalized.ok) return mppHoldReport(normalized);
     const { movement } = normalized;
     const { reference, secondary } = movement;
     const document = input.document as Row;
@@ -458,7 +462,7 @@ export function evaluateMppEvidence(input: MppEvidenceInput): Promise<MppEvidenc
       logIndex: document.log_index,
     };
     const field = tempoDeclaredFieldError(declared);
-    if (field) return { ...holdReport(malformed(field, 'is missing or not in canonical form')), ...common };
+    if (field) return { ...mppHoldReport(malformed(field, 'is missing or not in canonical form')), ...common };
     const second = (document.secondary_reference as Row | undefined)?.amount;
     if (second != null && document.amount != null && second !== document.amount) {
       return report('mismatch', 1, MESSAGES.declared_amount_mismatch, {

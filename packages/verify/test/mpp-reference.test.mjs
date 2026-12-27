@@ -408,6 +408,7 @@ test('a Payment-Receipt header that disagrees or cannot be read is held', async 
     [receiptHeader({ method: 'tempo', reference: TX.toUpperCase() }), 'malformed', 'payment_receipt_reference_mismatch'],
     [receiptHeader({ method: 'tempo', reference: PI }), 'malformed', 'payment_receipt_reference_mismatch'],
     [receiptHeader({ method: 'tempo' }), 'malformed', 'payment_receipt_reference_mismatch'],
+    [receiptHeader({ method: 'stripe', reference: TX }), 'malformed', 'payment_receipt_method_mismatch'],
     [receiptHeader({ method: 'tempo', intent: 'session', reference: TX }), 'unknown', 'method_unknown'],
     [receiptHeader([TX]), 'malformed', 'field_malformed'],
     [`${good}=`, 'malformed', 'field_malformed'],
@@ -500,6 +501,10 @@ test('CLI: --mpp-evidence alone reports exits 0, 1, and 2', () => {
   const broken = runCli(['--mpp-evidence', save(`{"reference": ${PI}`)]);
   assert.equal(broken.status, 1, broken.stdout + broken.stderr);
   assert.match(broken.stdout, /^MPP evidence: MALFORMED \(held\)$/m);
+  assert.match(broken.stdout, /^document must be JSON without duplicate names or broken text\.$/m);
+  const twice = runCli(['--mpp-evidence', save('{"network":"a","network":"b"}')]);
+  assert.equal(twice.status, 1, twice.stdout + twice.stderr);
+  assert.match(twice.stdout, /^document must be JSON without duplicate names or broken text\.$/m);
 });
 
 test('CLI: the flags fail closed when they are incomplete or combined', () => {
@@ -510,6 +515,9 @@ test('CLI: the flags fail closed when they are incomplete or combined', () => {
     [['--mpp-evidence', evidence, '--json', '--tempo-rpc', 'file:///etc/passwd'], /--tempo-rpc needs an http or https URL/],
     [[holderFixture, '--offline', '--json', '--tempo-rpc', LOCAL_RPC], /--tempo-rpc requires --mpp-evidence/],
     [['--mpp-evidence', evidence, '--lineage', evidence, '--json'], /checked alone or beside one receipt/],
+    ...[['--identity-rows', evidence], ['--identity-policy', evidence], ['--issuer-history', evidence], ['--released', evidence],
+      ['--served-response', evidence], ['--served-salt', 'ab'.repeat(32)]]
+      .map((flags) => [['--mpp-evidence', evidence, '--json', ...flags], /Without a receipt, --mpp-evidence takes only/]),
     [['--mpp-evidence', path.join(dir, 'missing.json'), '--json'], /Error reading MPP evidence file/],
   ];
   for (const [args, message] of cases) {

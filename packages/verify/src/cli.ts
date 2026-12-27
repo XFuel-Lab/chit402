@@ -15,7 +15,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
-import { evaluateMppEvidence, mppEvidenceLines, parseMppEvidenceText, type MppEvidenceReport } from './mpp-reference.js';
+import { evaluateMppEvidence, mppEvidenceLines, mppHoldReport, parseMppEvidenceText, type MppEvidenceReport } from './mpp-reference.js';
 import { evaluateVoucherEvidence, parseVoucherEvidenceText, VOUCHER_OFFLINE_LABEL } from './voucher-evidence.js';
 import { evaluateBuyerAcceptance, parseBuyerAcceptanceText, receiptRefFromJws, ACCEPTANCE_OFFLINE_LABEL, type BuyerAcceptanceReport } from './buyer-acceptance.js';
 import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
@@ -383,6 +383,10 @@ export async function runCli(): Promise<number> {
   if (args.mppEvidenceFile && (args.lineageFile || args.voucherEvidenceFile || args.acceptanceRowsFile)) {
     return lockedError(args.json, 1, '--mpp-evidence is checked alone or beside one receipt', 'mpp_flags_invalid');
   }
+  if (args.mppEvidenceFile && args.positionals.length === 0 && (args.identityRowsFile || args.identityPolicyFile
+    || args.issuerHistoryFile || args.releasedFile || args.servedResponseFile || args.servedSalt)) {
+    return lockedError(args.json, 1, 'Without a receipt, --mpp-evidence takes only --tempo-rpc, --offline, and --json', 'mpp_flags_invalid');
+  }
   if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile && !args.mppEvidenceFile) {
     console.log(HELP);
     return 1;
@@ -732,8 +736,9 @@ export async function runCli(): Promise<number> {
 
 async function runMppEvidence(input: { text: string; offline: boolean; rpcUrl: string | null }): Promise<MppEvidenceReport> {
   const parsed = parseMppEvidenceText(input.text);
+  if (!parsed.ok) return mppHoldReport(parsed);
   return evaluateMppEvidence({
-    document: parsed.ok ? parsed.document : null,
+    document: parsed.document,
     offline: input.offline,
     rpcUrl: input.rpcUrl ?? undefined,
   });
