@@ -105,7 +105,7 @@ test('CLI lines for a file match checkReceiptInput', () => {
   const run = cliText([file]);
   assert.equal(run.status, 1, run.stderr);
   return checkReceiptInput(PASTE, { publicInput: true }).then((outcome) => {
-    assert.equal(outcome.lines[0], run.stdout.trim().split('\n')[0]);
+    assert.deepEqual(outcome.lines, run.stdout.trim().split('\n').filter((line) => line.length > 0));
     assert.equal(outcome.verdict.exit_code, run.status);
   });
 });

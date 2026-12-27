@@ -216,6 +216,12 @@ test('USDC amounts and receipt facts format for humans', () => {
   assert.equal(facts.rail, 'Base');
   assert.equal(facts.payee, '0x23f713411c30BBd9A989c9cbC22EB0b55F7f7334');
   assert.equal(facts.issued, '2026-10-17');
+  const unsigned = receiptFactsFromDocument({
+    task_id: FULL,
+    receipt_id: FULL,
+    amount_settled: '2000',
+  }, { ...verifiedVerdict(), receipt_id: null, result: 'invalid' });
+  assert.equal(unsigned.receiptId, null);
   const sol = receiptFactsFromDocument({
     payment: { ref: 'solana:abc', gross_amount: '1500000', payee: 'SoLPayee111111111111111111111111111111111' },
     created_at: 1788628449,
@@ -269,7 +275,13 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
   const failedLines = humanCliLines(failed, { task_id: FULL, amount_gross: '2000' });
   assert.equal(failedLines[0], 'INVALID');
   assert.equal(failedLines.some((line) => line.startsWith('Amount:')), false);
+  assert.equal(failedLines.some((line) => line.startsWith('Receipt:')), false);
+  assert.equal(failedLines.some((line) => line.startsWith('Failed:')), true);
+  assert.equal(failedLines.some((line) => /Not checked:.*failed/.test(line)), false);
   assert.equal(failedLines.join('\n').includes(EM), false);
+  assert.equal(checkedSummaryLines(failed).some((line) => line.startsWith('Failed:')), true);
+  assert.equal(checkedSummaryLines(failed).some((line) => line.includes('issuer signature failed')), false);
+  assert.equal(humanSummaryLines(failed, { task_id: FULL }).some((line) => line.startsWith('Receipt:')), false);
 
   const unchecked = buildVerifyVerdict({ version: '0.5.5', absentReason: 'receipt_unavailable' });
   const uncheckedLines = humanCliLines(unchecked);
@@ -277,11 +289,13 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
   assert.equal(uncheckedLines.includes('The receipt could not be fetched.'), true);
   assert.equal(/invalid/i.test(uncheckedLines.join('\n')), false);
   assert.equal(humanSummaryLines(unchecked).some((line) => line.startsWith('Receipt:')), false);
+  assert.equal(checkedSummaryLines(unchecked).some((line) => line.startsWith('Not checked:')), true);
+  assert.equal(checkedSummaryLines(unchecked).some((line) => line.startsWith('Failed:')), false);
   assert.deepEqual(humanCliError('The receipt file could not be read.', 'Pass a local receipt.json file.'), [
     'The receipt file could not be read.',
     'Pass a local receipt.json file.',
   ]);
-  assert.deepEqual(checkedSummaryLines(unchecked).length > 0, true);
+  assert.equal(checkedSummaryLines(unchecked).length > 0, true);
 });
 
 test('help names id, share, check, and receipt URL examples', () => {
@@ -326,6 +340,8 @@ test('a local json file still verifies offline as before, with a human summary',
   const human = runCli([file, '--offline']);
   assert.equal(human.status === 1 || human.status === 2, true, human.stdout + human.stderr);
   assert.match(human.stdout, /^(INVALID|COULD_NOT_CHECK)\n/);
+  assert.equal(human.stdout.includes(`Receipt: ${FULL}`), false);
+  assert.equal(/Not checked:.*failed/.test(human.stdout), false);
   assert.equal(human.stdout.includes(EM), false);
   const json = runCli([`  ${file}  `, '--offline', '--json']);
   assert.equal(json.status, human.status);

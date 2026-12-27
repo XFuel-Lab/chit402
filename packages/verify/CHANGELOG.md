@@ -6,7 +6,7 @@ All notable changes to the Chit402 offline verifier are documented here. This pr
 ## 0.5.5 - 2026-12-26
 
 ### Changed: human receipt targets and CLI summary
-- `chit402-verify` accepts a bare receipt id, a `/r/` share link, a `/check?id=` link, a `/receipt/` link, or a local `.json` file. Known Chit402 web hosts rewrite to the trusted API receipt. Untrusted hosts and schemes stay refused. Default CLI output keeps the verdict token on the first line and adds a plain-English summary. `--json`, exit codes, and verification checks are unchanged.
+- `chit402-verify` accepts a bare receipt id, a `/r/` share link, a `/check?id=` link, a `/receipt/` link, or a local `.json` file. Known Chit402 web hosts rewrite to the trusted API receipt. Untrusted hosts and schemes stay refused. Default CLI output keeps the verdict token on the first line and adds a plain-English summary. A failed check is listed under Failed. A receipt id is printed only after a passing verdict, and only from the verified id. `checkReceiptInput` returns the same lines the CLI prints. `--json`, exit codes, and verification checks are unchanged.
 
 ### Added: chit- receipt ID support
 - Receipts whose signed payload version is present accept either `chit-<uuid>` or `xfuel-<uuid>`. Both spellings name the same receipt. A `chit-` UUID with no signed version still fails closed. Existing `xfuel-<uuid>` receipts stay readable. (#802)

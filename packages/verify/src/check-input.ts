@@ -64,13 +64,13 @@ import {
 } from './jws.js';
 import {
   buildVerifyVerdict,
-  humanVerdictLines,
   unsignedDocumentVerdict,
   verdictCopy,
   verdictFromVerification,
   type CheckState,
   type VerifyVerdict,
 } from './verdict.js';
+import { humanCliLines } from './cli-human.js';
 import { verifyTreeHeadTrust, type TreeHeadDocument } from './anchor-trust.js';
 import { activeVersionWindows } from './version-windows.js';
 import { logTimeReason } from './log-time.js';
@@ -1291,7 +1291,7 @@ export interface CheckReceiptOutcome {
   verdict: VerifyVerdict;
   lines: string[];
   /**
-   * `lines` — the CLI prints `humanVerdictLines`.
+   * `lines` — the CLI prints `humanCliLines`.
    * `stderr` — local input could not be read. The CLI prints `message` on stderr and exits 1.
    */
   report: 'lines' | 'stderr';
@@ -1302,7 +1302,7 @@ export interface CheckReceiptOutcome {
 }
 
 function linesOutcome(verdict: VerifyVerdict, receipt?: unknown): CheckReceiptOutcome {
-  const outcome: CheckReceiptOutcome = { verdict, lines: humanVerdictLines(verdict), report: 'lines' };
+  const outcome: CheckReceiptOutcome = { verdict, lines: humanCliLines(verdict, receipt), report: 'lines' };
   if (receipt !== undefined) outcome.receipt = receipt;
   return outcome;
 }

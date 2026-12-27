@@ -95,7 +95,7 @@ export function receiptFactsFromDocument(receipt: unknown, verdict: VerifyVerdic
   const payee = textOrNull(row.pay_to) || textOrNull(payment?.payee) || textOrNull(row.payee);
   const issued = issuedFrom(row.issued_at ?? row.created_at ?? row.iat);
   return {
-    receiptId: verdict.receipt_id || textOrNull(row.task_id) || textOrNull(row.receipt_id),
+    receiptId: verdict.receipt_id,
     amount,
     asset: asset && asset.toUpperCase() === 'USDC' ? 'USDC' : asset,
     rail,
@@ -104,15 +104,10 @@ export function receiptFactsFromDocument(receipt: unknown, verdict: VerifyVerdic
   };
 }
 
-function checkWord(state: string | undefined): string {
-  if (state === 'pass') return 'checked';
-  if (state === 'fail') return 'failed';
-  return 'not checked';
-}
-
 export function checkedSummaryLines(verdict: VerifyVerdict): string[] {
   const checks = verdict.checks;
   const checked: string[] = [];
+  const failed: string[] = [];
   const skipped: string[] = [];
   const rows: Array<[string, string | undefined]> = [
     ['issuer signature', checks.signature],
@@ -124,11 +119,13 @@ export function checkedSummaryLines(verdict: VerifyVerdict): string[] {
   ];
   for (const [label, state] of rows) {
     if (state === 'pass') checked.push(label);
-    else skipped.push(`${label} ${checkWord(state)}`);
+    else if (state === 'fail') failed.push(label);
+    else skipped.push(label);
   }
   if (checks.payer === 'not_claimed') skipped.push('payer not claimed on this public receipt');
   const lines: string[] = [];
   if (checked.length) lines.push(`Checked: ${checked.join(', ')}.`);
+  if (failed.length) lines.push(`Failed: ${failed.join(', ')}.`);
   if (skipped.length) lines.push(`Not checked: ${skipped.join(', ')}.`);
   return lines;
 }
@@ -140,7 +137,7 @@ function passingFacts(verdict: VerifyVerdict): boolean {
 export function humanSummaryLines(verdict: VerifyVerdict, receipt?: unknown): string[] {
   const facts = receiptFactsFromDocument(receipt, verdict);
   const lines: string[] = [];
-  if (facts.receiptId) lines.push(`Receipt: ${facts.receiptId}`);
+  if (passingFacts(verdict) && facts.receiptId) lines.push(`Receipt: ${facts.receiptId}`);
   if (passingFacts(verdict)) {
     if (facts.amount || facts.rail) {
       const rail = facts.rail ? ` on ${facts.rail}` : '';
