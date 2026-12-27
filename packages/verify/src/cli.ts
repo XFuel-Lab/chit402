@@ -22,16 +22,25 @@ import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
 import { attachIdentityVerdict, attachLineageVerdict, buildVerifyVerdict, humanVerdictLines, type VerifyVerdict } from './verdict.js';
 import { formatSupportedReceiptVersions } from './receipt-version.js';
+import { humanCliLines } from './cli-human.js';
+import { trimReceiptTarget } from './receipt-target.js';
 
 const HELP = `
-chit402-verify — verify a Chit402 receipt
+chit402-verify: verify a Chit402 receipt
 
 Usage:
-  chit402-verify <id|url|receipt.json>
+  chit402-verify <id | url | file.json>
   chit402-verify - < receipt.json
-  chit402-verify <receipt.json> --issuer-history <history.json>
-  chit402-verify <receipt.json> --json
-  chit402-verify <receipt.json> --offline
+  chit402-verify receipt.json --issuer-history <history.json>
+  chit402-verify receipt.json --json
+  chit402-verify receipt.json --offline
+
+Examples:
+  chit402-verify chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304
+  chit402-verify https://www.chit402.com/r/chit-77976d36
+  chit402-verify "https://www.chit402.com/check?id=chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304"
+  chit402-verify https://api.chit402.com/receipt/chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304
+  chit402-verify receipt.json
 
 The on-chain payer check runs by default. Exit 0 is VERIFIED only when that
 check ran and passed, with the signature, the key window, the log, and the
@@ -239,12 +248,12 @@ function loopbackRpcList(raw: string | undefined): string[] | null {
   return parts;
 }
 
-function printLocked(verdict: VerifyVerdict, json: boolean): number {
+function printLocked(verdict: VerifyVerdict, json: boolean, receipt?: unknown): number {
   if (json) {
     console.log(JSON.stringify(verdict, null, 2));
     return verdict.exit_code;
   }
-  for (const line of humanVerdictLines(verdict)) console.log(line);
+  for (const line of humanCliLines(verdict, receipt)) console.log(line);
   return verdict.exit_code;
 }
 
@@ -345,6 +354,7 @@ export async function runCli(): Promise<number> {
   if (args.positionals.length > 1) {
     return lockedError(args.json, 1, 'removed in 0.4: pass one receipt id, url, or file', 'removed_flag');
   }
+  if (args.positionals.length === 1) args.positionals[0] = trimReceiptTarget(args.positionals[0]);
   if (args.positionals.length === 1 && args.offline && classifyReceiptInput(args.positionals[0]) === 'url') {
     return lockedError(args.json, 2, 'An http or https URL is not read in offline mode.', 'offline_url_input');
   }
@@ -557,7 +567,7 @@ export async function runCli(): Promise<number> {
     return lockedError(args.json, 1, outcome.message || 'Error reading receipt', outcome.reason || 'unreadable');
   }
   if (rowsText == null && policyText == null && lineageText == null && voucherText == null && acceptanceText == null) {
-    return printLocked(outcome.verdict, args.json);
+    return printLocked(outcome.verdict, args.json, outcome.receipt ?? local.receipt);
   }
 
   // This command does not pass settlement or settledPayer. Online wiring of those
@@ -611,7 +621,7 @@ export async function runCli(): Promise<number> {
         console.log(JSON.stringify({ ...verdict, exit_code: combined, voucher_evidence: voucher.report }, null, 2));
         return combined;
       }
-      printLocked(verdict, false);
+      printLocked(verdict, false, local.receipt ?? outcome.receipt);
       printVoucherReport(voucher.report);
       return voucher.exit_code === 1 || verdict.exit_code === 1
         ? 1
@@ -654,11 +664,11 @@ export async function runCli(): Promise<number> {
       ...verdict,
       exit_code: combined,
       result,
-    }, false);
+    }, false, local.receipt ?? outcome.receipt);
     printAcceptanceReport(acceptance.report);
     return combined;
   }
-  return printLocked(verdict, args.json);
+  return printLocked(verdict, args.json, local.receipt ?? outcome.receipt);
 }
 
 function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
@@ -1030,6 +1040,7 @@ function carriedReceiptRef(receipt: unknown): { ok: true; receipt_ref: string } 
 }
 
 function localReceipt(positional: string): { receiptArg: string; receipt: unknown | null; bundleRows: string | null } {
+  positional = trimReceiptTarget(positional);
   const kind = classifyReceiptInput(positional);
   let text: string | null = null;
   if (kind === 'json') text = positional;

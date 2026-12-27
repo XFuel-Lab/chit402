@@ -95,6 +95,26 @@ import {
 } from './public-attestation.js';
 import { truncateAddress, verifyPublicPayment } from './public-payment.js';
 import { keyForKid, verifyFixedHeadEip712 } from './eip712.js';
+import {
+  classifyNormalizedReceiptInput,
+  fullReceiptIdFromRedirect,
+  isFullReceiptId,
+  isShortReceiptId,
+  normalizeReceiptTarget,
+  receiptIdFromKnownTarget,
+  receiptJsonUrlForId,
+  receiptProbeUrlForId,
+  trimReceiptTarget,
+} from './receipt-target.js';
+
+export {
+  classifyNormalizedReceiptInput,
+  fullReceiptIdFromRedirect,
+  isFullReceiptId,
+  isShortReceiptId,
+  normalizeReceiptTarget,
+  receiptIdFromKnownTarget,
+} from './receipt-target.js';
 
 export const RECEIPT_ID_RE = /^(chit|xfuel)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -159,12 +179,7 @@ export function receiptUrlAllowed(raw: string): boolean {
 }
 
 export function classifyReceiptInput(raw: string): ReceiptInputKind {
-  const input = String(raw ?? '').trim();
-  if (input === '-') return 'stdin';
-  if (input.startsWith('{') || input.startsWith('[')) return 'json';
-  if (/^https?:\/\//i.test(input)) return 'url';
-  if (RECEIPT_ID_RE.test(input)) return 'id';
-  return 'other';
+  return classifyNormalizedReceiptInput(raw);
 }
 
 function receiptJsonUrl(raw: string): string {
@@ -179,6 +194,7 @@ type LoadedReceipt = {
   text: string | null;
   scan: JsonScan;
   utf8Replaced: boolean;
+  requestedId: string | null;
 };
 
 const CLEAN_SCAN: JsonScan = { duplicate: false, loneSurrogate: false, unscannable: false };
@@ -1045,6 +1061,8 @@ export async function verifyPublicShell(
 
 /** The receipt id named by an id or receipt URL input. Null for files and pasted JSON. */
 export function receiptIdFromTarget(target: string): string | null {
+  const known = receiptIdFromKnownTarget(target);
+  if (known && isFullReceiptId(known)) return known;
   const id = /(?:^|\/receipt\/)((?:chit|xfuel)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[/?#.])/i.exec(target.trim());
   return id ? id[1] : null;
 }
@@ -1071,11 +1089,29 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
       (err as { code?: string }).code = 'BARE_PENDING';
       throw err;
     }
-    return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text, scan: prepared.scan, utf8Replaced: prepared.utf8Replaced };
+    return {
+      receipt: JSON.parse(text) as XFuelReceipt,
+      origin: null,
+      text,
+      scan: prepared.scan,
+      utf8Replaced: prepared.utf8Replaced,
+      requestedId: null,
+    };
   }
+  const normalized = normalizeReceiptTarget(target);
   let url: string | null = null;
-  if (/^https?:\/\//i.test(target)) url = receiptJsonUrl(target);
-  else if (RECEIPT_ID_RE.test(target)) url = `https://api.chit402.com/receipt/${target}?format=json`;
+  let requestedId: string | null = normalized.id && isFullReceiptId(normalized.id) ? normalized.id : null;
+  if (normalized.shortId && normalized.resolveOrigin) {
+    const resolved = await resolveShortReceiptId(normalized.resolveOrigin, normalized.id as string, publicInput);
+    requestedId = resolved;
+    url = receiptJsonUrlForId(normalized.resolveOrigin, resolved);
+  } else if (normalized.fetchUrl) {
+    url = normalized.fetchUrl;
+  } else if (/^https?:\/\//i.test(trimReceiptTarget(target))) {
+    url = receiptJsonUrl(trimReceiptTarget(target));
+  } else if (RECEIPT_ID_RE.test(trimReceiptTarget(target))) {
+    url = `https://api.chit402.com/receipt/${trimReceiptTarget(target)}?format=json`;
+  }
   if (url) {
     if (publicInput && !receiptUrlAllowed(url)) {
       const err = new Error('receipt host is not fetched');
@@ -1110,6 +1146,7 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
         text,
         scan: prepared.scan,
         utf8Replaced: prepared.utf8Replaced,
+        requestedId,
       };
     } catch {
       const err = new Error('receipt response was not JSON');
@@ -1131,7 +1168,39 @@ async function loadReceiptTarget(target: string, publicInput: boolean): Promise<
     (err as { code?: string }).code = 'BARE_PENDING';
     throw err;
   }
-  return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text, scan, utf8Replaced };
+  return { receipt: JSON.parse(text) as XFuelReceipt, origin: null, text, scan, utf8Replaced, requestedId: null };
+}
+
+async function resolveShortReceiptId(origin: string, shortId: string, publicInput: boolean): Promise<string> {
+  const probe = receiptProbeUrlForId(origin, shortId);
+  if (!historyHostAllowed(probe, { loopback: publicInput !== true })) {
+    const err = new Error('receipt host is not fetched');
+    (err as { code?: string }).code = 'REMOTE';
+    throw err;
+  }
+  let res: Response;
+  try {
+    assertOnline('receipt-fetch');
+    res = await globalThis.fetch(probe, {
+      headers: { accept: 'text/html' },
+      signal: AbortSignal.timeout(LOG_FETCH_MS),
+      redirect: 'manual',
+    });
+  } catch (err) {
+    const wrapped = new Error(err instanceof Error ? err.message : String(err));
+    (wrapped as { code?: string }).code = 'REMOTE';
+    throw wrapped;
+  }
+  const location = res.headers.get('location');
+  const fullId = (res.status >= 300 && res.status < 400)
+    ? fullReceiptIdFromRedirect(probe, location)
+    : null;
+  if (!fullId) {
+    const err = new Error(`fetch ${res.status}`);
+    (err as { code?: string }).code = 'REMOTE';
+    throw err;
+  }
+  return fullId;
 }
 
 function inputFailure(err: unknown, target: string): { status: 1 | 2; message: string; reason: string } {
@@ -1331,7 +1400,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     ? { servedResponseText: null, servedSalt: null }
     : servedOptions(options);
   const publicInput = options.publicInput === true;
-  const target = publicInput ? String(raw ?? '').trim() : String(raw ?? '');
+  const target = trimReceiptTarget(raw);
   if (isBarePendingJws(target)) {
     return barePendingOutcome();
   }
@@ -1340,6 +1409,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
   let rawText: string | null = null;
   let scan: JsonScan = CLEAN_SCAN;
   let utf8Replaced = false;
+  let loadedRequestedId: string | null = null;
 
   try {
     if (publicInput && classifyReceiptInput(target) === 'json') {
@@ -1384,6 +1454,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       rawText = loaded.text;
       scan = loaded.scan;
       utf8Replaced = loaded.utf8Replaced;
+      loadedRequestedId = loaded.requestedId;
     }
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
@@ -1569,7 +1640,8 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
       historyHead: resolved.headHash,
       historyCount: resolved.entryCount,
       historyAsOf: resolved.asOf,
-      requestedId: kind === 'url' || kind === 'id' ? receiptIdFromTarget(target) : null,
+      requestedId: loadedRequestedId
+        ?? (kind === 'url' || kind === 'id' ? receiptIdFromTarget(target) : null),
       origin: receiptOrigin,
       publicInput,
       rpcUrl: options.rpcUrl,
