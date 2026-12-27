@@ -2,8 +2,13 @@
  * Visual Agent Tree builder.
  * Uses parent, child, and lineage fields when a live row has them.
  * Flat live rows group under their agent root.
+ * Each agent node is attached under exactly one parent.
  */
-import { payableAmount, railLabel, spendStatusLabel } from './sampleTreasury.mjs';
+import { payableAmount, railLabel, rowHidesAmount, spendStatusLabel } from './sampleTreasury.mjs';
+
+export const LINEAGE_ARRAY_FIELDS = ['lineage', 'hops', 'delegation'];
+export const LINEAGE_PARENT_FIELDS = ['parent_agent_id', 'parentAgentId', 'delegated_from', 'from_agent', 'parent_ref'];
+export const LINEAGE_CHILD_FIELDS = ['child_agent_id', 'childAgentId', 'delegated_to', 'to_agent'];
 
 function text(value) {
   if (value == null) return '';
@@ -11,18 +16,26 @@ function text(value) {
 }
 
 function hopList(row) {
-  if (Array.isArray(row?.lineage) && row.lineage.length) return row.lineage;
-  if (Array.isArray(row?.hops) && row.hops.length) return row.hops;
-  if (Array.isArray(row?.delegation) && row.delegation.length) return row.delegation;
+  for (const field of LINEAGE_ARRAY_FIELDS) {
+    if (Array.isArray(row?.[field]) && row[field].length) return row[field];
+  }
   return [];
 }
 
 function parentAgentId(row) {
-  return text(row?.parent_agent_id || row?.parentAgentId || row?.delegated_from || row?.from_agent);
+  for (const field of LINEAGE_PARENT_FIELDS) {
+    const value = text(row?.[field]);
+    if (value) return value;
+  }
+  return '';
 }
 
 function childAgentId(row) {
-  return text(row?.child_agent_id || row?.childAgentId || row?.delegated_to || row?.to_agent);
+  for (const field of LINEAGE_CHILD_FIELDS) {
+    const value = text(row?.[field]);
+    if (value) return value;
+  }
+  return '';
 }
 
 function agentKey(row, fallback = 'agent') {
@@ -70,7 +83,7 @@ function ensureChild(node, partial) {
 }
 
 function attachLeaf(parent, row) {
-  const amount = payableAmount(row).toString();
+  const amount = rowHidesAmount(row) ? '0' : payableAmount(row).toString();
   const leaf = makeNode({
     id: `task:${row.task_id}`,
     kind: 'call',
@@ -99,8 +112,16 @@ function walkRollup(node) {
   if (node.children.length) node.spendAtomic = total.toString();
 }
 
+export function rowHasLineage(row) {
+  return hopList(row).length > 0 || !!parentAgentId(row) || !!childAgentId(row);
+}
+
 function hasLineage(rows) {
-  return rows.some((row) => hopList(row).length > 0 || parentAgentId(row) || childAgentId(row));
+  return rows.some((row) => rowHasLineage(row));
+}
+
+function hopId(hop, index) {
+  return text(hop?.agent_id || hop?.id || hop?.name) || `hop-${index}`;
 }
 
 function buildFromLineage(rows, rootName, rootCap) {
@@ -112,16 +133,28 @@ function buildFromLineage(rows, rootName, rootCap) {
   if (rootCap) root.capAtomic = String(rootCap);
 
   const agents = new Map();
+  const parentOf = new Map();
+  const parentDepth = new Map();
+
   function agentNode(id, partial) {
     if (!agents.has(id)) agents.set(id, makeNode(partial));
     return agents.get(id);
+  }
+
+  function rememberParent(childId, parentId, depth) {
+    if (!childId || !parentId || childId === parentId) return;
+    const prev = parentDepth.get(childId) || 0;
+    if (!parentOf.has(childId) || depth >= prev) {
+      parentOf.set(childId, parentId);
+      parentDepth.set(childId, depth);
+    }
   }
 
   for (const row of rows) {
     const hops = hopList(row);
     if (hops.length) {
       hops.forEach((hop, index) => {
-        const id = text(hop.agent_id || hop.id || hop.name) || `hop-${index}`;
+        const id = hopId(hop, index);
         agentNode(id, {
           id: `agent:${id}`,
           kind: index === 0 ? 'coordinator' : 'specialist',
@@ -130,6 +163,7 @@ function buildFromLineage(rows, rootName, rootCap) {
           verified: hop.verified !== false,
           status: hop.verified === false ? 'Pending' : 'Verified',
         });
+        if (index > 0) rememberParent(id, hopId(hops[index - 1], index - 1), hops.length);
       });
     } else {
       const selfId = agentKey(row);
@@ -146,43 +180,38 @@ function buildFromLineage(rows, rootName, rootCap) {
           kind: 'coordinator',
           name: parentId,
         });
+        rememberParent(selfId, parentId, 2);
       }
+      const childId = childAgentId(row);
+      if (childId) {
+        agentNode(childId, {
+          id: `agent:${childId}`,
+          kind: 'specialist',
+          name: childId,
+        });
+        rememberParent(childId, selfId, 2);
+      }
+    }
+  }
+
+  for (const [id, node] of agents) {
+    const parentId = parentOf.get(id);
+    if (parentId && agents.get(parentId) && parentId !== id) {
+      const parent = agents.get(parentId);
+      if (!findChild(parent, node.id)) parent.children.push(node);
+    } else if (!findTreeNode(root, node.id)) {
+      root.children.push(node);
     }
   }
 
   for (const row of rows) {
     const hops = hopList(row);
-    const selfId = hops.length
-      ? text(hops[hops.length - 1].agent_id || hops[hops.length - 1].id || hops[hops.length - 1].name)
-      : agentKey(row);
-    const parentId = hops.length > 1
-      ? text(hops[0].agent_id || hops[0].id || hops[0].name)
-      : parentAgentId(row);
-    if (hops.length > 1) {
-      const coordinator = agents.get(parentId);
-      for (let i = 1; i < hops.length; i += 1) {
-        const hopId = text(hops[i].agent_id || hops[i].id || hops[i].name);
-        const hopNode = agents.get(hopId);
-        if (coordinator && hopNode && hopNode.id !== coordinator.id && !findChild(coordinator, hopNode.id)) {
-          coordinator.children.push(hopNode);
-        }
-      }
-    }
+    const selfId = hops.length ? hopId(hops[hops.length - 1], hops.length - 1) : agentKey(row);
     const self = agents.get(selfId);
     if (!self) continue;
-    if (parentId && parentId !== selfId && agents.get(parentId)) {
-      const parent = agents.get(parentId);
-      if (!findChild(parent, self.id) && self.id !== parent.id) parent.children.push(self);
-    } else if (!findTreeNode(root, self.id)) {
-      root.children.push(self);
-    }
     attachLeaf(self, row);
   }
 
-  for (const node of agents.values()) {
-    const attached = findTreeNode(root, node.id);
-    if (!attached) root.children.push(node);
-  }
   walkRollup(root);
   return root;
 }
@@ -282,4 +311,23 @@ export function lineageForRow(row) {
     });
   }
   return hopsOut;
+}
+
+export function uniqueCallSpendAtomic(node) {
+  const seen = new Set();
+  let total = 0n;
+  function walk(current) {
+    if (!current) return;
+    if (current.kind === 'call' && current.taskId && !seen.has(current.taskId)) {
+      seen.add(current.taskId);
+      try {
+        total += BigInt(current.spendAtomic || '0');
+      } catch {
+        /* skip */
+      }
+    }
+    for (const child of current.children || []) walk(child);
+  }
+  walk(node);
+  return total.toString();
 }

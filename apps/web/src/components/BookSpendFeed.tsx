@@ -4,6 +4,8 @@ import {
   compactWhen,
   formatSpendUsd,
   railLabel,
+  rowHidesAmount,
+  rowHidesReceipt,
   spendStatusLabel,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
@@ -60,6 +62,8 @@ export default function BookSpendFeed({
           {rows.map((row) => {
             const status = spendStatusLabel(row);
             const verified = status === 'Verified';
+            const hideAmount = rowHidesAmount(row);
+            const hideReceipt = rowHidesReceipt(row);
             return (
               <tr
                 key={row.task_id}
@@ -69,7 +73,7 @@ export default function BookSpendFeed({
                 <td data-label="Agent">{row.agent_name || row.agent_id || 'Agent'}</td>
                 <td data-label="What it bought">{row.what_bought || 'Paid call'}</td>
                 <td data-label="Amount & rail">
-                  {row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'}
+                  {hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable')}
                   {' '}
                   <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>
                 </td>
@@ -79,7 +83,9 @@ export default function BookSpendFeed({
                 <td data-label="When">{compactWhen(row.collected_at)}</td>
                 <td data-label="Actions">
                   <div className="book-row-actions">
-                    {(!canVerify || canVerify(row.task_id)) ? (
+                    {hideReceipt ? (
+                      <span className="book-muted">No receipt</span>
+                    ) : (!canVerify || canVerify(row.task_id)) ? (
                       <a
                         className="book-ghost-action"
                         href={verifyHref(row.task_id)}
@@ -92,7 +98,7 @@ export default function BookSpendFeed({
                     ) : (
                       <span className="book-muted">Sample row</span>
                     )}
-                    <CompactCopy url={shareHref(row.task_id)} />
+                    {!hideReceipt ? <CompactCopy url={shareHref(row.task_id)} /> : null}
                     <button
                       type="button"
                       className="book-ghost-action"

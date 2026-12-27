@@ -1,6 +1,7 @@
 export default function BookStatusBar({
   sample,
   signedIn,
+  loading = false,
   agentId,
   onConnect,
   onDisconnect,
@@ -10,6 +11,7 @@ export default function BookStatusBar({
 }: {
   sample: boolean;
   signedIn: boolean;
+  loading?: boolean;
   agentId?: string;
   onConnect: () => void;
   onDisconnect?: () => void;
@@ -20,7 +22,9 @@ export default function BookStatusBar({
   return (
     <div className="book-status-bar" role="status">
       <div className="book-status-copy">
-        {sample ? (
+        {loading ? (
+          <span>Loading your live book</span>
+        ) : sample ? (
           <span>Viewing sample treasury</span>
         ) : signedIn ? (
           <span>Live book{agentId ? ` for agent ${agentId}` : ''}</span>

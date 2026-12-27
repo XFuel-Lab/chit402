@@ -17,6 +17,17 @@ export default function BookAgentTree({
   );
 }
 
+function firstTaskId(node: AgentTreeNode): string | null {
+  if (node.taskId) return node.taskId;
+  const direct = node.children.find((child) => child.taskId);
+  if (direct?.taskId) return direct.taskId;
+  for (const child of node.children) {
+    const found = firstTaskId(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 function TreeNode({
   node,
   onInspect,
@@ -24,18 +35,18 @@ function TreeNode({
   node: AgentTreeNode;
   onInspect: (taskId: string) => void;
 }) {
-  const clickable = node.kind === 'call' && node.taskId;
   return (
     <div className={`book-tree-node book-tree-${node.kind}`}>
       <button
         type="button"
         className="book-tree-card"
         onClick={() => {
-          if (clickable && node.taskId) onInspect(node.taskId);
+          const taskId = firstTaskId(node);
+          if (taskId) onInspect(taskId);
         }}
       >
         <span className="book-tree-name">{node.name}</span>
-        <span className="book-tree-spend">{formatSpendUsd(node.spendAtomic)}</span>
+        <span className="book-tree-spend">{node.kind === 'call' && node.spendAtomic === '0' ? 'Hidden' : formatSpendUsd(node.spendAtomic)}</span>
         {node.railLabel ? <span className="book-rail-chip">{node.railLabel}</span> : null}
         {node.status ? (
           <span className={`badge ${node.status === 'Verified' ? 'badge-green' : 'badge-orange'}`}>

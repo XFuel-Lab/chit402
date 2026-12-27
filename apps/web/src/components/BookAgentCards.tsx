@@ -97,8 +97,8 @@ function AgentCard({
             className="btn btn-secondary btn-sm"
             onClick={() => {
               const parsed = parseUsdcInput(draft);
-              if (!parsed) {
-                setCapHint('Enter a USDC amount.');
+              if (!parsed || parsed === '0') {
+                setCapHint('Enter a USDC amount above zero.');
                 return;
               }
               if (onCap) {

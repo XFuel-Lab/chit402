@@ -16,6 +16,7 @@ import {
   fetchWeeklyBook,
   fetchWeeklyExport,
   pinWeeklyWindow,
+  retainBookSearch,
   weeklyScreenModel,
   WEEKLY_EMPTY_COPY,
   type WeeklyBookBody,
@@ -29,19 +30,8 @@ import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs'
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type ExportFormat = 'csv' | 'json' | 'html';
 
-const URL_KEEP = ['from', 'to', 'limit'] as const;
-
 function allowedBookSearch(current: URLSearchParams): URLSearchParams {
-  const next = new URLSearchParams();
-  const agent = current.get('agent_id');
-  if (agent) next.set('agent_id', agent);
-  const view = current.get('view');
-  if (view) next.set('view', view);
-  for (const key of URL_KEEP) {
-    const value = current.get(key);
-    if (value) next.set(key, value);
-  }
-  return next;
+  return retainBookSearch(current);
 }
 
 function CopyShareButton({ url }: { url: string }) {
@@ -346,7 +336,8 @@ export function WeeklyBookScreen({
         <div className="weekly-head-actions">
           <Link to="/book" className="btn btn-secondary btn-sm">Overview</Link>
           <Link to="/book?view=weekly" className="btn btn-secondary btn-sm">Weekly summary</Link>
-          <Link to="/book?view=rows" className="btn btn-secondary btn-sm">All rows</Link>
+          <Link to="/book?view=rows" className="btn btn-secondary btn-sm">All spend</Link>
+          <Link to="/book?view=tree" className="btn btn-secondary btn-sm">Agent tree</Link>
           {agentId ? <span className="weekly-agent">agent {agentId}</span> : null}
           {ready && (
             <>

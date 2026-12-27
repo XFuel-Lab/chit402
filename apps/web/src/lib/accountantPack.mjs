@@ -224,9 +224,16 @@ function rowPayee(row) {
   return '';
 }
 
-export function weeklySpendCsv(entries, apiHost, book = null) {
+function packReceiptUrl(row, apiHost, receiptUrlFor) {
+  if (!row?.task_id) return '';
+  if (typeof receiptUrlFor === 'function') return receiptUrlFor(row.task_id, apiHost) || '';
+  return receiptShareUrl(row.task_id, apiHost);
+}
+
+export function weeklySpendCsv(entries, apiHost, book = null, receiptUrlFor = null) {
   const header = ['time', 'trust', 'payee', 'call', 'amount', 'rail', 'receipt_url'];
   const lines = [];
+  if (book?.sample) lines.push('# Sample treasury. Not live money.');
   if (book && bookWeekIsPartial(book)) lines.push(`# ${packCoverageNote(book)}`);
   lines.push(header.join(','));
   for (const row of Array.isArray(entries) ? entries : []) {
@@ -238,18 +245,19 @@ export function weeklySpendCsv(entries, apiHost, book = null) {
       row?.route?.model || '',
       rowAmount(row),
       rowRail(row),
-      row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '',
+      packReceiptUrl(row, apiHost, receiptUrlFor),
     ].map(csvSafeCell);
     lines.push(cells.join(','));
   }
   return `${lines.join('\n')}\n`;
 }
 
-export function bookAuditJson(book, { apiHost } = {}) {
+export function bookAuditJson(book, { apiHost, receiptUrlFor } = {}) {
   const clean = stripSecrets(book && typeof book === 'object' ? book : {});
   const entries = Array.isArray(clean.entries) ? clean.entries : [];
   return `${JSON.stringify({
     schema: 'chit402.accountant_pack.v1',
+    ...(clean.sample === true ? { sample: true, note: 'Sample treasury. Not live money.' } : {}),
     agent_id: clean.agent_id ?? null,
     summary: allowSummary(clean.summary),
     coverage: allowCoverage(clean.coverage),
@@ -263,7 +271,7 @@ export function bookAuditJson(book, { apiHost } = {}) {
       model: row?.route?.model ?? null,
       amount: rowAmount(row) || null,
       rail: rowRail(row),
-      receipt_url: row?.task_id ? receiptShareUrl(row.task_id, apiHost) : null,
+      receipt_url: packReceiptUrl(row, apiHost, receiptUrlFor) || null,
     })),
   }, null, 2)}\n`;
 }
@@ -276,14 +284,18 @@ function esc(value) {
     .replace(/"/g, '&quot;');
 }
 
-export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
+export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } = {}) {
   const entries = Array.isArray(book?.entries) ? book.entries : [];
   const rows = entries.map((row) => {
     const evidence = evidenceOf(row);
-    const url = row?.task_id ? receiptShareUrl(row.task_id, apiHost) : '';
-    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${url ? `<a href="${esc(url)}">${esc(url)}</a>` : ''}</td></tr>`;
+    const url = packReceiptUrl(row, apiHost, receiptUrlFor);
+    const receiptCell = url
+      ? `<a href="${esc(url)}">${esc(url)}</a>`
+      : (book?.sample ? 'Sample row. No public receipt.' : '');
+    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${receiptCell}</td></tr>`;
   }).join('');
   const coverageNote = packCoverageNote(book);
+  const sampleBanner = book?.sample ? '<p>Sample treasury. Not live money.</p>' : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -298,6 +310,7 @@ export function weeklyReportHtml(book, { summaryLine, apiHost } = {}) {
 </head>
 <body>
 <h1>Weekly spend</h1>
+${sampleBanner}
 <p>${esc(summaryLine || 'This week.')}</p>
 ${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 <table>
@@ -312,9 +325,12 @@ ${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 
 export function accountantReadme(book) {
   const coverageNote = packCoverageNote(book);
+  const sampleNote = book?.sample
+    ? 'Sample Accountant Pack. Not live money. Sample-only rows have no public receipt URL.\n\n'
+    : '';
   return `Chit402 Accountant Pack
 
-This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.
+${sampleNote}This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.
 ${coverageNote ? `\n${coverageNote}\n` : ''}
 
 Files
@@ -474,11 +490,11 @@ export function readZipEntries(zipBytes) {
   return entries;
 }
 
-export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [] } = {}) {
+export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [], receiptUrlFor = null } = {}) {
   const files = [
-    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost, book) },
-    { name: 'book-audit.json', data: bookAuditJson(book, { apiHost }) },
-    { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost }) },
+    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost, book, receiptUrlFor) },
+    { name: 'book-audit.json', data: bookAuditJson(book, { apiHost, receiptUrlFor }) },
+    { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor }) },
     { name: 'README.txt', data: accountantReadme(book) },
   ];
   const zip = buildZipStore(files);

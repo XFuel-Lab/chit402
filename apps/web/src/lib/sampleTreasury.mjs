@@ -2,13 +2,16 @@
  * Sample Treasury for /book. Interactive preview data, never live money.
  * Cap edits and pause toggles stay in the browser.
  */
-import { formatUsd } from './agentBookCore.mjs';
+import { BOOK_EVIDENCE, formatUsd, resolveRowEvidence } from './agentBookCore.mjs';
 
 const LIVE_RECEIPT_TASK_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
+const LIVE_RECEIPT_PAYMENT_REF = 'base:0x731e…116f';
 
 export const SAMPLE_TREASURY_BANNER = 'Viewing sample treasury';
 export const SAMPLE_TREASURY_NOTE = 'Sample treasury. Not live money.';
-export const LIVE_CAP_READONLY_LABEL = 'Spend versus cap is read from your live book. This page does not change a live cap or pause state.';
+export const SAMPLE_PACK_NOTE = 'Sample Accountant Pack. Not live money.';
+export { LIVE_RECEIPT_TASK_ID };
 
 export const SAMPLE_ROOT_CAP_ATOMIC = '250000000';
 
@@ -60,13 +63,29 @@ export function sampleTreasuryEntries(now = Date.now()) {
   return [
     {
       task_id: LIVE_RECEIPT_TASK_ID,
+      agent_id: 'agent-a',
+      agent_name: 'Coordinator',
+      parent_agent_id: null,
+      what_bought: 'Paid Chit402 receipt for $0.002 USDC on Base',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 2 * HOUR),
+      route: { hub: 'chit402', model: 'receipt' },
+      payment: { rail: 'base', ref: LIVE_RECEIPT_PAYMENT_REF, amount: LIVE_RECEIPT_AMOUNT_ATOMIC },
+      payee: 'Chit402',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: LIVE_RECEIPT_AMOUNT_ATOMIC, rail: 'base', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-solana-standup-brief',
       agent_id: 'agent-b',
       agent_name: 'Research specialist',
       parent_agent_id: 'agent-a',
       what_bought: 'Monday standup research brief',
       evidence: 'collected',
       collected: true,
-      collected_at: isoAgo(now, 2 * HOUR),
+      collected_at: isoAgo(now, 3 * HOUR),
       route: { hub: 'akash-network', model: 'llama' },
       payment: { rail: 'solana', ref: 'solana:sample-research-brief', amount: '4200000' },
       payee: 'Research API',
@@ -101,7 +120,7 @@ export function sampleTreasuryEntries(now = Date.now()) {
       evidence: 'collected',
       collected: true,
       collected_at: isoAgo(now, 20 * HOUR),
-      route: { hub: 'chit402', model: 'xfuel/auto' },
+      route: { hub: 'chit402', model: 'theta/qwen3_8_flash' },
       payment: { rail: 'base', ref: 'base:sample-weekly-plan', amount: '2000' },
       payee: 'Chit402',
       lineage: [
@@ -222,14 +241,16 @@ export function periodWindow(preset, now = Date.now()) {
   return { from: new Date(now - ms).toISOString(), to: null, label };
 }
 
-export function filterEntriesByPeriod(entries, preset, now = Date.now()) {
+export function filterEntriesByPeriod(entries, preset, now = Date.now(), options = {}) {
   const rows = Array.isArray(entries) ? entries : [];
   const range = periodWindow(preset, now);
   if (!range.from) return rows.slice();
   const fromMs = Date.parse(range.from);
+  const keepUndated = options.keepUndated === true;
   return rows.filter((row) => {
     const ts = Date.parse(row?.collected_at || '');
-    return Number.isFinite(ts) && ts >= fromMs;
+    if (!Number.isFinite(ts)) return keepUndated;
+    return ts >= fromMs;
   });
 }
 
@@ -243,27 +264,48 @@ export function payableAmount(row) {
   }
 }
 
+export function rowEvidence(row) {
+  if (!row) return '';
+  return resolveRowEvidence(row);
+}
+
 export function isVerifiedRow(row) {
-  const evidence = String(row?.evidence || '');
+  const evidence = rowEvidence(row);
   return evidence === 'collected' || evidence === 'foreign_ingest';
 }
 
 export function isPendingRow(row) {
   if (isVerifiedRow(row)) return false;
-  const evidence = String(row?.evidence || '');
-  return evidence === 'UNVERIFIED' || evidence === 'ARRIVAL_UNVERIFIED' || evidence === 'RECORDED_BY_SETTLE' || evidence === '';
+  const evidence = rowEvidence(row);
+  return evidence === 'UNVERIFIED'
+    || evidence === 'ARRIVAL_UNVERIFIED'
+    || evidence === 'RECORDED_BY_SETTLE'
+    || evidence === BOOK_EVIDENCE.INFLOW_CLAIMED
+    || evidence === '';
 }
 
 export function spendStatusLabel(row) {
-  if (String(row?.evidence) === 'policy_blocked') return 'Blocked';
+  if (rowEvidence(row) === BOOK_EVIDENCE.POLICY_BLOCKED) return 'Blocked';
   if (isVerifiedRow(row)) return 'Verified';
   return 'Pending';
+}
+
+export function rowHidesAmount(row) {
+  const evidence = rowEvidence(row);
+  return evidence === BOOK_EVIDENCE.POLICY_BLOCKED
+    || evidence === BOOK_EVIDENCE.UNVERIFIED
+    || evidence === BOOK_EVIDENCE.ARRIVAL_UNVERIFIED;
+}
+
+export function rowHidesReceipt(row) {
+  return rowEvidence(row) === BOOK_EVIDENCE.POLICY_BLOCKED;
 }
 
 export function sumSpendAtomic(entries) {
   let total = 0n;
   for (const row of Array.isArray(entries) ? entries : []) {
-    if (String(row?.evidence) === 'policy_blocked') continue;
+    if (rowEvidence(row) === BOOK_EVIDENCE.POLICY_BLOCKED) continue;
+    if (rowHidesAmount(row)) continue;
     total += payableAmount(row);
   }
   return total.toString();
@@ -414,6 +456,8 @@ export function liveEntriesToTreasuryRows(entries, agentId) {
       agent_id: row.agent_id != null ? String(row.agent_id) : id,
       agent_name: row.agent_name || row.authority?.subject_handle || `Agent ${id}`,
       what_bought: what,
+      evidence: rowEvidence(row),
+      collected_at: row?.collected_at ?? null,
       payment: {
         rail: row?.payment?.rail || 'usdc',
         ref: row?.payment?.ref || '',
@@ -423,12 +467,21 @@ export function liveEntriesToTreasuryRows(entries, agentId) {
   });
 }
 
+export function sampleReceiptUrl(taskId, apiHost) {
+  if (String(taskId) === LIVE_RECEIPT_TASK_ID) {
+    const base = String(apiHost || 'https://api.chit402.com').replace(/\/$/, '');
+    return `${base}/receipt/${encodeURIComponent(LIVE_RECEIPT_TASK_ID)}`;
+  }
+  return '';
+}
+
 export function sampleAccountantBook(entries, now = Date.now()) {
   const rows = Array.isArray(entries) ? entries : [];
-  const spend = sumSpendAtomic(rows.filter(isVerifiedRow));
+  const spend = sumSpendAtomic(rows);
   const coverage = verifiedCoverage(rows);
   return {
     agent_id: 'sample',
+    sample: true,
     entries: rows.map((row) => ({
       ...row,
       payee: row.payee || row.what_bought,
@@ -437,7 +490,7 @@ export function sampleAccountantBook(entries, now = Date.now()) {
       from: rows.length ? rows[rows.length - 1].collected_at : new Date(now).toISOString(),
       to: new Date(now).toISOString(),
       spend_atomic: spend,
-      payments: rows.filter(isVerifiedRow).length,
+      payments: rows.length,
       vendors_paid: new Set(rows.map((row) => row.payee).filter(Boolean)).size,
       receipts: coverage.receipts,
       receipts_verified: coverage.verified,

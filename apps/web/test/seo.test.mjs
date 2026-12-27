@@ -311,7 +311,7 @@ test('Book page shows specimen banner and rows before possession', () => {
   const weekly = readFileSync(join(root, 'src/components/WeeklyBook.tsx'), 'utf8');
   assert.match(weekly, /EXAMPLE_WEEK_LABEL/, 'Weekly book labels the example week');
   assert.match(weekly, /BOOK_OPEN_COPY/, 'Weekly book uses the plain-English open copy');
-  assert.match(specimen, /Specimen — not live money/, 'Specimen banner copy locked');
+  assert.match(specimen, /Specimen, not live money/, 'Specimen banner copy locked');
   assert.match(specimen, /LIVE_RECEIPT_COLLECTED_AT/, 'Specimen time comes from the public shell');
   assert.match(specimen, /LIVE_RECEIPT_PAYMENT_REF/, 'Specimen payment comes from the public shell');
   assert.doesNotMatch(specimen, /2026-09-05T18:14:09|0xf63e|0x2536|LIVE_RECEIPT_HUB|LIVE_RECEIPT_MODEL/, 'Specimen row does not keep the previous receipt');

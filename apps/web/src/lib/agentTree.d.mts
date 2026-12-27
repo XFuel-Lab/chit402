@@ -22,6 +22,11 @@ export interface LineageHopView {
   verified: boolean;
 }
 
+export const LINEAGE_ARRAY_FIELDS: string[];
+export const LINEAGE_PARENT_FIELDS: string[];
+export const LINEAGE_CHILD_FIELDS: string[];
+export function rowHasLineage(row: TreasuryRow | null | undefined): boolean;
+export function uniqueCallSpendAtomic(node: AgentTreeNode | null | undefined): string;
 export function buildAgentTree(
   entries: TreasuryRow[] | unknown[],
   options?: {

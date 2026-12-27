@@ -1,6 +1,7 @@
 export const SAMPLE_TREASURY_BANNER: string;
 export const SAMPLE_TREASURY_NOTE: string;
-export const LIVE_CAP_READONLY_LABEL: string;
+export const SAMPLE_PACK_NOTE: string;
+export const LIVE_RECEIPT_TASK_ID: string;
 export const SAMPLE_ROOT_CAP_ATOMIC: string;
 
 export interface SampleAgent {
@@ -52,11 +53,15 @@ export function filterEntriesByPeriod<T extends { collected_at?: string | null }
   entries: T[],
   preset: string,
   now?: number,
+  options?: { keepUndated?: boolean },
 ): T[];
 export function payableAmount(row: TreasuryRow | null | undefined): bigint;
+export function rowEvidence(row: TreasuryRow | null | undefined): string;
 export function isVerifiedRow(row: TreasuryRow | null | undefined): boolean;
 export function isPendingRow(row: TreasuryRow | null | undefined): boolean;
 export function spendStatusLabel(row: TreasuryRow | null | undefined): string;
+export function rowHidesAmount(row: TreasuryRow | null | undefined): boolean;
+export function rowHidesReceipt(row: TreasuryRow | null | undefined): boolean;
 export function sumSpendAtomic(entries: TreasuryRow[]): string;
 export function verifiedCoverage(entries: TreasuryRow[]): {
   receipts: number;
@@ -93,4 +98,5 @@ export function exceptionAlerts(input?: {
   entries?: TreasuryRow[];
 }): string[];
 export function liveEntriesToTreasuryRows(entries: unknown[], agentId?: string | number | null): TreasuryRow[];
+export function sampleReceiptUrl(taskId: string, apiHost?: string): string;
 export function sampleAccountantBook(entries: TreasuryRow[], now?: number): Record<string, unknown>;

@@ -145,7 +145,7 @@ export function payeeOfRow(row) {
     || row?.payment?.payTo || row?.payment?.pay_to;
   if (explicit != null && String(explicit).trim()) return String(explicit).trim().toLowerCase();
   const hub = row?.hub || row?.route?.hub;
-  if (hub != null && String(hub).trim() && hub !== '—') return String(hub).trim().toLowerCase();
+  if (hub != null && String(hub).trim() && hub !== '—' && hub !== 'Unknown hub') return String(hub).trim().toLowerCase();
   return null;
 }
 
@@ -227,7 +227,7 @@ export function computeModelMix(entries) {
   let total = 0n;
   for (const e of entries) {
     const model = e.route?.model || '(unknown)';
-    const hub = e.route?.hub || '—';
+    const hub = e.route?.hub || 'Unknown hub';
     const key = `${hub}::${model}`;
     const prev = byKey.get(key) ?? { model, hub, amount: 0n, count: 0 };
     try {

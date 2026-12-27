@@ -543,7 +543,7 @@ test('a non-200 error is not an empty week, and HTTP 200 with no rows is', async
   assert.match(visibleText(unauthHtml), /Possession required/);
   assert.equal(visibleText(unauthHtml).includes(WEEKLY_EMPTY_COPY), false);
   assert.equal(bookErrorCopy('forbidden').body, 'The session does not match this agent_id, or the agent does not exist. There is no public index. Check both values from your register response.');
-  assert.match(read('../src/pages/Book.tsx'), /There is no public index — check both values from your register response\./);
+  assert.match(read('../src/pages/Book.tsx'), /There is no public index\. Check both values from your register response\./);
 });
 
 test('the default /book page is the weekly summary', () => {
@@ -559,7 +559,7 @@ test('the default /book page is the weekly summary', () => {
   assert.match(principal, /BookKpiStrip/);
   assert.match(principal, /Who paid which call/);
   assert.match(principal, /handleExport\('csv', true\)/);
-  assert.match(principal, /All rows/);
+  assert.match(principal, /All spend/);
   assert.doesNotMatch(principal, /fetchWeeklyBook/);
   assert.doesNotMatch(principal, /WEEKLY BOOK/);
   assert.doesNotMatch(book, /GET\|POST \/v1\/agents\/:agent_id\/book/);

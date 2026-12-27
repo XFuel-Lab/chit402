@@ -12,11 +12,9 @@ import {
   computeBookSummary,
   computeBurnRate,
   computeModelMix,
-  entriesInWindow,
   fetchAgentBook,
   fetchBookExport,
   fetchBookPolicy,
-  formatCollectedAt,
   formatUsdc,
   parseUsdcInput,
   setBookPolicy,
@@ -54,12 +52,21 @@ import {
 import { BOOK_OPEN_COPY, isWeeklyBookView } from '../lib/weeklyBook.mjs';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
-import { buildAgentTree } from '../lib/agentTree.mjs';
+import { buildAgentTree, rowHasLineage } from '../lib/agentTree.mjs';
+import {
+  killSwitchAfterPause,
+  nextPolicyGeneration,
+  pauseFailureMessage,
+  shouldApplyPolicyLoad,
+} from '../lib/bookPolicyControl.mjs';
 import {
   SAMPLE_AGENTS,
+  SAMPLE_PACK_NOTE,
   SAMPLE_ROOT_CAP_ATOMIC,
   SAMPLE_TREASURY_NOTE,
+  sampleReceiptUrl,
   applySampleAgentState,
+  compactWhen,
   exceptionAlerts,
   filterEntriesByPeriod,
   liveEntriesToTreasuryRows,
@@ -91,7 +98,7 @@ function errorCopy(error: BookFetchError): { title: string; body: string } {
   if (error === 'forbidden') {
     return {
       title: 'Wrong possession or unknown agent',
-      body: 'The session does not match this agent_id, or the agent does not exist. There is no public index — check both values from your register response.',
+      body: 'The session does not match this agent_id, or the agent does not exist. There is no public index. Check both values from your register response.',
     };
   }
   return {
@@ -154,8 +161,15 @@ function downloadZip(bytes: Uint8Array, filename: string) {
 export default function Book() {
   const [searchParams] = useSearchParams();
   const view = searchParams.get('view');
-  if (view === 'weekly' && isWeeklyBookView(searchParams.get('view'))) return <WeeklyBook />;
-  return <PrincipalBook />;
+  const weekly = view === 'weekly' && isWeeklyBookView(searchParams.get('view'));
+  return (
+    <>
+      <div hidden={weekly} aria-hidden={weekly}>
+        <PrincipalBook />
+      </div>
+      {weekly ? <WeeklyBook /> : null}
+    </>
+  );
 }
 
 function PrincipalBook() {
@@ -204,8 +218,12 @@ function PrincipalBook() {
     document.title = `Principal book spend dashboard | ${productName}`;
   }, [productName]);
 
+  const policyGen = useRef(0);
   const loadPolicy = useCallback(async (agentId: number, session: string) => {
+    const gen = nextPolicyGeneration(policyGen.current);
+    policyGen.current = gen;
     const result = await fetchBookPolicy(apiV1, { agentId, session });
+    if (!shouldApplyPolicyLoad(policyGen.current, gen)) return;
     if (!result.ok) return;
     const p = result.data.policy;
     setPolicy(p);
@@ -227,15 +245,10 @@ function PrincipalBook() {
     setAgentIdInput(resolved.agentId);
     setSessionInput(resolved.session);
 
-    if (resolved.agentId.trim() && resolved.session.trim()) {
-      saveBookCredentials({ agentId: resolved.agentId.trim(), session: resolved.session.trim() });
-    }
-
     if (resolved.sessionFromUrl && !sessionStrippedRef.current) {
       sessionStrippedRef.current = true;
       const next = new URLSearchParams(searchParams);
       next.delete('session');
-      next.set('view', 'rows');
       setSearchParams(next, { replace: true });
     }
 
@@ -262,9 +275,11 @@ function PrincipalBook() {
           setLoadState('error');
           return;
         }
+        saveBookCredentials({ agentId: String(id), session });
         setBook(result.data);
         setLoadedPreset(windowPresetRef.current);
         setLoadState('ready');
+        setSignInOpen(false);
         if (result.data.cap != null) {
           setBudgetDraft(formatUsdc(result.data.cap));
         }
@@ -282,17 +297,16 @@ function PrincipalBook() {
       setBook(null);
       setFetchError(null);
       if (!session.trim()) {
-        setCredentialHint('Paste the possession session from POST /v1/agents/register.');
+        setCredentialHint('Paste the book key from your first paid call.');
       } else if (!Number.isInteger(agentId) || agentId < 1) {
-        setCredentialHint('Enter a valid agent_id (positive integer from register).');
+        setCredentialHint('Enter a valid agent ID from your first paid call.');
       } else {
-        setCredentialHint('Enter agent_id and session to load the book.');
+        setCredentialHint('Enter your agent ID and book key to open the book.');
       }
       return;
     }
 
     setCredentialHint(null);
-    saveBookCredentials({ agentId: String(agentId), session });
     const gen = ++loadGen.current;
     if (!opts?.quiet) setLoadState('loading');
     setFetchError(null);
@@ -318,9 +332,11 @@ function PrincipalBook() {
       setBook(null);
       setFetchError(result.error);
       setLoadState('error');
+      setSignInOpen(true);
       return;
     }
 
+    saveBookCredentials({ agentId: String(agentId), session });
     setBook(result.data);
     setLoadedPreset(windowPreset);
     setWindowError(null);
@@ -362,7 +378,7 @@ function PrincipalBook() {
   const windowRange = bookWindowQuery(windowPreset);
   const summaryCurrent = loadedPreset === windowPreset;
   const kpiSummary = book && summaryCurrent
-    ? (book.summary ?? computeBookSummary(entriesInWindow(book.entries, windowRange.from, windowRange.to)))
+    ? (book.summary ?? computeBookSummary(book.entries))
     : null;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -482,6 +498,10 @@ function PrincipalBook() {
         return;
       }
       setPolicy(result.data.policy);
+      if (u.type === 'kill_switch') {
+        policyGen.current = nextPolicyGeneration(policyGen.current);
+        setKillSwitch(!!result.data.policy?.kill_switch);
+      }
     }
 
     setPolicySaving(false);
@@ -530,11 +550,16 @@ function PrincipalBook() {
 
   const hasCredentials = Boolean(agentIdInput.trim() && sessionInput.trim());
   const liveReady = loadState === 'ready' && book != null;
+  const liveLoading = hasCredentials && (loadState === 'loading' || loadState === 'idle');
   useEffect(() => {
     if (!liveReady) setLoadedPreset(windowPreset);
   }, [liveReady, windowPreset]);
+  const liveBookEmpty = liveReady
+    && book.entries.length === 0
+    && (book.coverage?.filtered_out_count ?? 0) === 0
+    && (book.totals?.count ?? 0) === 0;
   const liveEmpty = liveReady && book.entries.length === 0;
-  const sampleMode = !liveReady || (liveEmpty && showSampleOnEmpty);
+  const sampleMode = (!liveReady && !liveLoading) || (liveBookEmpty && showSampleOnEmpty);
   const sampleRows = useMemo(() => sampleTreasuryEntries(sampleNow), [sampleNow]);
   const liveRows = useMemo(
     () => (book ? liveEntriesToTreasuryRows(book.entries, book.agent_id) : []),
@@ -542,14 +567,17 @@ function PrincipalBook() {
   );
   const sourceRows = sampleMode ? sampleRows : liveRows;
   const visibleRows = useMemo(
-    () => filterEntriesByPeriod(sourceRows, windowPreset, sampleMode ? sampleNow : Date.now()),
+    () => (sampleMode
+      ? filterEntriesByPeriod(sourceRows, windowPreset, sampleNow)
+      : sourceRows),
     [sourceRows, windowPreset, sampleMode, sampleNow],
   );
   const sampleRollup = useMemo(
-    () => sampleAgentRollup(sampleAgents, filterEntriesByPeriod(sampleRows, windowPreset, sampleNow)),
-    [sampleAgents, sampleRows, windowPreset, sampleNow],
+    () => sampleAgentRollup(sampleAgents, sampleRows),
+    [sampleAgents, sampleRows],
   );
   const sampleSpend = sumSpendAtomic(visibleRows);
+  const sampleCapSpend = sumSpendAtomic(sampleRows);
   const sampleCoverage = verifiedCoverage(visibleRows);
   const sampleSummary = {
     spend_atomic: sampleSpend,
@@ -586,13 +614,13 @@ function PrincipalBook() {
       rootName: 'Root Budget',
       rootCap: sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap || undefined,
       agentId: sampleMode ? null : book?.agent_id,
-      forceFlat: !sampleMode && !visibleRows.some((row) => (row.lineage && row.lineage.length) || row.parent_agent_id || row.parent_ref),
+      forceFlat: !sampleMode && !visibleRows.some((row) => rowHasLineage(row)),
     }),
     [visibleRows, sampleMode, book],
   );
   const kpiSummaryShown = sampleMode ? sampleSummary : kpiSummary;
   const remainingShown = sampleMode
-    ? remainingAtomic(sampleSpend, SAMPLE_ROOT_CAP_ATOMIC)
+    ? remainingAtomic(sampleCapSpend, SAMPLE_ROOT_CAP_ATOMIC)
     : book?.remaining ?? null;
   const capShown = sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap ?? null;
   const remainingPctShown = sampleMode
@@ -609,6 +637,10 @@ function PrincipalBook() {
   const shareUrl = typeof window !== 'undefined'
     ? `${window.location.origin}/book${liveReady && book ? `?agent_id=${book.agent_id}` : ''}`
     : '/book';
+  const shareLabel = sampleMode ? 'Copy sample link' : 'Copy book link';
+  const shareHint = sampleMode
+    ? 'Copies the sample treasury link. It does not open a private live book.'
+    : 'Copies this book link. The recipient still needs the book key to open a live book.';
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -629,10 +661,12 @@ function PrincipalBook() {
 
   const handleAccountantPack = () => {
     if (sampleMode) {
+      if (liveLoading) return;
       const packBook = sampleAccountantBook(visibleRows, sampleNow);
       const zip = buildAccountantPack(packBook, {
         apiHost,
-        summaryLine: SAMPLE_TREASURY_NOTE,
+        summaryLine: SAMPLE_PACK_NOTE,
+        receiptUrlFor: (taskId) => sampleReceiptUrl(taskId, apiHost),
       });
       downloadZip(zip, 'chit402-sample-accountant-pack.zip');
       setExportMessage('Sample Accountant Pack downloaded.');
@@ -659,6 +693,7 @@ function PrincipalBook() {
         <BookStatusBar
           sample={sampleMode}
           signedIn={liveReady}
+          loading={liveLoading}
           agentId={book ? String(book.agent_id) : agentIdInput.trim()}
           onConnect={() => setSignInOpen(true)}
           onDisconnect={() => {
@@ -670,9 +705,21 @@ function PrincipalBook() {
             setFetchError(null);
             setCredentialHint(null);
             setShowSampleOnEmpty(false);
+            setSelectedRow(null);
+            setPolicy(null);
+            setKillSwitch(false);
+            setDailyCapDraft('');
+            setHourlyCapDraft('');
+            setModelAllowlistDraft('');
+            setTier2AboveDraft('');
+            setRequirePaymentRef(false);
+            setApprovalTtlDraft('');
+            setBudgetDraft('');
+            setPolicyMessage(null);
+            policyGen.current = nextPolicyGeneration(policyGen.current);
             autoLoadKeyRef.current = null;
           }}
-          showSampleToggle={liveEmpty}
+          showSampleToggle={liveBookEmpty}
           sampleOn={showSampleOnEmpty}
           onToggleSample={() => setShowSampleOnEmpty((value) => !value)}
         />
@@ -683,18 +730,29 @@ function PrincipalBook() {
           bookKey={sessionInput}
           showKey={showSession}
           hint={credentialHint}
+          error={fetchError ? `${errorCopy(fetchError).title}. ${errorCopy(fetchError).body}` : null}
           loading={loadState === 'loading'}
           onAgentId={(value) => {
             setAgentIdInput(value);
             setCredentialHint(null);
+            setFetchError(null);
           }}
           onBookKey={(value) => {
             setSessionInput(value);
             setCredentialHint(null);
+            setFetchError(null);
           }}
           onToggleShow={() => setShowSession((value) => !value)}
           onSubmit={handleSubmit}
-          onClose={() => setSignInOpen(false)}
+          onClose={() => {
+            setSignInOpen(false);
+            if (loadState === 'error') {
+              setFetchError(null);
+              setLoadState('idle');
+              setAgentIdInput('');
+              setSessionInput('');
+            }
+          }}
         />
 
         <header className="page-header">
@@ -711,7 +769,6 @@ function PrincipalBook() {
           <button type="button" role="tab" aria-selected={tab === 'rows'} onClick={() => setTab('rows')}>All spend</button>
           <button type="button" role="tab" aria-selected={searchParams.get('view') === 'weekly'} onClick={() => setTab('weekly')}>Weekly summary</button>
           <button type="button" role="tab" aria-selected={tab === 'tree'} onClick={() => setTab('tree')}>Agent tree</button>
-          <Link to="/book?view=rows">All rows</Link>
         </div>
 
         {loadState !== 'ready' && !sampleMode && <BookSpecimenPanel />}
@@ -722,7 +779,7 @@ function PrincipalBook() {
           </details>
         ) : null}
 
-        {loadState === 'error' && fetchError && (
+        {loadState === 'error' && fetchError && !sampleMode && (
           <section className="card book-state-card">
             <span className="badge badge-orange">{fetchError === 'forbidden' ? '403' : fetchError === 'unauth' ? '401' : 'Error'}</span>
             <h3 style={{ marginTop: '0.75rem' }}>{errorCopy(fetchError).title}</h3>
@@ -736,7 +793,14 @@ function PrincipalBook() {
           <p className="book-empty-teach">Loading your live book.</p>
         )}
 
-        <BookActionBar alerts={alerts} onDownload={handleAccountantPack} shareUrl={shareUrl} />
+        <BookActionBar
+          alerts={alerts}
+          onDownload={handleAccountantPack}
+          shareUrl={shareUrl}
+          shareLabel={shareLabel}
+          shareHint={shareHint}
+          downloadDisabled={liveLoading}
+        />
         {exportMessage ? (
           <p className="book-empty-teach">{exportMessage}</p>
         ) : null}
@@ -744,14 +808,14 @@ function PrincipalBook() {
         <BookKpiStrip
           summary={kpiSummaryShown}
           pending={!summaryCurrent}
-          windowLabel={windowRange.label}
+          windowLabel={windowPreset === '24h' ? 'Today' : windowRange.label}
           preset={windowPreset}
           onPreset={setWindowPreset}
           remainingAtomic={remainingShown}
           capAtomic={capShown}
           remainingPct={remainingPctShown}
           agentCount={agentCards.filter((agent) => agent.status !== 'Paused').length}
-          rails={rails.length ? rails : ['Base', 'Solana', 'Stripe / Cards']}
+          rails={rails.length ? rails : (sampleMode ? ['Base', 'Solana', 'Stripe / Cards'] : [])}
           sparkline={spark}
         />
         {windowError && (
@@ -776,16 +840,33 @@ function PrincipalBook() {
                 setSampleAgents((agents) => applySampleAgentState(agents, { id, paused }));
                 return;
               }
-              setKillSwitch(paused);
               const agentId = Number(agentIdInput.trim());
               const session = sessionInput.trim();
               if (!Number.isInteger(agentId) || agentId < 1 || !session) return;
+              const previous = killSwitch;
+              const pauseGen = nextPolicyGeneration(policyGen.current);
+              policyGen.current = pauseGen;
               void setBookPolicy(apiV1, { agentId, session, policyType: 'kill_switch', value: paused }).then((result) => {
-                if (result.ok) setPolicy(result.data.policy);
+                if (!shouldApplyPolicyLoad(policyGen.current, pauseGen)) return;
+                const next = killSwitchAfterPause({ previous, requested: paused, ok: result.ok });
+                setKillSwitch(next);
+                if (!result.ok) {
+                  setPolicyMessage(pauseFailureMessage(result.message));
+                  return;
+                }
+                setPolicy(result.data.policy);
+                setPolicyMessage(null);
+              }).catch(() => {
+                if (!shouldApplyPolicyLoad(policyGen.current, pauseGen)) return;
+                setKillSwitch(previous);
+                setPolicyMessage(pauseFailureMessage(''));
               });
             }}
           />
         )}
+        {policyMessage && !sampleMode ? (
+          <p className="book-empty-teach" role="alert">{policyMessage}</p>
+        ) : null}
 
         {tab === 'tree' ? (
           <BookAgentTree tree={tree} onInspect={openRowByTask} />
@@ -824,9 +905,6 @@ function PrincipalBook() {
                 onOpen={setSelectedRow}
               />
             )}
-            {exportMessage && (
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.75rem' }}>{exportMessage}</p>
-            )}
           </section>
         )}
 
@@ -840,12 +918,12 @@ function PrincipalBook() {
               )}
               <div className="card book-stat-card">
                 <div className="stat-label">Budget Y (cap)</div>
-                <div className="book-stat-value">{book.cap != null ? formatUsdc(book.cap) : 'Unlimited'}</div>
+                <div className="book-stat-value">{book.cap != null ? `$${formatUsdc(book.cap)}` : 'Unlimited'}</div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.25rem' }}>{book.window}</div>
               </div>
               <div className="card book-stat-card">
                 <div className="stat-label">Spent</div>
-                <div className="book-stat-value">{formatUsdc(book.spent)}</div>
+                <div className="book-stat-value">${formatUsdc(book.spent)}</div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.25rem' }}>
                   {book.totals.count} rows in window
                 </div>
@@ -853,7 +931,7 @@ function PrincipalBook() {
               <div className="card book-stat-card">
                 <div className="stat-label">Remaining</div>
                 <div className="book-stat-value">
-                  {book.remaining != null ? formatUsdc(book.remaining) : 'No cap'}
+                  {book.remaining != null ? `$${formatUsdc(book.remaining)}` : 'No cap'}
                 </div>
                 {book.allowance?.signature && (
                   <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem', marginTop: '0.35rem', fontFamily: 'var(--font-mono)' }}>
@@ -938,11 +1016,11 @@ function PrincipalBook() {
                 {burnRate && burnRate.rowCount > 0 ? (
                   <>
                     <div style={{ fontFamily: 'var(--font-mono)', fontSize: '1.5rem', fontWeight: 700, color: 'var(--accent-cyan)' }}>
-                      {burnRate.perDay}<span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}> / day</span>
+                      ${burnRate.perDay}<span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}> / day</span>
                     </div>
                     <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.5rem' }}>
-                      {burnRate.perHour}/hr from {burnRate.rowCount} row{burnRate.rowCount === 1 ? '' : 's'} in the last {burnRate.windowHours}h
-                      ({formatUsdc(burnRate.spentUnits)} total)
+                      ${burnRate.perHour}/hr from {burnRate.rowCount} row{burnRate.rowCount === 1 ? '' : 's'} in the last {burnRate.windowHours}h
+                      ($${formatUsdc(burnRate.spentUnits)} total)
                     </p>
                   </>
                 ) : (
@@ -1052,7 +1130,7 @@ function PrincipalBook() {
 
                         return (
                           <tr key={row.task_id} id={rowAnchor} style={isBlocked ? { opacity: 0.85 } : undefined}>
-                            <td data-label="Time">{formatCollectedAt(row.collected_at)}</td>
+                            <td data-label="Time">{compactWhen(row.collected_at)}</td>
                             <td data-label="Evidence">
                               <div className="book-evidence-cell">
                                 <BookEvidenceChip row={row} />
@@ -1112,7 +1190,7 @@ function PrincipalBook() {
                               {row.route?.model ?? 'None'}
                             </td>
                             <td data-label="Amount" style={{ fontFamily: 'var(--font-mono)' }}>
-                              {hideAmount ? 'Hidden' : formatUsdc(amount)}
+                              {hideAmount ? 'Hidden' : (amount ? `$${formatUsdc(amount)}` : 'Amount unavailable')}
                               {isInflow && row.inflow_corrections?.length ? (
                                 <span
                                   className="book-correction-hint"
@@ -1323,7 +1401,7 @@ function PrincipalBook() {
                 </button>
                 {policy?.updated_at && (
                   <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem', alignSelf: 'center' }}>
-                    last updated {formatCollectedAt(policy.updated_at)}
+                    last updated {compactWhen(policy.updated_at)}
                   </span>
                 )}
               </div>

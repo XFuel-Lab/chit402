@@ -5,11 +5,23 @@ export function receiptShareUrl(taskId: string | null | undefined, apiHost?: str
 export function csvSafeCell(value: unknown): string;
 export function humanTrustLabel(evidence: string | null | undefined): string;
 export function bookWeekIsPartial(book: unknown): boolean;
-export function weeklySpendCsv(entries: unknown, apiHost?: string | null, book?: unknown): string;
-export function bookAuditJson(book: unknown, opts?: { apiHost?: string | null }): string;
+export function weeklySpendCsv(
+  entries: unknown,
+  apiHost?: string | null,
+  book?: unknown,
+  receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null,
+): string;
+export function bookAuditJson(
+  book: unknown,
+  opts?: { apiHost?: string | null; receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null },
+): string;
 export function weeklyReportHtml(
   book: unknown,
-  opts?: { summaryLine?: string; apiHost?: string | null },
+  opts?: {
+    summaryLine?: string;
+    apiHost?: string | null;
+    receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null;
+  },
 ): string;
 export function accountantReadme(book?: unknown): string;
 export function crc32(bytes: Uint8Array | string): number;
@@ -20,5 +32,10 @@ export function readZipEntries(
 ): Array<{ name: string; text: string; data: Uint8Array }>;
 export function buildAccountantPack(
   book: unknown,
-  opts?: { apiHost?: string | null; summaryLine?: string; forbiddenSecrets?: string[] },
+  opts?: {
+    apiHost?: string | null;
+    summaryLine?: string;
+    forbiddenSecrets?: string[];
+    receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null;
+  },
 ): Uint8Array;

@@ -3,6 +3,8 @@ import {
   compactWhen,
   formatSpendUsd,
   railLabel,
+  rowHidesAmount,
+  rowHidesReceipt,
   spendStatusLabel,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
@@ -23,6 +25,8 @@ export default function BookDetailDrawer({
   if (!row) return null;
   const hops = lineageForRow(row);
   const status = spendStatusLabel(row);
+  const hideAmount = rowHidesAmount(row);
+  const hideReceipt = rowHidesReceipt(row);
   return (
     <div className="book-drawer-backdrop" role="presentation" onClick={onClose}>
       <aside
@@ -34,7 +38,7 @@ export default function BookDetailDrawer({
       >
         <div className="book-drawer-head">
           <h2 id="book-drawer-title">Receipt summary</h2>
-          <button type="button" className="book-ghost-action" onClick={onClose}>Close</button>
+          <button type="button" className="book-ghost-action" aria-label="Close" onClick={onClose}>Close</button>
         </div>
         <dl className="book-drawer-summary">
           <div>
@@ -47,7 +51,7 @@ export default function BookDetailDrawer({
           </div>
           <div>
             <dt>Amount</dt>
-            <dd>{row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'}</dd>
+            <dd>{hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable')}</dd>
           </div>
           <div>
             <dt>Rail</dt>
@@ -64,7 +68,9 @@ export default function BookDetailDrawer({
             <dd>{compactWhen(row.collected_at)}</dd>
           </div>
         </dl>
-        {sampleOnly ? (
+        {hideReceipt ? (
+          <p className="book-muted">This hop was blocked by policy. No receipt was issued.</p>
+        ) : sampleOnly ? (
           <p className="book-muted">Sample row. This preview receipt is not a live payment.</p>
         ) : (
           <p className="book-drawer-links">
@@ -81,7 +87,7 @@ export default function BookDetailDrawer({
               {hops.map((hop, index) => (
                 <li key={`${hop.id}-${index}`}>
                   <span>{hop.name}</span>
-                  <span>{hop.amount ? formatSpendUsd(hop.amount) : ''}</span>
+                  <span>{hideAmount ? 'Hidden' : (hop.amount ? formatSpendUsd(hop.amount) : '')}</span>
                   <span className="book-rail-chip">{railLabel(hop.rail)}</span>
                   <span className={`badge ${hop.verified ? 'badge-green' : 'badge-orange'}`}>
                     {hop.verified ? 'Verified' : 'Pending'}

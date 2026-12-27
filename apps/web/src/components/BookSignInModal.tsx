@@ -6,6 +6,7 @@ export default function BookSignInModal({
   bookKey,
   showKey,
   hint,
+  error,
   loading,
   onAgentId,
   onBookKey,
@@ -18,6 +19,7 @@ export default function BookSignInModal({
   bookKey: string;
   showKey: boolean;
   hint: string | null;
+  error?: string | null;
   loading: boolean;
   onAgentId: (value: string) => void;
   onBookKey: (value: string) => void;
@@ -35,7 +37,10 @@ export default function BookSignInModal({
         aria-labelledby="book-signin-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <h2 id="book-signin-title">Connect your book</h2>
+        <div className="book-drawer-head">
+          <h2 id="book-signin-title">Connect your book</h2>
+          <button type="button" className="book-ghost-action" aria-label="Close" onClick={onClose}>Close</button>
+        </div>
         <p className="book-modal-copy">
           Enter your agent ID and book key from your first paid call.
         </p>
@@ -71,6 +76,7 @@ export default function BookSignInModal({
             </div>
           </label>
           {hint ? <p className="book-credential-hint" role="alert">{hint}</p> : null}
+          {error ? <p className="book-credential-hint" role="alert">{error}</p> : null}
           <div className="book-access-actions">
             <button type="submit" className="btn btn-primary btn-sm" disabled={loading}>
               {loading ? 'Loading' : 'Open my book'}
