@@ -1,0 +1,448 @@
+/**
+ * Sample Treasury for /book. Interactive preview data, never live money.
+ * Cap edits and pause toggles stay in the browser.
+ */
+import { formatUsd } from './agentBookCore.mjs';
+
+const LIVE_RECEIPT_TASK_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+
+export const SAMPLE_TREASURY_BANNER = 'Viewing sample treasury';
+export const SAMPLE_TREASURY_NOTE = 'Sample treasury. Not live money.';
+export const LIVE_CAP_READONLY_LABEL = 'Spend versus cap is read from your live book. This page does not change a live cap or pause state.';
+
+export const SAMPLE_ROOT_CAP_ATOMIC = '250000000';
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+
+export const SAMPLE_AGENTS = [
+  {
+    id: 'agent-a',
+    name: 'Coordinator',
+    agentId: 'A',
+    rail: 'base',
+    capAtomic: '80000000',
+    paused: false,
+    parentId: null,
+    role: 'coordinator',
+  },
+  {
+    id: 'agent-b',
+    name: 'Research specialist',
+    agentId: 'B',
+    rail: 'solana',
+    capAtomic: '18000000',
+    paused: false,
+    parentId: 'agent-a',
+    role: 'specialist',
+  },
+  {
+    id: 'agent-c',
+    name: 'Design buyer',
+    agentId: 'C',
+    rail: 'stripe',
+    capAtomic: '40000000',
+    paused: true,
+    parentId: 'agent-a',
+    role: 'specialist',
+  },
+];
+
+function isoAgo(now, ms) {
+  return new Date(now - ms).toISOString();
+}
+
+/**
+ * Sample spend rows. One live public receipt id is included so Verify
+ * can open a real receipt. Other ids are sample-only.
+ */
+export function sampleTreasuryEntries(now = Date.now()) {
+  return [
+    {
+      task_id: LIVE_RECEIPT_TASK_ID,
+      agent_id: 'agent-b',
+      agent_name: 'Research specialist',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Monday standup research brief',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 2 * HOUR),
+      route: { hub: 'akash-network', model: 'llama' },
+      payment: { rail: 'solana', ref: 'solana:sample-research-brief', amount: '4200000' },
+      payee: 'Research API',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '4200000', rail: 'base', verified: true },
+        { agent_id: 'agent-b', name: 'Research specialist', amount: '4200000', rail: 'solana', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-solana-rpc-quote',
+      agent_id: 'agent-b',
+      agent_name: 'Research specialist',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Solana settlement quote check',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 8 * HOUR),
+      route: { hub: 'solana-rpc', model: 'quote' },
+      payment: { rail: 'solana', ref: 'solana:sample-rpc-quote', amount: '1800000' },
+      payee: 'Solana RPC',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '1800000', rail: 'base', verified: true },
+        { agent_id: 'agent-b', name: 'Research specialist', amount: '1800000', rail: 'solana', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-base-router-call',
+      agent_id: 'agent-a',
+      agent_name: 'Coordinator',
+      parent_agent_id: null,
+      what_bought: 'Paid model call for the weekly plan',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 20 * HOUR),
+      route: { hub: 'chit402', model: 'xfuel/auto' },
+      payment: { rail: 'base', ref: 'base:sample-weekly-plan', amount: '2000' },
+      payee: 'Chit402',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '2000', rail: 'base', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-card-design-pack',
+      agent_id: 'agent-c',
+      agent_name: 'Design buyer',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Design asset pack for the launch page',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 2 * DAY),
+      route: { hub: 'stripe', model: 'card-checkout' },
+      payment: { rail: 'stripe', ref: 'stripe:sample-design-pack', amount: '12500000' },
+      payee: 'Design shop',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '12500000', rail: 'base', verified: true },
+        { agent_id: 'agent-c', name: 'Design buyer', amount: '12500000', rail: 'stripe', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-card-stock-icons',
+      agent_id: 'agent-c',
+      agent_name: 'Design buyer',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Icon set for the agent shop',
+      evidence: 'UNVERIFIED',
+      collected: false,
+      collected_at: isoAgo(now, 3 * DAY),
+      route: { hub: 'stripe', model: 'card-checkout' },
+      payment: { rail: 'stripe', ref: 'stripe:sample-icons', amount: '6400000' },
+      payee: 'Icon shop',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '6400000', rail: 'base', verified: false },
+        { agent_id: 'agent-c', name: 'Design buyer', amount: '6400000', rail: 'stripe', verified: false },
+      ],
+    },
+    {
+      task_id: 'chit-sample-base-eval-run',
+      agent_id: 'agent-c',
+      agent_name: 'Design buyer',
+      parent_agent_id: 'agent-b',
+      what_bought: 'Launch page check after research handoff',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 5 * DAY),
+      route: { hub: 'chit402', model: 'eval' },
+      payment: { rail: 'stripe', ref: 'stripe:sample-handoff-check', amount: '8600000' },
+      payee: 'Design shop',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '8600000', rail: 'base', verified: true },
+        { agent_id: 'agent-b', name: 'Research specialist', amount: '8600000', rail: 'solana', verified: true },
+        { agent_id: 'agent-c', name: 'Design buyer', amount: '8600000', rail: 'stripe', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-solana-archive',
+      agent_id: 'agent-b',
+      agent_name: 'Research specialist',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Archive search for last quarter notes',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 12 * DAY),
+      route: { hub: 'archive', model: 'search' },
+      payment: { rail: 'solana', ref: 'solana:sample-archive', amount: '9500000' },
+      payee: 'Archive search',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '9500000', rail: 'base', verified: true },
+        { agent_id: 'agent-b', name: 'Research specialist', amount: '9500000', rail: 'solana', verified: true },
+      ],
+    },
+    {
+      task_id: 'chit-sample-card-print-proof',
+      agent_id: 'agent-c',
+      agent_name: 'Design buyer',
+      parent_agent_id: 'agent-a',
+      what_bought: 'Print proof for the investor one-pager',
+      evidence: 'collected',
+      collected: true,
+      collected_at: isoAgo(now, 22 * DAY),
+      route: { hub: 'stripe', model: 'card-checkout' },
+      payment: { rail: 'stripe', ref: 'stripe:sample-print-proof', amount: '7200000' },
+      payee: 'Print shop',
+      lineage: [
+        { agent_id: 'agent-a', name: 'Coordinator', amount: '7200000', rail: 'base', verified: true },
+        { agent_id: 'agent-c', name: 'Design buyer', amount: '7200000', rail: 'stripe', verified: true },
+      ],
+    },
+  ];
+}
+
+export function railLabel(rail) {
+  const key = String(rail || '').toLowerCase();
+  if (key === 'base' || key === 'usdc' || key === 'eip155:8453') return 'Base';
+  if (key === 'solana' || key === 'sol') return 'Solana';
+  if (key === 'stripe' || key === 'card' || key === 'cards') return 'Stripe / Cards';
+  if (key === 'nano') return 'Nano';
+  if (!key) return 'Unknown rail';
+  return String(rail);
+}
+
+export function periodPresetFromLabel(label) {
+  const key = String(label || '').toLowerCase();
+  if (key === 'today' || key === '24h') return '24h';
+  if (key === '30d') return '30d';
+  if (key === 'all') return 'all';
+  return '7d';
+}
+
+export function periodWindow(preset, now = Date.now()) {
+  if (preset === 'all') return { from: null, to: null, label: 'All time' };
+  const ms = preset === '24h' ? DAY : preset === '30d' ? 30 * DAY : 7 * DAY;
+  const label = preset === '24h' ? 'Today' : preset === '30d' ? 'Last 30 days' : 'Last 7 days';
+  return { from: new Date(now - ms).toISOString(), to: null, label };
+}
+
+export function filterEntriesByPeriod(entries, preset, now = Date.now()) {
+  const rows = Array.isArray(entries) ? entries : [];
+  const range = periodWindow(preset, now);
+  if (!range.from) return rows.slice();
+  const fromMs = Date.parse(range.from);
+  return rows.filter((row) => {
+    const ts = Date.parse(row?.collected_at || '');
+    return Number.isFinite(ts) && ts >= fromMs;
+  });
+}
+
+export function payableAmount(row) {
+  const amount = row?.payment?.amount ?? row?.amount ?? null;
+  if (amount == null || String(amount).trim() === '') return 0n;
+  try {
+    return BigInt(String(amount).trim());
+  } catch {
+    return 0n;
+  }
+}
+
+export function isVerifiedRow(row) {
+  const evidence = String(row?.evidence || '');
+  return evidence === 'collected' || evidence === 'foreign_ingest';
+}
+
+export function isPendingRow(row) {
+  if (isVerifiedRow(row)) return false;
+  const evidence = String(row?.evidence || '');
+  return evidence === 'UNVERIFIED' || evidence === 'ARRIVAL_UNVERIFIED' || evidence === 'RECORDED_BY_SETTLE' || evidence === '';
+}
+
+export function spendStatusLabel(row) {
+  if (String(row?.evidence) === 'policy_blocked') return 'Blocked';
+  if (isVerifiedRow(row)) return 'Verified';
+  return 'Pending';
+}
+
+export function sumSpendAtomic(entries) {
+  let total = 0n;
+  for (const row of Array.isArray(entries) ? entries : []) {
+    if (String(row?.evidence) === 'policy_blocked') continue;
+    total += payableAmount(row);
+  }
+  return total.toString();
+}
+
+export function verifiedCoverage(entries) {
+  const rows = Array.isArray(entries) ? entries : [];
+  const receipts = rows.length;
+  const verified = rows.filter(isVerifiedRow).length;
+  const percent = receipts === 0 ? 0 : Math.round((verified * 1000) / receipts) / 10;
+  return { receipts, verified, percent };
+}
+
+export function agentStatus({ spentAtomic, capAtomic, paused }) {
+  if (paused) return 'Paused';
+  try {
+    const spent = BigInt(String(spentAtomic || '0'));
+    const cap = BigInt(String(capAtomic || '0'));
+    if (cap > 0n && spent * 100n >= cap * 85n) return 'Near cap';
+  } catch {
+    /* ignore */
+  }
+  return 'Active';
+}
+
+export function spendPct(spentAtomic, capAtomic) {
+  try {
+    const spent = BigInt(String(spentAtomic || '0'));
+    const cap = BigInt(String(capAtomic || '0'));
+    if (cap <= 0n) return 0;
+    const pct = Number((spent * 10000n) / cap) / 100;
+    return Math.min(100, Math.max(0, pct));
+  } catch {
+    return 0;
+  }
+}
+
+export function remainingAtomic(spentAtomic, capAtomic) {
+  try {
+    const spent = BigInt(String(spentAtomic || '0'));
+    const cap = BigInt(String(capAtomic || '0'));
+    const left = cap - spent;
+    return (left < 0n ? 0n : left).toString();
+  } catch {
+    return '0';
+  }
+}
+
+export function formatSpendUsd(atomic) {
+  return formatUsd(atomic);
+}
+
+export function compactWhen(iso) {
+  if (!iso) return 'Unknown time';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function compactCopyLabel(copied) {
+  return copied ? 'Copied' : 'Copy link';
+}
+
+export function sparklineBuckets(entries, preset, now = Date.now(), buckets = 7) {
+  const count = Math.max(1, buckets);
+  const range = periodWindow(preset === 'all' ? '30d' : preset, now);
+  const fromMs = range.from ? Date.parse(range.from) : now - 30 * DAY;
+  const span = Math.max(1, now - fromMs);
+  const values = Array.from({ length: count }, () => 0n);
+  for (const row of Array.isArray(entries) ? entries : []) {
+    const ts = Date.parse(row?.collected_at || '');
+    if (!Number.isFinite(ts) || ts < fromMs || ts > now) continue;
+    const idx = Math.min(count - 1, Math.floor(((ts - fromMs) / span) * count));
+    values[idx] += payableAmount(row);
+  }
+  const max = values.reduce((m, v) => (v > m ? v : m), 0n);
+  return values.map((value) => ({
+    atomic: value.toString(),
+    height: max === 0n ? 0 : Number((value * 100n) / max),
+  }));
+}
+
+export function applySampleAgentState(agents, patch) {
+  const list = Array.isArray(agents) ? agents.map((agent) => ({ ...agent })) : [];
+  if (!patch || !patch.id) return list;
+  return list.map((agent) => {
+    if (agent.id !== patch.id) return agent;
+    const next = { ...agent };
+    if (Object.prototype.hasOwnProperty.call(patch, 'paused')) next.paused = !!patch.paused;
+    if (Object.prototype.hasOwnProperty.call(patch, 'capAtomic') && patch.capAtomic != null) {
+      next.capAtomic = String(patch.capAtomic);
+    }
+    return next;
+  });
+}
+
+export function sampleAgentRollup(agents, entries) {
+  const rows = Array.isArray(entries) ? entries : [];
+  return (Array.isArray(agents) ? agents : []).map((agent) => {
+    const spentAtomic = sumSpendAtomic(rows.filter((row) => row.agent_id === agent.id));
+    return {
+      ...agent,
+      spentAtomic,
+      status: agentStatus({ spentAtomic, capAtomic: agent.capAtomic, paused: agent.paused }),
+      pct: spendPct(spentAtomic, agent.capAtomic),
+    };
+  });
+}
+
+export function railsInEntries(entries) {
+  const set = new Set();
+  for (const row of Array.isArray(entries) ? entries : []) {
+    const label = railLabel(row?.payment?.rail || row?.rail);
+    if (label && label !== 'Unknown rail') set.add(label);
+  }
+  return [...set];
+}
+
+export function exceptionAlerts({ agents = [], entries = [] } = {}) {
+  const alerts = [];
+  for (const agent of agents) {
+    if (agent.status === 'Paused' || agent.paused) {
+      alerts.push(`${agent.name} is paused.`);
+    } else if (agent.status === 'Near cap') {
+      alerts.push(`${agent.name} is near its cap.`);
+    }
+  }
+  const pending = (Array.isArray(entries) ? entries : []).filter(isPendingRow);
+  if (pending.length === 1) alerts.push('1 receipt is still pending.');
+  if (pending.length > 1) alerts.push(`${pending.length} receipts are still pending.`);
+  return alerts;
+}
+
+export function liveEntriesToTreasuryRows(entries, agentId) {
+  const id = agentId != null ? String(agentId) : 'live';
+  return (Array.isArray(entries) ? entries : []).map((row) => {
+    const hub = row?.route?.hub || row?.payee || 'Paid call';
+    const model = row?.route?.model;
+    const what = row?.what_bought
+      || (model ? `${hub} ${model}` : String(hub));
+    return {
+      ...row,
+      agent_id: row.agent_id != null ? String(row.agent_id) : id,
+      agent_name: row.agent_name || row.authority?.subject_handle || `Agent ${id}`,
+      what_bought: what,
+      payment: {
+        rail: row?.payment?.rail || 'usdc',
+        ref: row?.payment?.ref || '',
+        amount: row?.payment?.amount ?? null,
+      },
+    };
+  });
+}
+
+export function sampleAccountantBook(entries, now = Date.now()) {
+  const rows = Array.isArray(entries) ? entries : [];
+  const spend = sumSpendAtomic(rows.filter(isVerifiedRow));
+  const coverage = verifiedCoverage(rows);
+  return {
+    agent_id: 'sample',
+    entries: rows.map((row) => ({
+      ...row,
+      payee: row.payee || row.what_bought,
+    })),
+    summary: {
+      from: rows.length ? rows[rows.length - 1].collected_at : new Date(now).toISOString(),
+      to: new Date(now).toISOString(),
+      spend_atomic: spend,
+      payments: rows.filter(isVerifiedRow).length,
+      vendors_paid: new Set(rows.map((row) => row.payee).filter(Boolean)).size,
+      receipts: coverage.receipts,
+      receipts_verified: coverage.verified,
+      verified_percent: coverage.percent,
+    },
+    coverage: { complete: true, universe_count: rows.length, truncated: false },
+  };
+}

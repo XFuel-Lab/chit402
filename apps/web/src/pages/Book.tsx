@@ -38,6 +38,13 @@ import BookEvidenceChip from '../components/BookEvidenceChip';
 import BookSpecimenPanel from '../components/BookSpecimenPanel';
 import PrivateSpendCallout from '../components/PrivateSpendCallout';
 import WeeklyBook from '../components/WeeklyBook';
+import BookStatusBar from '../components/BookStatusBar';
+import BookSignInModal from '../components/BookSignInModal';
+import BookAgentCards from '../components/BookAgentCards';
+import BookSpendFeed from '../components/BookSpendFeed';
+import BookDetailDrawer from '../components/BookDetailDrawer';
+import BookAgentTree from '../components/BookAgentTree';
+import BookActionBar from '../components/BookActionBar';
 import {
   clearBookCredentials,
   loadBookCredentials,
@@ -45,9 +52,32 @@ import {
   saveBookCredentials,
 } from '../lib/bookStorage';
 import { BOOK_OPEN_COPY, isWeeklyBookView } from '../lib/weeklyBook.mjs';
-import { receiptShareUrl } from '../lib/accountantPack.mjs';
+import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
+import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
+import { buildAgentTree } from '../lib/agentTree.mjs';
+import {
+  SAMPLE_AGENTS,
+  SAMPLE_ROOT_CAP_ATOMIC,
+  SAMPLE_TREASURY_NOTE,
+  applySampleAgentState,
+  exceptionAlerts,
+  filterEntriesByPeriod,
+  liveEntriesToTreasuryRows,
+  railsInEntries,
+  remainingAtomic,
+  sampleAccountantBook,
+  sampleAgentRollup,
+  sampleTreasuryEntries,
+  sparklineBuckets,
+  spendPct,
+  sumSpendAtomic,
+  verifiedCoverage,
+  type SampleAgent,
+  type TreasuryRow,
+} from '../lib/sampleTreasury.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
+type TreasuryTab = 'overview' | 'rows' | 'tree';
 
 const MODEL_COLORS = ['#00d4ff', '#8b5cf6', '#22c55e', '#f59e0b', '#ec4899', '#14b8a6'];
 
@@ -103,9 +133,28 @@ function CopyVerifyButton({ url }: { url: string }) {
   );
 }
 
+function tabFromView(view: string | null): TreasuryTab {
+  if (view === 'rows') return 'rows';
+  if (view === 'tree') return 'tree';
+  return 'overview';
+}
+
+function downloadZip(bytes: Uint8Array, filename: string) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: 'application/zip' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function Book() {
   const [searchParams] = useSearchParams();
-  if (isWeeklyBookView(searchParams.get('view'))) return <WeeklyBook />;
+  const view = searchParams.get('view');
+  if (view === 'weekly' && isWeeklyBookView(searchParams.get('view'))) return <WeeklyBook />;
   return <PrincipalBook />;
 }
 
@@ -121,6 +170,7 @@ function PrincipalBook() {
   const [agentIdInput, setAgentIdInput] = useState('');
   const [sessionInput, setSessionInput] = useState('');
   const [showSession, setShowSession] = useState(false);
+  const [signInOpen, setSignInOpen] = useState(false);
   const [loadState, setLoadState] = useState<LoadState>('idle');
   const [credentialHint, setCredentialHint] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<BookFetchError | null>(null);
@@ -140,13 +190,18 @@ function PrincipalBook() {
   const [approvalTtlDraft, setApprovalTtlDraft] = useState('');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [windowPreset, setWindowPreset] = useState<BookWindowPreset>('7d');
-  const [loadedPreset, setLoadedPreset] = useState<BookWindowPreset | null>(null);
+  const [loadedPreset, setLoadedPreset] = useState<BookWindowPreset | null>('7d');
   const [windowError, setWindowError] = useState<string | null>(null);
+  const [sampleAgents, setSampleAgents] = useState<SampleAgent[]>(() => SAMPLE_AGENTS.map((agent) => ({ ...agent })));
+  const [showSampleOnEmpty, setShowSampleOnEmpty] = useState(false);
+  const [selectedRow, setSelectedRow] = useState<TreasuryRow | null>(null);
   const windowPresetRef = useRef(windowPreset);
   windowPresetRef.current = windowPreset;
+  const sampleNow = useMemo(() => Date.now(), []);
+  const tab = tabFromView(searchParams.get('view'));
 
   useEffect(() => {
-    document.title = `Principal book — spend dashboard | ${productName}`;
+    document.title = `Principal book spend dashboard | ${productName}`;
   }, [productName]);
 
   const loadPolicy = useCallback(async (agentId: number, session: string) => {
@@ -270,6 +325,7 @@ function PrincipalBook() {
     setLoadedPreset(windowPreset);
     setWindowError(null);
     setLoadState('ready');
+    setSignInOpen(false);
     if (opts?.quiet) return;
     if (result.data.cap != null) {
       setBudgetDraft(formatUsdc(result.data.cap));
@@ -314,7 +370,7 @@ function PrincipalBook() {
     void loadBook();
   };
 
-  const handleSetBudget = async (clear: boolean) => {
+  const handleSetBudget = async (clear: boolean, atomic?: string) => {
     const agentId = Number(agentIdInput.trim());
     const session = sessionInput.trim();
     if (!Number.isInteger(agentId) || agentId < 1 || !session) return;
@@ -323,7 +379,7 @@ function PrincipalBook() {
     if (clear) {
       budget = null;
     } else {
-      const parsed = parseUsdcInput(budgetDraft);
+      const parsed = atomic ?? parseUsdcInput(budgetDraft);
       if (parsed == null) {
         setBudgetMessage('Enter a valid USDC amount (up to 6 decimals), or clear for unlimited.');
         return;
@@ -355,7 +411,7 @@ function PrincipalBook() {
     }
     setBook(result.data);
     setLoadedPreset(windowPreset);
-    setBudgetMessage(clear ? 'Budget cleared — unlimited ceiling.' : 'Budget updated.');
+    setBudgetMessage(clear ? 'Budget cleared. Unlimited ceiling.' : 'Budget updated.');
     if (result.data.cap != null) {
       setBudgetDraft(formatUsdc(result.data.cap));
     } else {
@@ -459,7 +515,7 @@ function PrincipalBook() {
         w.document.write(text);
         w.document.close();
       }
-      setExportMessage('Audit pack opened — use Print to PDF in your browser.');
+      setExportMessage('Audit pack opened. Use Print to PDF in your browser.');
       return;
     }
 
@@ -472,112 +528,199 @@ function PrincipalBook() {
     setExportMessage(format === 'csv' ? 'CSV downloaded.' : 'JSON audit pack downloaded.');
   };
 
-  const hasCredentials = agentIdInput.trim() && sessionInput.trim();
+  const hasCredentials = Boolean(agentIdInput.trim() && sessionInput.trim());
+  const liveReady = loadState === 'ready' && book != null;
+  useEffect(() => {
+    if (!liveReady) setLoadedPreset(windowPreset);
+  }, [liveReady, windowPreset]);
+  const liveEmpty = liveReady && book.entries.length === 0;
+  const sampleMode = !liveReady || (liveEmpty && showSampleOnEmpty);
+  const sampleRows = useMemo(() => sampleTreasuryEntries(sampleNow), [sampleNow]);
+  const liveRows = useMemo(
+    () => (book ? liveEntriesToTreasuryRows(book.entries, book.agent_id) : []),
+    [book],
+  );
+  const sourceRows = sampleMode ? sampleRows : liveRows;
+  const visibleRows = useMemo(
+    () => filterEntriesByPeriod(sourceRows, windowPreset, sampleMode ? sampleNow : Date.now()),
+    [sourceRows, windowPreset, sampleMode, sampleNow],
+  );
+  const sampleRollup = useMemo(
+    () => sampleAgentRollup(sampleAgents, filterEntriesByPeriod(sampleRows, windowPreset, sampleNow)),
+    [sampleAgents, sampleRows, windowPreset, sampleNow],
+  );
+  const sampleSpend = sumSpendAtomic(visibleRows);
+  const sampleCoverage = verifiedCoverage(visibleRows);
+  const sampleSummary = {
+    spend_atomic: sampleSpend,
+    payments: visibleRows.length,
+    vendors_paid: new Set(visibleRows.map((row) => row.payee || row.agent_id).filter(Boolean)).size,
+    receipts: sampleCoverage.receipts,
+    receipts_verified: sampleCoverage.verified,
+    verified_percent: sampleCoverage.percent,
+  };
+  const liveAgentCards = book ? [{
+    id: String(book.agent_id),
+    name: `Agent ${book.agent_id}`,
+    agentId: String(book.agent_id),
+    rail: book.entries[0]?.payment?.rail || 'usdc',
+    spentAtomic: book.spent,
+    capAtomic: book.cap || '0',
+    paused: !!policy?.kill_switch,
+    status: policy?.kill_switch ? 'Paused' : spendPct(book.spent, book.cap) >= 85 ? 'Near cap' : 'Active',
+    pct: spendPct(book.spent, book.cap),
+  }] : [];
+  const agentCards = sampleMode ? sampleRollup.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    agentId: agent.agentId,
+    rail: agent.rail,
+    spentAtomic: agent.spentAtomic,
+    capAtomic: agent.capAtomic,
+    paused: agent.paused,
+    status: agent.status,
+    pct: agent.pct,
+  })) : liveAgentCards;
+  const tree = useMemo(
+    () => buildAgentTree(visibleRows, {
+      rootName: 'Root Budget',
+      rootCap: sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap || undefined,
+      agentId: sampleMode ? null : book?.agent_id,
+      forceFlat: !sampleMode && !visibleRows.some((row) => (row.lineage && row.lineage.length) || row.parent_agent_id || row.parent_ref),
+    }),
+    [visibleRows, sampleMode, book],
+  );
+  const kpiSummaryShown = sampleMode ? sampleSummary : kpiSummary;
+  const remainingShown = sampleMode
+    ? remainingAtomic(sampleSpend, SAMPLE_ROOT_CAP_ATOMIC)
+    : book?.remaining ?? null;
+  const capShown = sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap ?? null;
+  const remainingPctShown = sampleMode
+    ? spendPct(remainingShown || '0', SAMPLE_ROOT_CAP_ATOMIC)
+    : book?.cap
+      ? spendPct(book.remaining || '0', book.cap)
+      : 0;
+  const spark = sparklineBuckets(visibleRows, windowPreset, sampleMode ? sampleNow : Date.now());
+  const rails = railsInEntries(visibleRows);
+  const alerts = exceptionAlerts({
+    agents: agentCards,
+    entries: visibleRows,
+  });
+  const shareUrl = typeof window !== 'undefined'
+    ? `${window.location.origin}/book${liveReady && book ? `?agent_id=${book.agent_id}` : ''}`
+    : '/book';
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (selectedRow) setSelectedRow(null);
+      else if (signInOpen) setSignInOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedRow, signInOpen]);
+
+  const setTab = (next: TreasuryTab | 'weekly') => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'overview') params.delete('view');
+    else params.set('view', next);
+    setSearchParams(params, { replace: true });
+  };
+
+  const handleAccountantPack = () => {
+    if (sampleMode) {
+      const packBook = sampleAccountantBook(visibleRows, sampleNow);
+      const zip = buildAccountantPack(packBook, {
+        apiHost,
+        summaryLine: SAMPLE_TREASURY_NOTE,
+      });
+      downloadZip(zip, 'chit402-sample-accountant-pack.zip');
+      setExportMessage('Sample Accountant Pack downloaded.');
+      return;
+    }
+    if (!book) return;
+    const zip = buildAccountantPack(book, {
+      apiHost,
+      summaryLine: 'Live book export.',
+      forbiddenSecrets: [sessionInput.trim()],
+    });
+    downloadZip(zip, `chit402-accountant-pack-${book.agent_id}.zip`);
+    setExportMessage('Accountant Pack downloaded.');
+  };
+
+  const openRowByTask = (taskId: string) => {
+    const row = visibleRows.find((item) => item.task_id === taskId) || sourceRows.find((item) => item.task_id === taskId);
+    if (row) setSelectedRow(row);
+  };
 
   return (
-    <div className="page docs-page book-dashboard">
+    <div className="page docs-page book-dashboard book-treasury">
       <div className="container">
+        <BookStatusBar
+          sample={sampleMode}
+          signedIn={liveReady}
+          agentId={book ? String(book.agent_id) : agentIdInput.trim()}
+          onConnect={() => setSignInOpen(true)}
+          onDisconnect={() => {
+            clearBookCredentials();
+            setAgentIdInput('');
+            setSessionInput('');
+            setBook(null);
+            setLoadState('idle');
+            setFetchError(null);
+            setCredentialHint(null);
+            setShowSampleOnEmpty(false);
+            autoLoadKeyRef.current = null;
+          }}
+          showSampleToggle={liveEmpty}
+          sampleOn={showSampleOnEmpty}
+          onToggleSample={() => setShowSampleOnEmpty((value) => !value)}
+        />
+
+        <BookSignInModal
+          open={signInOpen}
+          agentId={agentIdInput}
+          bookKey={sessionInput}
+          showKey={showSession}
+          hint={credentialHint}
+          loading={loadState === 'loading'}
+          onAgentId={(value) => {
+            setAgentIdInput(value);
+            setCredentialHint(null);
+          }}
+          onBookKey={(value) => {
+            setSessionInput(value);
+            setCredentialHint(null);
+          }}
+          onToggleShow={() => setShowSession((value) => !value)}
+          onSubmit={handleSubmit}
+          onClose={() => setSignInOpen(false)}
+        />
+
         <header className="page-header">
           <span className="docs-kicker">Principal book</span>
           <h1>Who paid which call</h1>
           <p>
-            {BOOK_OPEN_COPY}{' '}
-            <Link to="/book">Weekly summary</Link>
-            {' · '}
-            <Link to="/book?view=rows">All rows</Link>
+            {sampleMode ? SAMPLE_TREASURY_NOTE : BOOK_OPEN_COPY}{' '}
+            Open a row for the receipt, the agent lineage, and proof details.
           </p>
         </header>
 
-        {loadState !== 'ready' && <BookSpecimenPanel />}
+        <div className="book-view-tabs" role="tablist" aria-label="Book views">
+          <button type="button" role="tab" aria-selected={tab === 'overview'} onClick={() => setTab('overview')}>Overview</button>
+          <button type="button" role="tab" aria-selected={tab === 'rows'} onClick={() => setTab('rows')}>All spend</button>
+          <button type="button" role="tab" aria-selected={searchParams.get('view') === 'weekly'} onClick={() => setTab('weekly')}>Weekly summary</button>
+          <button type="button" role="tab" aria-selected={tab === 'tree'} onClick={() => setTab('tree')}>Agent tree</button>
+          <Link to="/book?view=rows">All rows</Link>
+        </div>
 
-        <section className="card book-access-card">
-          <h2 style={{ fontSize: '1.05rem', marginBottom: '0.75rem' }}>Hold the book</h2>
-          <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '1rem', maxWidth: '40rem' }}>
-            Enter <code>agent_id</code> and the possession <code>session</code> from{' '}
-            <code>POST /v1/agents/register</code> (issued after a collected receipt). The book API
-            accepts <code>session</code> in the POST body (this page) — same possession secret agents
-            use on chat completions.
-          </p>
-          <form onSubmit={handleSubmit} className="book-access-form">
-            <label className="book-field">
-              <span className="book-field-label">agent_id</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                step={1}
-                placeholder="e.g. 7"
-                value={agentIdInput}
-                onChange={(e) => {
-                  setAgentIdInput(e.target.value);
-                  setCredentialHint(null);
-                }}
-                autoComplete="off"
-              />
-            </label>
-            <label className="book-field">
-              <span className="book-field-label">session (possession)</span>
-              <div className="book-session-row">
-                <input
-                  className="input"
-                  type={showSession ? 'text' : 'password'}
-                  placeholder="from register response"
-                  value={sessionInput}
-                  onChange={(e) => {
-                    setSessionInput(e.target.value);
-                    setCredentialHint(null);
-                  }}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setShowSession((v) => !v)}
-                >
-                  {showSession ? 'Hide' : 'Show'}
-                </button>
-              </div>
-            </label>
-            <div className="book-access-actions">
-              <button type="submit" className="btn btn-primary btn-sm" disabled={!hasCredentials || loadState === 'loading'}>
-                {loadState === 'loading' ? 'Loading…' : 'Load book'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  clearBookCredentials();
-                  setAgentIdInput('');
-                  setSessionInput('');
-                  setBook(null);
-                  setLoadState('idle');
-                  setFetchError(null);
-                  setCredentialHint(null);
-                }}
-              >
-                Clear
-              </button>
-            </div>
-            {credentialHint && (
-              <p className="book-credential-hint" role="alert">
-                {credentialHint}
-              </p>
-            )}
-          </form>
-        </section>
-
-        {!hasCredentials && loadState === 'idle' && credentialHint && (
-          <section className="card book-state-card">
-            <span className="badge badge-purple">Possession required</span>
-            <h3 style={{ marginTop: '0.75rem' }}>Paste session to load your book</h3>
-            <p style={{ color: 'var(--text-secondary)', marginTop: '0.5rem', maxWidth: '36rem' }}>
-              Live money stays fail-closed — wrong or missing possession returns 401/403. Register
-              after a collected USDC call, then paste <code>agent_id</code> and <code>session</code>{' '}
-              above.
-            </p>
-          </section>
-        )}
+        {loadState !== 'ready' && !sampleMode && <BookSpecimenPanel />}
+        {sampleMode && loadState !== 'ready' ? (
+          <details className="book-classic-specimen">
+            <summary>Classic specimen rows</summary>
+            <BookSpecimenPanel />
+          </details>
+        ) : null}
 
         {loadState === 'error' && fetchError && (
           <section className="card book-state-card">
@@ -589,19 +732,106 @@ function PrincipalBook() {
           </section>
         )}
 
-        {loadState === 'ready' && book && (
-          <>
-            <BookKpiStrip
-              summary={kpiSummary}
-              pending={!summaryCurrent}
-              windowLabel={windowRange.label}
-              preset={windowPreset}
-              onPreset={setWindowPreset}
-            />
-            {windowError && (
-              <p className="book-empty-teach" role="alert">{windowError}</p>
-            )}
+        {loadState === 'loading' && (
+          <p className="book-empty-teach">Loading your live book.</p>
+        )}
 
+        <BookActionBar alerts={alerts} onDownload={handleAccountantPack} shareUrl={shareUrl} />
+        {exportMessage ? (
+          <p className="book-empty-teach">{exportMessage}</p>
+        ) : null}
+
+        <BookKpiStrip
+          summary={kpiSummaryShown}
+          pending={!summaryCurrent}
+          windowLabel={windowRange.label}
+          preset={windowPreset}
+          onPreset={setWindowPreset}
+          remainingAtomic={remainingShown}
+          capAtomic={capShown}
+          remainingPct={remainingPctShown}
+          agentCount={agentCards.filter((agent) => agent.status !== 'Paused').length}
+          rails={rails.length ? rails : ['Base', 'Solana', 'Stripe / Cards']}
+          sparkline={spark}
+        />
+        {windowError && (
+          <p className="book-empty-teach" role="alert">{windowError}</p>
+        )}
+
+        {(tab === 'overview' || tab === 'rows') && (
+          <BookAgentCards
+            agents={agentCards}
+            interactive
+            liveNote={sampleMode ? null : 'Live cap writes use the existing book budget. Pause writes the existing kill switch.'}
+            onCap={(id, capAtomic) => {
+              if (sampleMode) {
+                setSampleAgents((agents) => applySampleAgentState(agents, { id, capAtomic }));
+                return;
+              }
+              setBudgetDraft(formatUsdc(capAtomic));
+              void handleSetBudget(false, capAtomic);
+            }}
+            onPause={(id, paused) => {
+              if (sampleMode) {
+                setSampleAgents((agents) => applySampleAgentState(agents, { id, paused }));
+                return;
+              }
+              setKillSwitch(paused);
+              const agentId = Number(agentIdInput.trim());
+              const session = sessionInput.trim();
+              if (!Number.isInteger(agentId) || agentId < 1 || !session) return;
+              void setBookPolicy(apiV1, { agentId, session, policyType: 'kill_switch', value: paused }).then((result) => {
+                if (result.ok) setPolicy(result.data.policy);
+              });
+            }}
+          />
+        )}
+
+        {tab === 'tree' ? (
+          <BookAgentTree tree={tree} onInspect={openRowByTask} />
+        ) : (
+          <section className="card book-feed-card">
+            <div className="book-section-head">
+              <h3>{tab === 'rows' ? 'All spend' : 'Recent spend'}</h3>
+              {liveReady && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleExport('csv', true)}>
+                  Export CSV
+                </button>
+              )}
+            </div>
+            {liveEmpty && !showSampleOnEmpty ? (
+              (book?.coverage?.filtered_out_count ?? 0) > 0 ? (
+                <p className="book-empty-teach">
+                  No receipts in {windowRange.label.toLowerCase()}. Widen the window, or make a paid call. It shows up here with its receipt and a verify link.{' '}
+                  <Link to="/docs/chit-in-15-lines">Quickstart</Link>
+                </p>
+              ) : (
+                <p className="book-empty-teach">
+                  Your first paid call shows up here with its receipt and a verify link.{' '}
+                  <Link to="/docs/chit-in-15-lines">Quickstart</Link>
+                </p>
+              )
+            ) : (
+              <BookSpendFeed
+                rows={visibleRows}
+                verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
+                shareHref={(taskId) => (
+                  !sampleMode || taskId === LIVE_RECEIPT_TASK_ID
+                    ? receiptShareUrl(taskId, apiHost)
+                    : `${window.location.origin}/book`
+                )}
+                canVerify={(taskId) => !sampleMode || taskId === LIVE_RECEIPT_TASK_ID}
+                onOpen={setSelectedRow}
+              />
+            )}
+            {exportMessage && (
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.75rem' }}>{exportMessage}</p>
+            )}
+          </section>
+        )}
+
+        {liveReady && book && (
+          <>
             <section className="book-budget-strip" style={{ alignItems: 'center' }}>
               {book.private_spend?.enabled && (
                 <div style={{ gridColumn: '1 / -1', marginBottom: '0.25rem' }}>
@@ -610,12 +840,12 @@ function PrincipalBook() {
               )}
               <div className="card book-stat-card">
                 <div className="stat-label">Budget Y (cap)</div>
-                <div className="book-stat-value">{book.cap != null ? `$${formatUsdc(book.cap)}` : 'Unlimited'}</div>
+                <div className="book-stat-value">{book.cap != null ? formatUsdc(book.cap) : 'Unlimited'}</div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.25rem' }}>{book.window}</div>
               </div>
               <div className="card book-stat-card">
                 <div className="stat-label">Spent</div>
-                <div className="book-stat-value">${formatUsdc(book.spent)}</div>
+                <div className="book-stat-value">{formatUsdc(book.spent)}</div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.25rem' }}>
                   {book.totals.count} rows in window
                 </div>
@@ -623,7 +853,7 @@ function PrincipalBook() {
               <div className="card book-stat-card">
                 <div className="stat-label">Remaining</div>
                 <div className="book-stat-value">
-                  {book.remaining != null ? `$${formatUsdc(book.remaining)}` : '—'}
+                  {book.remaining != null ? formatUsdc(book.remaining) : 'No cap'}
                 </div>
                 {book.allowance?.signature && (
                   <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem', marginTop: '0.35rem', fontFamily: 'var(--font-mono)' }}>
@@ -652,7 +882,7 @@ function PrincipalBook() {
                 <h3 style={{ marginBottom: '0.5rem' }}>Export coverage</h3>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', maxWidth: '40rem' }}>
                   This view commits to the set it covers. A complete set and an empty-by-policy
-                  result both carry a universe hash. An empty-by-drain result does not — the scan
+                  result both carry a universe hash. An empty-by-drain result does not. The scan
                   did not finish.
                 </p>
                 <div className="book-budget-strip" style={{ marginTop: '0.75rem' }}>
@@ -663,7 +893,7 @@ function PrincipalBook() {
                   <div>
                     <div className="stat-label">Universe</div>
                     <div className="book-stat-value" style={{ fontSize: '1.25rem' }}>
-                      {book.coverage.universe_count ?? '—'}
+                      {book.coverage.universe_count ?? 'Unknown'}
                     </div>
                   </div>
                   <div>
@@ -680,7 +910,7 @@ function PrincipalBook() {
                   </div>
                 </div>
                 <p style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', marginTop: '0.75rem', wordBreak: 'break-all' }}>
-                  universe_hash {book.coverage.universe_hash || '—'}
+                  universe_hash {book.coverage.universe_hash || 'none'}
                 </p>
                 <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem', maxWidth: '40rem' }}>
                   Proves the issuer scanned this book, time range, and filters and signed the ordered
@@ -708,11 +938,11 @@ function PrincipalBook() {
                 {burnRate && burnRate.rowCount > 0 ? (
                   <>
                     <div style={{ fontFamily: 'var(--font-mono)', fontSize: '1.5rem', fontWeight: 700, color: 'var(--accent-cyan)' }}>
-                      ${burnRate.perDay}<span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}> / day</span>
+                      {burnRate.perDay}<span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}> / day</span>
                     </div>
                     <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.5rem' }}>
-                      ${burnRate.perHour}/hr from {burnRate.rowCount} row{burnRate.rowCount === 1 ? '' : 's'} in the last {burnRate.windowHours}h
-                      (${formatUsdc(burnRate.spentUnits)} total)
+                      {burnRate.perHour}/hr from {burnRate.rowCount} row{burnRate.rowCount === 1 ? '' : 's'} in the last {burnRate.windowHours}h
+                      ({formatUsdc(burnRate.spentUnits)} total)
                     </p>
                   </>
                 ) : (
@@ -770,14 +1000,14 @@ function PrincipalBook() {
 
               {book.intents && Object.keys(book.intents).length > 0 && (
                 <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '0.75rem' }}>
-                  {Object.keys(book.intents).length} intent group{Object.keys(book.intents).length === 1 ? '' : 's'} — retries share one bill when <code>intent_id</code> is set.
+                  {Object.keys(book.intents).length} intent group{Object.keys(book.intents).length === 1 ? '' : 's'}. Retries share one bill when intent_id is set.
                 </p>
               )}
 
               {book.entries.length === 0 ? (
                 (book.coverage?.filtered_out_count ?? 0) > 0 ? (
                   <p className="book-empty-teach">
-                    No receipts in {windowRange.label.toLowerCase()}. Widen the window, or make a paid call — it shows up here with its receipt and a verify link.{' '}
+                    No receipts in {windowRange.label.toLowerCase()}. Widen the window, or make a paid call. It shows up here with its receipt and a verify link.{' '}
                     <Link to="/docs/chit-in-15-lines">Quickstart</Link>
                   </p>
                 ) : (
@@ -797,14 +1027,14 @@ function PrincipalBook() {
                         <th>Hub</th>
                         <th>Model</th>
                         <th>Amount</th>
-                        <th>Payer ↔ tx</th>
+                        <th>Payer and tx</th>
                         <th>Receipt</th>
                       </tr>
                     </thead>
                     <tbody>
                       {book.entries.map((row) => {
                         const verifyUrl = verifyUrlFor(row.task_id, apiHost);
-                        const shareUrl = receiptShareUrl(row.task_id, apiHost);
+                        const share = receiptShareUrl(row.task_id, apiHost);
                         const auditorUrl = auditorVerifyUrlFor(row.task_id, apiHost);
                         const evidence = resolveRowEvidence(row);
                         const amount = row.payment.amount;
@@ -853,9 +1083,9 @@ function PrincipalBook() {
                                   <a
                                     href={parentVerifyUrl}
                                     className="badge badge-cyan book-replay-badge"
-                                    title="Idempotent replay — canonical row, not double-counted"
+                                    title="Idempotent replay. Canonical row, not double-counted"
                                   >
-                                    Replay{replayCount > 0 ? ` ×${replayCount}` : ''}
+                                    Replay{replayCount > 0 ? ` x${replayCount}` : ''}
                                   </a>
                                 )}
                                 {row.replay_of && row.replay_of !== row.task_id && (
@@ -864,7 +1094,7 @@ function PrincipalBook() {
                                     className="book-replay-parent"
                                     title="Parent canonical row"
                                   >
-                                    → {row.replay_of.slice(0, 10)}…
+                                    {row.replay_of.slice(0, 10)}
                                   </a>
                                 )}
                               </div>
@@ -875,24 +1105,24 @@ function PrincipalBook() {
                                   {row.intent_id.slice(0, 8)}
                                   {row.attempt_index != null ? ` #${row.attempt_index}` : ''}
                                 </span>
-                              ) : '—'}
+                              ) : 'None'}
                             </td>
-                            <td data-label="Hub">{row.route?.hub ?? '—'}</td>
+                            <td data-label="Hub">{row.route?.hub ?? 'None'}</td>
                             <td data-label="Model" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
-                              {row.route?.model ?? '—'}
+                              {row.route?.model ?? 'None'}
                             </td>
                             <td data-label="Amount" style={{ fontFamily: 'var(--font-mono)' }}>
-                              {hideAmount ? '—' : `$${formatUsdc(amount)}`}
+                              {hideAmount ? 'Hidden' : formatUsdc(amount)}
                               {isInflow && row.inflow_corrections?.length ? (
                                 <span
                                   className="book-correction-hint"
                                   title={`${row.inflow_corrections.length} append-only correction(s)`}
                                 >
-                                  †{row.inflow_corrections.length}
+                                  +{row.inflow_corrections.length}
                                 </span>
                               ) : null}
                             </td>
-                            <td data-label="Payer ↔ tx" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem' }}>
+                            <td data-label="Payer and tx" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem' }}>
                               {isBlocked ? row.reason ?? 'blocked' : (
                                 <div className="book-payer-tx">
                                   {payerShort && (
@@ -901,13 +1131,13 @@ function PrincipalBook() {
                                   <span className="book-tx-ref">
                                     {isInflow
                                       ? `${row.bucket || row.inflow_claim?.bucket || 'patron'} (inflow)`
-                                      : summarizePaymentRef(row.payment.ref ?? '—', row.payment.rail ?? '—')}
+                                      : summarizePaymentRef(row.payment.ref ?? 'none', row.payment.rail ?? 'none')}
                                   </span>
                                 </div>
                               )}
                             </td>
                             <td data-label="Receipt">
-                              {isBlocked ? '—' : (
+                              {isBlocked ? 'None' : (
                                 <div className="book-receipt-actions">
                                   <a href={verifyUrl} target="_blank" rel="noopener noreferrer">
                                     verify
@@ -915,7 +1145,7 @@ function PrincipalBook() {
                                   <a href={auditorUrl} target="_blank" rel="noopener noreferrer" title="Offline auditor pack (?format=auditor)">
                                     offline
                                   </a>
-                                  <CopyVerifyButton url={shareUrl} />
+                                  <CopyVerifyButton url={share} />
                                 </div>
                               )}
                             </td>
@@ -931,7 +1161,7 @@ function PrincipalBook() {
             <section className="card" style={{ marginBottom: '1.5rem' }}>
               <h3 style={{ marginBottom: '0.75rem' }}>Set budget Y</h3>
               <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem', marginBottom: '0.75rem' }}>
-                POST with <code>budget</code> in USDC (6 dp). Raising Y lifts the prepaid ceiling; spent does not reset.
+                POST with budget in USDC (6 dp). Raising Y lifts the prepaid ceiling; spent does not reset.
               </p>
               <div className="book-budget-form">
                 <input
@@ -948,7 +1178,7 @@ function PrincipalBook() {
                   disabled={budgetSaving}
                   onClick={() => void handleSetBudget(false)}
                 >
-                  {budgetSaving ? 'Saving…' : 'Set budget'}
+                  {budgetSaving ? 'Saving' : 'Set budget'}
                 </button>
                 <button
                   type="button"
@@ -966,7 +1196,7 @@ function PrincipalBook() {
 
             <details className="book-treasury-advanced card" style={{ marginBottom: '1.5rem', padding: '1rem 1.25rem' }}>
               <summary style={{ cursor: 'pointer', fontWeight: 600, marginBottom: '0.5rem' }}>
-                Treasury advanced — policy, export, escrow, A2A, inflow
+                Treasury advanced: policy, export, escrow, A2A, inflow
               </summary>
               <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
                 {book.private_spend?.enabled && <PrivateSpendCallout />}
@@ -1003,7 +1233,7 @@ function PrincipalBook() {
                     checked={killSwitch}
                     onChange={(e) => setKillSwitch(e.target.checked)}
                   />
-                  Kill switch — block all metered spend
+                  Kill switch. Block all metered spend
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
                   <input
@@ -1011,7 +1241,7 @@ function PrincipalBook() {
                     checked={requirePaymentRef}
                     onChange={(e) => setRequirePaymentRef(e.target.checked)}
                   />
-                  Require payment ref — pause spend when ledger rows lack <code>payment.ref</code>
+                  Require payment ref. Pause spend when ledger rows lack <code>payment.ref</code>
                 </label>
                 <label className="book-field">
                   <span className="book-field-label">Daily cap (USDC, UTC midnight reset)</span>
@@ -1047,11 +1277,11 @@ function PrincipalBook() {
                 </label>
                 <details style={{ fontSize: '0.88rem' }}>
                   <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)' }}>
-                    Proof tier &amp; SessionAct (beyond principal v1)
+                    Proof tier and SessionAct (beyond principal v1)
                   </summary>
                   <div style={{ marginTop: '0.75rem', display: 'grid', gap: '0.75rem' }}>
                     <label className="book-field">
-                      <span className="book-field-label">Tier-2 above (USDC) — require <code>proof_tier</code> at/above. Tier-2 settlement proofs are off; leave empty.</span>
+                      <span className="book-field-label">Tier-2 above (USDC). Require <code>proof_tier</code> at/above. Tier-2 settlement proofs are off; leave empty.</span>
                       <input
                         className="input"
                         type="text"
@@ -1089,7 +1319,7 @@ function PrincipalBook() {
                   disabled={policySaving}
                   onClick={() => void handleSavePolicy()}
                 >
-                  {policySaving ? 'Saving…' : 'Save policy'}
+                  {policySaving ? 'Saving' : 'Save policy'}
                 </button>
                 {policy?.updated_at && (
                   <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem', alignSelf: 'center' }}>
@@ -1107,17 +1337,17 @@ function PrincipalBook() {
               <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem', marginBottom: '0.75rem' }}>
                 Download collected rows for funds, DAOs, or design partners. Each row links to{' '}
                 <code>verify_url</code> and per-receipt <code>?format=auditor</code> selective disclosure.
-                On-chain attestation = <code>payment.ref</code> + issuer JWS — verify offline.
+                On-chain attestation = <code>payment.ref</code> + issuer JWS. Verify offline.
               </p>
               <details style={{ marginBottom: '0.75rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
                 <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)' }}>Column legend (CSV)</summary>
                 <ul style={{ marginTop: '0.5rem', paddingLeft: '1.25rem', lineHeight: 1.6 }}>
-                  <li><code>evidence</code> — collected, RECORDED_BY_SETTLE, ARRIVAL_UNVERIFIED, inflow_claimed, UNVERIFIED, policy_blocked</li>
-                  <li><code>amount</code> — USDC atomic (null when unverified / arrival omitted)</li>
-                  <li><code>payment_ref</code> / <code>rail</code> — on-chain attestation</li>
-                  <li><code>bucket</code> — inflow allocation bucket when no ref</li>
-                  <li><code>replay_count</code> — idempotent resubmits (never double-counted)</li>
-                  <li><code>verify_url</code> — third-party-verifiable receipt page</li>
+                  <li><code>evidence</code>: collected, RECORDED_BY_SETTLE, ARRIVAL_UNVERIFIED, inflow_claimed, UNVERIFIED, policy_blocked</li>
+                  <li><code>amount</code>: USDC atomic (null when unverified / arrival omitted)</li>
+                  <li><code>payment_ref</code> / <code>rail</code>: on-chain attestation</li>
+                  <li><code>bucket</code>: inflow allocation bucket when no ref</li>
+                  <li><code>replay_count</code>: idempotent resubmits (never double-counted)</li>
+                  <li><code>verify_url</code>: third-party-verifiable receipt page</li>
                 </ul>
               </details>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -1192,12 +1422,20 @@ function PrincipalBook() {
         </details>
 
         <nav style={{ marginTop: '2rem', display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-          <Link to="/v1" className="btn btn-primary btn-sm">/v1 gateway →</Link>
+          <Link to="/v1" className="btn btn-primary btn-sm">/v1 gateway</Link>
           <Link to="/book-bot" className="btn btn-secondary btn-sm">Book bot</Link>
           <Link to="/agent-shop" className="btn btn-secondary btn-sm">Agent shop</Link>
           <Link to="/" className="btn btn-secondary btn-sm">Home</Link>
         </nav>
       </div>
+
+      <BookDetailDrawer
+        row={selectedRow}
+        sampleOnly={Boolean(sampleMode && selectedRow && selectedRow.task_id !== LIVE_RECEIPT_TASK_ID)}
+        verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
+        checkHref={(taskId) => `/check?id=${encodeURIComponent(taskId)}`}
+        onClose={() => setSelectedRow(null)}
+      />
     </div>
   );
 }

@@ -35,6 +35,8 @@ function allowedBookSearch(current: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams();
   const agent = current.get('agent_id');
   if (agent) next.set('agent_id', agent);
+  const view = current.get('view');
+  if (view) next.set('view', view);
   for (const key of URL_KEEP) {
     const value = current.get(key);
     if (value) next.set(key, value);
@@ -342,7 +344,8 @@ export function WeeklyBookScreen({
           <p className="weekly-tagline">who paid which call</p>
         </div>
         <div className="weekly-head-actions">
-          <Link to="/book" className="btn btn-secondary btn-sm">Weekly summary</Link>
+          <Link to="/book" className="btn btn-secondary btn-sm">Overview</Link>
+          <Link to="/book?view=weekly" className="btn btn-secondary btn-sm">Weekly summary</Link>
           <Link to="/book?view=rows" className="btn btn-secondary btn-sm">All rows</Link>
           {agentId ? <span className="weekly-agent">agent {agentId}</span> : null}
           {ready && (
