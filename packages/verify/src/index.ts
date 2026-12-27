@@ -3080,6 +3080,35 @@ export {
   VOUCHER_OFFLINE_LABEL,
 } from './voucher-evidence.js';
 export {
+  parseMppReference,
+  parseMppEvidenceText,
+  decodePaymentReceipt,
+  normalizeMppMovement,
+  evaluateMppEvidence,
+  mppHoldReport,
+  MPP_EVIDENCE_SCHEMA,
+  MPP_REFERENCE_TYPES,
+  MPP_DECLARED_LABEL,
+  type MppReference,
+  type MppReferenceType,
+  type MppReferenceResult,
+  type MppMovement,
+  type MppEvidenceInput,
+  type MppEvidenceReport,
+} from './mpp-reference.js';
+export {
+  verifyTempoPayment,
+  TEMPO_NETWORK,
+  TEMPO_CHAIN_ID,
+  TEMPO_RPC_URL,
+  TEMPO_OUSD_ADDRESS,
+  TEMPO_OUSD_DECIMALS,
+  TIP20_TRANSFER_WITH_MEMO_TOPIC,
+  type TempoPaymentInput,
+  type TempoPaymentOutcome,
+  type TempoTransfer,
+} from './tempo-payment.js';
+export {
   evaluateBuyerAcceptance,
   evaluateBuyerAcceptanceOffline,
   evaluateAcceptanceState,

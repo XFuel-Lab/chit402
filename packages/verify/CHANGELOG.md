@@ -3,6 +3,15 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added: MPP evidence for Tempo and Stripe references
+- `--mpp-evidence <file>` checks a `chit402.mpp_evidence.v1` document with one typed settlement reference. The flag is opt-in, and runs alone or beside one receipt. `--tempo-rpc <url>` sets the Tempo RPC. A Tempo `tx_hash` is `chain_checked` when chain 4217 has one finalized OUSD `Transfer` to the declared payee. More than one such transfer is held unless `log_index` names it. A Stripe `psp_reference` is `VERIFIED_DECLARED`: the holder declared it, and it is not checked on chain or with the processor. References are never normalized. A value out of form is held as `malformed`, and an unknown type, issuer, scheme, algorithm, or method is held as `unknown`. A receipt keeps its own verdict and headline.
+
+### Fixed: unsigned outer fields in a lineage bundle
+- `--lineage` compares the unsigned outer fields of a carried public receipt with its signed attestation. An edited `amount_settled`, `amount_gross`, `payment_tx`, `pay_to`, or `issued_at` now exits 1 with `claim_mismatch`, offline and online, as it does for the receipt on its own.
+- When a receipt file fails beside a lineage bundle that passes, the CLI no longer prints `Lineage: verified`. The JSON output keeps the `lineage` report.
+
 ## 0.5.5 - 2026-12-26
 
 ### Changed: human receipt targets and CLI summary
