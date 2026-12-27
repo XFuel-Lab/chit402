@@ -303,19 +303,13 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
       payer: 'not_claimed',
     },
   });
-  const lines = humanCliLines(verdict, holderDoc({
-    task_id: FULL,
-    amount_settled: '2000',
-    pay_to: '0xabc',
-    chain: 'base',
-    issued_at: '2026-10-17T18:28:00.000Z',
-  }));
+  const lines = humanCliLines(verdict, savedPublicShell());
   assert.equal(lines[0], 'VERIFIED_PUBLIC');
   assert.equal(lines[0], humanVerdictLines(verdict)[0]);
   assert.equal(lines.includes(`Receipt: ${FULL}`), true);
   assert.equal(lines.some((line) => line.startsWith('Amount: 0.002 USDC')), true);
-  assert.equal(lines.includes('Payee: 0xabc'), true);
-  assert.equal(lines.includes('Issued: 2026-10-17'), true);
+  assert.equal(lines.includes(`Payee: ${PAYEE}`), true);
+  assert.equal(lines.includes('Issued: 2026-10-19'), true);
   assert.equal(lines.some((line) => line.startsWith('Checked:')), true);
   assert.equal(lines.some((line) => /payer not claimed/.test(line)), true);
   assert.equal(lines.join('\n').includes(EM), false);
@@ -674,6 +668,95 @@ test('a non-USDC asset is not labeled USDC', () => {
   }));
   assert.equal(lines.some((line) => line.includes('USDC')), false);
   assert.equal(lines.includes('Amount: 2000 SOL'), true);
+});
+
+test('a Solana USDC mint is printed as a six-decimal USDC amount', () => {
+  const mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const facts = receiptFactsFromDocument(holderDoc({
+    payment: {
+      asset: mint,
+      settled_amount: '2000',
+      payee: 'SoLPayee111111111111111111111111111111111',
+      ref: 'solana:abc',
+    },
+    issued_at: '2026-10-17T18:28:00.000Z',
+  }), verifiedVerdict());
+  assert.equal(facts.amount, '0.002 USDC');
+  assert.equal(facts.asset, 'USDC');
+  assert.equal(facts.rail, 'Solana');
+  assert.equal(formatReceiptAmount('2000', mint), '0.002 USDC');
+  assert.equal(formatReceiptAmount('2000', mint.toLowerCase()), `2000 ${mint.toLowerCase()}`);
+  assert.equal(formatReceiptAmount('2000', 'Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr'), '0.002 USDC');
+  const unknownMint = 'So11111111111111111111111111111111111111112';
+  const unknown = receiptFactsFromDocument(holderDoc({
+    payment: {
+      asset: unknownMint,
+      settled_amount: '2000',
+      payee: 'SoLPayee111111111111111111111111111111111',
+      ref: 'solana:abc',
+    },
+  }), verifiedVerdict());
+  assert.equal(unknown.amount, `2000 ${unknownMint}`);
+  assert.equal(unknown.asset, unknownMint);
+  assert.equal(String(unknown.amount).includes('USDC'), false);
+});
+
+test('a holder verdict prints only issuer JWS claims when a public attestation disagrees', () => {
+  const shell = savedPublicShell();
+  const holder = holderDoc({
+    amount_settled: '5000000',
+    pay_to: '0xabc',
+    chain: 'solana',
+    issued_at: '2026-10-17T18:28:00.000Z',
+    payment: { ref: 'solana:abc', asset: 'USDC', settled_amount: '5000000', payee: '0xabc' },
+  }, {
+    public_attestation: shell.public_attestation,
+  });
+  const lines = humanCliLines(verifiedVerdict({ receipt_id: FULL }), holder);
+  assert.equal(lines[0], 'VERIFIED');
+  assert.equal(lines.includes('Amount: 5 USDC on Solana'), true);
+  assert.equal(lines.includes('Payee: 0xabc'), true);
+  assert.equal(lines.includes('Issued: 2026-10-17'), true);
+  assert.equal(lines.some((line) => line.includes('0.002 USDC')), false);
+  assert.equal(lines.includes(`Payee: ${PAYEE}`), false);
+  assert.equal(lines.includes('Issued: 2026-10-19'), false);
+  assert.equal(lines.some((line) => line.includes('on Base')), false);
+});
+
+test('a public verdict prints only public attestation claims when an issuer JWS disagrees', () => {
+  const shell = savedPublicShell();
+  shell.issuer_signature = {
+    alg: 'ES256',
+    jws: holderJws({
+      amount_settled: '5000000',
+      pay_to: '0xabc',
+      chain: 'solana',
+      issued_at: '2026-10-17T18:28:00.000Z',
+      payment: { ref: 'solana:abc', asset: 'USDC', settled_amount: '5000000', payee: '0xabc' },
+    }),
+  };
+  const verdict = verifiedVerdict({
+    result: 'verified_public',
+    scope: 'public',
+    receipt_id: LEGACY,
+    checks: {
+      signature: 'pass',
+      key_window: 'pass',
+      payment_binding: 'pass',
+      log_inclusion: 'pass',
+      anchor: 'pass',
+      shape: 'pass',
+      payer: 'not_claimed',
+    },
+  });
+  const lines = humanCliLines(verdict, shell);
+  assert.equal(lines[0], 'VERIFIED_PUBLIC');
+  assert.equal(lines.includes('Amount: 0.002 USDC on Base'), true);
+  assert.equal(lines.includes(`Payee: ${PAYEE}`), true);
+  assert.equal(lines.includes('Issued: 2026-10-19'), true);
+  assert.equal(lines.includes('Amount: 5 USDC on Solana'), false);
+  assert.equal(lines.includes('Payee: 0xabc'), false);
+  assert.equal(lines.includes('Issued: 2026-10-17'), false);
 });
 
 test('CLI --offline refuses a bare receipt id and a padded share URL', () => {

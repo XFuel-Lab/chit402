@@ -9,11 +9,17 @@ import { humanVerdictLines, overallLine, type VerifyVerdict } from './verdict.js
 
 const EM_DASH = '\u2014';
 
-/** Known USDC contract addresses. A matching signed asset is printed as USDC. */
-const USDC_ASSETS = new Set([
+/** Base USDC contracts. Hex addresses compare without regard to case. */
+const BASE_USDC_ASSETS = new Set([
   'usdc',
   '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
   '0x036cbd53842c5426634e7929541ec2318f3dcf7e',
+]);
+
+/** Solana USDC mints. Base58 is case-sensitive. */
+const SOLANA_USDC_ASSETS = new Set([
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr',
 ]);
 
 export type HumanReceiptFacts = {
@@ -69,7 +75,8 @@ export function formatUsdcAmount(atomic: unknown): string | null {
 
 function isUsdcAsset(asset: string | null): boolean {
   if (asset == null || asset === '') return true;
-  return USDC_ASSETS.has(asset.toLowerCase());
+  if (SOLANA_USDC_ASSETS.has(asset)) return true;
+  return BASE_USDC_ASSETS.has(asset.toLowerCase());
 }
 
 /** Print a settled amount. USDC uses six decimals. Any other asset keeps its own label. */
@@ -121,17 +128,22 @@ function paymentOf(claims: Record<string, unknown>): Record<string, unknown> | n
 }
 
 /**
- * Signed claims from a public attestation or a holder receipt JWS.
- * Outer JSON copies are ignored.
+ * Signed claims from the document the passing verdict actually checked.
+ * A public verdict reads the public attestation. A holder verdict reads
+ * the issuer JWS. Outer JSON copies are ignored.
  */
-function signedClaimsFromReceipt(receipt: Record<string, unknown>): Record<string, unknown> | null {
-  const attestation = asRecord(receipt.public_attestation);
-  if (attestation && typeof attestation.jws === 'string') {
+function signedClaimsFromReceipt(receipt: Record<string, unknown>, verdict: VerifyVerdict): Record<string, unknown> | null {
+  if (verdict.result === 'verified_public') {
+    const attestation = asRecord(receipt.public_attestation);
+    if (!attestation || typeof attestation.jws !== 'string') return null;
     const parsed = parsePublicAttestation(attestation.jws);
     if (parsed.ok && parsed.claims) return parsed.claims as unknown as Record<string, unknown>;
+    return null;
   }
-  const issuer = asRecord(receipt.issuer_signature);
-  if (issuer && typeof issuer.jws === 'string') return decodeJwsPayload(issuer.jws);
+  if (verdict.result === 'verified') {
+    const issuer = asRecord(receipt.issuer_signature);
+    if (issuer && typeof issuer.jws === 'string') return decodeJwsPayload(issuer.jws);
+  }
   return null;
 }
 
@@ -151,7 +163,7 @@ export function receiptFactsFromDocument(receipt: unknown, verdict: VerifyVerdic
   };
   if (!passingFacts(verdict)) return empty;
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return empty;
-  const claims = signedClaimsFromReceipt(receipt as Record<string, unknown>);
+  const claims = signedClaimsFromReceipt(receipt as Record<string, unknown>, verdict);
   if (!claims) return empty;
   const payment = paymentOf(claims);
   const assetRaw = printedText(payment?.asset) || printedText(claims.asset);
