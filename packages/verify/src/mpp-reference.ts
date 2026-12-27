@@ -263,6 +263,9 @@ function receiptHold(header: unknown, reference: MppReference): MppHold | null {
   if (receipt.method != null && methodType(receipt) !== reference.type) {
     return malformed('payment_receipt.method', 'does not match reference.type', 'payment_receipt_method_mismatch');
   }
+  if (receipt.status != null && receipt.status !== 'success') {
+    return malformed('payment_receipt.status', 'must be success', 'payment_receipt_status_mismatch');
+  }
   if (typeof receipt.reference !== 'string' || receipt.reference !== reference.value) {
     return malformed('payment_receipt.reference', 'does not equal reference.value', 'payment_receipt_reference_mismatch');
   }

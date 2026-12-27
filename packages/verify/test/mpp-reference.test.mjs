@@ -188,6 +188,8 @@ const MISMATCHES = [
   ['fee manager as payTo', { payTo: FEE_MANAGER, amount: '312' }, {}, 'pay_to_mismatch'],
   ['wrong amount', { amount: '250001' }, {}, 'amount_mismatch'],
   ['log_index that is not a Transfer', { log_index: 4 }, { eth_getTransactionReceipt: receipt([transfer(3), memo(4)]) }, 'log_index_mismatch'],
+  ['log_index of a Transfer of another token', { log_index: 5 }, { eth_getTransactionReceipt: receipt([transfer(3), transfer(5, { address: OTHER_TOKEN })]) }, 'token_mismatch'],
+  ['zero-amount Transfer with no declared amount', { amount: undefined }, { eth_getTransactionReceipt: receipt([transfer(3, { amount: 0 })]) }, 'amount_mismatch'],
   ['log_index of the fee Transfer', { log_index: 9 }, {}, 'pay_to_mismatch'],
 ];
 
@@ -215,6 +217,14 @@ const UNCHECKED = [
   ['removed log', { eth_getTransactionReceipt: receipt([transfer(3, { removed: true }), FEE]) }, 'log_removed'],
   ['removed log elsewhere in the receipt', { eth_getTransactionReceipt: receipt([transfer(3), { ...FEE, removed: true }]) }, 'log_removed'],
   ['receipt for another transaction', { eth_getTransactionReceipt: receipt([transfer(3)], { transactionHash: `0x${'b2'.repeat(32)}` }) }, 'rpc_error'],
+  ['memo topic that is null', { eth_getTransactionReceipt: receipt([transfer(3), memo(4, { memoValue: null })]) }, 'rpc_error'],
+  ['memo topic that is too short', { eth_getTransactionReceipt: receipt([transfer(3), memo(4, { memoValue: MEMO.slice(0, 64) })]) }, 'rpc_error'],
+  ['memo topic with terminal escapes', { eth_getTransactionReceipt: receipt([transfer(3), memo(4, { memoValue: '\u001b[2J\u001b[32mVERIFIED' })]) }, 'rpc_error'],
+  ['memo topic with an escape after a valid word', { eth_getTransactionReceipt: receipt([transfer(3), memo(4, { memoValue: `${MEMO}\u001b[0m` })]) }, 'rpc_error'],
+  ['a topic that is not a string in another log', { eth_getTransactionReceipt: receipt([transfer(3), { ...FEE, address: OTHER_TOKEN, topics: [7] }]) }, 'rpc_error'],
+  ['logIndex above the safe integer range', { eth_getTransactionReceipt: receipt([transfer(3), { ...FEE, logIndex: '0x20000000000000' }]) }, 'rpc_error'],
+  ['duplicate logIndex', { eth_getTransactionReceipt: receipt([transfer(3), { ...FEE, logIndex: '0x3' }]) }, 'rpc_error'],
+  ['duplicate logIndex in another hex form', { eth_getTransactionReceipt: receipt([transfer(3), { ...FEE, logIndex: '0x03' }]) }, 'rpc_error'],
   ['undecodable OUSD log', { eth_getTransactionReceipt: receipt([transfer(3, { data: '0x' })]) }, 'rpc_error'],
 ];
 
@@ -224,6 +234,7 @@ for (const [name, answers, reason] of UNCHECKED) {
     assertState(report, 'could_not_check', 2, reason);
     assert.equal(report.tier, null);
     assert.ok(!JSON.stringify(report).includes('example'), 'no RPC URL or provider text');
+    assert.doesNotMatch(mppEvidenceLines(report).join('\n'), /\u001b|VERIFIED/);
   });
 }
 
@@ -297,6 +308,16 @@ test('a declared amount that is not the chain amount holds a dual reference', as
     assert.equal(report.held, true);
     assert.equal(report.tier, null);
     assert.equal(report.movement_count, 0);
+  }
+});
+
+test('declared amounts that conflict are held before any RPC call, offline too', async () => {
+  const doc = tempoDoc({ secondary_reference: { type: 'psp_reference', issuer: 'stripe', value: PI, amount: '999' } });
+  for (const offline of [false, true]) {
+    const { report, calls } = await check(doc, {}, { offline });
+    assertState(report, 'mismatch', 1, 'declared_amount_mismatch');
+    assert.equal(report.held, true);
+    assert.equal(calls.length, 0);
   }
 });
 
@@ -424,6 +445,41 @@ test('a Payment-Receipt header that disagrees or cannot be read is held', async 
     assert.equal(calls.length, 0);
   }
   assert.equal(decodePaymentReceipt(good).receipt.reference, TX);
+});
+
+test('a Payment-Receipt that did not succeed is held, not VERIFIED_DECLARED', async () => {
+  for (const status of ['failed', 'Success', '', false]) {
+    const header = receiptHeader({ method: 'stripe', status, reference: PI });
+    const { report } = await check(stripeDoc({ payment_receipt: header }));
+    assertState(report, 'malformed', 1, 'payment_receipt_status_mismatch');
+    assert.equal(report.field, 'payment_receipt.status');
+    assert.equal(report.held, true);
+    assert.equal(report.label, null);
+    assert.equal(report.tier, null);
+  }
+});
+
+test('a Payment-Receipt with non-canonical trailing bits is held', async () => {
+  // One leftover byte leaves four unused bits in the last character.
+  let text = JSON.stringify({ method: 'tempo', reference: TX });
+  while (Buffer.byteLength(text) % 3 !== 1) text += ' ';
+  const good = Buffer.from(text).toString('base64url');
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bad = good.slice(0, -1) + alphabet[alphabet.indexOf(good.at(-1)) + 1];
+  assert.equal(Buffer.from(bad, 'base64url').toString(), text, 'both spellings decode to the same bytes');
+  assert.equal(decodePaymentReceipt(good).ok, true);
+  const { report, calls } = await check(tempoDoc({ payment_receipt: bad }));
+  assertState(report, 'malformed', 1, 'field_malformed');
+  assert.equal(report.message, 'payment_receipt must be canonical base64url.');
+  assert.equal(calls.length, 0);
+});
+
+test('a Payment-Receipt with a channelId is a session, even with no intent', async () => {
+  const header = receiptHeader({ method: 'tempo', status: 'success', reference: TX, channelId: TX });
+  const { report, calls } = await check(tempoDoc({ payment_receipt: header }));
+  assertState(report, 'unknown', 2, 'method_unknown');
+  assert.equal(report.field, 'payment_receipt.method');
+  assert.equal(calls.length, 0);
 });
 
 test('evidence text with a duplicate name or broken JSON is malformed and not repeated', () => {

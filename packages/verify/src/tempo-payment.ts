@@ -187,16 +187,21 @@ async function tempoRpc(input: TempoPaymentInput, method: string, params: unknow
 function readLogs(value: unknown): { logs: RpcLog[]; removed: boolean } | null {
   if (!Array.isArray(value)) return null;
   const logs: RpcLog[] = [];
+  const seen = new Set<bigint>();
   let removed = false;
   for (const item of value) {
     if (!item || typeof item !== 'object') return null;
     const row = item as { address?: unknown; topics?: unknown; data?: unknown; logIndex?: unknown; removed?: unknown };
     const index = quantity(row.logIndex);
     if (typeof row.address !== 'string' || !Array.isArray(row.topics) || index == null) return null;
+    if (!row.topics.every((topic): topic is string => typeof topic === 'string')) return null;
+    // Beyond a safe integer, two indexes can round to one number.
+    if (index > BigInt(Number.MAX_SAFE_INTEGER) || seen.has(index)) return null;
+    seen.add(index);
     if (row.removed === true) removed = true;
     logs.push({
       address: row.address.toLowerCase(),
-      topics: row.topics.map((topic) => String(topic).toLowerCase()),
+      topics: row.topics.map((topic) => topic.toLowerCase()),
       data: row.data,
       index: Number(index),
     });
@@ -222,6 +227,7 @@ function readOusdLogs(logs: RpcLog[]): OusdLog[] | null {
     const from = topicAddress(log.topics[1] ?? '');
     const to = topicAddress(log.topics[2] ?? '');
     if (log.topics.length !== (memo ? 4 : 3) || !from || !to) return null;
+    if (memo && !WORD.test(log.topics[3])) return null;
     if (typeof log.data !== 'string' || !WORD.test(log.data)) return null;
     out.push({
       kind: memo ? 'memo' : 'transfer',
