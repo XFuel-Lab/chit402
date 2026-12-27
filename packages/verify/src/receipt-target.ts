@@ -51,15 +51,23 @@ export function canonicalReceiptId(value: string): string {
   return value.trim();
 }
 
-function decodeId(raw: string): string | null {
-  let decoded = raw;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-  const id = decoded.trim();
+/** URL.pathname and searchParams already decode once. Do not decode again. */
+function idFromUrlPart(raw: string): string | null {
+  const id = raw.trim();
   return isReceiptIdInput(id) ? id : null;
+}
+
+function receiptIdPrefix(value: string): string | null {
+  const match = /^(?:chit|xfuel)-([0-9a-f]{8})/i.exec(value.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+/** A short id and a full id name the same receipt when the 8-hex prefixes match. */
+export function shortIdMatchesFullId(shortId: string, fullId: string): boolean {
+  if (!isShortReceiptId(shortId) || !isFullReceiptId(fullId)) return false;
+  const left = receiptIdPrefix(shortId);
+  const right = receiptIdPrefix(fullId);
+  return left != null && left === right;
 }
 
 function hostAllowedForRewrite(url: URL): boolean {
@@ -92,12 +100,12 @@ function pathReceiptId(pathname: string): { id: string; share: boolean } | null 
   const trimmed = pathname.replace(/\/+$/, '') || '/';
   const share = /^\/r\/([^/]+)$/i.exec(trimmed);
   if (share) {
-    const id = decodeId(share[1] || '');
+    const id = idFromUrlPart(share[1] || '');
     return id ? { id, share: true } : null;
   }
   const receipt = /^\/receipt\/([^/]+)$/i.exec(trimmed);
   if (receipt) {
-    const id = decodeId(receipt[1] || '');
+    const id = idFromUrlPart(receipt[1] || '');
     return id ? { id, share: false } : null;
   }
   return null;
@@ -106,9 +114,11 @@ function pathReceiptId(pathname: string): { id: string; share: boolean } | null 
 function checkQueryId(url: URL): string | null {
   const path = url.pathname.replace(/\/+$/, '') || '/';
   if (path.toLowerCase() !== '/check') return null;
-  const raw = url.searchParams.get('id');
+  const ids = url.searchParams.getAll('id');
+  if (ids.length !== 1) return null;
+  const raw = ids[0];
   if (typeof raw !== 'string' || raw.trim() === '') return null;
-  return decodeId(raw);
+  return idFromUrlPart(raw);
 }
 
 export function receiptJsonUrlForId(origin: string, id: string): string {
@@ -220,7 +230,7 @@ export function normalizeReceiptTarget(raw: string): NormalizedReceiptTarget {
   };
 }
 
-/** Location of a short-id redirect, accepted only on the same origin and a full receipt path. */
+/** Location of a short-id redirect, accepted only on the same origin, a full receipt path, and a matching 8-hex prefix. */
 export function fullReceiptIdFromRedirect(requestUrl: string, location: string | null): string | null {
   if (typeof location !== 'string' || location.trim() === '') return null;
   let next: URL;
@@ -235,7 +245,10 @@ export function fullReceiptIdFromRedirect(requestUrl: string, location: string |
   if (next.protocol !== from.protocol) return null;
   if (next.hostname.toLowerCase() !== from.hostname.toLowerCase()) return null;
   if ((next.port || '') !== (from.port || '')) return null;
-  const fromPath = pathReceiptId(next.pathname);
-  if (!fromPath || fromPath.share || !isFullReceiptId(fromPath.id)) return null;
-  return fromPath.id;
+  const requested = pathReceiptId(from.pathname);
+  if (!requested || requested.share || !isShortReceiptId(requested.id)) return null;
+  const resolved = pathReceiptId(next.pathname);
+  if (!resolved || resolved.share || !isFullReceiptId(resolved.id)) return null;
+  if (!shortIdMatchesFullId(requested.id, resolved.id)) return null;
+  return resolved.id;
 }

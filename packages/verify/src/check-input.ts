@@ -104,6 +104,7 @@ import {
   receiptIdFromKnownTarget,
   receiptJsonUrlForId,
   receiptProbeUrlForId,
+  shortIdMatchesFullId,
   trimReceiptTarget,
 } from './receipt-target.js';
 
@@ -1195,7 +1196,7 @@ async function resolveShortReceiptId(origin: string, shortId: string, publicInpu
   const fullId = (res.status >= 300 && res.status < 400)
     ? fullReceiptIdFromRedirect(probe, location)
     : null;
-  if (!fullId) {
+  if (!fullId || !shortIdMatchesFullId(shortId, fullId)) {
     const err = new Error(`fetch ${res.status}`);
     (err as { code?: string }).code = 'REMOTE';
     throw err;

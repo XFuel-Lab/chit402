@@ -67,7 +67,7 @@ Flags:
   --voucher-evidence <file> PayAI / x402 batch-settlement voucher-channel evidence. Checked only when this flag is passed.
   --acceptance-rows <file>  Buyer acceptance, dispute, resolution, and reversal rows. Checked only when this flag is passed.
   --json                    Print the verdict JSON
-  --offline                 Do not use the network. A check that needs it is not checked. An http or https URL exits 2.
+  --offline                 Do not use the network. A check that needs it is not checked. An http or https URL or a receipt id exits 2.
                             A saved public receipt with inclusion.proof and inclusion.signed_head is checked locally. The on-chain transfer, the live log head, and the on-chain anchor are not checked offline.
                             A signed head with a null, empty, or stripped signature exits 2. A public shell without public_attestation exits 2.
   -h, --help
@@ -355,8 +355,14 @@ export async function runCli(): Promise<number> {
     return lockedError(args.json, 1, 'removed in 0.4: pass one receipt id, url, or file', 'removed_flag');
   }
   if (args.positionals.length === 1) args.positionals[0] = trimReceiptTarget(args.positionals[0]);
-  if (args.positionals.length === 1 && args.offline && classifyReceiptInput(args.positionals[0]) === 'url') {
-    return lockedError(args.json, 2, 'An http or https URL is not read in offline mode.', 'offline_url_input');
+  if (args.positionals.length === 1 && args.offline) {
+    const offlineKind = classifyReceiptInput(args.positionals[0]);
+    if (offlineKind === 'url') {
+      return lockedError(args.json, 2, 'An http or https URL is not read in offline mode.', 'offline_url_input');
+    }
+    if (offlineKind === 'id') {
+      return lockedError(args.json, 2, 'A receipt id is not fetched in offline mode.', 'offline_url_input');
+    }
   }
 
   let issuerHistoryBytes: string | null = null;

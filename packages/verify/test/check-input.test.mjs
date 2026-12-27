@@ -3,16 +3,28 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renameSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp-dirs.mjs';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-const { checkReceiptInput, classifyReceiptInput } = await import('../dist/check-input.js');
+const { checkReceiptInput, classifyReceiptInput, receiptIdFromTarget } = await import('../dist/check-input.js');
+const { setOffline } = await import('../dist/offline.js');
 
 const ID = 'chit-1ebc5616-d9ce-4da9-b56c-847062ff6b96';
+const SHORT = 'chit-77976d36';
+const FULL = 'chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304';
+const OTHER_FULL = 'chit-99999999-1111-4111-8111-111111111111';
+const LEGACY = 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const PAYEE = '0x23f713411c30BBd9A989c9cbC22EB0b55F7f7334';
+
+function savedPublicShell() {
+  const tape = JSON.parse(readFileSync(new URL('./corpus/tapes/public.json', import.meta.url), 'utf8'));
+  const entry = tape.entries[`GET https://api.chit402.com/receipt/${LEGACY}?format=json`];
+  return JSON.parse(entry.body);
+}
 const PASTE = JSON.stringify({
   task_id: ID,
   issuer_signature: { alg: 'ES256', kid: 'not-a-kid', jws: 'aaa.bbb.ccc' },
@@ -108,4 +120,126 @@ test('CLI lines for a file match checkReceiptInput', () => {
     assert.deepEqual(outcome.lines, run.stdout.trim().split('\n').filter((line) => line.length > 0));
     assert.equal(outcome.verdict.exit_code, run.status);
   });
+});
+
+test('username-only URL credentials, non-check id queries, and JSON arrays are classified', async () => {
+  assert.equal(classifyReceiptInput('[{"task_id":"x"}]'), 'json');
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/check?id=${FULL}`), FULL);
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/r/${FULL}`), FULL);
+  const original = globalThis.fetch;
+  let called = false;
+  globalThis.fetch = async () => {
+    called = true;
+    throw new Error('should not fetch');
+  };
+  try {
+    const creds = await checkReceiptInput(`https://user@api.chit402.com/r/${SHORT}`, { publicInput: true });
+    assert.equal(called, false);
+    assert.equal(creds.verdict.result, 'could_not_check');
+    const other = await checkReceiptInput(`https://www.chit402.com/other?id=${SHORT}`, { publicInput: true });
+    assert.equal(other.verdict.result === 'verified' || other.verdict.result === 'verified_public', false);
+    assert.equal(receiptIdFromTarget(`https://www.chit402.com/other?id=${SHORT}`), null);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('short-id redirects refuse a prefix mismatch, another port, a share path, and a 200 Location', async () => {
+  const original = globalThis.fetch;
+  const probe = `https://api.chit402.com/receipt/${SHORT}`;
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url) === probe) {
+        return new Response(null, { status: 302, headers: { location: `/receipt/${OTHER_FULL}` } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const mismatch = await checkReceiptInput(SHORT, { publicInput: true });
+    assert.equal(mismatch.verdict.result, 'could_not_check');
+    assert.equal(mismatch.verdict.reason, 'receipt_unavailable');
+
+    globalThis.fetch = async (url) => {
+      if (String(url) === `http://127.0.0.1:4001/receipt/${SHORT}`) {
+        return new Response(null, { status: 302, headers: { location: `http://127.0.0.1:9999/receipt/${FULL}` } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const crossPort = await checkReceiptInput(`http://127.0.0.1:4001/r/${SHORT}`);
+    assert.equal(crossPort.verdict.result, 'could_not_check');
+
+    globalThis.fetch = async (url) => {
+      if (String(url) === probe) {
+        return new Response(null, { status: 302, headers: { location: `/r/${FULL}` } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const share = await checkReceiptInput(SHORT, { publicInput: true });
+    assert.equal(share.verdict.result, 'could_not_check');
+
+    let followed = false;
+    globalThis.fetch = async (url) => {
+      if (String(url) === probe) {
+        return new Response('ok', { status: 200, headers: { location: `/receipt/${FULL}` } });
+      }
+      followed = true;
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const okLocation = await checkReceiptInput(SHORT, { publicInput: true });
+    assert.equal(followed, false);
+    assert.equal(okLocation.verdict.result, 'could_not_check');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('publicInput refuses loopback short-id resolution and a resolved id must match the signed receipt', async () => {
+  const original = globalThis.fetch;
+  let called = false;
+  globalThis.fetch = async () => {
+    called = true;
+    throw new Error('should not fetch');
+  };
+  try {
+    const loopback = await checkReceiptInput(`http://127.0.0.1:9/r/${SHORT}`, { publicInput: true });
+    assert.equal(called, false);
+    assert.equal(loopback.verdict.result, 'could_not_check');
+    assert.equal(loopback.verdict.exit_code, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  const shell = savedPublicShell();
+  globalThis.fetch = async (url) => {
+    if (String(url) === `https://api.chit402.com/receipt/${SHORT}`) {
+      return new Response(null, { status: 302, headers: { location: `/receipt/${FULL}` } });
+    }
+    if (String(url).startsWith(`https://api.chit402.com/receipt/${FULL}`)) {
+      return new Response(JSON.stringify(shell), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  try {
+    const mismatch = await checkReceiptInput(SHORT, { publicInput: true });
+    assert.equal(mismatch.verdict.result, 'invalid');
+    assert.equal(mismatch.verdict.reason, 'claim_mismatch');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('checkReceiptInput lines carry Amount, Payee, and Issued for a passing receipt', async () => {
+  setOffline(true);
+  try {
+    const outcome = await checkReceiptInput(JSON.stringify(savedPublicShell()), { publicInput: true });
+    assert.equal(outcome.verdict.result, 'verified_public', JSON.stringify(outcome.verdict));
+    assert.equal(outcome.lines[0], 'VERIFIED_PUBLIC');
+    assert.equal(outcome.lines.some((line) => line.startsWith('Amount:')), true);
+    assert.equal(outcome.lines.some((line) => line.startsWith('Payee:')), true);
+    assert.equal(outcome.lines.some((line) => line.startsWith('Issued:')), true);
+    assert.equal(outcome.lines.includes(`Payee: ${PAYEE}`), true);
+    assert.equal(outcome.lines.includes('Amount: 0.002 USDC on Base'), true);
+    assert.equal(outcome.lines.includes('Issued: 2026-10-19'), true);
+  } finally {
+    setOffline(false);
+  }
 });

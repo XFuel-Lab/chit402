@@ -3,9 +3,18 @@
  * `--json` does not use this file. The headline stays the canonical verdict token.
  */
 
+import { decodeJwsPayload } from './payer.js';
+import { parsePublicAttestation } from './public-attestation.js';
 import { humanVerdictLines, overallLine, type VerifyVerdict } from './verdict.js';
 
 const EM_DASH = '\u2014';
+
+/** Known USDC contract addresses. A matching signed asset is printed as USDC. */
+const USDC_ASSETS = new Set([
+  'usdc',
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+  '0x036cbd53842c5426634e7929541ec2318f3dcf7e',
+]);
 
 export type HumanReceiptFacts = {
   receiptId: string | null;
@@ -16,10 +25,30 @@ export type HumanReceiptFacts = {
   issued: string | null;
 };
 
+/**
+ * Strip terminal escape sequences, control characters, and Unicode bidi
+ * overrides from a value before it is printed.
+ */
+export function sanitizePrinted(value: string): string {
+  return value
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b./g, '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+}
+
 function textOrNull(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed === '' ? null : trimmed;
+}
+
+function printedText(value: unknown): string | null {
+  const text = textOrNull(value);
+  if (!text) return null;
+  const clean = sanitizePrinted(text).trim();
+  return clean === '' ? null : clean;
 }
 
 function atomicUsdc(value: unknown): string | null {
@@ -38,13 +67,27 @@ export function formatUsdcAmount(atomic: unknown): string | null {
   return frac ? `${whole.toString()}.${frac} USDC` : `${whole.toString()} USDC`;
 }
 
+function isUsdcAsset(asset: string | null): boolean {
+  if (asset == null || asset === '') return true;
+  return USDC_ASSETS.has(asset.toLowerCase());
+}
+
+/** Print a settled amount. USDC uses six decimals. Any other asset keeps its own label. */
+export function formatReceiptAmount(atomic: unknown, asset: unknown): string | null {
+  const label = printedText(asset);
+  if (isUsdcAsset(label)) return formatUsdcAmount(atomic);
+  const raw = atomicUsdc(atomic);
+  if (raw == null) return label;
+  return `${raw} ${label}`;
+}
+
 function railFromRef(ref: unknown, network: unknown, chain: unknown): string | null {
-  const refText = textOrNull(ref);
+  const refText = printedText(ref);
   if (refText) {
     if (refText.toLowerCase().startsWith('solana:')) return 'Solana';
     if (refText.toLowerCase().startsWith('base:')) return 'Base';
   }
-  const named = textOrNull(network) || textOrNull(chain);
+  const named = printedText(network) || printedText(chain);
   if (!named) return null;
   const lower = named.toLowerCase();
   if (lower === 'solana' || lower.startsWith('solana:')) return 'Solana';
@@ -56,7 +99,7 @@ function issuedFrom(value: unknown): string | null {
   if (typeof value === 'string' && value.trim()) {
     const parsed = Date.parse(value);
     if (Number.isFinite(parsed)) return new Date(parsed).toISOString().slice(0, 10);
-    return value.trim();
+    return printedText(value);
   }
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value > 1e12 ? value : value * 1000;
@@ -66,36 +109,62 @@ function issuedFrom(value: unknown): string | null {
   return null;
 }
 
-function paymentOf(receipt: Record<string, unknown>): Record<string, unknown> | null {
-  const payment = receipt.payment;
-  if (payment && typeof payment === 'object' && !Array.isArray(payment)) {
-    return payment as Record<string, unknown>;
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
   }
   return null;
 }
 
-/** Display facts from a loaded receipt. Printed only after a passing verdict. */
+function paymentOf(claims: Record<string, unknown>): Record<string, unknown> | null {
+  return asRecord(claims.payment);
+}
+
+/**
+ * Signed claims from a public attestation or a holder receipt JWS.
+ * Outer JSON copies are ignored.
+ */
+function signedClaimsFromReceipt(receipt: Record<string, unknown>): Record<string, unknown> | null {
+  const attestation = asRecord(receipt.public_attestation);
+  if (attestation && typeof attestation.jws === 'string') {
+    const parsed = parsePublicAttestation(attestation.jws);
+    if (parsed.ok && parsed.claims) return parsed.claims as unknown as Record<string, unknown>;
+  }
+  const issuer = asRecord(receipt.issuer_signature);
+  if (issuer && typeof issuer.jws === 'string') return decodeJwsPayload(issuer.jws);
+  return null;
+}
+
+function passingFacts(verdict: VerifyVerdict): boolean {
+  return verdict.result === 'verified' || verdict.result === 'verified_public';
+}
+
+/** Display facts from verified signed claims. Printed only after a passing verdict. */
 export function receiptFactsFromDocument(receipt: unknown, verdict: VerifyVerdict): HumanReceiptFacts {
   const empty: HumanReceiptFacts = {
-    receiptId: verdict.receipt_id,
+    receiptId: printedText(verdict.receipt_id),
     amount: null,
     asset: null,
     rail: null,
     payee: null,
     issued: null,
   };
+  if (!passingFacts(verdict)) return empty;
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return empty;
-  const row = receipt as Record<string, unknown>;
-  const payment = paymentOf(row);
-  const amount = formatUsdcAmount(
-    row.amount_settled ?? payment?.settled_amount ?? row.amount_gross ?? payment?.gross_amount ?? row.amount,
+  const claims = signedClaimsFromReceipt(receipt as Record<string, unknown>);
+  if (!claims) return empty;
+  const payment = paymentOf(claims);
+  const assetRaw = printedText(payment?.asset) || printedText(claims.asset);
+  const amount = formatReceiptAmount(
+    payment?.settled_amount ?? claims.amount_settled ?? payment?.gross_amount ?? claims.amount_gross,
+    assetRaw,
   );
-  const asset = textOrNull(row.asset) || textOrNull(payment?.asset) || (amount ? 'USDC' : null);
-  const rail = railFromRef(payment?.ref ?? row.payment_tx, payment?.network ?? row.network, row.chain);
-  const payee = textOrNull(row.pay_to) || textOrNull(payment?.payee) || textOrNull(row.payee);
-  const issued = issuedFrom(row.issued_at ?? row.created_at ?? row.iat);
+  const asset = isUsdcAsset(assetRaw) ? (amount ? 'USDC' : assetRaw) : assetRaw;
+  const rail = railFromRef(payment?.ref ?? claims.payment_tx, payment?.network, claims.chain);
+  const payee = printedText(payment?.payee) || printedText(claims.pay_to);
+  const issued = issuedFrom(claims.issued_at ?? claims.iat);
   return {
-    receiptId: verdict.receipt_id,
+    receiptId: printedText(verdict.receipt_id),
     amount,
     asset: asset && asset.toUpperCase() === 'USDC' ? 'USDC' : asset,
     rail,
@@ -130,10 +199,6 @@ export function checkedSummaryLines(verdict: VerifyVerdict): string[] {
   return lines;
 }
 
-function passingFacts(verdict: VerifyVerdict): boolean {
-  return verdict.result === 'verified' || verdict.result === 'verified_public';
-}
-
 export function humanSummaryLines(verdict: VerifyVerdict, receipt?: unknown): string[] {
   const facts = receiptFactsFromDocument(receipt, verdict);
   const lines: string[] = [];
@@ -148,11 +213,15 @@ export function humanSummaryLines(verdict: VerifyVerdict, receipt?: unknown): st
     if (facts.issued) lines.push(`Issued: ${facts.issued}`);
   }
   lines.push(...checkedSummaryLines(verdict));
-  return lines;
+  return lines.map((line) => sanitizePrinted(line));
 }
 
 function withoutEmDash(line: string): string {
   return line.split(EM_DASH).join('. ');
+}
+
+function printedLine(line: string): string {
+  return sanitizePrinted(withoutEmDash(line));
 }
 
 /**
@@ -163,16 +232,16 @@ export function humanCliLines(verdict: VerifyVerdict, receipt?: unknown): string
   const base = humanVerdictLines(verdict);
   const headline = overallLine(verdict);
   const lines = [headline];
-  for (const line of humanSummaryLines(verdict, receipt)) lines.push(withoutEmDash(line));
-  for (const line of base.slice(1)) lines.push(withoutEmDash(line));
+  for (const line of humanSummaryLines(verdict, receipt)) lines.push(printedLine(line));
+  for (const line of base.slice(1)) lines.push(printedLine(line));
   if (verdict.result === 'could_not_check' && !lines.some((line) => /try again|re-run|pass the signed/i.test(line))) {
     lines.push('Try the check again after the missing piece is available.');
   }
-  return lines;
+  return lines.map((line) => sanitizePrinted(line));
 }
 
 export function humanCliError(message: string, nextStep: string | null): string[] {
-  const lines = [withoutEmDash(message)];
-  if (nextStep) lines.push(withoutEmDash(nextStep));
+  const lines = [printedLine(message)];
+  if (nextStep) lines.push(printedLine(nextStep));
   return lines;
 }

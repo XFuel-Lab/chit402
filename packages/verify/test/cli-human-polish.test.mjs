@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -29,22 +29,53 @@ const {
   receiptJsonUrlForId,
   receiptProbeUrlForId,
   fullReceiptIdFromRedirect,
+  shortIdMatchesFullId,
   CHIT402_API_ORIGIN,
 } = await import('../dist/receipt-target.js');
 const {
   formatUsdcAmount,
+  formatReceiptAmount,
   receiptFactsFromDocument,
   checkedSummaryLines,
   humanSummaryLines,
   humanCliLines,
   humanCliError,
+  sanitizePrinted,
 } = await import('../dist/cli-human.js');
+const { setOffline } = await import('../dist/offline.js');
 const { buildVerifyVerdict, humanVerdictLines } = await import('../dist/verdict.js');
 
 const FULL = 'chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304';
 const LEGACY = 'xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const SHORT = 'chit-77976d36';
+const OTHER_FULL = 'chit-99999999-1111-4111-8111-111111111111';
 const EM = '\u2014';
+const PAYEE = '0x23f713411c30BBd9A989c9cbC22EB0b55F7f7334';
+const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+
+function holderJws(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: 'ES256' }), 'utf8').toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = Buffer.alloc(64, 7).toString('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+function holderDoc(claims, outer = {}) {
+  return {
+    ...outer,
+    issuer_signature: { alg: 'ES256', jws: holderJws(claims) },
+  };
+}
+
+function savedPublicShell() {
+  const tape = JSON.parse(readFileSync(new URL('./corpus/tapes/public.json', import.meta.url), 'utf8'));
+  const entry = tape.entries[`GET https://api.chit402.com/receipt/${LEGACY}?format=json`];
+  return JSON.parse(entry.body);
+}
+
+function hasRawControlOrEscape(text) {
+  return /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u001B\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(text);
+}
 
 function runCli(args, env = {}) {
   return spawnSync(process.execPath, [cli, ...args], {
@@ -117,6 +148,10 @@ test('known Chit402 URLs yield the receipt id, including encoding and slash', ()
   assert.equal(receiptIdFromTarget(`https://api.chit402.com/receipt/${FULL}?format=json`), FULL);
   assert.equal(receiptIdFromTarget(FULL), FULL);
   assert.equal(receiptIdFromTarget('./shell.json'), null);
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/check?id=${FULL}`), FULL);
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/r/${FULL}`), FULL);
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/check?id=${SHORT}`), null);
+  assert.equal(receiptIdFromTarget(`https://www.chit402.com/r/${SHORT}`), null);
 });
 
 test('untrusted hosts, schemes, credentials, and paths do not yield a known id', () => {
@@ -124,6 +159,9 @@ test('untrusted hosts, schemes, credentials, and paths do not yield a known id',
   assert.equal(receiptIdFromKnownTarget(`https://www.chit402.com.evil.example/r/${SHORT}`), null);
   assert.equal(receiptIdFromKnownTarget(`http://www.chit402.com/r/${SHORT}`), null);
   assert.equal(receiptIdFromKnownTarget(`https://user:pass@www.chit402.com/r/${SHORT}`), null);
+  assert.equal(receiptIdFromKnownTarget(`https://user@api.chit402.com/r/${SHORT}`), null);
+  assert.equal(receiptIdFromKnownTarget(`https://www.chit402.com/other?id=${SHORT}`), null);
+  assert.equal(classifyReceiptInput('[{"task_id":"x"}]'), 'json');
   assert.equal(receiptIdFromKnownTarget(`https://www.chit402.com:8443/r/${SHORT}`), null);
   assert.equal(receiptIdFromKnownTarget('https://www.chit402.com/r/not-an-id'), null);
   assert.equal(receiptIdFromKnownTarget('https://www.chit402.com/check'), null);
@@ -194,6 +232,14 @@ test('short-id redirects stay on the same origin and a full receipt path', () =>
   assert.equal(fullReceiptIdFromRedirect(probe, ''), null);
   assert.equal(fullReceiptIdFromRedirect('not-a-url', `/receipt/${FULL}`), null);
   assert.equal(fullReceiptIdFromRedirect(probe, 'https://user:pass@api.chit402.com/receipt/' + FULL), null);
+  assert.equal(fullReceiptIdFromRedirect(probe, `/receipt/${OTHER_FULL}`), null);
+  assert.equal(fullReceiptIdFromRedirect(probe, `/r/${FULL}`), null);
+  assert.equal(fullReceiptIdFromRedirect(`http://127.0.0.1:4001/receipt/${SHORT}`, `http://127.0.0.1:9999/receipt/${FULL}`), null);
+  assert.equal(fullReceiptIdFromRedirect(probe, `/receipt/xfuel-77976d36-2352-4ebe-8e3a-6b1c2a29b304`), 'xfuel-77976d36-2352-4ebe-8e3a-6b1c2a29b304');
+  assert.equal(shortIdMatchesFullId(SHORT, FULL), true);
+  assert.equal(shortIdMatchesFullId(SHORT, OTHER_FULL), false);
+  assert.equal(shortIdMatchesFullId('XFUEL-77976D36', FULL), true);
+  assert.equal(shortIdMatchesFullId('xfuel-77976d36', FULL), true);
 });
 
 test('USDC amounts and receipt facts format for humans', () => {
@@ -203,18 +249,18 @@ test('USDC amounts and receipt facts format for humans', () => {
   assert.equal(formatUsdcAmount('01'), null);
   assert.equal(formatUsdcAmount('1.5'), null);
   assert.equal(formatUsdcAmount(-1), null);
-  const facts = receiptFactsFromDocument({
+  const facts = receiptFactsFromDocument(holderDoc({
     task_id: FULL,
     amount_settled: '2000',
-    pay_to: '0x23f713411c30BBd9A989c9cbC22EB0b55F7f7334',
+    pay_to: PAYEE,
     chain: 'base',
     issued_at: '2026-10-17T18:28:00.000Z',
     payment: { ref: 'base:0xabc', asset: 'USDC' },
-  }, verifiedVerdict());
+  }), verifiedVerdict());
   assert.equal(facts.receiptId, FULL);
   assert.equal(facts.amount, '0.002 USDC');
   assert.equal(facts.rail, 'Base');
-  assert.equal(facts.payee, '0x23f713411c30BBd9A989c9cbC22EB0b55F7f7334');
+  assert.equal(facts.payee, PAYEE);
   assert.equal(facts.issued, '2026-10-17');
   const unsigned = receiptFactsFromDocument({
     task_id: FULL,
@@ -222,13 +268,25 @@ test('USDC amounts and receipt facts format for humans', () => {
     amount_settled: '2000',
   }, { ...verifiedVerdict(), receipt_id: null, result: 'invalid' });
   assert.equal(unsigned.receiptId, null);
-  const sol = receiptFactsFromDocument({
+  const sol = receiptFactsFromDocument(holderDoc({
     payment: { ref: 'solana:abc', gross_amount: '1500000', payee: 'SoLPayee111111111111111111111111111111111' },
-    created_at: 1788628449,
-  }, verifiedVerdict());
+    issued_at: '2026-10-17T18:28:00.000Z',
+  }), verifiedVerdict());
   assert.equal(sol.amount, '1.5 USDC');
   assert.equal(sol.rail, 'Solana');
   assert.equal(receiptFactsFromDocument(null, verifiedVerdict()).amount, null);
+  const outerOnly = receiptFactsFromDocument({
+    amount: '999999',
+    payee: '0xforged',
+    network: 'solana',
+    created_at: 1788628449,
+    amount_settled: '2000',
+    pay_to: PAYEE,
+  }, verifiedVerdict());
+  assert.equal(outerOnly.amount, null);
+  assert.equal(outerOnly.payee, null);
+  assert.equal(outerOnly.rail, null);
+  assert.equal(outerOnly.issued, null);
 });
 
 test('human CLI lines keep the verdict token first and add a plain summary', () => {
@@ -245,13 +303,13 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
       payer: 'not_claimed',
     },
   });
-  const lines = humanCliLines(verdict, {
+  const lines = humanCliLines(verdict, holderDoc({
     task_id: FULL,
     amount_settled: '2000',
     pay_to: '0xabc',
     chain: 'base',
     issued_at: '2026-10-17T18:28:00.000Z',
-  });
+  }));
   assert.equal(lines[0], 'VERIFIED_PUBLIC');
   assert.equal(lines[0], humanVerdictLines(verdict)[0]);
   assert.equal(lines.includes(`Receipt: ${FULL}`), true);
@@ -414,9 +472,12 @@ test('malformed encodings, empty check ids, and unused ports stay rejected', () 
   assert.equal(normalizeReceiptTarget('http://www.chit402.com/r/' + SHORT).rewritten, false);
   assert.equal(normalizeReceiptTarget('https://api.chit402.com:443/receipt/' + FULL).id, FULL);
   assert.equal(fullReceiptIdFromRedirect(receiptProbeUrlForId(CHIT402_API_ORIGIN, SHORT), 'http://[::1'), null);
-  const issued = receiptFactsFromDocument({ issued_at: 'not-a-date', network: 'eip155:8453' }, verifiedVerdict());
+  const issued = receiptFactsFromDocument(holderDoc({ issued_at: 'not-a-date', chain: 'eip155:8453' }), verifiedVerdict());
   assert.equal(issued.issued, 'not-a-date');
   assert.equal(issued.rail, 'Base');
+  assert.equal(receiptIdFromKnownTarget('https://www.chit402.com/check?id=%2536'), null);
+  assert.equal(receiptIdFromKnownTarget(`https://www.chit402.com/check?id=${FULL}&id=${OTHER_FULL}`), null);
+  assert.equal(normalizeReceiptTarget(`https://www.chit402.com/check?id=${FULL}&id=${FULL}`).rewritten, false);
   assert.equal(formatUsdcAmount('1000001'), '1.000001 USDC');
   assert.deepEqual(humanCliError('Could not read\u2014file', null), ['Could not read. file']);
 });
@@ -443,4 +504,220 @@ test('loopback receipt URLs still fetch the given origin', async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('verified display uses signed claims and drops forged outer fields and escape bytes', () => {
+  const forgedPayee = '0xforged\u001b[31mRED\u202Eevil';
+  const shell = savedPublicShell();
+  shell.amount = '999999999';
+  shell.payee = forgedPayee;
+  shell.network = 'solana';
+  shell.created_at = '1999-01-01T00:00:00.000Z';
+  const publicVerdict = verifiedVerdict({
+    result: 'verified_public',
+    scope: 'public',
+    receipt_id: LEGACY,
+    checks: {
+      signature: 'pass',
+      key_window: 'pass',
+      payment_binding: 'pass',
+      log_inclusion: 'pass',
+      anchor: 'pass',
+      shape: 'pass',
+      payer: 'not_claimed',
+    },
+  });
+  const publicLines = humanCliLines(publicVerdict, shell);
+  const publicText = publicLines.join('\n');
+  assert.equal(publicLines[0], 'VERIFIED_PUBLIC');
+  assert.equal(publicText.includes('999999999'), false);
+  assert.equal(publicText.includes('0xforged'), false);
+  assert.equal(publicText.includes('1999-01-01'), false);
+  assert.equal(publicText.includes('on Solana'), false);
+  assert.equal(hasRawControlOrEscape(publicText), false);
+  assert.equal(publicLines.includes(`Payee: ${PAYEE}`), true);
+  assert.equal(publicLines.some((line) => line.startsWith('Amount: 0.002 USDC')), true);
+  assert.equal(publicLines.includes('Issued: 2026-10-19'), true);
+
+  const holderVerdict = verifiedVerdict({ receipt_id: FULL });
+  const holder = holderDoc({
+    amount_settled: '2000',
+    pay_to: `0xabc\u001b]0;title\u0007\u2066hid`,
+    chain: 'base',
+    issued_at: '2026-10-17T18:28:00.000Z',
+    payment: { ref: 'base:0xabc', asset: 'USDC' },
+  }, {
+    amount: '888888',
+    payee: forgedPayee,
+    network: 'solana',
+    created_at: '1999-01-01',
+  });
+  const holderLines = humanCliLines(holderVerdict, holder);
+  const holderText = holderLines.join('\n');
+  assert.equal(holderLines[0], 'VERIFIED');
+  assert.equal(holderText.includes('888888'), false);
+  assert.equal(holderText.includes('0xforged'), false);
+  assert.equal(holderText.includes('1999-01-01'), false);
+  assert.equal(hasRawControlOrEscape(holderText), false);
+  assert.equal(holderLines.includes('Payee: 0xabchid'), true);
+  assert.equal(sanitizePrinted('ok\u001b[31mred\u202E'), 'okred');
+
+  const dir = tempDir('cli-human-forge-');
+  const file = join(dir, 'receipt.json');
+  writeFileSync(file, JSON.stringify(shell));
+  const cliRun = runCli([file, '--offline']);
+  assert.equal(cliRun.status, 0, cliRun.stdout + cliRun.stderr);
+  assert.equal(cliRun.stdout.startsWith('VERIFIED_PUBLIC\n'), true);
+  assert.equal(cliRun.stdout.includes('999999999'), false);
+  assert.equal(cliRun.stdout.includes('0xforged'), false);
+  assert.equal(cliRun.stdout.includes('1999-01-01'), false);
+  assert.equal(hasRawControlOrEscape(cliRun.stdout), false);
+  assert.equal(cliRun.stdout.includes(`Payee: ${PAYEE}`), true);
+});
+
+test('a short-id redirect to a different 8-hex prefix is refused', async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url) === `${CHIT402_API_ORIGIN}/receipt/${SHORT}`) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: `/receipt/${OTHER_FULL}` },
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  try {
+    const outcome = await checkReceiptInput(`https://www.chit402.com/receipt/${SHORT}`, { publicInput: true });
+    assert.equal(outcome.verdict.result, 'could_not_check');
+    assert.equal(outcome.verdict.exit_code, 2);
+    assert.equal(outcome.verdict.reason, 'receipt_unavailable');
+    assert.equal(calls.some((url) => url.includes(OTHER_FULL)), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('payment ref without a network field still names the rail', () => {
+  const facts = receiptFactsFromDocument(holderDoc({
+    payment: { ref: 'base:0xabc', settled_amount: '2000', payee: PAYEE, asset: 'USDC' },
+    issued_at: '2026-10-17T18:28:00.000Z',
+  }), verifiedVerdict());
+  assert.equal(facts.rail, 'Base');
+  assert.equal(facts.amount, '0.002 USDC');
+});
+
+test('epoch-seconds created_at is ignored and signed numeric issued_at scales to the ISO date', () => {
+  const seconds = 1788628449;
+  const expected = new Date(seconds * 1000).toISOString().slice(0, 10);
+  assert.equal(expected.startsWith('1970'), false);
+  const facts = receiptFactsFromDocument(holderDoc({
+    issued_at: seconds,
+    amount_settled: '2000',
+    pay_to: PAYEE,
+    chain: 'base',
+  }, { created_at: 1 }), verifiedVerdict());
+  assert.equal(facts.issued, expected);
+  assert.equal(facts.issued === '1970-01-01', false);
+  const unsigned = receiptFactsFromDocument({ created_at: seconds }, verifiedVerdict());
+  assert.equal(unsigned.issued, null);
+});
+
+test('could_not_check fallback hint is printed when no retry line is present', () => {
+  const unchecked = buildVerifyVerdict({ version: '0.5.5', absentReason: 'issuer_history_unavailable' });
+  const lines = humanCliLines(unchecked);
+  assert.equal(lines[0], 'COULD_NOT_CHECK');
+  assert.equal(lines.includes('Try the check again after the missing piece is available.'), true);
+});
+
+test('INVALID with a receipt id does not print the Receipt line', () => {
+  const failed = {
+    ...buildVerifyVerdict({
+      version: '0.5.5',
+      receiptId: FULL,
+      displayId: FULL,
+      signatureValid: false,
+      signatureChecked: true,
+      errors: ['key untrusted'],
+      historyChecked: true,
+      historyOk: true,
+      logInclusion: 'could_not_check',
+      anchor: 'could_not_check',
+    }),
+    receipt_id: FULL,
+    result: 'invalid',
+  };
+  assert.equal(failed.receipt_id, FULL);
+  const lines = humanCliLines(failed, holderDoc({ amount_settled: '2000', pay_to: PAYEE }));
+  assert.equal(lines[0], 'INVALID');
+  assert.equal(lines.some((line) => line.startsWith('Receipt:')), false);
+});
+
+test('a non-USDC asset is not labeled USDC', () => {
+  const facts = receiptFactsFromDocument(holderDoc({
+    asset: 'SOL',
+    amount_settled: 2000,
+    pay_to: 'SoLPayee111111111111111111111111111111111',
+    chain: 'solana',
+    issued_at: '2026-10-17T18:28:00.000Z',
+  }), verifiedVerdict());
+  assert.equal(facts.amount, '2000 SOL');
+  assert.equal(facts.asset, 'SOL');
+  assert.equal(String(facts.amount).includes('USDC'), false);
+  assert.equal(formatReceiptAmount(2000, 'SOL'), '2000 SOL');
+  assert.equal(formatReceiptAmount('2000', USDC), '0.002 USDC');
+  const lines = humanCliLines(verifiedVerdict(), holderDoc({
+    asset: 'SOL',
+    amount_settled: 2000,
+    pay_to: 'SoLPayee111111111111111111111111111111111',
+  }));
+  assert.equal(lines.some((line) => line.includes('USDC')), false);
+  assert.equal(lines.includes('Amount: 2000 SOL'), true);
+});
+
+test('CLI --offline refuses a bare receipt id and a padded share URL', () => {
+  const bare = runCli(['--offline', '--json', SHORT]);
+  assert.equal(bare.status, 2);
+  const bareBody = JSON.parse(bare.stdout);
+  assert.equal(bareBody.exit_code, 2);
+  assert.equal(bareBody.reason, 'offline_url_input');
+  assert.equal(bareBody.result, 'could_not_check');
+
+  const full = runCli(['--offline', '--json', FULL]);
+  assert.equal(full.status, 2);
+  assert.equal(JSON.parse(full.stdout).reason, 'offline_url_input');
+
+  const paddedUrl = runCli(['--offline', '--json', `  https://www.chit402.com/r/${SHORT}  `]);
+  assert.equal(paddedUrl.status, 2);
+  assert.equal(JSON.parse(paddedUrl.stdout).reason, 'offline_url_input');
+});
+
+test('CLI prints Amount, Payee, and Issued for a passing saved public receipt', () => {
+  const dir = tempDir('cli-human-pass-');
+  const file = join(dir, 'receipt.json');
+  writeFileSync(file, JSON.stringify(savedPublicShell()));
+  const human = runCli([`  ${file}  `, '--offline']);
+  assert.equal(human.status, 0, human.stdout + human.stderr);
+  assert.equal(human.stdout.startsWith('VERIFIED_PUBLIC\n'), true);
+  assert.equal(human.stdout.includes('Amount:'), true);
+  assert.equal(human.stdout.includes('Payee:'), true);
+  assert.equal(human.stdout.includes('Issued:'), true);
+  assert.equal(human.stdout.includes(`Payee: ${PAYEE}`), true);
+  assert.equal(human.stdout.includes('Amount: 0.002 USDC'), true);
+  assert.equal(human.stdout.includes('Issued: 2026-10-19'), true);
+});
+
+test('a whitespace-padded local receipt works with companion flags', () => {
+  const dir = tempDir('cli-human-pad-');
+  const file = join(dir, 'receipt.json');
+  writeFileSync(file, JSON.stringify({
+    task_id: FULL,
+    issuer_signature: { alg: 'ES256', kid: 'not-a-kid', jws: 'aaa.bbb.ccc' },
+  }));
+  const run = runCli([`  ${file}  `, '--offline', '--json']);
+  assert.equal(run.status === 1 || run.status === 2, true, run.stdout + run.stderr);
+  const body = JSON.parse(run.stdout);
+  assert.equal(body.exit_code, run.status);
+  assert.equal(typeof body.result, 'string');
 });
