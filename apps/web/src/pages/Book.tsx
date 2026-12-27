@@ -185,6 +185,8 @@ function PrincipalBook({ active }: { active: boolean }) {
   const autoLoadKeyRef = useRef<string | null>(null);
   const policyReadyRef = useRef(false);
   const savedCredentialHintRef = useRef<string | null>(null);
+  const sessionStripKeepsHintRef = useRef(false);
+  const bookRef = useRef<AgentBookResponse | null>(null);
 
   const [agentIdInput, setAgentIdInput] = useState('');
   const [sessionInput, setSessionInput] = useState('');
@@ -262,6 +264,7 @@ function PrincipalBook({ active }: { active: boolean }) {
 
     if (resolved.sessionFromUrl && !sessionStrippedRef.current) {
       sessionStrippedRef.current = true;
+      sessionStripKeepsHintRef.current = true;
       const next = new URLSearchParams(searchParams);
       next.delete('session');
       setSearchParams(next, { replace: true });
@@ -271,6 +274,11 @@ function PrincipalBook({ active }: { active: boolean }) {
     const session = resolved.session.trim();
     const loadKey = `${id}:${session}`;
     if (!resolved.agentId.trim() || !session) {
+      if (sessionStripKeepsHintRef.current && savedCredentialHintRef.current) {
+        sessionStripKeepsHintRef.current = false;
+        return;
+      }
+      sessionStripKeepsHintRef.current = false;
       savedCredentialHintRef.current = null;
       setCredentialHint(null);
       if (autoLoadKeyRef.current) {
@@ -362,6 +370,10 @@ function PrincipalBook({ active }: { active: boolean }) {
     if (!opts?.quiet) {
       setLoadState('loading');
       policyReadyRef.current = false;
+      if (bookRef.current?.agent_id !== agentId) {
+        setPolicy(null);
+        setKillSwitch(false);
+      }
     }
     setFetchError(null);
     if (!opts?.quiet) setBudgetMessage(null);
@@ -382,6 +394,8 @@ function PrincipalBook({ active }: { active: boolean }) {
       if (opts?.quiet) {
         if (loadStateRef.current === 'loading') {
           setBook(null);
+          setPolicy(null);
+          setKillSwitch(false);
           setFetchError(result.error);
           setLoadState('error');
           setSignInOpen(true);
@@ -391,6 +405,8 @@ function PrincipalBook({ active }: { active: boolean }) {
         return;
       }
       setBook(null);
+      setPolicy(null);
+      setKillSwitch(false);
       setFetchError(result.error);
       setLoadState('error');
       setSignInOpen(true);
@@ -420,6 +436,7 @@ function PrincipalBook({ active }: { active: boolean }) {
 
   const loadBookRef = useRef(loadBook);
   loadBookRef.current = loadBook;
+  bookRef.current = book;
   const loadStateRef = useRef(loadState);
   loadStateRef.current = loadState;
   const skipWindowFetch = useRef(true);
@@ -718,6 +735,8 @@ function PrincipalBook({ active }: { active: boolean }) {
       setFetchError(null);
       setWindowError(null);
       setCredentialHint(null);
+      setPolicy(null);
+      setKillSwitch(false);
       setLoadState('idle');
       setAgentIdInput('');
       setSessionInput('');
