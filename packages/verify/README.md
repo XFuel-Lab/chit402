@@ -48,6 +48,12 @@ Since 0.4.11 the library is never more generous than the CLI. `overall` comes fr
 # The on-chain payer check runs as well. Exit 0 needs that check to pass.
 npx chit402-verify receipt.json
 
+# A receipt id, a share link, a check link, or a receipt URL all work.
+npx chit402-verify chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304
+npx chit402-verify https://www.chit402.com/r/chit-77976d36
+npx chit402-verify "https://www.chit402.com/check?id=chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304"
+npx chit402-verify https://api.chit402.com/receipt/chit-77976d36-2352-4ebe-8e3a-6b1c2a29b304
+
 # Offline history. Every other flag is removed.
 npx chit402-verify receipt.json --issuer-history issuer-history.json
 
@@ -58,7 +64,7 @@ npx chit402-verify receipt.json --json
 npx chit402-verify - < receipt.json
 
 # Do not use the network. A check that needs it is not checked.
-# An http or https URL is not read, and that run exits 2.
+# An http or https URL or a receipt id is not read, and that run exits 2.
 npx chit402-verify receipt.json --offline
 
 # Buyer acceptance rows are checked only when this flag is passed.
