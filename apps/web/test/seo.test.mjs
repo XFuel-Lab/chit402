@@ -371,6 +371,7 @@ test('Book principal dashboard v1 wires live API beats', () => {
   assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/, 'A window refetch does not reload policy or the budget draft');
   assert.match(book, /policyReadyRef\.current = true/, 'The first successful live load records that policy was requested');
   assert.match(book, /if \(!opts\?\.quiet\) \{\s*setLoadState\('loading'\);\s*policyReadyRef\.current = false;/, 'A new credential load clears the previous policy-ready flag');
+  assert.doesNotMatch(book, /if \(!opts\?\.quiet\) \{\s*setLoadState\('loading'\);\s*policyReadyRef\.current = false;\s*setPolicy\(null\);/, 'A same-book reload keeps the current pause state');
   assert.match(client, /qs\.set\('from', params\.from\)/, 'Export client forwards from');
   assert.match(
     book,

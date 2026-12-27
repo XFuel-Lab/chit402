@@ -271,6 +271,8 @@ function PrincipalBook({ active }: { active: boolean }) {
     const session = resolved.session.trim();
     const loadKey = `${id}:${session}`;
     if (!resolved.agentId.trim() || !session) {
+      savedCredentialHintRef.current = null;
+      setCredentialHint(null);
       if (autoLoadKeyRef.current) {
         autoLoadKeyRef.current = null;
         policyReadyRef.current = false;
@@ -284,7 +286,6 @@ function PrincipalBook({ active }: { active: boolean }) {
         setSelectedRow(null);
         setAgentIdInput('');
         setSessionInput('');
-        savedCredentialHintRef.current = null;
       }
       return;
     }
@@ -361,8 +362,6 @@ function PrincipalBook({ active }: { active: boolean }) {
     if (!opts?.quiet) {
       setLoadState('loading');
       policyReadyRef.current = false;
-      setPolicy(null);
-      setKillSwitch(false);
     }
     setFetchError(null);
     if (!opts?.quiet) setBudgetMessage(null);
@@ -824,11 +823,13 @@ function PrincipalBook({ active }: { active: boolean }) {
           loading={loadState === 'loading'}
           onAgentId={(value) => {
             setAgentIdInput(value);
+            savedCredentialHintRef.current = null;
             setCredentialHint(null);
             setFetchError(null);
           }}
           onBookKey={(value) => {
             setSessionInput(value);
+            savedCredentialHintRef.current = null;
             setCredentialHint(null);
             setFetchError(null);
           }}
