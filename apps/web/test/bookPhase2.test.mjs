@@ -1537,7 +1537,9 @@ test('refund linking covers direct ids, reverse hints, live payment refs, and mi
 
   const ambiguousChargeA = { task_id: 'amb-a', collected: true, evidence: 'collected', payment: { ref: `base:${TX}` } };
   const ambiguousChargeB = { task_id: 'amb-b', collected: true, evidence: 'collected', payment: { ref: `base:${TX}` } };
-  const ambiguous = linkedRefundInfo(liveRefund, [ambiguousChargeA, ambiguousChargeB, liveRefund]);
+  const ambiguousCall = callSafe(() => linkedRefundInfo(liveRefund, [ambiguousChargeA, ambiguousChargeB, liveRefund]));
+  assert.strictEqual(ambiguousCall.threw, false);
+  const ambiguous = ambiguousCall.value;
   assert.equal(ambiguous != null, true);
   assert.strictEqual(ambiguous.originalId, null);
   assert.strictEqual(ambiguous.label, 'Refund record');
@@ -1636,9 +1638,15 @@ test('refund linking covers direct ids, reverse hints, live payment refs, and mi
     payment: { ref: 'base:shared-refund', amount: '0' },
   };
   const sharedRows = [sharedChargeA, sharedChargeB, sharedRefund];
-  const sharedFromA = linkedRefundInfo(sharedChargeA, sharedRows);
-  const sharedFromB = linkedRefundInfo(sharedChargeB, sharedRows);
-  const sharedFromRefund = linkedRefundInfo(sharedRefund, sharedRows);
+  const sharedFromACall = callSafe(() => linkedRefundInfo(sharedChargeA, sharedRows));
+  const sharedFromBCall = callSafe(() => linkedRefundInfo(sharedChargeB, sharedRows));
+  const sharedFromRefundCall = callSafe(() => linkedRefundInfo(sharedRefund, sharedRows));
+  assert.strictEqual(sharedFromACall.threw, false);
+  assert.strictEqual(sharedFromBCall.threw, false);
+  assert.strictEqual(sharedFromRefundCall.threw, false);
+  const sharedFromA = sharedFromACall.value;
+  const sharedFromB = sharedFromBCall.value;
+  const sharedFromRefund = sharedFromRefundCall.value;
   assert.equal(sharedFromA != null, true);
   assert.equal(sharedFromB != null, true);
   assert.equal(sharedFromRefund != null, true);
@@ -2179,5 +2187,351 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
     'test/bookPhase2.test.mjs',
   ]) {
     assert.equal(read(rel).includes(EM), false, rel);
+  }
+});
+
+test('trimming, case, refund links, and fallback helpers stay pinned', async () => {
+  const mixedTx = `0x${'AbCd'.repeat(16)}`;
+  const lowerTx = mixedTx.toLowerCase();
+  const bareTx = lowerTx.slice(2);
+  assert.strictEqual(txHashFromPaymentRef(`  ${mixedTx}  `), lowerTx);
+  assert.strictEqual(txHashFromPaymentRef(mixedTx.toUpperCase()), lowerTx);
+  assert.strictEqual(txHashFromPaymentRef(`  EIP155:8453:${mixedTx}  `), lowerTx);
+  assert.strictEqual(txHashFromPaymentRef(`EIP155:8453:${mixedTx.toUpperCase()}`), lowerTx);
+  assert.strictEqual(txHashFromPaymentRef('   '), null);
+  assert.strictEqual(txHashFromPaymentRef('\t\n'), null);
+  assert.strictEqual(txHashFromPaymentRef(`eip155:1:${lowerTx}`), null);
+  assert.strictEqual(txHashFromPaymentRef(`eip155:8453:${lowerTx}ff`), null);
+  assert.strictEqual(txHashFromPaymentRef('base:'), null);
+  assert.strictEqual(paymentTxOf({ payment: { ref: `  ${mixedTx}  ` } }), lowerTx);
+  assert.strictEqual(paymentTxOf({ payment_ref: { tx_hash: `  ${mixedTx.toUpperCase()}  ` } }), lowerTx);
+  assert.strictEqual(paymentLogIndexOf({ log_index: '  1234  ' }), 1234);
+  assert.strictEqual(paymentLogIndexOf({ log_index: '   ' }), null);
+  assert.strictEqual(sanitizeReceiptId('  chit-trim-1  '), 'chit-trim-1');
+
+  const paddedDigest = `  ${'Aa'.repeat(32)}  `;
+  const paddedReceipt = paidRow({ payment: { ref: `base:${TX}`, log_index: 1 } });
+  const digestTrim = acceptedState(paddedReceipt, {
+    available: true,
+    acceptance_rows: [{
+      schema: 'chit402.buyer_acceptance.v1',
+      outcome: 'accept',
+      row_digest: paddedDigest,
+      payment_ref: { tx_hash: TX, log_index: 1 },
+    }],
+    acceptance_summary: {
+      evaluations: [{
+        state: 'reversed',
+        counted_row_digests: [`  ${'aa'.repeat(32)}  `],
+        payment: { tx_hash: TX_B, log_index: 9 },
+      }],
+    },
+  });
+  assertProof(digestTrim, 'reversed', 'Reversed');
+
+  const resolutionTrim = acceptedState(paddedReceipt, {
+    available: true,
+    acceptance_rows: [
+      {
+        schema: 'chit402.buyer_dispute.v1',
+        row_digest: paddedDigest,
+        payment_ref: { tx_hash: TX, log_index: 1 },
+      },
+      {
+        schema: 'chit402.buyer_dispute_resolution.v1',
+        points_to: `  0x${'AA'.repeat(32)}  `,
+      },
+    ],
+  });
+  assertProof(resolutionTrim, 'pending', 'Not reviewed');
+
+  for (const value of [null, undefined, 'text', 42]) {
+    const refund = callSafe(() => isRefundRecord(value));
+    assert.strictEqual(refund.threw, false);
+    assert.strictEqual(refund.value, false);
+    const verified = callSafe(() => verifiedOfflineState(value));
+    assert.strictEqual(verified.threw, false);
+    assertProof(verified.value, 'pending', 'Not checked yet');
+  }
+
+  const noPay = { task_id: 'no-pay-row' };
+  assert.strictEqual(hasSharedTxSiblings(noPay, [noPay, { task_id: 'other-no-pay' }]), false);
+  assert.strictEqual(hasSharedTxSiblings({ task_id: 'empty-pay', payment: { ref: '' } }, [
+    { task_id: 'empty-pay', payment: { ref: '' } },
+    { task_id: 'empty-pay-2', payment: { ref: '   ' } },
+  ]), false);
+
+  const soloPay = { task_id: 'solo-pay', payment: { ref: `base:${TX}` } };
+  const twinPay = { task_id: 'twin-pay', payment: { ref: `base:${TX}` } };
+  const uniqueAccept = acceptanceRowsForReceipt(
+    [{ schema: 'chit402.buyer_acceptance.v1', outcome: 'accept', payment_ref: { tx_hash: TX } }],
+    soloPay,
+    [soloPay],
+  );
+  assert.equal(Array.isArray(uniqueAccept), true);
+  assert.strictEqual(uniqueAccept.length, 1);
+  const sharedAccept = acceptanceRowsForReceipt(
+    [{ schema: 'chit402.buyer_acceptance.v1', outcome: 'accept', payment_ref: { tx_hash: TX } }],
+    soloPay,
+    [soloPay, twinPay],
+  );
+  assert.equal(Array.isArray(sharedAccept), true);
+  assert.strictEqual(sharedAccept.length, 0);
+
+  const noDigestLookup = acceptedState({ task_id: 'no-digest', payment: { ref: `base:${TX}`, log_index: 1 } }, {
+    available: true,
+    acceptance_rows: [],
+    acceptance_summary: {
+      evaluations: [{
+        state: 'accepted',
+        counted_row_digests: ['aa'.repeat(32)],
+        payment: { tx_hash: TX, log_index: 1 },
+      }],
+    },
+  });
+  assertProof(noDigestLookup, 'approved', 'Approved');
+
+  const emptyRelated = acceptedState(soloPay, {
+    available: true,
+    acceptance_rows: [{
+      schema: 'chit402.buyer_acceptance.v1',
+      outcome: 'dispute',
+      payment_ref: { tx_hash: TX },
+    }],
+    acceptance_summary: {
+      evaluations: [{ state: 'accepted', payment: { tx_hash: TX } }],
+    },
+  });
+  assertProof(emptyRelated, 'approved', 'Approved');
+
+  const relatedNoDigest = acceptedState(paddedReceipt, {
+    available: true,
+    acceptance_rows: [{
+      schema: 'chit402.buyer_acceptance.v1',
+      outcome: 'accept',
+      payment_ref: { tx_hash: TX, log_index: 1 },
+    }, {
+      schema: 'chit402.buyer_reversal_shortfall.v1',
+      points_to: 'aa'.repeat(32),
+    }],
+  });
+  assertProof(relatedNoDigest, 'approved', 'Approved');
+
+  const missingDisputeDigest = acceptedState(paddedReceipt, {
+    available: true,
+    acceptance_rows: [{
+      schema: 'chit402.buyer_dispute.v1',
+      row_digest: '   ',
+      payment_ref: { tx_hash: TX, log_index: 1 },
+    }],
+  });
+  assertProof(missingDisputeDigest, 'flagged', 'Flagged');
+
+  const upperCharge = {
+    task_id: 'upper-charge',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: `BASE:${mixedTx}` },
+  };
+  const lowerRefund = {
+    task_id: 'lower-refund',
+    evidence: 'refund_owed',
+    refund: { payment_ref: `base:${lowerTx}` },
+    payment: { ref: 'base:lower-refund', amount: '0' },
+  };
+  const caseFromRefund = linkedRefundInfo(lowerRefund, [upperCharge, lowerRefund]);
+  assert.equal(caseFromRefund != null, true);
+  assert.strictEqual(caseFromRefund.originalId, 'upper-charge');
+  assert.strictEqual(caseFromRefund.label, 'Linked to the original charge');
+  const owedUpper = { ...upperCharge, refund_status: 'owed' };
+  const caseFromCharge = linkedRefundInfo(owedUpper, [owedUpper, lowerRefund]);
+  assert.equal(caseFromCharge != null, true);
+  assert.strictEqual(caseFromCharge.refundId, 'lower-refund');
+
+  const labelCharge = {
+    task_id: 'label-charge',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: 'Rail:Sample-Pay' },
+  };
+  const labelRefund = {
+    task_id: 'label-refund',
+    evidence: 'refund_owed',
+    refund: { payment_ref: 'rail:sample-pay' },
+  };
+  const labelLink = linkedRefundInfo(labelRefund, [labelCharge, labelRefund]);
+  assert.equal(labelLink != null, true);
+  assert.strictEqual(labelLink.originalId, 'label-charge');
+
+  const bareCharge = {
+    task_id: 'bare-hash-charge',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: bareTx },
+  };
+  const prefixedRefund = {
+    task_id: 'prefixed-hash-refund',
+    evidence: 'refund_owed',
+    refund: { payment_ref: lowerTx },
+  };
+  const bareLink = linkedRefundInfo(prefixedRefund, [bareCharge, prefixedRefund]);
+  assert.equal(bareLink != null, true);
+  assert.strictEqual(bareLink.originalId, 'bare-hash-charge');
+  const reverseBare = linkedRefundInfo(
+    { ...bareCharge, task_id: 'bare-hash-charge', refund_status: 'owed' },
+    [{ ...bareCharge, refund_status: 'owed' }, prefixedRefund],
+  );
+  assert.equal(reverseBare != null, true);
+  assert.strictEqual(reverseBare.refundId, 'prefixed-hash-refund');
+
+  const objectCharge = {
+    task_id: 'object-ref-charge',
+    collected: true,
+    evidence: 'collected',
+    payment_ref: { tx_hash: lowerTx },
+  };
+  const objectRefund = {
+    task_id: 'object-ref-refund',
+    evidence: 'refund_owed',
+    refund: { payment_ref: `base:${lowerTx}` },
+  };
+  const objectLink = linkedRefundInfo(objectRefund, [objectCharge, objectRefund]);
+  assert.equal(objectLink != null, true);
+  assert.strictEqual(objectLink.originalId, 'object-ref-charge');
+  const objectChargeLink = linkedRefundInfo(
+    { ...objectCharge, refund_status: 'owed' },
+    [{ ...objectCharge, refund_status: 'owed' }, objectRefund],
+  );
+  assert.equal(objectChargeLink != null, true);
+  assert.strictEqual(objectChargeLink.refundId, 'object-ref-refund');
+
+  const txOnlyRefund = {
+    task_id: 'tx-only-refund',
+    evidence: 'refund_owed',
+    refund: { tx_hash: lowerTx },
+  };
+  const txOnlyLink = linkedRefundInfo(txOnlyRefund, [bareCharge, txOnlyRefund]);
+  assert.equal(txOnlyLink != null, true);
+  assert.strictEqual(txOnlyLink.originalId, 'bare-hash-charge');
+
+  const emptyChargeA = { task_id: 'empty-a', collected: true, evidence: 'collected' };
+  const emptyChargeB = { task_id: 'empty-b', collected: true, evidence: 'collected', payment: { ref: '  ' } };
+  const emptyRefund = { task_id: 'empty-refund', evidence: 'refund_owed', payment: { ref: '' } };
+  const emptyFromRefund = linkedRefundInfo(emptyRefund, [emptyChargeA, emptyChargeB, emptyRefund]);
+  assert.equal(emptyFromRefund != null, true);
+  assert.strictEqual(emptyFromRefund.originalId, null);
+  assert.strictEqual(emptyFromRefund.label, 'Refund record');
+  const emptyFromCharge = linkedRefundInfo(
+    { ...emptyChargeA, refund_status: 'owed' },
+    [{ ...emptyChargeA, refund_status: 'owed' }, emptyRefund],
+  );
+  assert.equal(emptyFromCharge != null, true);
+  assert.strictEqual(emptyFromCharge.kind, 'charge');
+  assert.strictEqual(emptyFromCharge.refundId, null);
+
+  const twoRefundCharge = {
+    task_id: 'two-refund-charge',
+    refund_status: 'owed',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: `base:${TX_B}` },
+  };
+  const twoRefundA = {
+    task_id: 'two-refund-a',
+    evidence: 'refund_owed',
+    refund: { payment_ref: `base:${TX_B}` },
+  };
+  const twoRefundB = {
+    task_id: 'two-refund-b',
+    evidence: 'refund_owed',
+    refund: { payment_ref: `base:${TX_B}` },
+  };
+  const twoRefunds = linkedRefundInfo(twoRefundCharge, [twoRefundCharge, twoRefundA, twoRefundB]);
+  assert.equal(twoRefunds != null, true);
+  assert.strictEqual(twoRefunds.kind, 'charge');
+  assert.strictEqual(twoRefunds.refundId, null);
+
+  const missingHint = linkedRefundInfo(
+    { task_id: 'hint-missing-charge', linked_refund_id: 'no-such-refund' },
+    [{ task_id: 'hint-missing-charge', linked_refund_id: 'no-such-refund' }],
+  );
+  assert.equal(missingHint != null, true);
+  assert.strictEqual(missingHint.kind, 'charge');
+  assert.strictEqual(missingHint.refundId, 'no-such-refund');
+
+  const plainHint = linkedRefundInfo(
+    { task_id: 'hint-plain-charge', refund_task_id: 'plain-target' },
+    [
+      { task_id: 'hint-plain-charge', refund_task_id: 'plain-target' },
+      { task_id: 'plain-target', collected: true, evidence: 'collected' },
+    ],
+  );
+  assert.equal(plainHint != null, true);
+  assert.strictEqual(plainHint.refundId, 'plain-target');
+
+  const refundHint = linkedRefundInfo(
+    { task_id: 'hint-refund-charge', refund: { task_id: 'real-refund-row' } },
+    [
+      { task_id: 'hint-refund-charge', refund: { task_id: 'real-refund-row' } },
+      { task_id: 'real-refund-row', act: 'refund' },
+    ],
+  );
+  assert.equal(refundHint != null, true);
+  assert.strictEqual(refundHint.refundId, 'real-refund-row');
+
+  const plainCharge = linkedRefundInfo(
+    { task_id: 'plain-charge', collected: true, evidence: 'collected', payment: { ref: `base:${TX}` } },
+    [
+      { task_id: 'plain-charge', collected: true, evidence: 'collected', payment: { ref: `base:${TX}` } },
+      { task_id: 'unrelated-refund', evidence: 'refund_owed', refund: { payment_ref: `base:${TX_B}` } },
+    ],
+  );
+  assert.equal(plainCharge != null, true);
+  assert.strictEqual(plainCharge.kind, 'none');
+  assert.strictEqual(plainCharge.originalId, null);
+  assert.strictEqual(plainCharge.refundId, null);
+  assert.strictEqual(plainCharge.label, '');
+
+  assert.strictEqual(reviewErrorMessage(404), REVIEW_UNAVAILABLE);
+  assert.strictEqual(reviewErrorMessage(503), REVIEW_UNAVAILABLE);
+  assert.strictEqual(reviewErrorMessage(501), REVIEW_SAVE_FAILED);
+  assert.strictEqual(packErrorMessage(404), PACK_UNAVAILABLE);
+  assert.strictEqual(packErrorMessage(503), PACK_UNAVAILABLE);
+  assert.strictEqual(packErrorMessage(501), PACK_UNAVAILABLE);
+  assert.strictEqual(flagOffStatus(501), false);
+
+  const badSchema = validateDisputePack({
+    schema: 'chit402.other_packet.v1',
+    receipt_jws: 'aaa.bbb.ccc',
+    issuer_jws: 'ddd.eee.fff',
+  });
+  assert.equal(badSchema != null, true);
+  assert.strictEqual(badSchema.ok, false);
+  assert.strictEqual(badSchema.error, 'invalid_packet');
+  const missingSchema = validateDisputePack({
+    receipt_jws: 'aaa.bbb.ccc',
+    issuer_jws: 'ddd.eee.fff',
+  });
+  assert.equal(missingSchema != null, true);
+  assert.strictEqual(missingSchema.ok, false);
+  assert.strictEqual(missingSchema.error, 'invalid_packet');
+
+  const originalCrypto = globalThis.crypto;
+  const originalRandom = Math.random;
+  try {
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: { subtle: originalCrypto.subtle },
+    });
+    Math.random = () => 0.25;
+    const fallback = callSafe(() => randomNonceHex());
+    assert.strictEqual(fallback.threw, false);
+    assert.strictEqual(typeof fallback.value, 'string');
+    assert.strictEqual(fallback.value.length, 64);
+    assert.strictEqual(fallback.value, '40'.repeat(32));
+    assert.strictEqual(isNonceHex(fallback.value), true);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: originalCrypto });
+    Math.random = originalRandom;
   }
 });
