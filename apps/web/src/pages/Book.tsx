@@ -33,7 +33,6 @@ import BookEscrowPanel from '../components/BookEscrowPanel';
 import BookA2AEscrowPanel from '../components/BookA2AEscrowPanel';
 import BookInflowPanel from '../components/BookInflowPanel';
 import BookEvidenceChip from '../components/BookEvidenceChip';
-import BookSpecimenPanel from '../components/BookSpecimenPanel';
 import PrivateSpendCallout from '../components/PrivateSpendCallout';
 import BookStatusBar from '../components/BookStatusBar';
 import BookSignInModal from '../components/BookSignInModal';
@@ -945,14 +944,6 @@ function PrincipalBook({ active }: { active: boolean }) {
           <button type="button" role="tab" aria-selected={tab === 'rows'} onClick={() => setTab('rows')}>All spend</button>
           <button type="button" role="tab" aria-selected={tab === 'tree'} onClick={() => setTab('tree')}>Agent tree</button>
         </div>
-
-        {loadState !== 'ready' && !sampleMode && <BookSpecimenPanel />}
-        {sampleMode && loadState !== 'ready' ? (
-          <details className="book-classic-specimen">
-            <summary>Classic specimen rows</summary>
-            <BookSpecimenPanel />
-          </details>
-        ) : null}
 
         {loadState === 'error' && fetchError && !sampleMode && (
           <section className="card book-state-card">

@@ -2163,7 +2163,10 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
   assert.doesNotMatch(book, /Weekly summary/);
   assert.match(book, /BookSignInModal/);
   assert.match(book, /handleAccountantPack/);
-  assert.match(book, /BookSpecimenPanel/);
+  assert.doesNotMatch(book, /BookSpecimenPanel/);
+  assert.doesNotMatch(book, /Classic specimen rows/);
+  assert.doesNotMatch(book, /No specimen timestamps in the last 24h/);
+  assert.match(book, /sampleTreasuryEntries/);
   assert.match(book, /rows=\{sourceRows\}/);
   assert.match(book, /onRetryReview/);
   assert.match(drawer, /Paid once/);
