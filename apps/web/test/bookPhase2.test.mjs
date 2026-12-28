@@ -219,6 +219,78 @@ test('paid, verify, and acceptance helpers pin every proof-strip branch', () => 
   assert.equal(reversed.label, 'Reversed');
   assert.notEqual(reversed.label, 'Approved');
 
+  const sharedReceipt = {
+    task_id: 'shared-a',
+    receipt_ref: '11'.repeat(32),
+    payment: { ref: `base:${TX}` },
+  };
+  const sharedSibling = {
+    task_id: 'shared-b',
+    receipt_ref: '22'.repeat(32),
+    payment: { ref: `base:${TX}` },
+  };
+  const sharedReversed = acceptedState(sharedReceipt, {
+    available: true,
+    acceptance_rows: [
+      {
+        schema: 'chit402.buyer_acceptance.v1',
+        outcome: 'accept',
+        receipt_ref: '11'.repeat(32),
+        row_digest: 'aa'.repeat(32),
+        payment_ref: { tx_hash: TX, log_index: 1 },
+      },
+      {
+        schema: 'chit402.buyer_acceptance.v1',
+        outcome: 'accept',
+        receipt_ref: '22'.repeat(32),
+        row_digest: 'bb'.repeat(32),
+        payment_ref: { tx_hash: TX, log_index: 2 },
+      },
+      {
+        schema: 'chit402.buyer_reversal_shortfall.v1',
+        points_to: `0x${'aa'.repeat(32)}`,
+      },
+    ],
+    acceptance_summary: {
+      evaluations: [
+        {
+          state: 'reversed',
+          reversed: true,
+          payment: { tx_hash: TX, log_index: 1 },
+          counted_row_digests: ['aa'.repeat(32)],
+        },
+        {
+          state: 'accepted',
+          reversed: false,
+          payment: { tx_hash: TX, log_index: 2 },
+          counted_row_digests: ['bb'.repeat(32)],
+        },
+      ],
+    },
+  }, [sharedReceipt, sharedSibling]);
+  assert.equal(sharedReversed != null, true);
+  assert.equal(sharedReversed.key, 'reversed');
+  assert.equal(sharedReversed.label, 'Reversed');
+  assert.notEqual(sharedReversed.label, 'Approved');
+
+  const digestOnlyReversed = acceptedState(sharedReceipt, {
+    available: true,
+    acceptance_rows: [
+      {
+        schema: 'chit402.buyer_acceptance.v1',
+        outcome: 'accept',
+        receipt_ref: '11'.repeat(32),
+        row_digest: 'aa'.repeat(32),
+        payment_ref: { tx_hash: TX, log_index: 1 },
+      },
+      {
+        schema: 'chit402.buyer_reversal_shortfall.v1',
+        points_to: 'AA'.repeat(32),
+      },
+    ],
+  }, [sharedReceipt, sharedSibling]);
+  assert.equal(digestOnlyReversed.label, 'Reversed');
+
   const acceptedEval = acceptedState(paid, {
     available: true,
     acceptance_rows: [],
@@ -951,6 +1023,7 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
   assert.match(drawer, /actionGen/);
   assert.match(drawer, /reviewPending/);
   assert.match(drawer, /strip.accepted.key === 'flagged'/);
+  assert.match(drawer, /strip.accepted.key === 'reversed'/);
   assert.match(drawer, /Retry/);
   assert.match(drawer, /FLAG_NOTE_HASH_HINT/);
   assert.match(drawer, /pointsToForFlag\(row, acceptanceView, receiptRef, rows\)/);

@@ -204,7 +204,7 @@ export default function BookDetailDrawer({
   }
 
   async function handleApprove() {
-    if (!canAct || !reviewReady || busy || acceptedKey === 'flagged' || acceptedKey === 'approved') return;
+    if (!canAct || !reviewReady || busy || acceptedKey === 'flagged' || acceptedKey === 'approved' || acceptedKey === 'reversed') return;
     const gen = actionGen.current;
     setBusy('approve');
     setMessage(null);
@@ -351,7 +351,7 @@ export default function BookDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={Boolean(busy) || reviewBlocked || strip.accepted.key === 'approved' || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading' || strip.accepted.key === 'error'}
+                      disabled={Boolean(busy) || reviewBlocked || strip.accepted.key === 'approved' || strip.accepted.key === 'flagged' || strip.accepted.key === 'reversed' || strip.accepted.key === 'loading' || strip.accepted.key === 'error'}
                       onClick={() => void handleApprove()}
                     >
                       {busy === 'approve' ? 'Saving' : 'Approve'}

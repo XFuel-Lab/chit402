@@ -190,6 +190,44 @@ function resolutionMatches(row, digest) {
   return text(row?.points_to).toLowerCase().replace(/^0x/, '') === digest;
 }
 
+function evaluationForReceipt(evaluations, receiptRow, siblingRows, related) {
+  const relatedDigests = new Set(
+    (Array.isArray(related) ? related : []).map((row) => rowDigest(row)).filter(Boolean),
+  );
+  if (relatedDigests.size) {
+    const byDigest = evaluations.find((item) => {
+      const counted = Array.isArray(item?.counted_row_digests) ? item.counted_row_digests : [];
+      return counted.some((digest) => relatedDigests.has(hexRef(digest)));
+    });
+    if (byDigest) return byDigest;
+  }
+  const tx = paymentTxOf(receiptRow);
+  const receiptLog = paymentLogIndexOf(receiptRow);
+  const sharedTx = hasSharedTxSiblings(receiptRow, siblingRows);
+  return evaluations.find((item) => {
+    const itemTx = paymentTxOf(item);
+    if (!tx || !itemTx || tx !== itemTx) return false;
+    const itemLog = paymentLogIndexOf(item);
+    if (receiptLog != null && itemLog != null) return receiptLog === itemLog;
+    if (sharedTx) return false;
+    return evaluations.filter((other) => paymentTxOf(other) === tx).length <= 1;
+  }) || null;
+}
+
+function relatedAcceptanceReversed(acceptanceRows, related) {
+  const digests = new Set(
+    (Array.isArray(related) ? related : [])
+      .filter((row) => row.schema === 'chit402.buyer_acceptance.v1')
+      .map((row) => rowDigest(row))
+      .filter(Boolean),
+  );
+  if (!digests.size) return false;
+  const list = Array.isArray(acceptanceRows) ? acceptanceRows.filter(isPlainObject) : [];
+  return list.some((row) => (
+    row.schema === 'chit402.buyer_reversal_shortfall.v1' && digests.has(hexRef(row.points_to))
+  ));
+}
+
 export function acceptedState(receiptRow, acceptanceView, siblingRows) {
   if (!acceptanceView || acceptanceView.available === false) {
     return { key: 'unavailable', label: 'Not reviewed' };
@@ -213,21 +251,15 @@ export function acceptedState(receiptRow, acceptanceView, siblingRows) {
   const evaluations = Array.isArray(acceptanceView.acceptance_summary?.evaluations)
     ? acceptanceView.acceptance_summary.evaluations.filter(isPlainObject)
     : [];
-  const tx = paymentTxOf(receiptRow);
-  const receiptLog = paymentLogIndexOf(receiptRow);
-  const sharedTx = hasSharedTxSiblings(receiptRow, siblingRows);
-  const evaluation = evaluations.find((item) => {
-    const itemTx = paymentTxOf(item);
-    if (!tx || !itemTx || tx !== itemTx) return false;
-    const itemLog = paymentLogIndexOf(item);
-    if (receiptLog != null && itemLog != null) return receiptLog === itemLog;
-    if (sharedTx) return false;
-    return evaluations.filter((other) => paymentTxOf(other) === tx).length <= 1;
-  });
+  const evaluation = evaluationForReceipt(evaluations, receiptRow, siblingRows, related);
   if (evaluation?.state === 'disputed') return { key: 'flagged', label: 'Flagged' };
-  if (evaluation?.state === 'reversed') return { key: 'reversed', label: 'Reversed' };
+  if (evaluation?.state === 'reversed' || evaluation?.reversed === true) {
+    return { key: 'reversed', label: 'Reversed' };
+  }
+  if (relatedAcceptanceReversed(acceptanceView.acceptance_rows, related)) {
+    return { key: 'reversed', label: 'Reversed' };
+  }
   if (related.some((row) => row.schema === 'chit402.buyer_acceptance.v1' && row.outcome === 'accept')) {
-    if (evaluation?.reversed === true) return { key: 'reversed', label: 'Reversed' };
     return { key: 'approved', label: 'Approved' };
   }
   if (evaluation?.state === 'accepted') {
