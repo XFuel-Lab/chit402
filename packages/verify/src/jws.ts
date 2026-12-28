@@ -75,6 +75,8 @@ export const ISSUER_JWS_TYP = {
   lineageRow: ['chit402-lineage-row+jwt'],
   /** Issuer receive-time attestation on a buyer-acceptance side row. */
   buyerAcceptance: ['chit402-buyer-acceptance+jwt'],
+  /** Issuer attestation on a read-only acceptance evidence packet. */
+  acceptanceEvidencePacket: ['chit402-acceptance-evidence-packet+jwt'],
 } as const satisfies Record<string, readonly (string | null)[]>;
 
 export type IssuerJwsTyp = string | null;

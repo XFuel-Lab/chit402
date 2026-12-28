@@ -3147,6 +3147,32 @@ export {
   transferFromReceipt,
   BASE_CHAIN_ID as BUYER_ACCEPTANCE_BASE_CHAIN_ID,
 } from './buyer-acceptance-chain.js';
+export {
+  evaluateAcceptanceEvidencePacket,
+  evaluateAcceptanceEvidencePacketOffline,
+  deriveAcceptancePacketState,
+  canonicalAcceptancePacketDigest,
+  parseAcceptanceEvidencePacketText,
+  acceptanceEvidencePacketExitCode,
+  ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
+  ISSUER_ACCEPTANCE_PACKET_TYP,
+  PACKET_ISSUER_ATTESTS,
+  PACKET_TIMEOUT_LABEL,
+  PACKET_OFFLINE_LABEL,
+  PACKET_DERIVED_STATES,
+  PACKET_RELEASE_HINTS,
+  PACKET_TRIGGERS,
+} from './acceptance-evidence-packet.js';
+export type {
+  AcceptanceEvidencePacketReport,
+  AcceptanceEvidencePacketInput,
+  PacketClock,
+  PacketTriggerRef,
+  PacketResolutionRecord,
+  PacketDerivedState,
+  PacketReleaseHint,
+  PacketTrigger,
+} from './acceptance-evidence-packet.js';
 export { fetchSolanaTransactionFinalized } from './solana-payer.js';
 export {
   attachIdentityVerdict,
