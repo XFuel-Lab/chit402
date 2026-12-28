@@ -4,6 +4,7 @@
  */
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +32,8 @@ const engine = await import('../src/buyer-acceptance.js');
 const store = await import('../src/buyer-acceptance-store.js');
 const chain = await import('../src/buyer-acceptance-chain.js');
 const packetApi = await import('../src/acceptance-evidence-packet.js');
-const { signJws, initIssuerKey, getIssuerPublicKeyJwk, getIssuerKid } = await import('../src/issuer-key.js');
+const { signJws, initIssuerKey, getIssuerPublicKeyJwk, getIssuerKid, verifyJws } = await import('../src/issuer-key.js');
+const { isCanonicalCompactEs256 } = await import('../src/jws-canonical.js');
 const { publicHealthBody } = await import('../src/public-metrics.js');
 const { initAIListener, getAIListener } = await import('../src/ai-listener.js');
 const verifyPacketApi = await import('../../../packages/verify/dist/acceptance-evidence-packet.js');
@@ -101,6 +103,23 @@ function signReceiptClaims(claims) {
 
 function builderOpts() {
   return { env: process.env, ledgerDir: process.env.AGENTS_DIR };
+}
+
+function assertPaymentTx(packet, expected) {
+  assert.ok(packet.payment_ref, 'expected payment_ref');
+  assert.strictEqual(packet.payment_ref.tx_hash, expected);
+}
+
+function foreignSignedReceiptJws(claims) {
+  initIssuerKey();
+  const issued = signJws(claims, { typ: 'chit402-receipt+jwt' });
+  const [header, payload] = issued.jws.split('.');
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const signature = crypto.sign('sha256', Buffer.from(`${header}.${payload}`, 'utf8'), {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  });
+  return `${header}.${payload}.${signature.toString('base64url')}`;
 }
 
 async function getJson(url, headers = {}) {
@@ -1104,7 +1123,7 @@ test('payment ref parsing accepts leading-zero hashes and rejects bad lengths', 
     payment_ref: null,
   }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
   assert.strictEqual(built.ok, true, JSON.stringify(built));
-  assert.strictEqual(built.packet.payment_ref.tx_hash, leading);
+  assertPaymentTx(built.packet, leading);
   assert.strictEqual(built.packet.payment_ref.log_index, 3);
 
   const mixed = `0x${'Ab'.repeat(32)}`;
@@ -1114,7 +1133,7 @@ test('payment ref parsing accepts leading-zero hashes and rejects bad lengths', 
     }),
   }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
   assert.strictEqual(mixedBuilt.ok, true, JSON.stringify(mixedBuilt));
-  assert.strictEqual(mixedBuilt.packet.payment_ref.tx_hash, mixed.toLowerCase());
+  assertPaymentTx(mixedBuilt.packet, mixed.toLowerCase());
 
   for (const payment of [
     { ref: `0x${'a'.repeat(65)}`, log_index: 3 },
@@ -1784,9 +1803,28 @@ test('payment ref parsing and receipt payment fallbacks stay strict', async () =
     payment: { ref: hash, rail: 'usdc', amount: '2000', log_index: logIndex },
   });
   assert.strictEqual(bare.ok, true, JSON.stringify(bare));
-  assert.strictEqual(bare.packet.payment_ref.tx_hash, hash);
+  assertPaymentTx(bare.packet, hash);
 
-  for (const ref of [`1x${'0'.repeat(64)}`, `0x${'0'.repeat(65)}`, 'base:not-a-hash', 'eip155:8453:not-a-hash', `eip155:8453:1x${'0'.repeat(64)}`, `eip155:8453:0x${'0'.repeat(65)}`, 'not-a-hash']) {
+  const upper = `0x${'09ABCDEF'.repeat(8)}`;
+  const upperBuilt = await builtPayment({
+    task_id: 'pay-upper',
+    payment: { ref: upper, rail: 'usdc', amount: '2000', log_index: logIndex },
+  });
+  assert.strictEqual(upperBuilt.ok, true, JSON.stringify(upperBuilt));
+  assertPaymentTx(upperBuilt.packet, upper.toLowerCase());
+
+  for (const ref of [
+    `1x${'09abcdef'.repeat(8)}`,
+    `0x${'0'.repeat(65)}`,
+    'base:not-a-valid-hash',
+    'eip155:8453:not-a-valid-hash',
+    `1x${'0'.repeat(64)}`,
+    'base:not-a-hash',
+    'eip155:8453:not-a-hash',
+    `eip155:8453:1x${'0'.repeat(64)}`,
+    `eip155:8453:0x${'0'.repeat(65)}`,
+    'not-a-hash',
+  ]) {
     const built = await builtPayment({
       task_id: 'pay-reject',
       payment: { ref, rail: 'usdc', amount: '2000', log_index: logIndex },
@@ -1801,7 +1839,7 @@ test('payment ref parsing and receipt payment fallbacks stay strict', async () =
       payment: { ref, rail: 'usdc', amount: '2000', log_index: logIndex },
     });
     assert.strictEqual(built.ok, true, JSON.stringify(built));
-    assert.strictEqual(built.packet.payment_ref.tx_hash, hash);
+    assertPaymentTx(built.packet, hash);
   }
 
   const canonical = { chain_id: 8453, tx_hash: hash, log_index: 4 };
@@ -1817,7 +1855,7 @@ test('payment ref parsing and receipt payment fallbacks stay strict', async () =
     payment_log_index: 3,
   }, `base:${hash}`);
   assert.strictEqual(fromLedger.ok, true, JSON.stringify(fromLedger));
-  assert.strictEqual(fromLedger.packet.payment_ref.tx_hash, hash);
+  assertPaymentTx(fromLedger.packet, hash);
   assert.strictEqual(fromLedger.packet.payment_ref.log_index, 3);
 
   const fromPayment = await builtPayment({
@@ -1825,7 +1863,7 @@ test('payment ref parsing and receipt payment fallbacks stay strict', async () =
     payment: { ref: hash, log_index: 2, chain_id: 8453 },
   }, null);
   assert.strictEqual(fromPayment.ok, true, JSON.stringify(fromPayment));
-  assert.strictEqual(fromPayment.packet.payment_ref.tx_hash, hash);
+  assertPaymentTx(fromPayment.packet, hash);
   assert.strictEqual(fromPayment.packet.payment_ref.log_index, 2);
   assert.strictEqual(fromPayment.packet.payment_ref.chain_id, 8453);
 
@@ -1844,7 +1882,7 @@ test('payment ref parsing and receipt payment fallbacks stay strict', async () =
       payment_log_index: 3,
     }, `base:${hash}`);
     assert.strictEqual(built.ok, true, JSON.stringify(built));
-    assert.strictEqual(built.packet.payment_ref.tx_hash, hash);
+    assertPaymentTx(built.packet, hash);
     assert.strictEqual(built.packet.payment_ref.log_index, 3);
   }
 
@@ -1920,6 +1958,21 @@ test('stored receipt checks and tx mismatches fail closed with exact 503', async
   assert.strictEqual(claimsOnly.ok, false);
   assert.strictEqual(claimsOnly.status, 503);
   assert.strictEqual(claimsOnly.error, 'unavailable');
+
+  const foreignJws = foreignSignedReceiptJws({
+    task_id: ids.taskId,
+    payment: { ref: `base:${ids.tx}`, rail: 'usdc', amount: '2000', log_index: 3 },
+    offer_window_s: WINDOW_S,
+  });
+  assert.strictEqual(isCanonicalCompactEs256(foreignJws), true);
+  assert.strictEqual(verifyJws(foreignJws, getIssuerPublicKeyJwk()).valid, false);
+  const foreign = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: foreignJws,
+    payment_ref: `base:${ids.tx}`,
+  }, builderOpts()));
+  assert.strictEqual(foreign.ok, false);
+  assert.strictEqual(foreign.status, 503);
+  assert.strictEqual(foreign.error, 'unavailable');
 });
 
 test('acceptance store flag off returns no rows and packet route gates stay exact', async () => {
@@ -1970,16 +2023,23 @@ test('acceptance store flag off returns no rows and packet route gates stay exac
 
   ledgerRow(ids.taskId).receipt_snapshot = { issuer_signature: { jws: receipt.jws } };
   getAIListener().activeTasks.delete(ids.taskId);
+  assert.strictEqual(getAIListener().activeTasks.has(ids.taskId), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(ledgerRow(ids.taskId).receipt_snapshot, 'issuerSignature'), false);
   const snakeSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: ids.taskId }));
   assert.strictEqual(snakeSnap.status, 200, snakeSnap.text);
   assert.strictEqual(snakeSnap.body.receipt_jws, receipt.jws);
   assert.strictEqual(snakeSnap.body.schema, 'chit402.acceptance_evidence_packet.v1');
+  assert.strictEqual(snakeSnap.body.receipt_ref, receipt.receipt_ref);
 
   const camelIds = nextIds();
   const camelReceipt = await persistReceipt(identity, camelIds, receiptJws(camelIds));
   ledgerRow(camelIds.taskId).receipt_snapshot = { issuerSignature: { jws: camelReceipt.jws } };
   getAIListener().activeTasks.delete(camelIds.taskId);
+  assert.strictEqual(getAIListener().activeTasks.has(camelIds.taskId), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(ledgerRow(camelIds.taskId).receipt_snapshot, 'issuer_signature'), false);
   const camelSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: camelIds.taskId }));
   assert.strictEqual(camelSnap.status, 200, camelSnap.text);
   assert.strictEqual(camelSnap.body.receipt_jws, camelReceipt.jws);
+  assert.strictEqual(camelSnap.body.schema, 'chit402.acceptance_evidence_packet.v1');
+  assert.strictEqual(camelSnap.body.receipt_ref, camelReceipt.receipt_ref);
 });
