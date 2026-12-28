@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react';
 import { lineageForRow } from '../lib/agentTree.mjs';
 import {
   compactWhen,
@@ -9,25 +10,258 @@ import {
   spendStatusLabel,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
+import {
+  FLAG_REASONS,
+  PACK_UNAVAILABLE,
+  REVIEW_NEEDS_DETAILS,
+  REVIEW_SAMPLE,
+  REVIEW_UNAVAILABLE,
+  acceptanceTypedData,
+  approveBody,
+  disputeTypedData,
+  downloadJsonFile,
+  fetchDisputePack,
+  flagBody,
+  linkedRefundInfo,
+  paymentRefFromPacket,
+  pointsToForFlag,
+  proofStripState,
+  randomNonceHex,
+  receiptJwsFromPacket,
+  saveAcceptanceReview,
+  sha256HexUtf8,
+} from '../lib/bookPhase2.mjs';
+import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
+
+type AcceptanceView = {
+  available?: boolean;
+  acceptance_summary?: unknown;
+  acceptance_rows?: unknown[];
+} | null;
 
 export default function BookDetailDrawer({
   row,
   verifyHref,
   checkHref,
   sampleOnly = false,
+  live = false,
+  apiV1 = '',
+  agentId = 0,
+  session = '',
+  rows = [],
+  acceptanceView = null,
+  reviewUnavailable = false,
+  onAcceptanceSaved,
+  onJumpToTask,
   onClose,
 }: {
   row: TreasuryRow | null;
   verifyHref: (taskId: string) => string;
   checkHref: (taskId: string) => string;
   sampleOnly?: boolean;
+  live?: boolean;
+  apiV1?: string;
+  agentId?: number;
+  session?: string;
+  rows?: TreasuryRow[];
+  acceptanceView?: AcceptanceView;
+  reviewUnavailable?: boolean;
+  onAcceptanceSaved?: () => void;
+  onJumpToTask?: (taskId: string) => void;
   onClose: () => void;
 }) {
-  if (!row) return null;
+  const [flagOpen, setFlagOpen] = useState(false);
+  const [flagReason, setFlagReason] = useState(FLAG_REASONS[0].id);
+  const [flagNote, setFlagNote] = useState('');
+  const [busy, setBusy] = useState<'approve' | 'flag' | 'pack' | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFlagOpen(false);
+    setFlagReason(FLAG_REASONS[0].id);
+    setFlagNote('');
+    setBusy(null);
+    setMessage(null);
+  }, [row?.task_id]);
+
+  const strip = useMemo(
+    () => (row ? proofStripState(row, reviewUnavailable ? { available: false } : acceptanceView) : null),
+    [row, acceptanceView, reviewUnavailable],
+  );
+  const refund = useMemo(() => (row ? linkedRefundInfo(row, rows) : null), [row, rows]);
+
+  if (!row || !strip) return null;
+  const receiptId = row.task_id;
   const hops = lineageForRow(row);
   const status = spendStatusLabel(row);
   const hideAmount = rowHidesAmount(row);
   const hideReceipt = rowHidesReceipt(row);
+  const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
+
+  async function loadPacket() {
+    return fetchDisputePack(apiV1, { agentId, session, receiptId });
+  }
+
+  async function prepareSignedWrite(kind: 'approve' | 'flag') {
+    const packed = await loadPacket();
+    if (!packed.ok) {
+      return { ok: false as const, message: packed.unavailable ? REVIEW_UNAVAILABLE : packed.message };
+    }
+    const receiptJws = receiptJwsFromPacket(packed.packet);
+    const paymentRef = paymentRefFromPacket(packed.packet);
+    if (!receiptJws || !paymentRef) {
+      return { ok: false as const, message: REVIEW_NEEDS_DETAILS };
+    }
+    const receiptRef = await sha256HexUtf8(receiptJws);
+    const rowNonce = randomNonceHex();
+    if (kind === 'approve') {
+      const signedAt = Math.floor(Date.now() / 1000);
+      const receivedDigest = await sha256HexUtf8(`received:${receiptRef}`);
+      const typed = acceptanceTypedData({
+        receiptRef,
+        paymentRef,
+        receivedDigest,
+        windowS: packed.packet.offer_window_s ?? null,
+        signedAt,
+        rowNonce,
+      });
+      const signed = await signBuyerTypedData(typed as {
+        domain: Record<string, unknown>;
+        types: Record<string, unknown>;
+        primaryType: string;
+        message: Record<string, unknown>;
+      });
+      if (!signed.ok) return { ok: false as const, message: signed.message };
+      return {
+        ok: true as const,
+        body: approveBody({
+          receiptRef,
+          receiptJws,
+          paymentRef,
+          receivedDigest,
+          windowS: packed.packet.offer_window_s ?? null,
+          signedAt,
+          rowNonce,
+          buyerSig: signed.signature,
+        }),
+      };
+    }
+    const note = flagNote.trim();
+    const evidenceDigest = note ? await sha256HexUtf8(note) : null;
+    const pointsTo = pointsToForFlag(row, acceptanceView, receiptRef);
+    const typed = disputeTypedData({
+      receiptRef,
+      paymentRef,
+      pointsTo,
+      reason: flagReason,
+      evidenceDigest,
+      rowNonce,
+    });
+    const signed = await signBuyerTypedData(typed as {
+      domain: Record<string, unknown>;
+      types: Record<string, unknown>;
+      primaryType: string;
+      message: Record<string, unknown>;
+    });
+    if (!signed.ok) return { ok: false as const, message: signed.message };
+    return {
+      ok: true as const,
+      body: flagBody({
+        receiptRef,
+        receiptJws,
+        paymentRef,
+        pointsTo,
+        reason: flagReason,
+        evidenceDigest,
+        rowNonce,
+        buyerSig: signed.signature,
+      }),
+    };
+  }
+
+  async function handleApprove() {
+    if (!canAct || busy) return;
+    setBusy('approve');
+    setMessage(null);
+    try {
+      const prepared = await prepareSignedWrite('approve');
+      if (!prepared.ok) {
+        setMessage(prepared.message);
+        return;
+      }
+      const saved = await saveAcceptanceReview(apiV1, {
+        agentId,
+        session,
+        kind: 'approve',
+        body: prepared.body,
+      });
+      if (!saved.ok) {
+        setMessage(saved.message);
+        return;
+      }
+      setMessage('Approved. This receipt is marked as accepted.');
+      onAcceptanceSaved?.();
+    } catch {
+      setMessage(REVIEW_UNAVAILABLE);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleFlag() {
+    if (!canAct || busy) return;
+    if (!flagOpen) {
+      setFlagOpen(true);
+      setMessage(null);
+      return;
+    }
+    setBusy('flag');
+    setMessage(null);
+    try {
+      const prepared = await prepareSignedWrite('flag');
+      if (!prepared.ok) {
+        setMessage(prepared.message);
+        return;
+      }
+      const saved = await saveAcceptanceReview(apiV1, {
+        agentId,
+        session,
+        kind: 'flag',
+        body: prepared.body,
+      });
+      if (!saved.ok) {
+        setMessage(saved.message);
+        return;
+      }
+      setFlagOpen(false);
+      setMessage('Flagged. This receipt is marked with an issue.');
+      onAcceptanceSaved?.();
+    } catch {
+      setMessage(REVIEW_UNAVAILABLE);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDownloadPack() {
+    if (!canAct || busy) return;
+    setBusy('pack');
+    setMessage(null);
+    try {
+      const packed = await fetchDisputePack(apiV1, { agentId, session, receiptId });
+      if (!packed.ok) {
+        setMessage(packed.message || PACK_UNAVAILABLE);
+        return;
+      }
+      downloadJsonFile(packed.packet, packed.filename);
+      setMessage('Dispute pack downloaded.');
+    } catch {
+      setMessage(PACK_UNAVAILABLE);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <div className="book-drawer-backdrop" role="presentation" onClick={onClose}>
       <aside
@@ -41,6 +275,124 @@ export default function BookDetailDrawer({
           <h2 id="book-drawer-title">Receipt summary</h2>
           <button type="button" className="book-ghost-action" aria-label="Close" onClick={onClose}>Close</button>
         </div>
+
+        <section className="book-proof-strip" aria-label="Receipt checks">
+          <div className="book-proof-check">
+            <span className="book-proof-k">Paid once</span>
+            <strong>{strip.paidOnce.label}</strong>
+          </div>
+          <div className="book-proof-check">
+            <span className="book-proof-k">Verified offline</span>
+            <strong>{strip.verifiedOffline.label}</strong>
+            {!hideReceipt ? (
+              <a href={checkHref(row.task_id)}>Check this receipt</a>
+            ) : null}
+          </div>
+          <div className="book-proof-check">
+            <span className="book-proof-k">Accepted / Flagged</span>
+            <strong>{strip.accepted.label}</strong>
+          </div>
+          {hideReceipt ? (
+            <p className="book-muted">This hop was blocked by policy. No receipt was issued.</p>
+          ) : sampleOnly || !live ? (
+            <p className="book-muted">{REVIEW_SAMPLE}</p>
+          ) : (
+            <>
+              {reviewUnavailable ? (
+                <p className="book-muted">{REVIEW_UNAVAILABLE}</p>
+              ) : null}
+              <div className="book-proof-actions">
+                {reviewUnavailable ? null : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={Boolean(busy) || strip.accepted.key === 'approved'}
+                      onClick={() => void handleApprove()}
+                    >
+                      {busy === 'approve' ? 'Saving' : 'Approve'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={Boolean(busy) || strip.accepted.key === 'flagged'}
+                      onClick={() => void handleFlag()}
+                    >
+                      {busy === 'flag' ? 'Saving' : 'Flag issue'}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={Boolean(busy)}
+                  onClick={() => void handleDownloadPack()}
+                >
+                  {busy === 'pack' ? 'Preparing' : 'Download Dispute Pack'}
+                </button>
+              </div>
+            </>
+          )}
+          {flagOpen && canAct && !reviewUnavailable ? (
+            <div className="book-flag-form">
+              <label className="book-field">
+                <span className="book-field-label">What went wrong</span>
+                <select
+                  className="input"
+                  value={flagReason}
+                  onChange={(event) => setFlagReason(event.target.value)}
+                >
+                  {FLAG_REASONS.map((item) => (
+                    <option key={item.id} value={item.id}>{item.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="book-field">
+                <span className="book-field-label">Short note (optional)</span>
+                <input
+                  className="input"
+                  type="text"
+                  maxLength={140}
+                  value={flagNote}
+                  onChange={(event) => setFlagNote(event.target.value)}
+                  placeholder="Add a short note"
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={Boolean(busy)}
+                onClick={() => void handleFlag()}
+              >
+                Save flag
+              </button>
+            </div>
+          ) : null}
+          {message ? <p className="book-empty-teach" role="status">{message}</p> : null}
+        </section>
+
+        {refund && refund.kind !== 'none' ? (
+          <p className="book-refund-link">
+            {refund.label}
+            {refund.kind === 'charge' && refund.refundId && onJumpToTask ? (
+              <>
+                {' '}
+                <button type="button" className="book-ghost-action" onClick={() => onJumpToTask(refund.refundId as string)}>
+                  Open refund
+                </button>
+              </>
+            ) : null}
+            {refund.kind === 'refund' && refund.originalId && onJumpToTask ? (
+              <>
+                {' '}
+                <button type="button" className="book-ghost-action" onClick={() => onJumpToTask(refund.originalId as string)}>
+                  Open original charge
+                </button>
+              </>
+            ) : null}
+          </p>
+        ) : null}
+
         <dl className="book-drawer-summary">
           <div>
             <dt>Who spent</dt>

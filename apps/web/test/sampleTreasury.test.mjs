@@ -77,7 +77,7 @@ test('sample treasury has three agents across Base, Solana, and Stripe', () => {
   assert.equal(SAMPLE_AGENTS.length, 3);
   assert.deepEqual(SAMPLE_AGENTS.map((agent) => railLabel(agent.rail)).sort(), ['Base', 'Solana', 'Stripe / Cards']);
   const rows = sampleTreasuryEntries(NOW);
-  assert.equal(rows.length, 9);
+  assert.equal(rows.length, 10);
   assert.equal(rows.some((row) => row.payment.rail === 'base'), true);
   assert.equal(rows.some((row) => row.payment.rail === 'solana'), true);
   assert.equal(rows.some((row) => row.payment.rail === 'stripe'), true);
@@ -397,11 +397,9 @@ test('WeeklyBook keeps view when it strips the session from the URL', () => {
   assert.equal(rows.get('view'), 'rows');
   const empty = retainBookSearch('');
   assert.equal(empty.toString(), '');
-  const weekly = read('src/components/WeeklyBook.tsx');
-  assert.match(weekly, /retainBookSearch/);
-  assert.match(weekly, /view/);
   const book = read('src/pages/Book.tsx');
-  assert.match(book, /hidden=\{weekly\}/);
+  assert.doesNotMatch(book, /WeeklyBook/);
+  assert.match(book, /BookSignInModal/);
   assert.match(book, /rowHasLineage/);
   assert.match(book, /Copy sample link|shareLabel/);
   assert.equal(book.includes('Share Read-Only Link'), false);
@@ -418,9 +416,10 @@ test('sample period windows, caps, and spend totals use exact values', () => {
     'chit-sample-solana-standup-brief',
     'chit-sample-solana-rpc-quote',
     'chit-sample-base-router-call',
+    'chit-sample-base-weekly-refund',
   ]);
-  assert.equal(week.length, 7);
-  assert.equal(month.length, 9);
+  assert.equal(week.length, 8);
+  assert.equal(month.length, 10);
   assert.equal(sumSpendAtomic(today), '6004000');
   assert.equal(sumSpendAtomic(week), '27104000');
   assert.equal(sumSpendAtomic(month), '43804000');
@@ -435,7 +434,7 @@ test('sample period windows, caps, and spend totals use exact values', () => {
     { id: 'agent-b', spent: '15500000', status: 'Near cap', pct: 86.11 },
     { id: 'agent-c', spent: '28300000', status: 'Paused', pct: 70.75 },
   ]);
-  assert.deepEqual(verifiedCoverage(rows), { receipts: 9, verified: 8, percent: 88.9 });
+  assert.deepEqual(verifiedCoverage(rows), { receipts: 10, verified: 8, percent: 80 });
   assert.equal(remainingAtomic(sumSpendAtomic(rows), SAMPLE_ROOT_CAP_ATOMIC), '206196000');
   assert.equal(spendPct('85', '100'), 85);
   assert.equal(spendPct('0', '100'), 0);
@@ -637,11 +636,10 @@ test('policy guards and book source keep pause, sign-in, and sample invariants',
   assert.match(feed, /rowHidesAmount/);
   assert.match(feed, /rowHidesReceipt/);
   assert.match(feed, /No receipt/);
+  assert.match(feed, /linkedRefundInfo/);
   const modal = read('src/components/BookSignInModal.tsx');
   assert.match(modal, /error \? <p className="book-credential-hint" role="alert">\{error\}<\/p>/);
-  const weekly = read('src/components/WeeklyBook.tsx');
-  assert.match(weekly, /All spend/);
-  assert.equal(weekly.includes('All rows'), false);
+  assert.match(book, /All spend/);
   const specimen = read('src/components/BookSpecimenPanel.tsx');
   assert.equal(specimen.includes('\u2014'), false);
 });
@@ -661,6 +659,7 @@ test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
     { id: 'chit-sample-solana-standup-brief', agent: 'agent-b', collected: true, evidence: 'collected', amount: '4200000', rail: 'solana', hops: [true, true] },
     { id: 'chit-sample-solana-rpc-quote', agent: 'agent-b', collected: true, evidence: 'collected', amount: '1800000', rail: 'solana', hops: [true, true] },
     { id: 'chit-sample-base-router-call', agent: 'agent-a', collected: true, evidence: 'collected', amount: '2000', rail: 'base', hops: [true] },
+    { id: 'chit-sample-base-weekly-refund', agent: 'agent-a', collected: false, evidence: 'refund_owed', amount: '0', rail: 'base', hops: [false] },
     { id: 'chit-sample-card-design-pack', agent: 'agent-c', collected: true, evidence: 'collected', amount: '12500000', rail: 'stripe', hops: [true, true] },
     { id: 'chit-sample-card-stock-icons', agent: 'agent-c', collected: false, evidence: 'UNVERIFIED', amount: '6400000', rail: 'stripe', hops: [false, false] },
     { id: 'chit-sample-base-eval-run', agent: 'agent-c', collected: true, evidence: 'collected', amount: '8600000', rail: 'stripe', hops: [true, true, true] },
@@ -672,7 +671,7 @@ test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
   const book = sampleAccountantBook(rows, NOW);
   assert.equal(book.coverage.complete, true);
   assert.equal(book.coverage.truncated, false);
-  assert.equal(book.coverage.universe_count, 9);
+  assert.equal(book.coverage.universe_count, 10);
   assert.equal(payableAmount({ payment: { amount: '' } }), 0n);
   assert.equal(payableAmount({ payment: { amount: '   ' } }), 0n);
   assert.equal(payableAmount({ payment: { amount: null } }), 0n);
@@ -820,9 +819,8 @@ test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
     child_agent_id: '',
   }]);
   assert.equal(missingParent.children[0].id, 'agent:kid');
-  const weekly = read('src/components/WeeklyBook.tsx');
-  assert.match(weekly, /function allowedBookSearch\(current: URLSearchParams\): URLSearchParams \{\n  return retainBookSearch\(current\);/);
-  assert.match(weekly, /const next = allowedBookSearch\(searchParams\);/);
+  const bookPage = read('src/pages/Book.tsx');
+  assert.doesNotMatch(bookPage, /WeeklyBook/);
   assert.equal(retainBookSearch('view=weekly&session=secret').get('view'), 'weekly');
   assert.equal(retainBookSearch('view=weekly&session=secret').get('session'), null);
 });
@@ -902,7 +900,8 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /if \(gen !== loadGen\.current\) return;/);
   assert.match(book, /setSignInOpen\(true\)/);
   assert.match(book, /BOOK_SESSION_EVENT/);
-  assert.match(book, /active=\{!weekly\}/);
+  assert.match(book, /<PrincipalBook active \/>/);
+  assert.doesNotMatch(book, /WeeklyBook/);
   assert.match(book, /shouldApplyPolicyRead/);
   assert.match(book, /policyWriteGen/);
   assert.doesNotMatch(book, /policyGen/);
@@ -921,8 +920,8 @@ test('book load guards reject bad credentials and ignore a stale auto-load', () 
   assert.match(book, /autoLoadKeyRef\.current = null;\s*setLoadState\('idle'\);\s*setBook\(null\);/);
   assert.match(book, /if \(opts\?\.quiet && policyReadyRef\.current\) return;/);
   assert.match(book, /policyReadyRef\.current = false/);
-  const weekly = read('src/components/WeeklyBook.tsx');
-  assert.match(weekly, /clearBookCredentials\(\)/);
+  const bookPage = read('src/pages/Book.tsx');
+  assert.match(bookPage, /clearBookCredentials\(\)/);
   const storage = read('src/lib/bookStorage.ts');
   assert.match(storage, /chit402-book-session/);
   assert.match(storage, /return \{ \.\.\.memoryCredentials \}/);

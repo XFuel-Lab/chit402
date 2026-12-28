@@ -38,6 +38,10 @@ export interface TreasuryRow {
   lineage?: SampleLineageHop[];
   parent_ref?: string;
   authority?: { subject_handle?: string | null };
+  act?: string;
+  refund_status?: string;
+  linked_refund_id?: string;
+  refund?: { refund_status?: string; amount?: string | null; payment_ref?: string | null };
 }
 
 export const SAMPLE_AGENTS: SampleAgent[];

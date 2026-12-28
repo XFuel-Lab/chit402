@@ -1,0 +1,506 @@
+/**
+ * /book Phase 2 helpers: proof strip, buyer review, dispute pack, linked refunds.
+ * Pure logic plus fetch wrappers. Session stays in the request header, never in a URL.
+ */
+
+export const ACCEPTANCE_PACKET_SCHEMA = 'chit402.acceptance_evidence_packet.v1';
+export const REVIEW_UNAVAILABLE = 'Review is not available on this book yet.';
+export const PACK_UNAVAILABLE = 'Dispute pack is not available right now.';
+export const REVIEW_SAVE_FAILED = 'Could not save this review. Try again.';
+export const REVIEW_NEEDS_WALLET = 'Connect the wallet that paid this call, then try again.';
+export const REVIEW_NEEDS_DETAILS = 'This receipt is missing payment details needed to save a review.';
+export const REVIEW_SAMPLE = 'Open your live book to review this receipt.';
+export const FLAG_REASONS = Object.freeze([
+  { id: 'output_missing', label: 'The result was missing' },
+  { id: 'wrong_model', label: 'The wrong model ran' },
+  { id: 'double_charge', label: 'This looks like a double charge' },
+]);
+
+const TX_HASH = /^0x[0-9a-f]{64}$/;
+const HEX32 = /^(0x)?[0-9a-f]{64}$/;
+
+function isPlainObject(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function text(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function txHashFromPaymentRef(ref) {
+  const raw = text(ref).toLowerCase();
+  if (!raw) return null;
+  if (TX_HASH.test(raw)) return raw;
+  if (raw.startsWith('base:') && TX_HASH.test(raw.slice(5))) return raw.slice(5);
+  if (raw.startsWith('eip155:8453:') && TX_HASH.test(raw.slice('eip155:8453:'.length))) {
+    return raw.slice('eip155:8453:'.length);
+  }
+  return null;
+}
+
+export function sanitizeReceiptId(receiptId) {
+  const raw = String(receiptId || '').trim();
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  return cleaned || 'receipt';
+}
+
+export function disputePackFilename(receiptId) {
+  return `chit402-dispute-pack-${sanitizeReceiptId(receiptId)}.json`;
+}
+
+export function checkHrefForReceipt(receiptId) {
+  return `/check?id=${encodeURIComponent(String(receiptId || ''))}`;
+}
+
+export function paidOnceState(row) {
+  if (!row || typeof row !== 'object') {
+    return { key: 'pending', label: 'Payment pending' };
+  }
+  const refundOwed = row.refund_status === 'owed' || row.evidence === 'refund_owed';
+  const paid = row.collected === true
+    || row.evidence === 'collected'
+    || row.evidence === 'foreign_ingest'
+    || Boolean(txHashFromPaymentRef(row.payment?.ref) || text(row.payment?.ref));
+  if (refundOwed && paid) return { key: 'refund', label: 'Paid, refund owed' };
+  if (refundOwed) return { key: 'refund', label: 'Refund owed' };
+  if (paid && (row.collected !== false || row.evidence === 'collected' || row.evidence === 'foreign_ingest')) {
+    return { key: 'paid', label: 'Paid' };
+  }
+  if (row.evidence === 'policy_blocked') return { key: 'blocked', label: 'No payment' };
+  return { key: 'pending', label: 'Payment pending' };
+}
+
+export function verifiedOfflineState(row) {
+  if (!row || typeof row !== 'object') {
+    return { key: 'pending', label: 'Not checked yet' };
+  }
+  if (row.evidence === 'collected' || row.evidence === 'foreign_ingest' || row.collected === true) {
+    return { key: 'verified', label: 'Checked' };
+  }
+  return { key: 'pending', label: 'Not checked yet' };
+}
+
+function rowDigest(row) {
+  const digest = text(row?.row_digest || row?.signed_digest).toLowerCase().replace(/^0x/, '');
+  return HEX32.test(digest) ? digest.replace(/^0x/, '') : '';
+}
+
+function paymentTxOf(row) {
+  if (isPlainObject(row?.payment_ref) && text(row.payment_ref.tx_hash)) {
+    return text(row.payment_ref.tx_hash).toLowerCase();
+  }
+  return txHashFromPaymentRef(row?.payment?.ref);
+}
+
+export function acceptanceRowsForReceipt(acceptanceRows, receiptRow) {
+  const list = Array.isArray(acceptanceRows) ? acceptanceRows.filter(isPlainObject) : [];
+  const tx = paymentTxOf(receiptRow);
+  const receiptRef = text(receiptRow?.receipt_ref).toLowerCase().replace(/^0x/, '');
+  return list.filter((row) => {
+    const rowRef = text(row.receipt_ref).toLowerCase().replace(/^0x/, '');
+    if (receiptRef && rowRef && rowRef === receiptRef) return true;
+    const rowTx = paymentTxOf(row);
+    return Boolean(tx && rowTx && tx === rowTx);
+  });
+}
+
+export function acceptedState(receiptRow, acceptanceView) {
+  if (!acceptanceView || acceptanceView.available === false) {
+    return { key: 'unavailable', label: 'Not reviewed' };
+  }
+  const related = acceptanceRowsForReceipt(acceptanceView.acceptance_rows, receiptRow);
+  const disputes = related.filter((row) => row.schema === 'chit402.buyer_dispute.v1');
+  const resolutions = (Array.isArray(acceptanceView.acceptance_rows) ? acceptanceView.acceptance_rows : [])
+    .filter((row) => isPlainObject(row) && row.schema === 'chit402.buyer_dispute_resolution.v1');
+  const openDispute = disputes.find((dispute) => {
+    const digest = rowDigest(dispute);
+    if (!digest) return true;
+    return !resolutions.some((row) => text(row.points_to).toLowerCase().replace(/^0x/, '') === digest);
+  });
+  if (openDispute) return { key: 'flagged', label: 'Flagged' };
+  if (related.some((row) => row.schema === 'chit402.buyer_acceptance.v1' && row.outcome === 'accept')) {
+    return { key: 'approved', label: 'Approved' };
+  }
+  const evaluations = Array.isArray(acceptanceView.acceptance_summary?.evaluations)
+    ? acceptanceView.acceptance_summary.evaluations
+    : [];
+  const tx = paymentTxOf(receiptRow);
+  const evaluation = evaluations.find((item) => {
+    const itemTx = text(item?.payment?.tx_hash).toLowerCase();
+    return Boolean(tx && itemTx && tx === itemTx);
+  });
+  if (evaluation?.state === 'disputed') return { key: 'flagged', label: 'Flagged' };
+  if (evaluation?.state === 'accepted' || evaluation?.state === 'reversed') {
+    return { key: 'approved', label: 'Approved' };
+  }
+  return { key: 'pending', label: 'Not reviewed' };
+}
+
+export function proofStripState(receiptRow, acceptanceView) {
+  return {
+    paidOnce: paidOnceState(receiptRow),
+    verifiedOffline: verifiedOfflineState(receiptRow),
+    accepted: acceptedState(receiptRow, acceptanceView),
+    checkHref: checkHrefForReceipt(receiptRow?.task_id),
+  };
+}
+
+export function isRefundRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  return row.act === 'refund'
+    || row.evidence === 'refund_owed'
+    || row.refund_status === 'owed'
+    || row.event === 'refund_owed';
+}
+
+export function linkedRefundInfo(row, rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!row || typeof row !== 'object') {
+    return { kind: 'none', originalId: null, refundId: null, label: '' };
+  }
+  const refundIdHint = text(row.linked_refund_id || row.refund_task_id || row.refund?.task_id);
+  if (isRefundRow(row) && (row.act === 'refund' || row.evidence === 'refund_owed' || row.event === 'refund_owed')) {
+    const originalId = text(row.parent_ref || row.refund_of || row.original_task_id);
+    const original = originalId
+      ? list.find((item) => item && (item.task_id === originalId || item.parent_ref === row.task_id))
+      : list.find((item) => item && item.task_id !== row.task_id && text(item.linked_refund_id) === row.task_id);
+    return {
+      kind: 'refund',
+      originalId: original?.task_id || originalId || null,
+      refundId: row.task_id,
+      label: original?.task_id || originalId ? 'Linked to the original charge' : 'Refund record',
+    };
+  }
+  if (row.refund_status === 'owed' || row.refund || refundIdHint) {
+    const refund = refundIdHint
+      ? list.find((item) => item && item.task_id === refundIdHint)
+      : list.find((item) => item && item.task_id !== row.task_id && (
+        text(item.parent_ref) === row.task_id
+        || text(item.refund_of) === row.task_id
+        || text(item.original_task_id) === row.task_id
+      ));
+    return {
+      kind: 'charge',
+      originalId: row.task_id,
+      refundId: refund?.task_id || refundIdHint || null,
+      label: 'This charge has a linked refund',
+    };
+  }
+  const child = list.find((item) => item && item.task_id !== row.task_id && isRefundRow(item) && (
+    text(item.parent_ref) === row.task_id || text(item.refund_of) === row.task_id
+  ));
+  if (child) {
+    return {
+      kind: 'charge',
+      originalId: row.task_id,
+      refundId: child.task_id,
+      label: 'This charge has a linked refund',
+    };
+  }
+  return { kind: 'none', originalId: null, refundId: null, label: '' };
+}
+
+export function flagOffStatus(status) {
+  return status === 404 || status === 503;
+}
+
+export function reviewErrorMessage(status, fallback = REVIEW_SAVE_FAILED) {
+  if (flagOffStatus(status)) return REVIEW_UNAVAILABLE;
+  if (status === 401 || status === 403) return 'Open your book with the book key, then try again.';
+  return fallback;
+}
+
+export function packErrorMessage(status) {
+  if (flagOffStatus(status)) return PACK_UNAVAILABLE;
+  if (status === 401 || status === 403) return 'Open your book with the book key, then try again.';
+  return PACK_UNAVAILABLE;
+}
+
+export function acceptanceReadRequest(apiV1, params) {
+  const base = String(apiV1 || '').replace(/\/$/, '');
+  return {
+    url: `${base}/agents/${params.agentId}/book/acceptance`,
+    method: 'GET',
+    headers: { 'X-XFuel-Session': params.session },
+  };
+}
+
+export function acceptanceWriteRequest(apiV1, params) {
+  const base = String(apiV1 || '').replace(/\/$/, '');
+  const path = params.kind === 'flag' ? '/book/acceptance/dispute' : '/book/acceptance';
+  return {
+    url: `${base}/agents/${params.agentId}${path}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-XFuel-Session': params.session,
+    },
+    body: { ...params.body, session: params.session },
+  };
+}
+
+export function disputePackRequest(apiV1, params) {
+  const base = String(apiV1 || '').replace(/\/$/, '');
+  const qs = new URLSearchParams({ receipt_id: String(params.receiptId || '') });
+  return {
+    url: `${base}/agents/${params.agentId}/book/acceptance/packet?${qs}`,
+    method: 'GET',
+    headers: { 'X-XFuel-Session': params.session },
+  };
+}
+
+async function readJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAcceptanceView(apiV1, params, fetchImpl = globalThis.fetch) {
+  const req = acceptanceReadRequest(apiV1, params);
+  let res;
+  try {
+    res = await fetchImpl(req.url, { method: req.method, headers: req.headers });
+  } catch {
+    return { ok: false, unavailable: false, status: 0, message: REVIEW_SAVE_FAILED };
+  }
+  if (flagOffStatus(res.status)) {
+    return { ok: false, unavailable: true, status: res.status, message: REVIEW_UNAVAILABLE };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, unavailable: false, status: res.status, message: reviewErrorMessage(res.status) };
+  }
+  if (!res.ok) {
+    return { ok: false, unavailable: false, status: res.status, message: REVIEW_SAVE_FAILED };
+  }
+  const data = await readJson(res);
+  if (!isPlainObject(data)) {
+    return { ok: false, unavailable: false, status: res.status, message: REVIEW_SAVE_FAILED };
+  }
+  return {
+    ok: true,
+    data: {
+      available: true,
+      acceptance_summary: data.acceptance_summary || null,
+      acceptance_rows: Array.isArray(data.acceptance_rows) ? data.acceptance_rows : [],
+      finalized_block: data.finalized_block || null,
+    },
+  };
+}
+
+export async function saveAcceptanceReview(apiV1, params, fetchImpl = globalThis.fetch) {
+  const req = acceptanceWriteRequest(apiV1, params);
+  let res;
+  try {
+    res = await fetchImpl(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+    });
+  } catch {
+    return { ok: false, unavailable: false, status: 0, message: REVIEW_SAVE_FAILED };
+  }
+  if (flagOffStatus(res.status)) {
+    return { ok: false, unavailable: true, status: res.status, message: REVIEW_UNAVAILABLE };
+  }
+  const data = await readJson(res);
+  if (!res.ok) {
+    return {
+      ok: false,
+      unavailable: false,
+      status: res.status,
+      message: reviewErrorMessage(res.status),
+    };
+  }
+  if (!isPlainObject(data) || data.ok !== true) {
+    return { ok: false, unavailable: false, status: res.status, message: REVIEW_SAVE_FAILED };
+  }
+  return { ok: true, data };
+}
+
+export function validateDisputePack(payload) {
+  if (!isPlainObject(payload)) return { ok: false, error: 'invalid_packet' };
+  if (payload.schema !== ACCEPTANCE_PACKET_SCHEMA) return { ok: false, error: 'invalid_packet' };
+  if (typeof payload.receipt_jws !== 'string' || !payload.receipt_jws) {
+    return { ok: false, error: 'invalid_packet' };
+  }
+  if (typeof payload.issuer_jws !== 'string' || !payload.issuer_jws) {
+    return { ok: false, error: 'invalid_packet' };
+  }
+  return { ok: true, packet: payload };
+}
+
+export async function fetchDisputePack(apiV1, params, fetchImpl = globalThis.fetch) {
+  const req = disputePackRequest(apiV1, params);
+  let res;
+  try {
+    res = await fetchImpl(req.url, { method: req.method, headers: req.headers });
+  } catch {
+    return { ok: false, unavailable: false, status: 0, message: PACK_UNAVAILABLE };
+  }
+  if (flagOffStatus(res.status) || !res.ok) {
+    return {
+      ok: false,
+      unavailable: flagOffStatus(res.status),
+      status: res.status,
+      message: packErrorMessage(res.status),
+    };
+  }
+  const data = await readJson(res);
+  const checked = validateDisputePack(data);
+  if (!checked.ok) {
+    return { ok: false, unavailable: false, status: res.status, message: PACK_UNAVAILABLE };
+  }
+  return {
+    ok: true,
+    packet: checked.packet,
+    filename: disputePackFilename(params.receiptId),
+  };
+}
+
+export function receiptJwsFromPacket(packet) {
+  return typeof packet?.receipt_jws === 'string' && packet.receipt_jws ? packet.receipt_jws : null;
+}
+
+export function paymentRefFromPacket(packet) {
+  const ref = packet?.payment_ref;
+  if (!isPlainObject(ref)) return null;
+  const tx = text(ref.tx_hash).toLowerCase();
+  const logIndex = Number(ref.log_index);
+  if (!TX_HASH.test(tx) || !Number.isSafeInteger(logIndex) || logIndex < 0) return null;
+  return {
+    chain_id: ref.chain_id == null ? 8453 : Number(ref.chain_id),
+    tx_hash: tx,
+    log_index: logIndex,
+  };
+}
+
+export async function sha256HexUtf8(value) {
+  const input = String(value || '');
+  const bytes = new TextEncoder().encode(input);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function randomNonceHex() {
+  const bytes = new Uint8Array(32);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function acceptanceTypedData({ receiptRef, paymentRef, receivedDigest, windowS, signedAt, rowNonce }) {
+  return {
+    domain: { name: 'Chit402 Acceptance', version: '1', chainId: 8453 },
+    types: {
+      BuyerAcceptance: [
+        { name: 'schema', type: 'string' },
+        { name: 'receipt_ref', type: 'bytes32' },
+        { name: 'chain_id', type: 'uint256' },
+        { name: 'tx_hash', type: 'bytes32' },
+        { name: 'log_index', type: 'uint256' },
+        { name: 'received_digest', type: 'bytes32' },
+        { name: 'outcome', type: 'string' },
+        { name: 'window_s', type: 'uint256' },
+        { name: 'signed_at', type: 'uint256' },
+        { name: 'row_nonce', type: 'bytes32' },
+      ],
+    },
+    primaryType: 'BuyerAcceptance',
+    message: {
+      schema: 'chit402.buyer_acceptance.v1',
+      receipt_ref: `0x${receiptRef}`,
+      chain_id: 8453,
+      tx_hash: paymentRef.tx_hash,
+      log_index: paymentRef.log_index,
+      received_digest: `0x${receivedDigest}`,
+      outcome: 'accept',
+      window_s: windowS == null ? 0 : windowS,
+      signed_at: signedAt,
+      row_nonce: `0x${rowNonce}`,
+    },
+  };
+}
+
+export function disputeTypedData({ receiptRef, paymentRef, pointsTo, reason, evidenceDigest, rowNonce }) {
+  return {
+    domain: { name: 'Chit402 Dispute', version: '1', chainId: 8453 },
+    types: {
+      BuyerDispute: [
+        { name: 'schema', type: 'string' },
+        { name: 'receipt_ref', type: 'bytes32' },
+        { name: 'chain_id', type: 'uint256' },
+        { name: 'tx_hash', type: 'bytes32' },
+        { name: 'log_index', type: 'uint256' },
+        { name: 'points_to', type: 'bytes32' },
+        { name: 'reason', type: 'string' },
+        { name: 'evidence_digest', type: 'bytes32' },
+        { name: 'row_nonce', type: 'bytes32' },
+      ],
+    },
+    primaryType: 'BuyerDispute',
+    message: {
+      schema: 'chit402.buyer_dispute.v1',
+      receipt_ref: `0x${receiptRef}`,
+      chain_id: 8453,
+      tx_hash: paymentRef.tx_hash,
+      log_index: paymentRef.log_index,
+      points_to: `0x${pointsTo}`,
+      reason,
+      evidence_digest: evidenceDigest ? `0x${evidenceDigest}` : `0x${'00'.repeat(32)}`,
+      row_nonce: `0x${rowNonce}`,
+    },
+  };
+}
+
+export function approveBody({ receiptRef, receiptJws, paymentRef, receivedDigest, windowS, signedAt, rowNonce, buyerSig }) {
+  return {
+    outcome: 'accept',
+    receipt_ref: receiptRef,
+    receipt_jws: receiptJws,
+    payment_ref: paymentRef,
+    received_digest: receivedDigest,
+    window_s: windowS,
+    signed_at: signedAt,
+    row_nonce: rowNonce,
+    buyer_sig: buyerSig,
+  };
+}
+
+export function flagBody({ receiptRef, receiptJws, paymentRef, pointsTo, reason, evidenceDigest, rowNonce, buyerSig }) {
+  return {
+    receipt_ref: receiptRef,
+    receipt_jws: receiptJws,
+    payment_ref: paymentRef,
+    points_to: pointsTo,
+    reason,
+    evidence_digest: evidenceDigest,
+    row_nonce: rowNonce,
+    buyer_sig: buyerSig,
+  };
+}
+
+export function pointsToForFlag(receiptRow, acceptanceView, receiptRef) {
+  const related = acceptanceRowsForReceipt(acceptanceView?.acceptance_rows, receiptRow);
+  const acceptance = related.find((row) => row.schema === 'chit402.buyer_acceptance.v1');
+  const digest = acceptance ? rowDigest(acceptance) : '';
+  return digest || receiptRef;
+}
+
+export function downloadJsonFile(payload, filename) {
+  const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}

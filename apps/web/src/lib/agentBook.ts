@@ -137,6 +137,15 @@ export interface BookEntry {
   inflow_corrections?: BookInflowCorrection[];
   recorded_by?: 'settle';
   arrival_status?: string;
+  refund_status?: string;
+  linked_refund_id?: string;
+  refund?: {
+    refund_status?: string;
+    amount?: string | null;
+    payer?: string | null;
+    payment_ref?: string | null;
+    reason?: string;
+  };
 }
 
 export interface IntentGroup {
