@@ -141,7 +141,7 @@ async function acceptanceRow(patch = {}) {
       authorizer: (patch.authorizer || buyer.address).toLowerCase(),
       nonce: AUTH_NONCE,
     },
-    finalized_block: { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 },
+    finalized_block: patch.finalized_block || { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 },
     payment_block: paymentBlock(),
     outcome: 'accept',
     received_digest: fields.received_digest,
@@ -1455,6 +1455,114 @@ test('online object trigger recorded at issuance still verifies after later bloc
   assertInvalid(hashGot, 'claimed_state_mismatch');
 });
 
+test('online object trigger from a carried row uses that row finalized block', async () => {
+  const row = await acceptanceRow({
+    finalized_block: { number: 50, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 },
+  });
+  const packet = sealPacket({
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: {
+      kind: 'acceptance',
+      row_digest: engine.rowDigestOf(row),
+      block_number: 50,
+      block_hash: FINAL_HASH,
+    },
+    clock: { source: 'packet_clock', timestamp: PAYMENT_TS + 400, number: 60, hash: `0x${'88'.repeat(32)}` },
+  });
+  const live = { number: 70, hash: `0x${'77'.repeat(32)}`, timestamp: PAYMENT_TS + 500 };
+  const paid = { number: 40, hash: BLOCK_HASH, timestamp: PAYMENT_TS };
+  const reader = async (req) => {
+    if (req?.head_only) return { finalized: live };
+    return livePaymentSnapshot({
+      payment_block: paid,
+      receipt: { status: '0x1', blockHash: BLOCK_HASH, blockNumber: '0x28' },
+      finalized: live,
+    });
+  };
+  const got = await verifyPacket(packet, { offline: false, reader });
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'accepted');
+  assert.equal(got.release_hint, 'release_to_seller');
+  assert.equal(got.trigger.kind, 'acceptance');
+  assert.equal(got.trigger.block_number, 50);
+  assert.equal(got.trigger.block_hash, FINAL_HASH);
+
+  const tampered = sealPacket({
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: {
+      kind: 'acceptance',
+      row_digest: engine.rowDigestOf(row),
+      block_number: 60,
+      block_hash: FINAL_HASH,
+    },
+    clock: { source: 'packet_clock', timestamp: PAYMENT_TS + 400, number: 60, hash: `0x${'88'.repeat(32)}` },
+  });
+  assertInvalid(await verifyPacket(tampered, { offline: false, reader }), 'claimed_state_mismatch');
+});
+
+test('online timeout binds payment lookup to the receipt payment.ref', async () => {
+  const receipt = receiptBundle({
+    offer_window_s: 10,
+    payment: { ref: `base:${TX}`, log_index: 3 },
+  });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: { source: 'packet_clock', timestamp: PAYMENT_TS + 10, number: 100, hash: FINAL_HASH },
+    offer_window_s: 10,
+  }, receipt);
+  const live = { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: PAYMENT_TS + 10 };
+  const paymentReads = [];
+  const got = await verifyPacket(packet, {
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live };
+      paymentReads.push(req);
+      return livePaymentSnapshot({
+        payment_block: { number: 100, hash: BLOCK_HASH, timestamp: PAYMENT_TS },
+        finalized: live,
+      });
+    },
+  });
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'timed_out_released');
+  assert.equal(got.release_hint, 'release_to_seller');
+  assert.equal(paymentReads.length > 0, true);
+  assert.equal(paymentReads[0].tx_hash, TX);
+  assert.equal(paymentReads[0].log_index, 3);
+
+  const foreign = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: { source: 'packet_clock', timestamp: PAYMENT_TS + 10, number: 100, hash: FINAL_HASH },
+    payment_ref: { chain_id: 8453, tx_hash: `0x${'ee'.repeat(32)}`, log_index: 3 },
+    offer_window_s: 10,
+  }, receipt);
+  const foreignGot = await verifyPacket(foreign, {
+    offline: false,
+    payment_block: { number: 100, hash: BLOCK_HASH, timestamp: PAYMENT_TS },
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live };
+      return livePaymentSnapshot({
+        payment_block: { number: 100, hash: BLOCK_HASH, timestamp: PAYMENT_TS },
+        finalized: live,
+      });
+    },
+  });
+  assert.equal(foreignGot.exit_code, 1, JSON.stringify(foreignGot));
+  assert.equal(foreignGot.result, 'invalid');
+  assert.equal(foreignGot.reason, 'payment_ref_mismatch');
+  assert.equal(foreignGot.release_hint, 'none');
+});
+
 test('online packet clock past the live head is clock_not_finalized even when claimed state matches', async () => {
   const receipt = receiptBundle({ offer_window_s: 10 });
   const live = { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: 1010 };
@@ -1490,6 +1598,20 @@ test('online packet clock past the live head is clock_not_finalized even when cl
   assert.equal(numberGot.result, 'invalid');
   assert.equal(numberGot.reason, 'clock_not_finalized');
   assert.equal(numberGot.release_hint, 'none');
+
+  const lateTrigger = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: { kind: 'none', block_number: 106, block_hash: live.hash },
+    clock: { source: 'packet_clock', timestamp: 1010, number: 105, hash: live.hash },
+    offer_window_s: 10,
+  }, receipt);
+  const triggerGot = await verifyPacket(lateTrigger, { offline: false, reader });
+  assert.equal(triggerGot.exit_code, 1, JSON.stringify(triggerGot));
+  assert.equal(triggerGot.result, 'invalid');
+  assert.equal(triggerGot.reason, 'clock_not_finalized');
+  assert.equal(triggerGot.release_hint, 'none');
 });
 
 test('cross-receipt carried row is receipt_ref_mismatch when claimed state otherwise matches', async () => {
@@ -1506,6 +1628,18 @@ test('cross-receipt carried row is receipt_ref_mismatch when claimed state other
   assert.equal(got.result, 'invalid');
   assert.equal(got.reason, 'receipt_ref_mismatch');
   assert.equal(got.release_hint, 'none');
+
+  const unaccepted = sealPacket({
+    rows: [foreign],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+  const unacceptedGot = await verifyPacket(unaccepted);
+  assert.equal(unacceptedGot.exit_code, 1, JSON.stringify(unacceptedGot));
+  assert.equal(unacceptedGot.result, 'invalid');
+  assert.equal(unacceptedGot.reason, 'receipt_ref_mismatch');
+  assert.equal(unacceptedGot.release_hint, 'none');
 });
 
 test('public-shell receipts bind the carried public_attestation JWS', async () => {

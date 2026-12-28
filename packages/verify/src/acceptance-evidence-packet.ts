@@ -16,7 +16,9 @@ import {
   TIMEOUT_LABEL,
   canonicalHex32,
   canonicalJson,
+  canonicalLogIndex,
   canonicalPaymentRef,
+  canonicalTxHash,
   evaluateBuyerAcceptance,
   offerWindowFromReceipt,
   receiptRefFromJws,
@@ -36,6 +38,7 @@ import {
   type Es256Jwk,
 } from './jws.js';
 import { isOffline, withOffline } from './offline.js';
+import { parseBasePaymentRef } from './base-payer.js';
 import { decodeJwsPayload } from './payer.js';
 import { prepareExternalText } from './v13/json-keys.js';
 import {
@@ -595,6 +598,10 @@ function hashText(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
+function clockBoundTrigger(kind: string | null | undefined): boolean {
+  return kind === 'timeout' || kind === 'none';
+}
+
 function claimedMismatch(
   packet: Record<string, unknown>,
   derived: DerivedPacket,
@@ -616,7 +623,10 @@ function claimedMismatch(
         const claimedNumber = safeInt(packet.trigger.block_number);
         if (online) {
           if (claimedNumber == null || claimedNumber > online.live.number) return 'claimed_state_mismatch';
-          if (claimedNumber !== online.issuance.block_number) return 'claimed_state_mismatch';
+          const expectedNumber = clockBoundTrigger(derived.trigger.kind)
+            ? online.issuance.block_number
+            : derived.trigger.block_number;
+          if (claimedNumber !== expectedNumber) return 'claimed_state_mismatch';
         } else if (claimedNumber !== derived.trigger.block_number) {
           return 'claimed_state_mismatch';
         }
@@ -624,8 +634,12 @@ function claimedMismatch(
       if (packet.trigger.block_hash != null) {
         const claimedHash = hashText(packet.trigger.block_hash);
         if (online) {
-          const issuanceHash = hashText(online.issuance.block_hash);
-          if (!claimedHash || claimedHash !== issuanceHash) return 'claimed_state_mismatch';
+          const expectedHash = hashText(
+            clockBoundTrigger(derived.trigger.kind)
+              ? online.issuance.block_hash
+              : derived.trigger.block_hash,
+          );
+          if (!claimedHash || claimedHash !== expectedHash) return 'claimed_state_mismatch';
         } else {
           const derivedHash = hashText(derived.trigger.block_hash);
           if (!claimedHash || claimedHash !== derivedHash) return 'claimed_state_mismatch';
@@ -641,25 +655,64 @@ function paymentRefOf(rows: Record<string, unknown>[]): AcceptancePaymentRef | n
   return found ? canonicalPaymentRef(found) : null;
 }
 
-function paymentRefFromPacketOrReceipt(
-  packet: Record<string, unknown>,
-  receiptClaims: Record<string, unknown> | null,
-): AcceptancePaymentRef | null {
-  const fromPacket = canonicalPaymentRef(packet.payment_ref);
-  if (fromPacket) return fromPacket;
+function receiptPaymentTxHash(receiptClaims: Record<string, unknown> | null): string | null {
+  if (!receiptClaims) return null;
+  const fromClaims = canonicalPaymentRef(receiptClaims.payment_ref);
+  if (fromClaims) return fromClaims.tx_hash;
+  const fromTx = canonicalTxHash(receiptClaims.payment_tx_hash);
+  if (fromTx) return fromTx;
+  const payment = isPlainObject(receiptClaims.payment) ? receiptClaims.payment : null;
+  if (payment && typeof payment.ref === 'string') {
+    const parsed = parseBasePaymentRef(payment.ref);
+    if (parsed) return canonicalTxHash(parsed.txHash);
+  }
+  return null;
+}
+
+function paymentRefFromReceipt(receiptClaims: Record<string, unknown> | null): AcceptancePaymentRef | null {
   if (!receiptClaims) return null;
   const fromClaims = canonicalPaymentRef(receiptClaims.payment_ref);
   if (fromClaims) return fromClaims;
-  const txHash = typeof receiptClaims.payment_tx_hash === 'string' ? receiptClaims.payment_tx_hash : null;
-  const logIndex = receiptClaims.payment_log_index ?? receiptClaims.log_index;
+  const payment = isPlainObject(receiptClaims.payment) ? receiptClaims.payment : null;
+  const txHash = receiptPaymentTxHash(receiptClaims);
+  const logIndex = canonicalLogIndex(
+    receiptClaims.payment_log_index
+      ?? receiptClaims.log_index
+      ?? payment?.log_index,
+  );
   if (txHash && logIndex != null) {
     return canonicalPaymentRef({
-      chain_id: receiptClaims.chain_id ?? 8453,
+      chain_id: receiptClaims.chain_id ?? payment?.chain_id ?? 8453,
       tx_hash: txHash,
       log_index: logIndex,
     });
   }
   return null;
+}
+
+function resolvePaymentRef(
+  rows: Record<string, unknown>[],
+  packet: Record<string, unknown>,
+  receiptClaims: Record<string, unknown> | null,
+): { ref: AcceptancePaymentRef | null; mismatch: boolean } {
+  const fromRows = paymentRefOf(rows);
+  const fromPacket = canonicalPaymentRef(packet.payment_ref);
+  const fromReceipt = paymentRefFromReceipt(receiptClaims);
+  const receiptTx = receiptPaymentTxHash(receiptClaims);
+  if (receiptTx) {
+    if (fromRows && fromRows.tx_hash !== receiptTx) return { ref: null, mismatch: true };
+    if (fromPacket && fromPacket.tx_hash !== receiptTx) return { ref: null, mismatch: true };
+    if (fromReceipt && fromReceipt.tx_hash !== receiptTx) return { ref: null, mismatch: true };
+  }
+  if (fromRows && fromPacket
+    && (fromRows.tx_hash !== fromPacket.tx_hash || fromRows.log_index !== fromPacket.log_index)) {
+    return { ref: null, mismatch: true };
+  }
+  if (fromRows && fromReceipt
+    && (fromRows.tx_hash !== fromReceipt.tx_hash || fromRows.log_index !== fromReceipt.log_index)) {
+    return { ref: null, mismatch: true };
+  }
+  return { ref: fromRows || fromReceipt || fromPacket, mismatch: false };
 }
 
 function packetClockPastHead(
@@ -760,7 +813,17 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
   const offline = input.offline === true || isOffline();
   let paymentBlock = paymentBlockOf(document, input, rows);
   const offerWindow = offerWindowOf(input, receiptClaims);
-  const paymentRef = paymentRefOf(rows) || paymentRefFromPacketOrReceipt(document, receiptClaims);
+  const paymentBind = resolvePaymentRef(rows, document, receiptClaims);
+  if (paymentBind.mismatch) {
+    return failReport(1, 'payment_ref_mismatch', {
+      schema,
+      receipt_ref: claimedRef,
+      row_count: rows.length,
+      packet_digest: digest,
+      clock: clockNamed.clock,
+    });
+  }
+  const paymentRef = paymentBind.ref;
   const issuanceClock = clockNamed.clock;
   let liveHead: { number: number; hash: string; timestamp: number } | null = null;
 
