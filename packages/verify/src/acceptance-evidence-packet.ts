@@ -16,6 +16,7 @@ import {
   TIMEOUT_LABEL,
   canonicalHex32,
   canonicalJson,
+  canonicalPaymentRef,
   evaluateBuyerAcceptance,
   offerWindowFromReceipt,
   receiptRefFromJws,
@@ -590,7 +591,15 @@ export function deriveAcceptancePacketState(
   };
 }
 
-function claimedMismatch(packet: Record<string, unknown>, derived: DerivedPacket): string | null {
+function hashText(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function claimedMismatch(
+  packet: Record<string, unknown>,
+  derived: DerivedPacket,
+  online?: { issuance: PacketClock; live: { number: number; hash: string; timestamp: number } } | null,
+): string | null {
   if (packet.derived_state != null && packet.derived_state !== derived.derived_state) return 'claimed_state_mismatch';
   if (packet.release_hint != null && packet.release_hint !== derived.release_hint) return 'claimed_state_mismatch';
   if (packet.trigger != null) {
@@ -605,16 +614,22 @@ function claimedMismatch(packet: Record<string, unknown>, derived: DerivedPacket
       }
       if (packet.trigger.block_number != null) {
         const claimedNumber = safeInt(packet.trigger.block_number);
-        if (claimedNumber !== derived.trigger.block_number) return 'claimed_state_mismatch';
+        if (online) {
+          if (claimedNumber == null || claimedNumber > online.live.number) return 'claimed_state_mismatch';
+          if (claimedNumber !== online.issuance.block_number) return 'claimed_state_mismatch';
+        } else if (claimedNumber !== derived.trigger.block_number) {
+          return 'claimed_state_mismatch';
+        }
       }
       if (packet.trigger.block_hash != null) {
-        const claimedHash = typeof packet.trigger.block_hash === 'string'
-          ? packet.trigger.block_hash.trim().toLowerCase()
-          : '';
-        const derivedHash = typeof derived.trigger.block_hash === 'string'
-          ? derived.trigger.block_hash.trim().toLowerCase()
-          : '';
-        if (!claimedHash || claimedHash !== derivedHash) return 'claimed_state_mismatch';
+        const claimedHash = hashText(packet.trigger.block_hash);
+        if (online) {
+          const issuanceHash = hashText(online.issuance.block_hash);
+          if (!claimedHash || claimedHash !== issuanceHash) return 'claimed_state_mismatch';
+        } else {
+          const derivedHash = hashText(derived.trigger.block_hash);
+          if (!claimedHash || claimedHash !== derivedHash) return 'claimed_state_mismatch';
+        }
       }
     }
   }
@@ -623,7 +638,28 @@ function claimedMismatch(packet: Record<string, unknown>, derived: DerivedPacket
 
 function paymentRefOf(rows: Record<string, unknown>[]): AcceptancePaymentRef | null {
   const found = rows.map((row) => row.payment_ref).find(isPlainObject);
-  return found ? found as unknown as AcceptancePaymentRef : null;
+  return found ? canonicalPaymentRef(found) : null;
+}
+
+function paymentRefFromPacketOrReceipt(
+  packet: Record<string, unknown>,
+  receiptClaims: Record<string, unknown> | null,
+): AcceptancePaymentRef | null {
+  const fromPacket = canonicalPaymentRef(packet.payment_ref);
+  if (fromPacket) return fromPacket;
+  if (!receiptClaims) return null;
+  const fromClaims = canonicalPaymentRef(receiptClaims.payment_ref);
+  if (fromClaims) return fromClaims;
+  const txHash = typeof receiptClaims.payment_tx_hash === 'string' ? receiptClaims.payment_tx_hash : null;
+  const logIndex = receiptClaims.payment_log_index ?? receiptClaims.log_index;
+  if (txHash && logIndex != null) {
+    return canonicalPaymentRef({
+      chain_id: receiptClaims.chain_id ?? 8453,
+      tx_hash: txHash,
+      log_index: logIndex,
+    });
+  }
+  return null;
 }
 
 function packetClockPastHead(
@@ -631,11 +667,16 @@ function packetClockPastHead(
   live: { number: number; hash: string; timestamp: number },
 ): boolean {
   const clock = isPlainObject(packet.clock) ? packet.clock : null;
-  if (!clock) return false;
-  const timestamp = safeInt(clock.timestamp);
-  const number = safeInt(clock.number ?? clock.block_number);
-  if (timestamp != null && timestamp > live.timestamp) return true;
-  if (number != null && number > live.number) return true;
+  if (clock) {
+    const timestamp = safeInt(clock.timestamp);
+    const number = safeInt(clock.number ?? clock.block_number);
+    if (timestamp != null && timestamp > live.timestamp) return true;
+    if (number != null && number > live.number) return true;
+  }
+  if (isPlainObject(packet.trigger)) {
+    const triggerNumber = safeInt(packet.trigger.block_number);
+    if (triggerNumber != null && triggerNumber > live.number) return true;
+  }
   return false;
 }
 
@@ -719,7 +760,9 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
   const offline = input.offline === true || isOffline();
   let paymentBlock = paymentBlockOf(document, input, rows);
   const offerWindow = offerWindowOf(input, receiptClaims);
-  const paymentRef = paymentRefOf(rows);
+  const paymentRef = paymentRefOf(rows) || paymentRefFromPacketOrReceipt(document, receiptClaims);
+  const issuanceClock = clockNamed.clock;
+  let liveHead: { number: number; hash: string; timestamp: number } | null = null;
 
   if (!offline) {
     const head = await readFinalizedHead({ reader: input.reader, rpcUrl: input.rpcUrl });
@@ -733,6 +776,7 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
       });
     }
     const live = head.finalized_block;
+    liveHead = live;
     if (packetClockPastHead(document, live)) {
       return failReport(1, 'clock_not_finalized', {
         schema,
@@ -768,6 +812,8 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
         });
       }
       paymentBlock = livePay.payment_block;
+    } else if (input.payment_block) {
+      paymentBlock = input.payment_block;
     } else {
       paymentBlock = null;
     }
@@ -867,7 +913,11 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
     }
   }
 
-  const mismatch = claimedMismatch(document, derived);
+  const mismatch = claimedMismatch(
+    document,
+    derived,
+    !offline && liveHead ? { issuance: issuanceClock, live: liveHead } : null,
+  );
   if (mismatch) {
     return failReport(1, mismatch, {
       schema,

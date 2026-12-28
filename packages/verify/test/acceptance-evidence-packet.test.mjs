@@ -1314,6 +1314,200 @@ test('CLI packet flags, missing value, and human printWithPacket keep the receip
   assert.notEqual(invalidWithUnknown.status, 2);
 });
 
+function livePaymentSnapshot(overrides = {}) {
+  return {
+    found: true,
+    extracted: {
+      authorizationKey: {
+        chainId: 8453,
+        token: USDC,
+        authorizer: buyer.address.toLowerCase(),
+        nonce: AUTH_NONCE,
+      },
+      amount: '2000',
+      log_index: 3,
+      payer: buyer.address.toLowerCase(),
+      payee: PAYEE,
+      transfer: { token: USDC, from: buyer.address.toLowerCase(), to: PAYEE, amount: '2000', log_index: 3 },
+    },
+    amount: '2000',
+    payee: PAYEE,
+    transfer: { token: USDC, from: buyer.address.toLowerCase(), to: PAYEE, amount: '2000', log_index: 3 },
+    code: '0x',
+    status: 1,
+    receipt: { status: '0x1', blockHash: BLOCK_HASH, blockNumber: '0x64' },
+    payment_block: paymentBlock(),
+    finalized: { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 },
+    ...overrides,
+  };
+}
+
+test('online silence timeout verifies with caller payment_block or chain payment_ref', async () => {
+  const receipt = receiptBundle({ offer_window_s: 10 });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: { source: 'packet_clock', timestamp: 1010, number: 100, hash: FINAL_HASH },
+    payment_block: { number: 10, hash: BLOCK_HASH, timestamp: 1 },
+    offer_window_s: 10,
+  }, receipt);
+  const callerGot = await verifyPacket(packet, {
+    offline: false,
+    payment_block: { number: 100, hash: BLOCK_HASH, timestamp: 1000 },
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: 1010 } };
+      return { rpc_error: true };
+    },
+  });
+  assert.equal(callerGot.exit_code, 0, JSON.stringify(callerGot));
+  assert.equal(callerGot.derived_state, 'timed_out_released');
+  assert.equal(callerGot.release_hint, 'release_to_seller');
+  assert.equal(callerGot.trigger.kind, 'timeout');
+  assert.equal(callerGot.clock.source, 'live_finalized_head');
+  assert.equal(callerGot.clock.block_number, 105);
+
+  const withRef = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: { source: 'packet_clock', timestamp: 1010, number: 100, hash: FINAL_HASH },
+    payment_block: { number: 10, hash: BLOCK_HASH, timestamp: 1 },
+    payment_ref: paymentRef(),
+    offer_window_s: 10,
+  }, receipt);
+  const chainGot = await verifyPacket(withRef, {
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: PAYMENT_TS + 10 } };
+      return livePaymentSnapshot({
+        payment_block: { number: 100, hash: BLOCK_HASH, timestamp: PAYMENT_TS },
+        finalized: { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: PAYMENT_TS + 10 },
+      });
+    },
+  });
+  assert.equal(chainGot.exit_code, 0, JSON.stringify(chainGot));
+  assert.equal(chainGot.derived_state, 'timed_out_released');
+  assert.equal(chainGot.release_hint, 'release_to_seller');
+  assert.equal(chainGot.trigger.kind, 'timeout');
+});
+
+test('online object trigger recorded at issuance still verifies after later blocks finalize', async () => {
+  const receipt = receiptBundle({ offer_window_s: 10 });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: { kind: 'timeout', block_number: 100, block_hash: FINAL_HASH },
+    clock: { source: 'packet_clock', timestamp: 1010, number: 100, hash: FINAL_HASH },
+    offer_window_s: 10,
+  }, receipt);
+  const live = { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: 1010 };
+  const got = await verifyPacket(packet, {
+    offline: false,
+    payment_block: { number: 90, hash: BLOCK_HASH, timestamp: 1000 },
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live };
+      return { rpc_error: true };
+    },
+  });
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'timed_out_released');
+  assert.equal(got.release_hint, 'release_to_seller');
+  assert.equal(got.trigger.kind, 'timeout');
+
+  const tamperedNumber = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: { kind: 'timeout', block_number: 99, block_hash: FINAL_HASH },
+    clock: { source: 'packet_clock', timestamp: 1010, number: 100, hash: FINAL_HASH },
+    offer_window_s: 10,
+  }, receipt);
+  const numberGot = await verifyPacket(tamperedNumber, {
+    offline: false,
+    payment_block: { number: 90, hash: BLOCK_HASH, timestamp: 1000 },
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live };
+      return { rpc_error: true };
+    },
+  });
+  assertInvalid(numberGot, 'claimed_state_mismatch');
+
+  const tamperedHash = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: { kind: 'timeout', block_number: 100, block_hash: `0x${'99'.repeat(32)}` },
+    clock: { source: 'packet_clock', timestamp: 1010, number: 100, hash: FINAL_HASH },
+    offer_window_s: 10,
+  }, receipt);
+  const hashGot = await verifyPacket(tamperedHash, {
+    offline: false,
+    payment_block: { number: 90, hash: BLOCK_HASH, timestamp: 1000 },
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: live };
+      return { rpc_error: true };
+    },
+  });
+  assertInvalid(hashGot, 'claimed_state_mismatch');
+});
+
+test('online packet clock past the live head is clock_not_finalized even when claimed state matches', async () => {
+  const receipt = receiptBundle({ offer_window_s: 10 });
+  const live = { number: 105, hash: `0x${'77'.repeat(32)}`, timestamp: 1010 };
+  const reader = async (req) => {
+    if (req?.head_only) return { finalized: live };
+    return { rpc_error: true };
+  };
+
+  const lateTs = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    clock: { source: 'packet_clock', timestamp: 1011, number: 105, hash: live.hash },
+    offer_window_s: 10,
+  }, receipt);
+  const tsGot = await verifyPacket(lateTs, { offline: false, reader });
+  assert.equal(tsGot.exit_code, 1, JSON.stringify(tsGot));
+  assert.equal(tsGot.result, 'invalid');
+  assert.equal(tsGot.reason, 'clock_not_finalized');
+  assert.equal(tsGot.release_hint, 'none');
+
+  const lateNumber = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    clock: { source: 'packet_clock', timestamp: 1010, number: 106, hash: live.hash },
+    offer_window_s: 10,
+  }, receipt);
+  const numberGot = await verifyPacket(lateNumber, { offline: false, reader });
+  assert.equal(numberGot.exit_code, 1, JSON.stringify(numberGot));
+  assert.equal(numberGot.result, 'invalid');
+  assert.equal(numberGot.reason, 'clock_not_finalized');
+  assert.equal(numberGot.release_hint, 'none');
+});
+
+test('cross-receipt carried row is receipt_ref_mismatch when claimed state otherwise matches', async () => {
+  const other = receiptBundle({ offer_window_s: WINDOW_S, task_id: 'foreign-receipt' });
+  const foreign = await acceptanceRow({ receipt_ref: other.ref });
+  const packet = sealPacket({
+    rows: [foreign],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+  });
+  const got = await verifyPacket(packet);
+  assert.equal(got.exit_code, 1, JSON.stringify(got));
+  assert.equal(got.result, 'invalid');
+  assert.equal(got.reason, 'receipt_ref_mismatch');
+  assert.equal(got.release_hint, 'none');
+});
+
 test('public-shell receipts bind the carried public_attestation JWS', async () => {
   const shellJws = publicShell.public_attestation.jws;
   const shellRef = createHash('sha256').update(shellJws).digest('hex');
