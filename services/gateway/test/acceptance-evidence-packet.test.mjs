@@ -78,6 +78,31 @@ function requestSignal() {
   return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 }
 
+function callNoThrow(fn) {
+  try {
+    return fn();
+  } catch (err) {
+    assert.fail(`unexpected throw: ${err.message}`);
+  }
+}
+
+async function callNoThrowAsync(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    assert.fail(`unexpected throw: ${err.message}`);
+  }
+}
+
+function signReceiptClaims(claims) {
+  initIssuerKey();
+  return signJws(claims, { typ: 'chit402-receipt+jwt' }).jws;
+}
+
+function builderOpts() {
+  return { env: process.env, ledgerDir: process.env.AGENTS_DIR };
+}
+
 async function getJson(url, headers = {}) {
   return json(await fetch(url, { headers, signal: requestSignal() }));
 }
@@ -1310,4 +1335,651 @@ test('owned receipt lookup falls back across snapshot and task signature fields'
     intent: { paymentRef: `base:${broken.tx}` },
     meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
   });
+});
+
+test('plain object, window, block, and timestamp guards reject bad shapes', () => {
+  const receiptRef = 'aa'.repeat(32);
+  const ctx = clockCtx({ receipt_ref: receiptRef });
+
+  for (const finalized_block of [null, [], 'x', 5]) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receiptRef,
+      received_at: '2023-11-14T22:13:25.000Z',
+      finalized_block,
+      row_digest: digestOf('a'),
+    }], ctx));
+    assert.strictEqual(derived.derived_state, 'accepted');
+    assert.strictEqual(derived.trigger.block_number, ctx.clock.block_number);
+    assert.strictEqual(derived.trigger.block_hash, ctx.clock.block_hash);
+  }
+
+  for (const payment_block of [null, [], 'x', 5]) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+      ...ctx,
+      payment_block,
+      offer_window_s: 90,
+      clock: { ...ctx.clock, timestamp: PAYMENT_TS + 10_000 },
+    }));
+    assert.strictEqual(derived.derived_state, 'unaccepted');
+    assert.strictEqual(derived.release_hint, 'none');
+    assert.strictEqual(derived.trigger.kind, 'none');
+  }
+
+  const zeroWindow = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+    ...ctx,
+    offer_window_s: '0',
+    clock: { ...ctx.clock, timestamp: PAYMENT_TS },
+  }));
+  assert.strictEqual(zeroWindow.derived_state, 'timed_out_released');
+
+  const ten = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+    ...ctx,
+    offer_window_s: '10',
+    clock: { ...ctx.clock, timestamp: PAYMENT_TS + 10 },
+  }));
+  assert.strictEqual(ten.derived_state, 'timed_out_released');
+  const tenEarly = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+    ...ctx,
+    offer_window_s: '10',
+    clock: { ...ctx.clock, timestamp: PAYMENT_TS + 9 },
+  }));
+  assert.strictEqual(tenEarly.derived_state, 'unaccepted');
+
+  const ninetyNine = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+    ...ctx,
+    offer_window_s: '99',
+    clock: { ...ctx.clock, timestamp: PAYMENT_TS + 99 },
+  }));
+  assert.strictEqual(ninetyNine.derived_state, 'timed_out_released');
+
+  for (const offer_window_s of ['', null, {}]) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([], {
+      ...ctx,
+      offer_window_s,
+      clock: { ...ctx.clock, timestamp: PAYMENT_TS + 10_000 },
+    }));
+    assert.strictEqual(derived.derived_state, 'unaccepted');
+    assert.strictEqual(derived.release_hint, 'none');
+  }
+
+  for (const number of [0, 10, '0', '10', '19', '99']) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receiptRef,
+      received_at: '2023-11-14T22:13:25.000Z',
+      finalized_block: { number, hash: FINAL_HASH },
+      row_digest: digestOf('b'),
+    }], ctx));
+    assert.strictEqual(derived.trigger.block_number, Number(number));
+    assert.strictEqual(derived.trigger.block_hash, FINAL_HASH);
+  }
+
+  for (const number of [-1, {}, true]) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receiptRef,
+      received_at: '2023-11-14T22:13:25.000Z',
+      finalized_block: { number, hash: FINAL_HASH },
+      row_digest: digestOf('c'),
+    }], ctx));
+    assert.strictEqual(derived.trigger.block_number, null);
+  }
+});
+
+test('journal timestamps, buyer signatures, and resolution matching stay exact', async () => {
+  const receiptRef = 'aa'.repeat(32);
+  const disputeDigest = digestOf('2');
+  const dispute = {
+    schema: engine.DISPUTE_SCHEMA,
+    receipt_ref: receiptRef,
+    points_to: digestOf('1'),
+    received_at: '2023-11-14T22:13:22.000Z',
+    row_digest: disputeDigest,
+    finalized_block: { number: 121, hash: FINAL_HASH },
+  };
+
+  for (const buyer_sig of [123, '']) {
+    const derived = callNoThrow(() => packetApi.deriveAcceptancePacketState([
+      dispute,
+      {
+        schema: engine.RESOLUTION_SCHEMA,
+        points_to: disputeDigest,
+        resolution: 'upheld',
+        buyer_sig,
+        received_at: '2023-11-14T22:13:23.000Z',
+        row_digest: digestOf('3'),
+        finalized_block: { number: 122, hash: FINAL_HASH },
+      },
+    ], clockCtx({ receipt_ref: receiptRef })));
+    assert.strictEqual(derived.derived_state, 'disputed');
+    assert.strictEqual(derived.release_hint, 'frozen');
+  }
+
+  const oneChar = callNoThrow(() => packetApi.deriveAcceptancePacketState([
+    dispute,
+    {
+      schema: engine.RESOLUTION_SCHEMA,
+      points_to: disputeDigest,
+      resolution: 'upheld',
+      buyer_sig: 'a',
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: digestOf('3'),
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+  ], clockCtx({ receipt_ref: receiptRef })));
+  assert.strictEqual(oneChar.derived_state, 'reversed');
+  assert.strictEqual(oneChar.release_hint, 'refund_to_buyer');
+  assert.strictEqual(oneChar.trigger.kind, 'dispute_resolution');
+
+  const wrongSchema = callNoThrow(() => packetApi.deriveAcceptancePacketState([
+    dispute,
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: receiptRef,
+      points_to: disputeDigest,
+      resolution: 'upheld',
+      buyer_sig: 'a',
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: digestOf('4'),
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+  ], clockCtx({ receipt_ref: receiptRef })));
+  assert.strictEqual(wrongSchema.derived_state, 'disputed');
+  assert.strictEqual(wrongSchema.release_hint, 'frozen');
+
+  enablePacket('1');
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receipt.receipt_ref,
+    payment_ref: receipt.payment_ref,
+    received_at: null,
+    row_digest: digestOf('d'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const missingAt = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: receipt.jws,
+    payment_ref: `base:${ids.tx}`,
+  }, builderOpts()));
+  assert.strictEqual(missingAt.ok, false);
+  assert.strictEqual(missingAt.status, 503);
+  assert.strictEqual(missingAt.error, 'unavailable');
+
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receipt.receipt_ref,
+    payment_ref: receipt.payment_ref,
+    row_digest: digestOf('e'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const absentAt = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: receipt.jws,
+    payment_ref: `base:${ids.tx}`,
+  }, builderOpts()));
+  assert.strictEqual(absentAt.status, 503);
+
+  for (const received_at of [123, '   ']) {
+    writeJournal(identity.agent_id, [{
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at,
+      row_digest: digestOf('f'),
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    }]);
+    const badAt = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+      receipt_jws: receipt.jws,
+      payment_ref: `base:${ids.tx}`,
+    }, builderOpts()));
+    assert.strictEqual(badAt.ok, false);
+    assert.strictEqual(badAt.status, 503);
+  }
+
+  const sameAt = '2023-11-14T22:13:25.000Z';
+  writeJournal(identity.agent_id, [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at: sameAt,
+      row_digest: digestOf('1'),
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      points_to: digestOf('1'),
+      received_at: sameAt,
+      row_digest: digestOf('2'),
+      finalized_block: { number: 121, hash: FINAL_HASH },
+    },
+  ]);
+  const equalAt = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: receipt.jws,
+    payment_ref: `base:${ids.tx}`,
+  }, builderOpts()));
+  assert.strictEqual(equalAt.ok, true, JSON.stringify(equalAt));
+  assert.strictEqual(equalAt.packet.derived_state, 'disputed');
+  assert.strictEqual(equalAt.packet.rows.length, 2);
+});
+
+test('timeout and row triggers copy exact block fields', () => {
+  const receiptRef = 'aa'.repeat(32);
+  const ctx = clockCtx({
+    receipt_ref: receiptRef,
+    clock: { timestamp: PAYMENT_TS + WINDOW_S, block_number: 120, block_hash: FINAL_HASH },
+  });
+  const timeout = callNoThrow(() => packetApi.deriveAcceptancePacketState([], ctx));
+  assert.strictEqual(timeout.derived_state, 'timed_out_released');
+  assert.strictEqual(timeout.trigger.kind, 'timeout');
+  assert.strictEqual(timeout.trigger.row_digest, null);
+  assert.strictEqual(timeout.trigger.block_number, ctx.clock.block_number);
+  assert.strictEqual(timeout.trigger.block_hash, ctx.clock.block_hash);
+
+  const rowHash = `0x${'ab'.repeat(32)}`;
+  const withBlock = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receiptRef,
+    received_at: '2023-11-14T22:13:25.000Z',
+    finalized_block: { number: 500, hash: rowHash },
+    row_digest: digestOf('a'),
+  }], clockCtx({ receipt_ref: receiptRef })));
+  assert.strictEqual(withBlock.trigger.kind, 'acceptance');
+  assert.strictEqual(withBlock.trigger.block_number, 500);
+  assert.strictEqual(withBlock.trigger.block_hash, rowHash);
+
+  const badHash = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receiptRef,
+    received_at: '2023-11-14T22:13:25.000Z',
+    finalized_block: { number: 500, hash: 123 },
+    row_digest: digestOf('a'),
+  }], clockCtx({ receipt_ref: receiptRef })));
+  assert.strictEqual(badHash.trigger.block_number, 500);
+  assert.strictEqual(badHash.trigger.block_hash, FINAL_HASH);
+
+  const missingBlock = callNoThrow(() => packetApi.deriveAcceptancePacketState([{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receiptRef,
+    received_at: '2023-11-14T22:13:25.000Z',
+    finalized_block: null,
+    row_digest: digestOf('a'),
+  }], clockCtx({ receipt_ref: receiptRef })));
+  assert.strictEqual(missingBlock.trigger.block_number, 120);
+  assert.strictEqual(missingBlock.trigger.block_hash, FINAL_HASH);
+});
+
+test('related rows keep linked resolution and reversal chains and drop the rest', async () => {
+  enablePacket('1');
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+  const otherRef = 'bb'.repeat(32);
+  const acceptDigest = digestOf('1');
+  const disputeDigest = digestOf('2');
+  const resolutionDigest = digestOf('3');
+  const reversalDigest = digestOf('4');
+  const secondReversal = digestOf('5');
+
+  writeJournal(identity.agent_id, [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at: '2023-11-14T22:13:21.000Z',
+      row_digest: acceptDigest,
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      points_to: acceptDigest,
+      received_at: '2023-11-14T22:13:22.000Z',
+      row_digest: disputeDigest,
+      finalized_block: { number: 121, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.RESOLUTION_SCHEMA,
+      points_to: disputeDigest,
+      resolution: 'rejected',
+      buyer_sig: 'a',
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: resolutionDigest,
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: resolutionDigest,
+      received_at: '2023-11-14T22:13:24.000Z',
+      row_digest: reversalDigest,
+      finalized_block: { number: 123, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: disputeDigest,
+      received_at: '2023-11-14T22:13:25.000Z',
+      row_digest: secondReversal,
+      finalized_block: { number: 124, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: secondReversal,
+      received_at: '2023-11-14T22:13:26.000Z',
+      row_digest: digestOf('f'),
+      finalized_block: { number: 125, hash: FINAL_HASH },
+    },
+  ]);
+  const linked = await callNoThrowAsync(() => getPacket(identity, { receipt_ref: receipt.receipt_ref }));
+  assert.strictEqual(linked.status, 200, linked.text);
+  assert.deepStrictEqual(
+    linked.body.rows.map((row) => row.row_digest),
+    [acceptDigest, disputeDigest, resolutionDigest, reversalDigest, secondReversal, digestOf('f')],
+  );
+
+  const foreignAccept = digestOf('6');
+  const foreignDispute = digestOf('7');
+  const foreignResolution = digestOf('8');
+  const pointedAtAccept = digestOf('9');
+  const pointedAtDispute = digestOf('a');
+  const missingTarget = digestOf('b');
+  const foreignChain = digestOf('c');
+  const unknown = digestOf('d');
+  writeJournal(identity.agent_id, [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at: '2023-11-14T22:13:21.000Z',
+      row_digest: acceptDigest,
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: otherRef,
+      received_at: '2023-11-14T22:13:22.000Z',
+      row_digest: foreignAccept,
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: otherRef,
+      points_to: foreignAccept,
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: foreignDispute,
+    },
+    {
+      schema: engine.RESOLUTION_SCHEMA,
+      points_to: foreignDispute,
+      resolution: 'rejected',
+      buyer_sig: 'a',
+      received_at: '2023-11-14T22:13:24.000Z',
+      row_digest: foreignResolution,
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: foreignAccept,
+      received_at: '2023-11-14T22:13:25.000Z',
+      row_digest: pointedAtAccept,
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: foreignDispute,
+      received_at: '2023-11-14T22:13:26.000Z',
+      row_digest: pointedAtDispute,
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: digestOf('e'),
+      received_at: '2023-11-14T22:13:27.000Z',
+      row_digest: missingTarget,
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: foreignResolution,
+      received_at: '2023-11-14T22:13:28.000Z',
+      row_digest: foreignChain,
+    },
+    {
+      schema: 'chit402.unknown_row.v1',
+      receipt_ref: receipt.receipt_ref,
+      received_at: '2023-11-14T22:13:29.000Z',
+      row_digest: unknown,
+    },
+  ]);
+  const filtered = await callNoThrowAsync(() => getPacket(identity, { receipt_ref: receipt.receipt_ref }));
+  assert.strictEqual(filtered.status, 200, filtered.text);
+  assert.deepStrictEqual(filtered.body.rows.map((row) => row.row_digest), [acceptDigest]);
+  for (const digest of [pointedAtAccept, pointedAtDispute, missingTarget, foreignChain, unknown, foreignAccept]) {
+    assert.strictEqual(filtered.body.rows.some((row) => row.row_digest === digest), false);
+  }
+});
+
+test('payment ref parsing and receipt payment fallbacks stay strict', async () => {
+  enablePacket('1');
+  const hash = `0x${'09abcdef'.repeat(8)}`;
+  const logIndex = 3;
+
+  async function builtPayment(claims, ledgerPaymentRef = null) {
+    return callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+      receipt_jws: signReceiptClaims(claims),
+      payment_ref: ledgerPaymentRef,
+    }, builderOpts()));
+  }
+
+  for (const ref of [null, 123, '', '   ']) {
+    const built = await builtPayment({
+      task_id: 'pay-bad',
+      payment: { ref, rail: 'usdc', amount: '2000', log_index: logIndex },
+      offer_window_s: WINDOW_S,
+    });
+    assert.strictEqual(built.ok, true, JSON.stringify(built));
+    assert.strictEqual(built.packet.payment_ref, null);
+  }
+
+  const bare = await builtPayment({
+    task_id: 'pay-bare',
+    payment: { ref: hash, rail: 'usdc', amount: '2000', log_index: logIndex },
+  });
+  assert.strictEqual(bare.ok, true, JSON.stringify(bare));
+  assert.strictEqual(bare.packet.payment_ref.tx_hash, hash);
+
+  for (const ref of [`1x${'0'.repeat(64)}`, `0x${'0'.repeat(65)}`, 'base:not-a-hash', 'eip155:8453:not-a-hash', `eip155:8453:1x${'0'.repeat(64)}`, `eip155:8453:0x${'0'.repeat(65)}`, 'not-a-hash']) {
+    const built = await builtPayment({
+      task_id: 'pay-reject',
+      payment: { ref, rail: 'usdc', amount: '2000', log_index: logIndex },
+    });
+    assert.strictEqual(built.ok, true, JSON.stringify(built));
+    assert.strictEqual(built.packet.payment_ref, null);
+  }
+
+  for (const ref of [`base:${hash}`, `eip155:8453:${hash}`]) {
+    const built = await builtPayment({
+      task_id: 'pay-prefix',
+      payment: { ref, rail: 'usdc', amount: '2000', log_index: logIndex },
+    });
+    assert.strictEqual(built.ok, true, JSON.stringify(built));
+    assert.strictEqual(built.packet.payment_ref.tx_hash, hash);
+  }
+
+  const canonical = { chain_id: 8453, tx_hash: hash, log_index: 4 };
+  const fromClaims = await builtPayment({
+    task_id: 'pay-canonical',
+    payment_ref: canonical,
+  });
+  assert.strictEqual(fromClaims.ok, true, JSON.stringify(fromClaims));
+  assert.deepStrictEqual(fromClaims.packet.payment_ref, canonical);
+
+  const fromLedger = await builtPayment({
+    task_id: 'pay-ledger',
+    payment_log_index: 3,
+  }, `base:${hash}`);
+  assert.strictEqual(fromLedger.ok, true, JSON.stringify(fromLedger));
+  assert.strictEqual(fromLedger.packet.payment_ref.tx_hash, hash);
+  assert.strictEqual(fromLedger.packet.payment_ref.log_index, 3);
+
+  const fromPayment = await builtPayment({
+    task_id: 'pay-object',
+    payment: { ref: hash, log_index: 2, chain_id: 8453 },
+  }, null);
+  assert.strictEqual(fromPayment.ok, true, JSON.stringify(fromPayment));
+  assert.strictEqual(fromPayment.packet.payment_ref.tx_hash, hash);
+  assert.strictEqual(fromPayment.packet.payment_ref.log_index, 2);
+  assert.strictEqual(fromPayment.packet.payment_ref.chain_id, 8453);
+
+  const fromLog = await builtPayment({
+    task_id: 'pay-log',
+    payment: { ref: hash },
+    log_index: 4,
+  });
+  assert.strictEqual(fromLog.ok, true, JSON.stringify(fromLog));
+  assert.strictEqual(fromLog.packet.payment_ref.log_index, 4);
+
+  for (const payment of [null, [], 'x', 5]) {
+    const built = await builtPayment({
+      task_id: 'pay-shape',
+      payment,
+      payment_log_index: 3,
+    }, `base:${hash}`);
+    assert.strictEqual(built.ok, true, JSON.stringify(built));
+    assert.strictEqual(built.packet.payment_ref.tx_hash, hash);
+    assert.strictEqual(built.packet.payment_ref.log_index, 3);
+  }
+
+  assert.strictEqual(callNoThrow(() => packetApi.canonicalAcceptancePacketDigest(null)), null);
+  assert.strictEqual(callNoThrow(() => packetApi.canonicalAcceptancePacketDigest([])), null);
+  assert.strictEqual(callNoThrow(() => packetApi.canonicalAcceptancePacketDigest('x')), null);
+
+  assert.deepStrictEqual(callNoThrow(() => parseAcceptancePacketQuery({ receipt_ref: [`0x${'ab'.repeat(32)}`] })), {
+    ok: false,
+    status: 400,
+    error: 'invalid_receipt_ref',
+  });
+  assert.deepStrictEqual(callNoThrow(() => parseAcceptancePacketQuery({ receipt_ref: 123 })), {
+    ok: false,
+    status: 400,
+    error: 'invalid_receipt_ref',
+  });
+});
+
+test('stored receipt checks and tx mismatches fail closed with exact 503', async () => {
+  enablePacket('1');
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+
+  for (const receipt_jws of ['', 'not-a-canonical-jws', `${receipt.jws.slice(0, -2)}aa`]) {
+    const built = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+      receipt_jws,
+      payment_ref: `base:${ids.tx}`,
+    }, builderOpts()));
+    assert.strictEqual(built.ok, false);
+    assert.strictEqual(built.status, 503);
+    assert.strictEqual(built.error, 'unavailable');
+  }
+
+  const otherTx = `0x${'ee'.repeat(32)}`;
+  const noPaymentJws = signReceiptClaims({
+    task_id: ids.taskId,
+    offer_window_s: WINDOW_S,
+  });
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: engine.receiptRefFromJws(noPaymentJws),
+    payment_ref: { chain_id: 8453, tx_hash: otherTx, log_index: 3 },
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('c'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const noPayment = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: noPaymentJws,
+    payment_ref: `base:${ids.tx}`,
+  }, builderOpts()));
+  assert.strictEqual(noPayment.ok, false);
+  assert.strictEqual(noPayment.status, 503);
+  assert.strictEqual(noPayment.error, 'unavailable');
+
+  const claimsOnlyJws = signReceiptClaims({
+    task_id: ids.taskId,
+    payment: { ref: `base:${ids.tx}`, rail: 'usdc', amount: '2000' },
+    offer_window_s: WINDOW_S,
+  });
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: engine.receiptRefFromJws(claimsOnlyJws),
+    payment_ref: { chain_id: 8453, tx_hash: otherTx, log_index: 3 },
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('d'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const claimsOnly = await callNoThrowAsync(() => packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: claimsOnlyJws,
+    payment_ref: null,
+  }, builderOpts()));
+  assert.strictEqual(claimsOnly.ok, false);
+  assert.strictEqual(claimsOnly.status, 503);
+  assert.strictEqual(claimsOnly.error, 'unavailable');
+});
+
+test('acceptance store flag off returns no rows and packet route gates stay exact', async () => {
+  disableAcceptance();
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: 'aa'.repeat(32),
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('a'),
+  }]);
+  const hidden = callNoThrow(() => store.readBuyerAcceptanceRows(identity.agent_id, storeOpts()));
+  assert.strictEqual(Array.isArray(hidden), true);
+  assert.strictEqual(hidden.length, 0);
+
+  disablePacket();
+  const unmatched = await callNoThrowAsync(() => getJson(
+    `${base}/v1/agents/${identity.agent_id}/book/does-not-exist`,
+    { 'x-xfuel-session': identity.session },
+  ));
+  const flagOff = await callNoThrowAsync(() => getJson(
+    `${base}/v1/agents/${identity.agent_id}/book/acceptance/packet?receipt_ref=${'aa'.repeat(32)}`,
+    { 'x-xfuel-session': identity.session },
+  ));
+  assert.strictEqual(flagOff.status, 404);
+  assert.strictEqual(flagOff.text, '{"error":"not_found"}');
+  assert.strictEqual(flagOff.text, unmatched.text);
+  assert.strictEqual(flagOff.body.schema, undefined);
+
+  enablePacket('1');
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+
+  const noSession = await callNoThrowAsync(() => getJson(packetUrl(identity, { receipt_ref: receipt.receipt_ref })));
+  assert.strictEqual(noSession.status, 401);
+  assert.deepStrictEqual(noSession.body, {
+    error: 'possession_required',
+    message: 'Send your Chit402 book session from POST /v1/agents/register',
+    docs: 'https://www.chit402.com/docs/private-spend',
+  });
+  assert.strictEqual(noSession.body.schema, undefined);
+
+  const wrongAgent = await callNoThrowAsync(() => getJson(packetUrl(identity, { receipt_ref: receipt.receipt_ref }), {
+    'x-xfuel-session': otherIdentity.session,
+  }));
+  assert.strictEqual(wrongAgent.status, 403);
+  assert.strictEqual(wrongAgent.text, '');
+  assert.strictEqual(wrongAgent.body, null);
+
+  ledgerRow(ids.taskId).receipt_snapshot = { issuer_signature: { jws: receipt.jws } };
+  getAIListener().activeTasks.delete(ids.taskId);
+  const snakeSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: ids.taskId }));
+  assert.strictEqual(snakeSnap.status, 200, snakeSnap.text);
+  assert.strictEqual(snakeSnap.body.receipt_jws, receipt.jws);
+  assert.strictEqual(snakeSnap.body.schema, 'chit402.acceptance_evidence_packet.v1');
+
+  const camelIds = nextIds();
+  const camelReceipt = await persistReceipt(identity, camelIds, receiptJws(camelIds));
+  ledgerRow(camelIds.taskId).receipt_snapshot = { issuerSignature: { jws: camelReceipt.jws } };
+  getAIListener().activeTasks.delete(camelIds.taskId);
+  const camelSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: camelIds.taskId }));
+  assert.strictEqual(camelSnap.status, 200, camelSnap.text);
+  assert.strictEqual(camelSnap.body.receipt_jws, camelReceipt.jws);
 });
