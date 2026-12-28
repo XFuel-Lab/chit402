@@ -359,7 +359,11 @@ function uniqueRefundForChargePayment(row, list) {
     && isRefundRecord(item)
     && paymentKeysOverlap(chargeKeys, refundPaymentKeys(item))
   ));
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length !== 1) return null;
+  const refund = matches[0];
+  const original = uniqueChargeForRefundPayment(refund, list);
+  if (!original || original.task_id !== row.task_id) return null;
+  return refund;
 }
 
 function refundRowForCharge(row, list, refundIdHint) {

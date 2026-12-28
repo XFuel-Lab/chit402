@@ -1615,6 +1615,39 @@ test('refund linking covers direct ids, reverse hints, live payment refs, and mi
   assert.strictEqual(self.kind, 'charge');
   assert.strictEqual(self.refundId, null);
   assert.notStrictEqual(self.refundId, 'self-charge');
+
+  const sharedChargeA = {
+    task_id: 'shared-charge-a',
+    refund_status: 'owed',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: `base:${TX}`, amount: '2000' },
+  };
+  const sharedChargeB = {
+    task_id: 'shared-charge-b',
+    collected: true,
+    evidence: 'collected',
+    payment: { ref: `base:${TX}`, amount: '1500' },
+  };
+  const sharedRefund = {
+    task_id: 'shared-refund',
+    evidence: 'refund_owed',
+    refund: { payment_ref: `base:${TX}` },
+    payment: { ref: 'base:shared-refund', amount: '0' },
+  };
+  const sharedRows = [sharedChargeA, sharedChargeB, sharedRefund];
+  const sharedFromA = linkedRefundInfo(sharedChargeA, sharedRows);
+  const sharedFromB = linkedRefundInfo(sharedChargeB, sharedRows);
+  const sharedFromRefund = linkedRefundInfo(sharedRefund, sharedRows);
+  assert.equal(sharedFromA != null, true);
+  assert.equal(sharedFromB != null, true);
+  assert.equal(sharedFromRefund != null, true);
+  assert.strictEqual(sharedFromA.kind, 'charge');
+  assert.strictEqual(sharedFromA.refundId, null);
+  assert.strictEqual(sharedFromB.kind, 'none');
+  assert.strictEqual(sharedFromB.refundId, null);
+  assert.strictEqual(sharedFromRefund.originalId, null);
+  assert.strictEqual(sharedFromRefund.label, 'Refund record');
 });
 
 test('helpers return exact fallbacks for non-object, empty, and edge-case inputs', () => {
