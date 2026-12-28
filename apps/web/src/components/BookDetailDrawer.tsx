@@ -11,6 +11,7 @@ import {
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
 import {
+  FLAG_NOTE_HASH_HINT,
   FLAG_REASONS,
   PACK_UNAVAILABLE,
   REVIEW_NEEDS_DETAILS,
@@ -51,8 +52,10 @@ export default function BookDetailDrawer({
   rows = [],
   acceptanceView = null,
   reviewUnavailable = false,
-  reviewLoading = false,
+  reviewSettled = false,
+  reviewError = null,
   onAcceptanceSaved,
+  onRetryReview,
   onJumpToTask,
   onClose,
 }: {
@@ -68,7 +71,10 @@ export default function BookDetailDrawer({
   acceptanceView?: AcceptanceView;
   reviewUnavailable?: boolean;
   reviewLoading?: boolean;
+  reviewSettled?: boolean;
+  reviewError?: string | null;
   onAcceptanceSaved?: () => void;
+  onRetryReview?: () => void;
   onJumpToTask?: (taskId: string) => void;
   onClose: () => void;
 }) {
@@ -88,7 +94,8 @@ export default function BookDetailDrawer({
     setMessage(null);
   }, [row?.task_id]);
 
-  const reviewPending = live && !sampleOnly && !reviewUnavailable && (reviewLoading || acceptanceView == null);
+  const reviewPending = live && !sampleOnly && !reviewUnavailable && !reviewSettled;
+  const reviewBlocked = reviewPending || Boolean(reviewError && !acceptanceView);
   const strip = useMemo(
     () => (row ? proofStripState(
       row,
@@ -96,10 +103,12 @@ export default function BookDetailDrawer({
         ? { available: false }
         : reviewPending
           ? { available: true, loading: true, acceptance_rows: acceptanceView?.acceptance_rows || [] }
-          : acceptanceView,
+          : reviewError && !acceptanceView
+            ? { available: true, error: true, acceptance_rows: [] }
+            : acceptanceView,
       rows,
     ) : null),
-    [row, acceptanceView, reviewUnavailable, reviewPending, rows],
+    [row, acceptanceView, reviewUnavailable, reviewPending, reviewError, rows],
   );
   const refund = useMemo(() => (row ? linkedRefundInfo(row, rows) : null), [row, rows]);
 
@@ -110,7 +119,7 @@ export default function BookDetailDrawer({
   const hideAmount = rowHidesAmount(row);
   const hideReceipt = rowHidesReceipt(row);
   const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
-  const reviewReady = !reviewPending && !reviewUnavailable;
+  const reviewReady = !reviewBlocked && !reviewUnavailable;
   const acceptedKey = strip.accepted.key;
 
   async function loadPacket() {
@@ -163,7 +172,7 @@ export default function BookDetailDrawer({
     }
     const note = flagNote.trim();
     const evidenceDigest = note ? await sha256HexUtf8(note) : null;
-    const pointsTo = pointsToForFlag(row, acceptanceView, receiptRef);
+    const pointsTo = pointsToForFlag(row, acceptanceView, receiptRef, rows);
     const typed = disputeTypedData({
       receiptRef,
       paymentRef,
@@ -323,6 +332,18 @@ export default function BookDetailDrawer({
             <>
               {reviewUnavailable ? (
                 <p className="book-muted">{REVIEW_UNAVAILABLE}</p>
+              ) : reviewError ? (
+                <p className="book-muted" role="status">
+                  {reviewError}
+                  {onRetryReview ? (
+                    <>
+                      {' '}
+                      <button type="button" className="book-ghost-action" onClick={() => onRetryReview()}>
+                        Retry
+                      </button>
+                    </>
+                  ) : null}
+                </p>
               ) : null}
               <div className="book-proof-actions">
                 {reviewUnavailable ? null : (
@@ -330,7 +351,7 @@ export default function BookDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={Boolean(busy) || reviewPending || strip.accepted.key === 'approved' || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading'}
+                      disabled={Boolean(busy) || reviewBlocked || strip.accepted.key === 'approved' || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading' || strip.accepted.key === 'error'}
                       onClick={() => void handleApprove()}
                     >
                       {busy === 'approve' ? 'Saving' : 'Approve'}
@@ -338,7 +359,7 @@ export default function BookDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={Boolean(busy) || reviewPending || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading'}
+                      disabled={Boolean(busy) || reviewBlocked || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading' || strip.accepted.key === 'error'}
                       onClick={() => void handleFlag()}
                     >
                       {busy === 'flag' ? 'Saving' : 'Flag issue'}
@@ -380,6 +401,7 @@ export default function BookDetailDrawer({
                   onChange={(event) => setFlagNote(event.target.value)}
                   placeholder="Add a short note"
                 />
+                <span className="book-muted">{FLAG_NOTE_HASH_HINT}</span>
               </label>
               <button
                 type="button"

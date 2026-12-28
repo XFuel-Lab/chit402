@@ -7,9 +7,12 @@ export const ACCEPTANCE_PACKET_SCHEMA = 'chit402.acceptance_evidence_packet.v1';
 export const REVIEW_UNAVAILABLE = 'Review is not available on this book yet.';
 export const PACK_UNAVAILABLE = 'Dispute pack is not available right now.';
 export const REVIEW_SAVE_FAILED = 'Could not save this review. Try again.';
+export const REVIEW_LOAD_FAILED = 'Could not load review state. Try again.';
+export const REVIEW_IMMUTABLE = 'This receipt already has a final review recorded.';
 export const REVIEW_NEEDS_WALLET = 'Connect the wallet that paid this call, then try again.';
 export const REVIEW_NEEDS_DETAILS = 'This receipt is missing payment details needed to save a review.';
 export const REVIEW_SAMPLE = 'Open your live book to review this receipt.';
+export const FLAG_NOTE_HASH_HINT = 'Only a hash of this note is saved. The note text itself is not stored.';
 export const FLAG_REASONS = Object.freeze([
   { id: 'output_missing', label: 'The result was missing' },
   { id: 'wrong_model', label: 'The wrong model ran' },
@@ -18,6 +21,8 @@ export const FLAG_REASONS = Object.freeze([
 
 const TX_HASH = /^0x[0-9a-f]{64}$/;
 const HEX32 = /^(0x)?[0-9a-f]{64}$/;
+const NONCE_HEX = /^[0-9a-f]{64}$/;
+const RECEIPT_ID_MAX = 80;
 
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
@@ -27,29 +32,42 @@ function text(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function normalizeTxHash(value) {
+  const raw = text(value).toLowerCase();
+  if (!raw) return null;
+  const hex = raw.startsWith('0x') ? raw : `0x${raw}`;
+  return TX_HASH.test(hex) ? hex : null;
+}
+
 export function txHashFromPaymentRef(ref) {
   const raw = text(ref).toLowerCase();
   if (!raw) return null;
-  if (TX_HASH.test(raw)) return raw;
-  if (raw.startsWith('base:') && TX_HASH.test(raw.slice(5))) return raw.slice(5);
-  if (raw.startsWith('eip155:8453:') && TX_HASH.test(raw.slice('eip155:8453:'.length))) {
-    return raw.slice('eip155:8453:'.length);
-  }
+  const direct = normalizeTxHash(raw);
+  if (direct) return direct;
+  if (raw.startsWith('base:')) return normalizeTxHash(raw.slice(5));
+  if (raw.startsWith('eip155:8453:')) return normalizeTxHash(raw.slice('eip155:8453:'.length));
   return null;
 }
 
 export function sanitizeReceiptId(receiptId) {
-  const raw = String(receiptId || '').trim();
+  const raw = typeof receiptId === 'string' || typeof receiptId === 'number'
+    ? String(receiptId).trim()
+    : '';
   const cleaned = raw
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/\.{2,}/g, '-')
     .replace(/-+/g, '-')
-    .replace(/^[-.]+|[-.]+$/g, '');
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, RECEIPT_ID_MAX);
   return cleaned || 'receipt';
 }
 
-export function disputePackFilename(receiptId) {
+export function sanitizeDisputePackFilename(receiptId) {
   return `chit402-dispute-pack-${sanitizeReceiptId(receiptId)}.json`;
+}
+
+export function disputePackFilename(receiptId) {
+  return sanitizeDisputePackFilename(receiptId);
 }
 
 export function checkHrefForReceipt(receiptId) {
@@ -82,12 +100,27 @@ export function paidOnceState(row) {
   return { key: 'pending', label: 'Payment pending' };
 }
 
+function hasOfflineVerification(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.offline_verified === true || row.verified_offline === true) return true;
+  if (isPlainObject(row.verification) && (row.verification.ok === true || row.verification.verified === true)) {
+    return true;
+  }
+  return false;
+}
+
 export function verifiedOfflineState(row) {
   if (!row || typeof row !== 'object') {
     return { key: 'pending', label: 'Not checked yet' };
   }
-  if (row.evidence === 'collected' || row.evidence === 'foreign_ingest' || row.collected === true) {
-    return { key: 'verified', label: 'Checked' };
+  if (hasOfflineVerification(row)) {
+    return { key: 'verified', label: 'Verified' };
+  }
+  if (row.evidence === 'policy_blocked') {
+    return { key: 'pending', label: 'Not checked yet' };
+  }
+  if (text(row.task_id)) {
+    return { key: 'ready', label: 'Ready to verify' };
   }
   return { key: 'pending', label: 'Not checked yet' };
 }
@@ -97,17 +130,17 @@ function rowDigest(row) {
   return HEX32.test(digest) ? digest.replace(/^0x/, '') : '';
 }
 
-function paymentTxOf(row) {
+export function paymentTxOf(row) {
   if (isPlainObject(row?.payment_ref) && text(row.payment_ref.tx_hash)) {
-    return text(row.payment_ref.tx_hash).toLowerCase();
+    return normalizeTxHash(row.payment_ref.tx_hash);
   }
   if (isPlainObject(row?.payment) && text(row.payment.tx_hash)) {
-    return text(row.payment.tx_hash).toLowerCase();
+    return normalizeTxHash(row.payment.tx_hash);
   }
   return txHashFromPaymentRef(row?.payment?.ref);
 }
 
-function paymentLogIndexOf(row) {
+export function paymentLogIndexOf(row) {
   const raw = row?.payment_ref?.log_index ?? row?.payment?.log_index ?? row?.log_index;
   if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return raw;
   if (typeof raw === 'string' && /^(0|[1-9][0-9]*)$/.test(raw.trim())) return Number(raw.trim());
@@ -128,7 +161,7 @@ function receiptRefsForTx(list, tx) {
   return refs;
 }
 
-function txSharedByReceipts(receiptRow, siblingRows) {
+export function hasSharedTxSiblings(receiptRow, siblingRows) {
   const tx = paymentTxOf(receiptRow);
   if (!tx) return false;
   const list = Array.isArray(siblingRows) ? siblingRows : [];
@@ -140,7 +173,7 @@ export function acceptanceRowsForReceipt(acceptanceRows, receiptRow, siblingRows
   const tx = paymentTxOf(receiptRow);
   const receiptRef = hexRef(receiptRow?.receipt_ref);
   const receiptLog = paymentLogIndexOf(receiptRow);
-  const sharedTx = txSharedByReceipts(receiptRow, siblingRows);
+  const sharedTx = hasSharedTxSiblings(receiptRow, siblingRows);
   return list.filter((row) => {
     const rowRef = hexRef(row.receipt_ref);
     if (receiptRef && rowRef) return rowRef === receiptRef;
@@ -153,9 +186,16 @@ export function acceptanceRowsForReceipt(acceptanceRows, receiptRow, siblingRows
   });
 }
 
+function resolutionMatches(row, digest) {
+  return text(row?.points_to).toLowerCase().replace(/^0x/, '') === digest;
+}
+
 export function acceptedState(receiptRow, acceptanceView, siblingRows) {
   if (!acceptanceView || acceptanceView.available === false) {
     return { key: 'unavailable', label: 'Not reviewed' };
+  }
+  if (acceptanceView.error === true) {
+    return { key: 'error', label: 'Could not load review' };
   }
   if (acceptanceView.loading === true) {
     return { key: 'loading', label: 'Checking review' };
@@ -167,18 +207,15 @@ export function acceptedState(receiptRow, acceptanceView, siblingRows) {
   const openDispute = disputes.find((dispute) => {
     const digest = rowDigest(dispute);
     if (!digest) return true;
-    return !resolutions.some((row) => text(row.points_to).toLowerCase().replace(/^0x/, '') === digest);
+    return !resolutions.some((row) => resolutionMatches(row, digest));
   });
   if (openDispute) return { key: 'flagged', label: 'Flagged' };
-  if (related.some((row) => row.schema === 'chit402.buyer_acceptance.v1' && row.outcome === 'accept')) {
-    return { key: 'approved', label: 'Approved' };
-  }
   const evaluations = Array.isArray(acceptanceView.acceptance_summary?.evaluations)
     ? acceptanceView.acceptance_summary.evaluations.filter(isPlainObject)
     : [];
   const tx = paymentTxOf(receiptRow);
   const receiptLog = paymentLogIndexOf(receiptRow);
-  const sharedTx = txSharedByReceipts(receiptRow, siblingRows);
+  const sharedTx = hasSharedTxSiblings(receiptRow, siblingRows);
   const evaluation = evaluations.find((item) => {
     const itemTx = paymentTxOf(item);
     if (!tx || !itemTx || tx !== itemTx) return false;
@@ -188,7 +225,12 @@ export function acceptedState(receiptRow, acceptanceView, siblingRows) {
     return evaluations.filter((other) => paymentTxOf(other) === tx).length <= 1;
   });
   if (evaluation?.state === 'disputed') return { key: 'flagged', label: 'Flagged' };
-  if (evaluation?.state === 'accepted' || evaluation?.state === 'reversed') {
+  if (evaluation?.state === 'reversed') return { key: 'reversed', label: 'Reversed' };
+  if (related.some((row) => row.schema === 'chit402.buyer_acceptance.v1' && row.outcome === 'accept')) {
+    if (evaluation?.reversed === true) return { key: 'reversed', label: 'Reversed' };
+    return { key: 'approved', label: 'Approved' };
+  }
+  if (evaluation?.state === 'accepted') {
     return { key: 'approved', label: 'Approved' };
   }
   return { key: 'pending', label: 'Not reviewed' };
@@ -203,12 +245,24 @@ export function proofStripState(receiptRow, acceptanceView, siblingRows) {
   };
 }
 
+export function proofStrip(receiptRow, acceptanceView, siblingRows) {
+  return proofStripState(receiptRow, acceptanceView, siblingRows);
+}
+
+export function buildProofStrip(receiptRow, acceptanceView, siblingRows) {
+  return proofStripState(receiptRow, acceptanceView, siblingRows);
+}
+
 export function isRefundRow(row) {
-  if (!row || typeof row !== 'object') return false;
-  return row.act === 'refund'
-    || row.evidence === 'refund_owed'
-    || row.refund_status === 'owed'
-    || row.event === 'refund_owed';
+  return isRefundRecord(row);
+}
+
+function refundLinkId(row) {
+  return text(row?.linked_refund_id || row?.refund_task_id || row?.refund?.task_id);
+}
+
+function originalChargeId(row) {
+  return text(row?.refund_of || row?.original_task_id || (isRefundRecord(row) ? row?.parent_ref : ''));
 }
 
 export function linkedRefundInfo(row, rows) {
@@ -216,12 +270,11 @@ export function linkedRefundInfo(row, rows) {
   if (!row || typeof row !== 'object') {
     return { kind: 'none', originalId: null, refundId: null, label: '' };
   }
-  const refundIdHint = text(row.linked_refund_id || row.refund_task_id || row.refund?.task_id);
-  if (isRefundRow(row) && (row.act === 'refund' || row.evidence === 'refund_owed' || row.event === 'refund_owed')) {
-    const originalId = text(row.parent_ref || row.refund_of || row.original_task_id);
+  if (isRefundRecord(row)) {
+    const originalId = originalChargeId(row);
     const original = originalId
-      ? list.find((item) => item && (item.task_id === originalId || item.parent_ref === row.task_id))
-      : list.find((item) => item && item.task_id !== row.task_id && text(item.linked_refund_id) === row.task_id);
+      ? list.find((item) => item && item.task_id === originalId)
+      : list.find((item) => item && item.task_id !== row.task_id && refundLinkId(item) === row.task_id);
     return {
       kind: 'refund',
       originalId: original?.task_id || originalId || null,
@@ -229,13 +282,13 @@ export function linkedRefundInfo(row, rows) {
       label: original?.task_id || originalId ? 'Linked to the original charge' : 'Refund record',
     };
   }
+  const refundIdHint = refundLinkId(row);
   if (row.refund_status === 'owed' || row.refund || refundIdHint) {
     const refund = refundIdHint
-      ? list.find((item) => item && item.task_id === refundIdHint)
-      : list.find((item) => item && item.task_id !== row.task_id && (
-        text(item.parent_ref) === row.task_id
-        || text(item.refund_of) === row.task_id
-        || text(item.original_task_id) === row.task_id
+      ? list.find((item) => item && item.task_id === refundIdHint && isRefundRecord(item))
+        || list.find((item) => item && item.task_id === refundIdHint)
+      : list.find((item) => item && item.task_id !== row.task_id && isRefundRecord(item) && (
+        originalChargeId(item) === row.task_id
       ));
     return {
       kind: 'charge',
@@ -244,8 +297,8 @@ export function linkedRefundInfo(row, rows) {
       label: 'This charge has a linked refund',
     };
   }
-  const child = list.find((item) => item && item.task_id !== row.task_id && isRefundRow(item) && (
-    text(item.parent_ref) === row.task_id || text(item.refund_of) === row.task_id
+  const child = list.find((item) => item && item.task_id !== row.task_id && isRefundRecord(item) && (
+    originalChargeId(item) === row.task_id
   ));
   if (child) {
     return {
@@ -265,6 +318,7 @@ export function flagOffStatus(status) {
 export function reviewErrorMessage(status, fallback = REVIEW_SAVE_FAILED) {
   if (flagOffStatus(status)) return REVIEW_UNAVAILABLE;
   if (status === 401 || status === 403) return 'Open your book with the book key, then try again.';
+  if (status === 409) return REVIEW_IMMUTABLE;
   return fallback;
 }
 
@@ -321,7 +375,7 @@ export async function fetchAcceptanceView(apiV1, params, fetchImpl = globalThis.
   try {
     res = await fetchImpl(req.url, { method: req.method, headers: req.headers });
   } catch {
-    return { ok: false, unavailable: false, status: 0, message: REVIEW_SAVE_FAILED };
+    return { ok: false, unavailable: false, status: 0, message: REVIEW_LOAD_FAILED };
   }
   if (flagOffStatus(res.status)) {
     return { ok: false, unavailable: true, status: res.status, message: REVIEW_UNAVAILABLE };
@@ -330,11 +384,11 @@ export async function fetchAcceptanceView(apiV1, params, fetchImpl = globalThis.
     return { ok: false, unavailable: false, status: res.status, message: reviewErrorMessage(res.status) };
   }
   if (!res.ok) {
-    return { ok: false, unavailable: false, status: res.status, message: REVIEW_SAVE_FAILED };
+    return { ok: false, unavailable: false, status: res.status, message: REVIEW_LOAD_FAILED };
   }
   const data = await readJson(res);
   if (!isPlainObject(data)) {
-    return { ok: false, unavailable: false, status: res.status, message: REVIEW_SAVE_FAILED };
+    return { ok: false, unavailable: false, status: res.status, message: REVIEW_LOAD_FAILED };
   }
   return {
     ok: true,
@@ -364,6 +418,9 @@ export async function saveAcceptanceReview(apiV1, params, fetchImpl = globalThis
   }
   const data = await readJson(res);
   if (!res.ok) {
+    if (res.status === 409 && isPlainObject(data) && data.error === 'acceptance_immutable') {
+      return { ok: false, unavailable: false, status: 409, message: REVIEW_IMMUTABLE };
+    }
     return {
       ok: false,
       unavailable: false,
@@ -417,6 +474,10 @@ export async function fetchDisputePack(apiV1, params, fetchImpl = globalThis.fet
   };
 }
 
+export const fetchAcceptances = fetchAcceptanceView;
+export const submitAcceptance = saveAcceptanceReview;
+export const fetchDisputePacket = fetchDisputePack;
+
 export function receiptJwsFromPacket(packet) {
   return typeof packet?.receipt_jws === 'string' && packet.receipt_jws ? packet.receipt_jws : null;
 }
@@ -424,11 +485,13 @@ export function receiptJwsFromPacket(packet) {
 export function paymentRefFromPacket(packet) {
   const ref = packet?.payment_ref;
   if (!isPlainObject(ref)) return null;
-  const tx = text(ref.tx_hash).toLowerCase();
-  const logIndex = Number(ref.log_index);
-  if (!TX_HASH.test(tx) || !Number.isSafeInteger(logIndex) || logIndex < 0) return null;
+  const tx = normalizeTxHash(ref.tx_hash);
+  const logIndex = paymentLogIndexOf({ log_index: ref.log_index });
+  if (!tx || logIndex == null) return null;
+  const chainId = ref.chain_id == null ? 8453 : Number(ref.chain_id);
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) return null;
   return {
-    chain_id: ref.chain_id == null ? 8453 : Number(ref.chain_id),
+    chain_id: chainId,
     tx_hash: tx,
     log_index: logIndex,
   };
@@ -439,6 +502,10 @@ export async function sha256HexUtf8(value) {
   const bytes = new TextEncoder().encode(input);
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function isNonceHex(value) {
+  return typeof value === 'string' && NONCE_HEX.test(value);
 }
 
 export function randomNonceHex() {
@@ -542,8 +609,8 @@ export function flagBody({ receiptRef, receiptJws, paymentRef, pointsTo, reason,
   };
 }
 
-export function pointsToForFlag(receiptRow, acceptanceView, receiptRef) {
-  const related = acceptanceRowsForReceipt(acceptanceView?.acceptance_rows, receiptRow);
+export function pointsToForFlag(receiptRow, acceptanceView, receiptRef, siblingRows) {
+  const related = acceptanceRowsForReceipt(acceptanceView?.acceptance_rows, receiptRow, siblingRows);
   const acceptance = related.find((row) => row.schema === 'chit402.buyer_acceptance.v1');
   const digest = acceptance ? rowDigest(acceptance) : '';
   return digest || receiptRef;
@@ -556,5 +623,5 @@ export function downloadJsonFile(payload, filename) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

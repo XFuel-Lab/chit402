@@ -214,6 +214,8 @@ function PrincipalBook({ active }: { active: boolean }) {
   } | null>(null);
   const [reviewUnavailable, setReviewUnavailable] = useState(false);
   const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewSettled, setReviewSettled] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const acceptanceGen = useRef(0);
   const acceptanceKeyRef = useRef('');
   const windowPresetRef = useRef(windowPreset);
@@ -776,11 +778,16 @@ function PrincipalBook({ active }: { active: boolean }) {
       setAcceptanceView(null);
       setReviewUnavailable(false);
       setReviewLoading(false);
+      setReviewSettled(false);
+      setReviewError(null);
       return;
     }
     if (acceptanceKeyRef.current !== key) {
       acceptanceKeyRef.current = key;
       setAcceptanceView(null);
+      setReviewUnavailable(false);
+      setReviewSettled(false);
+      setReviewError(null);
     }
     setReviewLoading(true);
     const result = await fetchAcceptanceView(apiV1, { agentId, session });
@@ -789,12 +796,19 @@ function PrincipalBook({ active }: { active: boolean }) {
       if (result.unavailable) {
         setAcceptanceView(null);
         setReviewUnavailable(true);
+        setReviewError(null);
+      } else {
+        setReviewUnavailable(false);
+        setReviewError(result.message);
       }
+      setReviewSettled(true);
       setReviewLoading(false);
       return;
     }
     setAcceptanceView(result.data);
     setReviewUnavailable(false);
+    setReviewError(null);
+    setReviewSettled(true);
     setReviewLoading(false);
   }, [agentIdInput, apiV1, liveReady, sessionInput]);
 
@@ -871,6 +885,8 @@ function PrincipalBook({ active }: { active: boolean }) {
             setAcceptanceView(null);
             setReviewUnavailable(false);
             setReviewLoading(false);
+            setReviewSettled(false);
+            setReviewError(null);
           }}
           showSampleToggle={liveBookEmpty}
           sampleOn={showSampleOnEmpty}
@@ -1667,11 +1683,14 @@ function PrincipalBook({ active }: { active: boolean }) {
         apiV1={apiV1}
         agentId={book?.agent_id || 0}
         session={sessionInput.trim()}
-        rows={visibleRows}
+        rows={sourceRows}
         acceptanceView={acceptanceView}
         reviewUnavailable={reviewUnavailable}
         reviewLoading={reviewLoading}
+        reviewSettled={reviewSettled}
+        reviewError={reviewError}
         onAcceptanceSaved={() => { void loadAcceptance(); }}
+        onRetryReview={() => { void loadAcceptance(); }}
         onJumpToTask={openRowByTask}
         verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
         checkHref={(taskId) => `/check?id=${encodeURIComponent(taskId)}`}
