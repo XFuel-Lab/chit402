@@ -592,3 +592,74 @@ test('mutating a returned packet field fails verifyAcceptanceEvidencePacket clos
   assert.equal(verified.result, 'invalid');
   assert.equal(verified.release_hint, 'none');
 });
+
+test('owned receipt with a missing signature fails closed as unavailable', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const jws = receiptJws(ids);
+  const receipt = await persistReceipt(identity, ids, jws);
+  getAIListener().activeTasks.set(ids.taskId, {
+    taskId: ids.taskId,
+    status: 'completed',
+    intent: { paymentRef: `base:${ids.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+
+  const byId = await getPacket(identity, { receipt_id: ids.taskId });
+  assert.equal(byId.status, 503);
+  assert.equal(byId.body.error, 'unavailable');
+  assert.equal(byId.text.includes(ids.taskId), false);
+
+  const byRef = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.equal(byRef.status, 503);
+  assert.equal(byRef.body.error, 'unavailable');
+  assert.equal(byRef.text.includes(receipt.receipt_ref), false);
+
+  getAIListener().activeTasks.set(ids.taskId, {
+    taskId: ids.taskId,
+    status: 'completed',
+    issuerSignature: { jws },
+    intent: { paymentRef: `base:${ids.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+});
+
+test('packet includes stored rows when the acceptance write flag is off', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+  const written = await postJson(
+    `/v1/agents/${identity.agent_id}/book/acceptance`,
+    await signedAcceptance(identity, receipt, ids.nonce),
+  );
+  assert.equal(written.status, 200, written.text);
+  disableAcceptance();
+
+  const packet = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.equal(packet.status, 200, packet.text);
+  assert.equal(packet.body.rows.length, 1);
+  assert.equal(packet.body.derived_state, 'accepted');
+  assert.equal(packet.body.release_hint, 'release_to_seller');
+  const verified = await verifyHttpPacket(packet.body);
+  assert.equal(verified.exit_code, 0, JSON.stringify(verified));
+  assert.equal(verified.derived_state, 'accepted');
+});
+
+test('pending chain finality fails the packet closed without a client error', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+  live = liveState({
+    finalized: { number: 50, hash: FINAL_HASH, timestamp: PAYMENT_TS + 10 },
+  });
+  installReader();
+
+  const pending = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.equal(pending.status, 503);
+  assert.equal(pending.body.error, 'unavailable');
+  assert.equal(pending.text.includes('payment_not_finalized'), false);
+  assert.equal(pending.text.includes(receipt.receipt_ref), false);
+});

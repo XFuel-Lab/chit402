@@ -24,7 +24,7 @@ import {
   sha256Hex,
 } from './buyer-acceptance.js';
 import { readFinalizedHead, readFinalizedPayment } from './buyer-acceptance-chain.js';
-import { readBuyerAcceptanceRows } from './buyer-acceptance-store.js';
+import { readBuyerAcceptanceJournal } from './buyer-acceptance-store.js';
 
 export const ACCEPTANCE_EVIDENCE_PACKET_SCHEMA = 'chit402.acceptance_evidence_packet.v1';
 export const ISSUER_ACCEPTANCE_PACKET_TYP = 'chit402-acceptance-evidence-packet+jwt';
@@ -346,12 +346,12 @@ export async function buildAcceptanceEvidencePacket(agentId, receipt, opts = {})
   const stored = verifyStoredReceiptJws(receipt?.receipt_jws);
   if (!stored.ok) return stored;
 
-  const rows = relatedRows(readBuyerAcceptanceRows(agentId, storeOpts(opts)), stored.receipt_ref)
+  const rows = relatedRows(readBuyerAcceptanceJournal(agentId, storeOpts(opts)), stored.receipt_ref)
     .filter((row) => ROW_SCHEMAS.has(String(row.schema)));
   if (!journalOrdered(rows)) return fail(503, 'unavailable');
 
   const head = await readFinalizedHead(chainOpts(opts));
-  if (!head.ok) return head;
+  if (!head.ok) return fail(503, 'unavailable');
 
   const clock = {
     source: 'live_finalized_head',
@@ -376,7 +376,7 @@ export async function buildAcceptanceEvidencePacket(agentId, receipt, opts = {})
   let paymentBlock = rows.map((row) => row.payment_block).find(isPlainObject) || null;
   if (paymentRef) {
     const live = await readFinalizedPayment(paymentRef, chainOpts(opts));
-    if (!live.ok) return live;
+    if (!live.ok) return fail(503, 'unavailable');
     paymentBlock = live.payment_block;
   }
 

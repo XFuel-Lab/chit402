@@ -6571,13 +6571,18 @@ export async function createApp(options = {}) {
       if (!jws) return { ok: false, status: 503, error: 'unavailable' };
       return { ok: true, receipt_jws: jws, payment_ref: row.payment_ref || null };
     }
+    let missingJws = false;
     for (const row of ownedLedgerRows(agentId)) {
       const jws = storedReceiptJws(row.task_id, row);
-      if (!jws) continue;
+      if (!jws) {
+        missingJws = true;
+        continue;
+      }
       if (receiptRefFromJws(jws) === target.receipt_ref) {
         return { ok: true, receipt_jws: jws, payment_ref: row.payment_ref || null };
       }
     }
+    if (missingJws) return { ok: false, status: 503, error: 'unavailable' };
     return { ok: false, status: 404, error: 'not_found' };
   }
 

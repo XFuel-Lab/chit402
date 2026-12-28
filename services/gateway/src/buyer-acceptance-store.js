@@ -3,7 +3,8 @@
  *
  * One JSONL file per agent: `buyer-acceptance/<agent_id>.jsonl` beside the
  * book ledger. Never writes `usage-settled.jsonl` and never writes a receipt
- * slot. Reads never create files. Flag OFF never opens a sidecar file.
+ * slot. Reads never create files. Acceptance-flag OFF never opens a sidecar
+ * file. The packet journal reader is only used after the packet flag is on.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,12 +54,7 @@ function noteOpen() {
   openCount += 1;
 }
 
-/**
- * Read acceptance rows for one agent. Missing file yields []. Never creates a file.
- * Flag OFF never opens the sidecar.
- */
-export function readBuyerAcceptanceRows(agentId, opts = {}) {
-  if (!buyerAcceptanceEnabled(envOf(opts))) return [];
+function readJournalFile(agentId, opts) {
   const file = fileFor(agentId, opts);
   if (!file) return [];
   let text;
@@ -80,6 +76,24 @@ export function readBuyerAcceptanceRows(agentId, opts = {}) {
     }
   }
   return rows;
+}
+
+/**
+ * Read acceptance rows for one agent. Missing file yields []. Never creates a file.
+ * Flag OFF never opens the sidecar.
+ */
+export function readBuyerAcceptanceRows(agentId, opts = {}) {
+  if (!buyerAcceptanceEnabled(envOf(opts))) return [];
+  return readJournalFile(agentId, opts);
+}
+
+/**
+ * Read the journal for a packet even when the acceptance write flag is off.
+ * Missing file yields []. Never creates a file. Callers must already have
+ * passed the packet flag gate.
+ */
+export function readBuyerAcceptanceJournal(agentId, opts = {}) {
+  return readJournalFile(agentId, opts);
 }
 
 /**
