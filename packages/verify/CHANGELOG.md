@@ -3,19 +3,22 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.5.6 - 2026-12-28
+
+### Changed: human receipt targets and CLI summary
+- `chit402-verify` accepts a bare receipt id, a `/r/` share link, a `/check?id=` link, a `/receipt/` link, or a local `.json` file. Known Chit402 web hosts rewrite to the trusted API receipt. Untrusted hosts and schemes stay refused. Default CLI output keeps the verdict token on the first line and adds a plain-English summary. A failed check is listed under Failed. A receipt id is printed only after a passing verdict, and only from the verified id. Amount, payee, rail, and issued date come from the verified signed claims. Printed values drop terminal escape sequences and control characters. A short-id redirect is accepted only when the full receipt id keeps the same 8-hex prefix. `--offline` refuses a receipt id as well as a URL. `checkReceiptInput` returns the same lines the CLI prints. `--json`, exit codes, and verification checks are unchanged. (#809)
 
 ### Added: MPP evidence for Tempo and Stripe references
-- `--mpp-evidence <file>` checks a `chit402.mpp_evidence.v1` document with one typed settlement reference. The flag is opt-in, and runs alone or beside one receipt. `--tempo-rpc <url>` sets the Tempo RPC. A Tempo `tx_hash` is `chain_checked` when chain 4217 has one finalized OUSD `Transfer` to the declared payee. More than one such transfer is held unless `log_index` names it. A Stripe `psp_reference` is `VERIFIED_DECLARED`: the holder declared it, and it is not checked on chain or with the processor. References are never normalized. A value out of form is held as `malformed`, and an unknown type, issuer, scheme, algorithm, or method is held as `unknown`. A receipt keeps its own verdict and headline.
+- `--mpp-evidence <file>` checks a `chit402.mpp_evidence.v1` document with one typed settlement reference. The flag is opt-in, and runs alone or beside one receipt. `--tempo-rpc <url>` sets the Tempo RPC. A Tempo `tx_hash` is `chain_checked` when chain 4217 has one finalized OUSD `Transfer` to the declared payee. More than one such transfer is held unless `log_index` names it. A Stripe `psp_reference` is `VERIFIED_DECLARED`: the holder declared it, and it is not checked on chain or with the processor. References are never normalized. A value out of form is held as `malformed`, and an unknown type, issuer, scheme, algorithm, or method is held as `unknown`. A `TransferWithMemo` log is accepted only when `topics[3]` is a 32-byte hex word. A `Payment-Receipt` header whose `status` is not `success` is held as `malformed`. A declared `log_index` that is not a non-negative safe integer is refused, and a Tempo receipt that repeats a `log_index` or names one above the safe integer range is `could_not_check`. A receipt keeps its own verdict and headline. (#811)
 
 ### Fixed: unsigned outer fields in a lineage bundle
 - `--lineage` compares the unsigned outer fields of a carried public receipt with its signed attestation. An edited `amount_settled`, `amount_gross`, `payment_tx`, `pay_to`, or `issued_at` now exits 1 with `claim_mismatch`, offline and online, as it does for the receipt on its own.
-- When a receipt file fails beside a lineage bundle that passes, the CLI no longer prints `Lineage: verified`. The JSON output keeps the `lineage` report.
+- When a receipt file fails beside a lineage bundle that passes, the CLI no longer prints `Lineage: verified`. The JSON output keeps the `lineage` report. (#811)
+
+### Compatibility
+- Existing `0.5.5` receipts stay backward-compatible.
 
 ## 0.5.5 - 2026-12-26
-
-### Changed: human receipt targets and CLI summary
-- `chit402-verify` accepts a bare receipt id, a `/r/` share link, a `/check?id=` link, a `/receipt/` link, or a local `.json` file. Known Chit402 web hosts rewrite to the trusted API receipt. Untrusted hosts and schemes stay refused. Default CLI output keeps the verdict token on the first line and adds a plain-English summary. A failed check is listed under Failed. A receipt id is printed only after a passing verdict, and only from the verified id. Amount, payee, rail, and issued date come from the verified signed claims. Printed values drop terminal escape sequences and control characters. A short-id redirect is accepted only when the full receipt id keeps the same 8-hex prefix. `--offline` refuses a receipt id as well as a URL. `checkReceiptInput` returns the same lines the CLI prints. `--json`, exit codes, and verification checks are unchanged.
 
 ### Added: chit- receipt ID support
 - Receipts whose signed payload version is present accept either `chit-<uuid>` or `xfuel-<uuid>`. Both spellings name the same receipt. A `chit-` UUID with no signed version still fails closed. Existing `xfuel-<uuid>` receipts stay readable. (#802)
