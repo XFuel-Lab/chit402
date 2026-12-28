@@ -52,6 +52,8 @@ import {
 import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
 import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
 import { fetchAcceptanceView } from '../lib/bookPhase2.mjs';
+import { doubleChargeAlerts, rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import BookSellerLine from '../components/BookSellerLine';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
 import { buildAgentTree, rowHasLineage } from '../lib/agentTree.mjs';
@@ -717,10 +719,21 @@ function PrincipalBook({ active }: { active: boolean }) {
       : 0;
   const spark = sparklineBuckets(visibleRows, windowPreset, sampleMode ? sampleNow : Date.now());
   const rails = railsInEntries(visibleRows);
-  const alerts = exceptionAlerts({
-    agents: agentCards,
-    entries: visibleRows,
-  });
+  const alerts = [
+    ...exceptionAlerts({
+      agents: agentCards,
+      entries: visibleRows,
+    }),
+    ...doubleChargeAlerts(visibleRows),
+  ];
+  const capContext: BookCapContext = {
+    dailyCapAtomic: sampleMode ? null : policy?.daily_cap?.limit || null,
+    hourlyCapAtomic: sampleMode ? null : policy?.hourly_cap?.limit || null,
+    bookCapAtomic: sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap ?? null,
+    agentCaps: sampleMode
+      ? Object.fromEntries(sampleAgents.map((agent) => [agent.id, agent.capAtomic]))
+      : null,
+  };
   const shareUrl = typeof window !== 'undefined'
     ? `${window.location.origin}/book${liveReady && book ? `?agent_id=${book.agent_id}` : ''}`
     : '/book';
@@ -1072,6 +1085,12 @@ function PrincipalBook({ active }: { active: boolean }) {
                 canVerify={(taskId) => !sampleMode || taskId === LIVE_RECEIPT_TASK_ID}
                 onOpen={setSelectedRow}
                 onJumpToTask={openRowByTask}
+                caps={capContext}
+                live={liveReady && !sampleMode}
+                sampleOnly={sampleMode}
+                apiV1={apiV1}
+                agentId={book?.agent_id || 0}
+                session={sessionInput.trim()}
               />
             )}
           </section>
@@ -1354,7 +1373,16 @@ function PrincipalBook({ active }: { active: boolean }) {
                                 </span>
                               ) : 'None'}
                             </td>
-                            <td data-label="Hub">{row.route?.hub ?? 'None'}</td>
+                            <td data-label="Hub">
+                              {row.route?.hub ?? 'None'}
+                              <BookSellerLine
+                                row={row}
+                                caps={capContext}
+                                showCap
+                                compact
+                                doubleCharge={rowHasDoubleChargeFlag(row, book.entries)}
+                              />
+                            </td>
                             <td data-label="Model" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
                               {row.route?.model ?? 'None'}
                             </td>
@@ -1695,6 +1723,7 @@ function PrincipalBook({ active }: { active: boolean }) {
         verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
         checkHref={(taskId) => `/check?id=${encodeURIComponent(taskId)}`}
         onClose={() => setSelectedRow(null)}
+        caps={capContext}
       />
     </div>
   );

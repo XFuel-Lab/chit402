@@ -1,9 +1,18 @@
 import type { CSSProperties } from 'react';
 import {
+  LIVE_RECEIPT_AMOUNT_ATOMIC,
   LIVE_RECEIPT_AMOUNT_DISPLAY,
   LIVE_RECEIPT_TASK_ID,
   LIVE_RECEIPT_VERIFY_URL,
 } from '../lib/liveReceiptSpecimen';
+import BookSellerLine from './BookSellerLine';
+
+const LIVE_RECEIPT_SELLER_ROW = {
+  task_id: LIVE_RECEIPT_TASK_ID,
+  payee: 'Chit402',
+  route: { hub: 'chit402', model: 'receipt' },
+  payment: { rail: 'base', ref: '', amount: LIVE_RECEIPT_AMOUNT_ATOMIC },
+};
 
 type LiveReceiptCardProps = {
   compact?: boolean;
@@ -21,6 +30,7 @@ export default function LiveReceiptCard({ compact = false }: LiveReceiptCardProp
       <p className="live-receipt-card-lede">
         A real door receipt. The public page is an unsigned shell. Hub and model stay on the owner view.
       </p>
+      <BookSellerLine row={LIVE_RECEIPT_SELLER_ROW} />
       <dl className="live-receipt-rows">
         <div className="live-receipt-row">
           <dt>Amount</dt>

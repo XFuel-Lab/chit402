@@ -20,7 +20,6 @@ import {
   acceptanceTypedData,
   approveBody,
   disputeTypedData,
-  downloadJsonFile,
   fetchDisputePack,
   flagBody,
   linkedRefundInfo,
@@ -32,7 +31,10 @@ import {
   saveAcceptanceReview,
   sha256HexUtf8,
 } from '../lib/bookPhase2.mjs';
+import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
+import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
 import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
+import BookSellerLine from './BookSellerLine';
 
 type AcceptanceView = {
   available?: boolean;
@@ -58,6 +60,7 @@ export default function BookDetailDrawer({
   onRetryReview,
   onJumpToTask,
   onClose,
+  caps = null,
 }: {
   row: TreasuryRow | null;
   verifyHref: (taskId: string) => string;
@@ -77,6 +80,7 @@ export default function BookDetailDrawer({
   onRetryReview?: () => void;
   onJumpToTask?: (taskId: string) => void;
   onClose: () => void;
+  caps?: BookCapContext | null;
 }) {
   const [flagOpen, setFlagOpen] = useState(false);
   const [flagReason, setFlagReason] = useState(FLAG_REASONS[0].id);
@@ -279,13 +283,12 @@ export default function BookDetailDrawer({
     setBusy('pack');
     setMessage(null);
     try {
-      const packed = await fetchDisputePack(apiV1, { agentId, session, receiptId });
+      const packed = await downloadDisputePackForReceipt({ apiV1, agentId, session, receiptId });
       if (gen !== actionGen.current) return;
       if (!packed.ok) {
-        setMessage(packed.message || PACK_UNAVAILABLE);
+        setMessage(packed.message);
         return;
       }
-      downloadJsonFile(packed.packet, packed.filename);
       setMessage('Dispute pack downloaded.');
     } catch {
       if (gen === actionGen.current) setMessage(PACK_UNAVAILABLE);
@@ -437,6 +440,13 @@ export default function BookDetailDrawer({
             ) : null}
           </p>
         ) : null}
+
+        <BookSellerLine
+          row={row}
+          caps={caps}
+          showCap
+          doubleCharge={rowHasDoubleChargeFlag(row, rows)}
+        />
 
         <dl className="book-drawer-summary">
           <div>

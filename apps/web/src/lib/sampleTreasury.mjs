@@ -500,6 +500,7 @@ export function liveEntriesToTreasuryRows(entries, agentId) {
       evidence: rowEvidence(row),
       collected_at: row?.collected_at ?? null,
       payment: {
+        ...(row?.payment && typeof row.payment === 'object' ? row.payment : {}),
         rail: row?.payment?.rail || 'usdc',
         ref: row?.payment?.ref || '',
         amount: row?.payment?.amount ?? null,

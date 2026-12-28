@@ -10,6 +10,9 @@ import {
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
 import { linkedRefundInfo } from '../lib/bookPhase2.mjs';
+import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
+import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import BookSellerLine from './BookSellerLine';
 
 function CompactCopy({ url }: { url: string }) {
   const [copied, setCopied] = useState(false);
@@ -37,6 +40,12 @@ export default function BookSpendFeed({
   canVerify,
   onOpen,
   onJumpToTask,
+  caps = null,
+  live = false,
+  sampleOnly = false,
+  apiV1 = '',
+  agentId = 0,
+  session = '',
 }: {
   rows: TreasuryRow[];
   verifyHref: (taskId: string) => string;
@@ -44,12 +53,37 @@ export default function BookSpendFeed({
   canVerify?: (taskId: string) => boolean;
   onOpen: (row: TreasuryRow) => void;
   onJumpToTask?: (taskId: string) => void;
+  caps?: BookCapContext | null;
+  live?: boolean;
+  sampleOnly?: boolean;
+  apiV1?: string;
+  agentId?: number;
+  session?: string;
 }) {
+  const [packBusyId, setPackBusyId] = useState<string | null>(null);
+  const [packMessage, setPackMessage] = useState<string | null>(null);
+
+  async function handleDownloadPack(row: TreasuryRow) {
+    const hideReceipt = rowHidesReceipt(row);
+    const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
+    if (!canAct || packBusyId) return;
+    setPackBusyId(row.task_id);
+    setPackMessage(null);
+    const packed = await downloadDisputePackForReceipt({
+      apiV1,
+      agentId,
+      session,
+      receiptId: row.task_id,
+    });
+    setPackBusyId(null);
+    setPackMessage(packed.ok ? 'Dispute pack downloaded.' : packed.message);
+  }
   if (!rows.length) {
     return <p className="book-empty-teach">No spend in this period. Widen the window to see earlier calls.</p>;
   }
   return (
     <div className="book-table-wrap">
+      {packMessage ? <p className="book-empty-teach" role="status">{packMessage}</p> : null}
       <table className="book-table book-spend-feed">
         <thead>
           <tr>
@@ -77,6 +111,13 @@ export default function BookSpendFeed({
                 <td data-label="Agent">{row.agent_name || row.agent_id || 'Agent'}</td>
                 <td data-label="What it bought">
                   {row.what_bought || 'Paid call'}
+                  <BookSellerLine
+                    row={row}
+                    caps={caps}
+                    showCap
+                    compact
+                    doubleCharge={rowHasDoubleChargeFlag(row, rows)}
+                  />
                   {refund.kind !== 'none' ? (
                     <div className="book-refund-chip">
                       <span>{refund.label}</span>
@@ -144,6 +185,19 @@ export default function BookSpendFeed({
                     >
                       Details
                     </button>
+                    {live && !sampleOnly && !hideReceipt && agentId > 0 && session ? (
+                      <button
+                        type="button"
+                        className="book-ghost-action"
+                        disabled={Boolean(packBusyId)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleDownloadPack(row);
+                        }}
+                      >
+                        {packBusyId === row.task_id ? 'Preparing' : 'Download Dispute Pack'}
+                      </button>
+                    ) : null}
                   </div>
                 </td>
               </tr>

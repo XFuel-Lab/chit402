@@ -582,6 +582,44 @@ select.input {
   gap: 0.5rem;
   margin-top: 1rem;
 }
+.book-seller-line {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0.55rem 0 0.85rem;
+}
+.book-seller-line-compact {
+  margin: 0.35rem 0 0;
+}
+.book-seller-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.book-seller-k {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.book-seller-value {
+  font-weight: 600;
+}
+.book-seller-address {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+.book-seller-refund,
+.book-seller-cap,
+.book-seller-double {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+.book-seller-double {
+  color: #f5d08a;
+}
+.live-receipt-card .book-seller-line {
+  margin: 0 0 0.75rem;
+}
 .book-specimen-panel { margin-bottom: 1.5rem; }
 .book-specimen-banner p {
   margin: 0.65rem 0 0;

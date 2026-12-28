@@ -1,0 +1,457 @@
+/**
+ * Unsigned seller, refund owner, cap vs final total, and double-charge
+ * flags for /book. Derived in the UI from fields the book already has.
+ * Nothing here is a signed receipt field.
+ */
+import { formatUsd } from './agentBookCore.mjs';
+
+export const HOUSE_SELLER_NAME = 'XFuel Lab / Chit402';
+export const HOUSE_STAMP_ATOMIC = '2000';
+export const REFUND_THROUGH_SELLER = 'Refunds go through the seller';
+export const REFUND_THROUGH_OPENROUTER = 'Refunds go through OpenRouter under your account billing terms';
+export const DOUBLE_CHARGE_FLAG = 'Possible double charge';
+export const DOUBLE_CHARGE_WINDOW_MS = 90 * 1000;
+export const SELLER_LABEL = 'Seller';
+
+const HOUSE_HUBS = new Set(['chit402', 'xfuel', 'xfuel-lab']);
+const HOUSE_PAYEES = new Set([
+  'chit402',
+  'xfuel',
+  'xfuel lab',
+  'xfuel lab / chit402',
+  '0x23f713411c30bbd9a989c9cbc22eb0b55f7f7334',
+]);
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const NANO_ADDRESS = /^(nano|xrb)_[13][13-9a-km-uw-z]{59}$/;
+const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
+const ATOMIC = /^(0|[1-9][0-9]*)$/;
+
+function isPlainObject(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function text(value) {
+  return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+}
+
+function lower(value) {
+  return text(value).toLowerCase();
+}
+
+export function isPayeeAddress(value) {
+  const raw = text(value);
+  if (!raw) return false;
+  if (EVM_ADDRESS.test(raw)) return true;
+  if (NANO_ADDRESS.test(raw.toLowerCase())) return true;
+  if (raw.startsWith('0x')) return false;
+  return SOLANA_ADDRESS.test(raw) && /[0-9]/.test(raw) && /[A-Za-z]/.test(raw);
+}
+
+export function shortenPayeeAddress(value) {
+  const raw = text(value);
+  if (!raw) return '';
+  if (raw.length <= 12) return raw;
+  return `${raw.slice(0, 6)}...${raw.slice(-4)}`;
+}
+
+function hostFromUrl(value) {
+  const raw = text(value);
+  if (!raw) return '';
+  try {
+    const url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+    return url.hostname || '';
+  } catch {
+    return '';
+  }
+}
+
+function domainOf(value) {
+  const raw = text(value);
+  if (!raw) return '';
+  if (DOMAIN.test(raw)) return raw.toLowerCase();
+  const host = hostFromUrl(raw);
+  if (host && DOMAIN.test(host)) return host.toLowerCase();
+  return '';
+}
+
+function firstText(values) {
+  for (const value of values) {
+    const raw = text(value);
+    if (raw) return raw;
+  }
+  return '';
+}
+
+function paymentOf(row) {
+  return isPlainObject(row?.payment) ? row.payment : {};
+}
+
+function routeOf(row) {
+  return isPlainObject(row?.route) ? row.route : {};
+}
+
+export function isOpenRouterBroadcastRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  const evidence = lower(row.evidence);
+  const source = lower(row.source);
+  const kind = lower(row.kind || row.job_kind);
+  if (evidence === 'openrouter_reported') return true;
+  if (source === 'openrouter_broadcast') return true;
+  if (kind === 'openrouter_broadcast') return true;
+  return false;
+}
+
+export function isHouseStampFee(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (isOpenRouterBroadcastRow(row)) return false;
+  const amount = text(paymentOf(row).amount ?? row.amount);
+  if (amount !== HOUSE_STAMP_ATOMIC) return false;
+  const hub = lower(routeOf(row).hub || row.hub);
+  const model = lower(routeOf(row).model || row.model);
+  const payee = lower(firstText([
+    row.payee,
+    row.pay_to,
+    paymentOf(row).payee,
+    paymentOf(row).payTo,
+    paymentOf(row).pay_to,
+  ]));
+  if (HOUSE_HUBS.has(hub)) return true;
+  if (HOUSE_PAYEES.has(payee)) return true;
+  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub))) return true;
+  return false;
+}
+
+function merchantNameOf(row) {
+  return firstText([
+    row?.merchant_name,
+    row?.merchant,
+    row?.seller_name,
+    row?.seller,
+    paymentOf(row).merchant_name,
+    paymentOf(row).merchant,
+  ]);
+}
+
+function merchantDomainOf(row) {
+  const named = firstText([
+    row?.merchant_domain,
+    row?.domain,
+    row?.endpoint_host,
+    paymentOf(row).domain,
+  ]);
+  const fromNamed = domainOf(named);
+  if (fromNamed) return fromNamed;
+  const hub = text(routeOf(row).hub || row?.hub);
+  const fromHub = domainOf(hub);
+  if (fromHub) return fromHub;
+  const endpoint = text(row?.endpoint || routeOf(row).resource || row?.resource);
+  return domainOf(endpoint);
+}
+
+function payeeAddressOf(row) {
+  const candidates = [
+    row?.payee,
+    row?.pay_to,
+    paymentOf(row).payee,
+    paymentOf(row).payTo,
+    paymentOf(row).pay_to,
+    row?.endpoint,
+  ];
+  for (const value of candidates) {
+    if (isPayeeAddress(value)) return text(value);
+  }
+  return '';
+}
+
+function namedPayeeOf(row) {
+  const candidates = [
+    row?.payee,
+    row?.pay_to,
+    paymentOf(row).payee,
+    paymentOf(row).payTo,
+    paymentOf(row).pay_to,
+    routeOf(row).hub,
+    row?.hub,
+  ];
+  for (const value of candidates) {
+    const raw = text(value);
+    if (!raw) continue;
+    if (isPayeeAddress(raw)) continue;
+    if (domainOf(raw)) continue;
+    return raw;
+  }
+  return '';
+}
+
+export function resolveSeller(row) {
+  if (!row || typeof row !== 'object') {
+    return {
+      kind: 'unknown',
+      name: 'Unknown seller',
+      display: 'Unknown seller',
+      full: '',
+      copyValue: '',
+      isAddress: false,
+    };
+  }
+  if (isHouseStampFee(row)) {
+    return {
+      kind: 'house',
+      name: HOUSE_SELLER_NAME,
+      display: HOUSE_SELLER_NAME,
+      full: HOUSE_SELLER_NAME,
+      copyValue: HOUSE_SELLER_NAME,
+      isAddress: false,
+    };
+  }
+  if (isOpenRouterBroadcastRow(row)) {
+    return {
+      kind: 'openrouter',
+      name: 'OpenRouter',
+      display: 'OpenRouter',
+      full: 'OpenRouter',
+      copyValue: 'OpenRouter',
+      isAddress: false,
+    };
+  }
+  const merchant = merchantNameOf(row);
+  if (merchant && !isPayeeAddress(merchant)) {
+    return {
+      kind: 'merchant',
+      name: merchant,
+      display: merchant,
+      full: merchant,
+      copyValue: merchant,
+      isAddress: false,
+    };
+  }
+  const domain = merchantDomainOf(row);
+  if (domain) {
+    return {
+      kind: 'domain',
+      name: domain,
+      display: domain,
+      full: domain,
+      copyValue: domain,
+      isAddress: false,
+    };
+  }
+  const named = namedPayeeOf(row);
+  if (named) {
+    return {
+      kind: 'name',
+      name: named,
+      display: named,
+      full: named,
+      copyValue: named,
+      isAddress: false,
+    };
+  }
+  const address = payeeAddressOf(row);
+  if (address) {
+    return {
+      kind: 'address',
+      name: address,
+      display: shortenPayeeAddress(address),
+      full: address,
+      copyValue: address,
+      isAddress: true,
+    };
+  }
+  return {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  };
+}
+
+export function sellerMatchKey(row) {
+  const seller = resolveSeller(row);
+  if (seller.kind === 'address') return `addr:${seller.full.toLowerCase()}`;
+  return `name:${seller.name.toLowerCase()}`;
+}
+
+export function refundOwnerLine(row) {
+  if (isOpenRouterBroadcastRow(row)) return REFUND_THROUGH_OPENROUTER;
+  return REFUND_THROUGH_SELLER;
+}
+
+export function sellerLineModel(row) {
+  const seller = resolveSeller(row);
+  return {
+    label: SELLER_LABEL,
+    seller,
+    refundLine: refundOwnerLine(row),
+  };
+}
+
+function atomicOf(value) {
+  const raw = text(value);
+  if (!raw || !ATOMIC.test(raw)) return null;
+  try {
+    return BigInt(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function formatCapUsd(atomic) {
+  const n = atomicOf(atomic);
+  if (n == null) return '';
+  if (n === 0n) return '$0.00';
+  const whole = n / 1_000_000n;
+  const frac = n % 1_000_000n;
+  let fracStr = frac.toString().padStart(6, '0').replace(/0+$/, '');
+  if (fracStr.length < 2) fracStr = fracStr.padEnd(2, '0');
+  return `$${whole.toString()}.${fracStr}`;
+}
+
+function authorizedMaxOf(row) {
+  return firstText([
+    row?.max_amount,
+    row?.authorized_max,
+    row?.authorized_amount,
+    paymentOf(row).max_amount,
+    paymentOf(row).authorized_max,
+  ]);
+}
+
+function dailyCapOf(caps) {
+  if (!isPlainObject(caps)) return '';
+  return firstText([
+    caps.dailyCapAtomic,
+    caps.daily_cap,
+    isPlainObject(caps.daily_cap) ? caps.daily_cap.limit : '',
+    caps.policy?.daily_cap?.limit,
+  ]);
+}
+
+function hourlyCapOf(caps) {
+  if (!isPlainObject(caps)) return '';
+  return firstText([
+    caps.hourlyCapAtomic,
+    caps.hourly_cap,
+    isPlainObject(caps.hourly_cap) ? caps.hourly_cap.limit : '',
+    caps.policy?.hourly_cap?.limit,
+  ]);
+}
+
+function spendCapOf(caps, row) {
+  if (isPlainObject(caps)) {
+    const agentId = text(row?.agent_id);
+    if (agentId && isPlainObject(caps.agentCaps) && caps.agentCaps[agentId] != null) {
+      const agentCap = text(caps.agentCaps[agentId]);
+      if (agentCap) return agentCap;
+    }
+    const bookCap = firstText([caps.bookCapAtomic, caps.cap, caps.spendCapAtomic]);
+    if (bookCap) return bookCap;
+  }
+  return firstText([row?.cap_atomic, row?.spend_cap]);
+}
+
+export function capVsFinalLine(row, caps = null, options = {}) {
+  if (options.publicPage === true) return '';
+  if (!row || typeof row !== 'object') return '';
+  const amount = text(paymentOf(row).amount ?? row.amount);
+  if (!amount || atomicOf(amount) == null) return '';
+  const finalTotal = formatUsd(amount);
+  const authorized = authorizedMaxOf(row);
+  if (authorized && atomicOf(authorized) != null && atomicOf(authorized) > 0n) {
+    return `Final total: ${finalTotal} (authorized up to ${formatCapUsd(authorized)})`;
+  }
+  const daily = dailyCapOf(caps);
+  if (daily && atomicOf(daily) != null && atomicOf(daily) > 0n) {
+    return `Final total: ${finalTotal} (within your ${formatCapUsd(daily)} daily cap)`;
+  }
+  const hourly = hourlyCapOf(caps);
+  if (hourly && atomicOf(hourly) != null && atomicOf(hourly) > 0n) {
+    return `Final total: ${finalTotal} (within your ${formatCapUsd(hourly)} hourly cap)`;
+  }
+  const spend = spendCapOf(caps, row);
+  if (spend && atomicOf(spend) != null && atomicOf(spend) > 0n) {
+    return `Final total: ${finalTotal} (within your ${formatCapUsd(spend)} cap)`;
+  }
+  return '';
+}
+
+export function publicReceiptOmitsPrivateMoney(markup) {
+  const src = String(markup || '');
+  if (/Final total:/.test(src)) return false;
+  if (/authorized up to/.test(src)) return false;
+  if (/daily cap/.test(src)) return false;
+  if (/hourly cap/.test(src)) return false;
+  if (/remaining budget/i.test(src)) return false;
+  if (/\bpi_[A-Za-z0-9]+/.test(src)) return false;
+  if (/dispute state/i.test(src)) return false;
+  return true;
+}
+
+function intentOrNonceOf(row) {
+  return firstText([
+    row?.intent_id,
+    row?.nonce,
+    row?.auth_nonce,
+    row?.payment_nonce,
+    paymentOf(row).nonce,
+    paymentOf(row).auth_nonce,
+    paymentOf(row).intent_id,
+    row?.payment_intent,
+    paymentOf(row).payment_intent,
+  ]).toLowerCase();
+}
+
+function rowTimeMs(row) {
+  const ts = Date.parse(text(row?.collected_at));
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function isChargeRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.act === 'refund' || row.evidence === 'refund_owed' || row.event === 'refund_owed') return false;
+  const amount = text(paymentOf(row).amount ?? row.amount);
+  return Boolean(amount && atomicOf(amount) != null && atomicOf(amount) > 0n);
+}
+
+export function doubleChargeIds(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS) {
+  const list = Array.isArray(rows) ? rows : [];
+  const flagged = new Set();
+  const span = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : DOUBLE_CHARGE_WINDOW_MS;
+  for (let i = 0; i < list.length; i += 1) {
+    const left = list[i];
+    if (!isChargeRow(left) || !left.task_id) continue;
+    const leftKey = sellerMatchKey(left);
+    const leftAmount = text(paymentOf(left).amount ?? left.amount);
+    const leftIntent = intentOrNonceOf(left);
+    const leftTime = rowTimeMs(left);
+    if (!leftIntent || leftTime == null) continue;
+    for (let j = i + 1; j < list.length; j += 1) {
+      const right = list[j];
+      if (!isChargeRow(right) || !right.task_id) continue;
+      if (sellerMatchKey(right) !== leftKey) continue;
+      if (text(paymentOf(right).amount ?? right.amount) !== leftAmount) continue;
+      if (intentOrNonceOf(right) !== leftIntent) continue;
+      const rightTime = rowTimeMs(right);
+      if (rightTime == null) continue;
+      if (Math.abs(rightTime - leftTime) > span) continue;
+      flagged.add(String(left.task_id));
+      flagged.add(String(right.task_id));
+    }
+  }
+  return flagged;
+}
+
+export function rowHasDoubleChargeFlag(row, rows, windowMs = DOUBLE_CHARGE_WINDOW_MS) {
+  if (!row?.task_id) return false;
+  return doubleChargeIds(rows, windowMs).has(String(row.task_id));
+}
+
+export function doubleChargeAlerts(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS) {
+  const ids = doubleChargeIds(rows, windowMs);
+  if (ids.size === 0) return [];
+  if (ids.size === 2) return ['2 receipts look like a double charge.'];
+  return [`${ids.size} receipts look like a double charge.`];
+}
