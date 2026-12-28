@@ -19,15 +19,16 @@ export interface ProofCheck {
 
 export function paidOnceState(row: unknown): ProofCheck;
 export function verifiedOfflineState(row: unknown): ProofCheck;
-export function acceptanceRowsForReceipt(acceptanceRows: unknown, receiptRow: unknown): unknown[];
-export function acceptedState(receiptRow: unknown, acceptanceView: unknown): ProofCheck;
-export function proofStripState(receiptRow: unknown, acceptanceView: unknown): {
+export function acceptanceRowsForReceipt(acceptanceRows: unknown, receiptRow: unknown, siblingRows?: unknown): unknown[];
+export function acceptedState(receiptRow: unknown, acceptanceView: unknown, siblingRows?: unknown): ProofCheck;
+export function proofStripState(receiptRow: unknown, acceptanceView: unknown, siblingRows?: unknown): {
   paidOnce: ProofCheck;
   verifiedOffline: ProofCheck;
   accepted: ProofCheck;
   checkHref: string;
 };
 
+export function isRefundRecord(row: unknown): boolean;
 export function isRefundRow(row: unknown): boolean;
 export function linkedRefundInfo(row: unknown, rows: unknown): {
   kind: 'none' | 'charge' | 'refund';

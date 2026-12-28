@@ -56,11 +56,19 @@ export function checkHrefForReceipt(receiptId) {
   return `/check?id=${encodeURIComponent(String(receiptId || ''))}`;
 }
 
+export function isRefundRecord(row) {
+  if (!row || typeof row !== 'object') return false;
+  return row.act === 'refund'
+    || row.evidence === 'refund_owed'
+    || row.event === 'refund_owed';
+}
+
 export function paidOnceState(row) {
   if (!row || typeof row !== 'object') {
     return { key: 'pending', label: 'Payment pending' };
   }
-  const refundOwed = row.refund_status === 'owed' || row.evidence === 'refund_owed';
+  if (isRefundRecord(row)) return { key: 'refund', label: 'Refund owed' };
+  const refundOwed = row.refund_status === 'owed' || Boolean(row.refund);
   const paid = row.collected === true
     || row.evidence === 'collected'
     || row.evidence === 'foreign_ingest'
@@ -93,26 +101,66 @@ function paymentTxOf(row) {
   if (isPlainObject(row?.payment_ref) && text(row.payment_ref.tx_hash)) {
     return text(row.payment_ref.tx_hash).toLowerCase();
   }
+  if (isPlainObject(row?.payment) && text(row.payment.tx_hash)) {
+    return text(row.payment.tx_hash).toLowerCase();
+  }
   return txHashFromPaymentRef(row?.payment?.ref);
 }
 
-export function acceptanceRowsForReceipt(acceptanceRows, receiptRow) {
+function paymentLogIndexOf(row) {
+  const raw = row?.payment_ref?.log_index ?? row?.payment?.log_index ?? row?.log_index;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return raw;
+  if (typeof raw === 'string' && /^(0|[1-9][0-9]*)$/.test(raw.trim())) return Number(raw.trim());
+  return null;
+}
+
+function hexRef(value) {
+  return text(value).toLowerCase().replace(/^0x/, '');
+}
+
+function receiptRefsForTx(list, tx) {
+  const refs = new Set();
+  for (const row of list) {
+    if (paymentTxOf(row) !== tx) continue;
+    const ref = hexRef(row.receipt_ref);
+    if (ref) refs.add(ref);
+  }
+  return refs;
+}
+
+function txSharedByReceipts(receiptRow, siblingRows) {
+  const tx = paymentTxOf(receiptRow);
+  if (!tx) return false;
+  const list = Array.isArray(siblingRows) ? siblingRows : [];
+  return list.filter((item) => item && paymentTxOf(item) === tx).length > 1;
+}
+
+export function acceptanceRowsForReceipt(acceptanceRows, receiptRow, siblingRows) {
   const list = Array.isArray(acceptanceRows) ? acceptanceRows.filter(isPlainObject) : [];
   const tx = paymentTxOf(receiptRow);
-  const receiptRef = text(receiptRow?.receipt_ref).toLowerCase().replace(/^0x/, '');
+  const receiptRef = hexRef(receiptRow?.receipt_ref);
+  const receiptLog = paymentLogIndexOf(receiptRow);
+  const sharedTx = txSharedByReceipts(receiptRow, siblingRows);
   return list.filter((row) => {
-    const rowRef = text(row.receipt_ref).toLowerCase().replace(/^0x/, '');
-    if (receiptRef && rowRef && rowRef === receiptRef) return true;
+    const rowRef = hexRef(row.receipt_ref);
+    if (receiptRef && rowRef) return rowRef === receiptRef;
     const rowTx = paymentTxOf(row);
-    return Boolean(tx && rowTx && tx === rowTx);
+    if (!tx || !rowTx || tx !== rowTx) return false;
+    const rowLog = paymentLogIndexOf(row);
+    if (receiptLog != null && rowLog != null) return receiptLog === rowLog;
+    if (sharedTx) return false;
+    return receiptRefsForTx(list, tx).size <= 1;
   });
 }
 
-export function acceptedState(receiptRow, acceptanceView) {
+export function acceptedState(receiptRow, acceptanceView, siblingRows) {
   if (!acceptanceView || acceptanceView.available === false) {
     return { key: 'unavailable', label: 'Not reviewed' };
   }
-  const related = acceptanceRowsForReceipt(acceptanceView.acceptance_rows, receiptRow);
+  if (acceptanceView.loading === true) {
+    return { key: 'loading', label: 'Checking review' };
+  }
+  const related = acceptanceRowsForReceipt(acceptanceView.acceptance_rows, receiptRow, siblingRows);
   const disputes = related.filter((row) => row.schema === 'chit402.buyer_dispute.v1');
   const resolutions = (Array.isArray(acceptanceView.acceptance_rows) ? acceptanceView.acceptance_rows : [])
     .filter((row) => isPlainObject(row) && row.schema === 'chit402.buyer_dispute_resolution.v1');
@@ -126,12 +174,18 @@ export function acceptedState(receiptRow, acceptanceView) {
     return { key: 'approved', label: 'Approved' };
   }
   const evaluations = Array.isArray(acceptanceView.acceptance_summary?.evaluations)
-    ? acceptanceView.acceptance_summary.evaluations
+    ? acceptanceView.acceptance_summary.evaluations.filter(isPlainObject)
     : [];
   const tx = paymentTxOf(receiptRow);
+  const receiptLog = paymentLogIndexOf(receiptRow);
+  const sharedTx = txSharedByReceipts(receiptRow, siblingRows);
   const evaluation = evaluations.find((item) => {
-    const itemTx = text(item?.payment?.tx_hash).toLowerCase();
-    return Boolean(tx && itemTx && tx === itemTx);
+    const itemTx = paymentTxOf(item);
+    if (!tx || !itemTx || tx !== itemTx) return false;
+    const itemLog = paymentLogIndexOf(item);
+    if (receiptLog != null && itemLog != null) return receiptLog === itemLog;
+    if (sharedTx) return false;
+    return evaluations.filter((other) => paymentTxOf(other) === tx).length <= 1;
   });
   if (evaluation?.state === 'disputed') return { key: 'flagged', label: 'Flagged' };
   if (evaluation?.state === 'accepted' || evaluation?.state === 'reversed') {
@@ -140,11 +194,11 @@ export function acceptedState(receiptRow, acceptanceView) {
   return { key: 'pending', label: 'Not reviewed' };
 }
 
-export function proofStripState(receiptRow, acceptanceView) {
+export function proofStripState(receiptRow, acceptanceView, siblingRows) {
   return {
     paidOnce: paidOnceState(receiptRow),
     verifiedOffline: verifiedOfflineState(receiptRow),
-    accepted: acceptedState(receiptRow, acceptanceView),
+    accepted: acceptedState(receiptRow, acceptanceView, siblingRows),
     checkHref: checkHrefForReceipt(receiptRow?.task_id),
   };
 }

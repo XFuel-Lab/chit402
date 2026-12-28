@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { lineageForRow } from '../lib/agentTree.mjs';
 import {
   compactWhen,
@@ -51,6 +51,7 @@ export default function BookDetailDrawer({
   rows = [],
   acceptanceView = null,
   reviewUnavailable = false,
+  reviewLoading = false,
   onAcceptanceSaved,
   onJumpToTask,
   onClose,
@@ -66,6 +67,7 @@ export default function BookDetailDrawer({
   rows?: TreasuryRow[];
   acceptanceView?: AcceptanceView;
   reviewUnavailable?: boolean;
+  reviewLoading?: boolean;
   onAcceptanceSaved?: () => void;
   onJumpToTask?: (taskId: string) => void;
   onClose: () => void;
@@ -75,8 +77,10 @@ export default function BookDetailDrawer({
   const [flagNote, setFlagNote] = useState('');
   const [busy, setBusy] = useState<'approve' | 'flag' | 'pack' | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const actionGen = useRef(0);
 
   useEffect(() => {
+    actionGen.current += 1;
     setFlagOpen(false);
     setFlagReason(FLAG_REASONS[0].id);
     setFlagNote('');
@@ -84,9 +88,18 @@ export default function BookDetailDrawer({
     setMessage(null);
   }, [row?.task_id]);
 
+  const reviewPending = live && !sampleOnly && !reviewUnavailable && (reviewLoading || acceptanceView == null);
   const strip = useMemo(
-    () => (row ? proofStripState(row, reviewUnavailable ? { available: false } : acceptanceView) : null),
-    [row, acceptanceView, reviewUnavailable],
+    () => (row ? proofStripState(
+      row,
+      reviewUnavailable
+        ? { available: false }
+        : reviewPending
+          ? { available: true, loading: true, acceptance_rows: acceptanceView?.acceptance_rows || [] }
+          : acceptanceView,
+      rows,
+    ) : null),
+    [row, acceptanceView, reviewUnavailable, reviewPending, rows],
   );
   const refund = useMemo(() => (row ? linkedRefundInfo(row, rows) : null), [row, rows]);
 
@@ -97,6 +110,8 @@ export default function BookDetailDrawer({
   const hideAmount = rowHidesAmount(row);
   const hideReceipt = rowHidesReceipt(row);
   const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
+  const reviewReady = !reviewPending && !reviewUnavailable;
+  const acceptedKey = strip.accepted.key;
 
   async function loadPacket() {
     return fetchDisputePack(apiV1, { agentId, session, receiptId });
@@ -180,11 +195,13 @@ export default function BookDetailDrawer({
   }
 
   async function handleApprove() {
-    if (!canAct || busy) return;
+    if (!canAct || !reviewReady || busy || acceptedKey === 'flagged' || acceptedKey === 'approved') return;
+    const gen = actionGen.current;
     setBusy('approve');
     setMessage(null);
     try {
       const prepared = await prepareSignedWrite('approve');
+      if (gen !== actionGen.current) return;
       if (!prepared.ok) {
         setMessage(prepared.message);
         return;
@@ -195,6 +212,7 @@ export default function BookDetailDrawer({
         kind: 'approve',
         body: prepared.body,
       });
+      if (gen !== actionGen.current) return;
       if (!saved.ok) {
         setMessage(saved.message);
         return;
@@ -202,23 +220,25 @@ export default function BookDetailDrawer({
       setMessage('Approved. This receipt is marked as accepted.');
       onAcceptanceSaved?.();
     } catch {
-      setMessage(REVIEW_UNAVAILABLE);
+      if (gen === actionGen.current) setMessage(REVIEW_UNAVAILABLE);
     } finally {
-      setBusy(null);
+      if (gen === actionGen.current) setBusy(null);
     }
   }
 
   async function handleFlag() {
-    if (!canAct || busy) return;
+    if (!canAct || !reviewReady || busy) return;
     if (!flagOpen) {
       setFlagOpen(true);
       setMessage(null);
       return;
     }
+    const gen = actionGen.current;
     setBusy('flag');
     setMessage(null);
     try {
       const prepared = await prepareSignedWrite('flag');
+      if (gen !== actionGen.current) return;
       if (!prepared.ok) {
         setMessage(prepared.message);
         return;
@@ -229,6 +249,7 @@ export default function BookDetailDrawer({
         kind: 'flag',
         body: prepared.body,
       });
+      if (gen !== actionGen.current) return;
       if (!saved.ok) {
         setMessage(saved.message);
         return;
@@ -237,18 +258,20 @@ export default function BookDetailDrawer({
       setMessage('Flagged. This receipt is marked with an issue.');
       onAcceptanceSaved?.();
     } catch {
-      setMessage(REVIEW_UNAVAILABLE);
+      if (gen === actionGen.current) setMessage(REVIEW_UNAVAILABLE);
     } finally {
-      setBusy(null);
+      if (gen === actionGen.current) setBusy(null);
     }
   }
 
   async function handleDownloadPack() {
     if (!canAct || busy) return;
+    const gen = actionGen.current;
     setBusy('pack');
     setMessage(null);
     try {
       const packed = await fetchDisputePack(apiV1, { agentId, session, receiptId });
+      if (gen !== actionGen.current) return;
       if (!packed.ok) {
         setMessage(packed.message || PACK_UNAVAILABLE);
         return;
@@ -256,9 +279,9 @@ export default function BookDetailDrawer({
       downloadJsonFile(packed.packet, packed.filename);
       setMessage('Dispute pack downloaded.');
     } catch {
-      setMessage(PACK_UNAVAILABLE);
+      if (gen === actionGen.current) setMessage(PACK_UNAVAILABLE);
     } finally {
-      setBusy(null);
+      if (gen === actionGen.current) setBusy(null);
     }
   }
 
@@ -307,7 +330,7 @@ export default function BookDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={Boolean(busy) || strip.accepted.key === 'approved'}
+                      disabled={Boolean(busy) || reviewPending || strip.accepted.key === 'approved' || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading'}
                       onClick={() => void handleApprove()}
                     >
                       {busy === 'approve' ? 'Saving' : 'Approve'}
@@ -315,7 +338,7 @@ export default function BookDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={Boolean(busy) || strip.accepted.key === 'flagged'}
+                      disabled={Boolean(busy) || reviewPending || strip.accepted.key === 'flagged' || strip.accepted.key === 'loading'}
                       onClick={() => void handleFlag()}
                     >
                       {busy === 'flag' ? 'Saving' : 'Flag issue'}
@@ -333,7 +356,7 @@ export default function BookDetailDrawer({
               </div>
             </>
           )}
-          {flagOpen && canAct && !reviewUnavailable ? (
+          {flagOpen && canAct && reviewReady ? (
             <div className="book-flag-form">
               <label className="book-field">
                 <span className="book-field-label">What went wrong</span>

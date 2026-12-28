@@ -87,7 +87,45 @@ test('proof strip derives paid, verified, and review labels from the receipt row
   });
   assert.equal(flagged.label, 'Flagged');
   assert.equal(acceptedState(paid, { available: true, acceptance_rows: [] }).label, 'Not reviewed');
+  assert.equal(acceptedState(paid, { available: true, loading: true, acceptance_rows: [] }).label, 'Checking review');
   assert.equal(checkHrefForReceipt('chit id/1'), '/check?id=chit%20id%2F1');
+
+  const refundRecord = {
+    task_id: 'chit-refund-1',
+    act: 'refund',
+    evidence: 'refund_owed',
+    collected: false,
+    refund_status: 'owed',
+    payment: { ref: 'base:sample-weekly-refund', amount: '0', rail: 'base' },
+  };
+  assert.deepEqual(paidOnceState(refundRecord), { key: 'refund', label: 'Refund owed' });
+  assert.deepEqual(paidOnceState({
+    ...paid,
+    refund_status: 'owed',
+  }), { key: 'refund', label: 'Paid, refund owed' });
+
+  const sharedTx = '0x' + 'ab'.repeat(32);
+  const receiptA = { task_id: 'a', payment: { ref: 'base:' + sharedTx } };
+  const receiptB = { task_id: 'b', payment: { ref: 'base:' + sharedTx } };
+  const sharedView = {
+    available: true,
+    acceptance_rows: [
+      {
+        schema: 'chit402.buyer_acceptance.v1',
+        outcome: 'accept',
+        receipt_ref: '11'.repeat(32),
+        payment_ref: { tx_hash: sharedTx, log_index: 1 },
+      },
+      {
+        schema: 'chit402.buyer_acceptance.v1',
+        outcome: 'accept',
+        receipt_ref: '22'.repeat(32),
+        payment_ref: { tx_hash: sharedTx, log_index: 2 },
+      },
+    ],
+  };
+  assert.equal(acceptedState(receiptA, sharedView, [receiptA, receiptB]).label, 'Not reviewed');
+  assert.equal(acceptedState({ ...receiptA, receipt_ref: '11'.repeat(32) }, sharedView, [receiptA, receiptB]).label, 'Approved');
 });
 
 test('approve and flag requests use session headers and degrade on 404 or 503', async () => {
@@ -253,6 +291,11 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
   assert.match(drawer, /Flag issue/);
   assert.match(drawer, /Download Dispute Pack/);
   assert.match(drawer, /checkHref/);
+  assert.match(drawer, /actionGen/);
+  assert.match(drawer, /reviewPending/);
+  assert.match(drawer, /strip.accepted.key === 'flagged'/);
+  assert.match(book, /acceptanceGen/);
+  assert.match(book, /reviewLoading/);
   assert.match(feed, /linkedRefundInfo/);
   assert.match(feed, /Open refund/);
   for (const rel of [

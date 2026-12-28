@@ -213,6 +213,9 @@ function PrincipalBook({ active }: { active: boolean }) {
     finalized_block: unknown;
   } | null>(null);
   const [reviewUnavailable, setReviewUnavailable] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const acceptanceGen = useRef(0);
+  const acceptanceKeyRef = useRef('');
   const windowPresetRef = useRef(windowPreset);
   windowPresetRef.current = windowPreset;
   const sampleNow = useMemo(() => Date.now(), []);
@@ -763,21 +766,36 @@ function PrincipalBook({ active }: { active: boolean }) {
   };
 
   const loadAcceptance = useCallback(async () => {
+    const gen = ++acceptanceGen.current;
     const agentId = Number(agentIdInput.trim());
     const session = sessionInput.trim();
+    const key = `${agentId}:${session}`;
     if (!liveReady || !Number.isInteger(agentId) || agentId < 1 || !session) {
+      if (gen !== acceptanceGen.current) return;
+      acceptanceKeyRef.current = '';
       setAcceptanceView(null);
       setReviewUnavailable(false);
+      setReviewLoading(false);
       return;
     }
-    const result = await fetchAcceptanceView(apiV1, { agentId, session });
-    if (!result.ok) {
+    if (acceptanceKeyRef.current !== key) {
+      acceptanceKeyRef.current = key;
       setAcceptanceView(null);
-      setReviewUnavailable(result.unavailable === true);
+    }
+    setReviewLoading(true);
+    const result = await fetchAcceptanceView(apiV1, { agentId, session });
+    if (gen !== acceptanceGen.current) return;
+    if (!result.ok) {
+      if (result.unavailable) {
+        setAcceptanceView(null);
+        setReviewUnavailable(true);
+      }
+      setReviewLoading(false);
       return;
     }
     setAcceptanceView(result.data);
     setReviewUnavailable(false);
+    setReviewLoading(false);
   }, [agentIdInput, apiV1, liveReady, sessionInput]);
 
   useEffect(() => {
@@ -848,6 +866,11 @@ function PrincipalBook({ active }: { active: boolean }) {
             savedCredentialHintRef.current = null;
             setWindowError(null);
             loadGen.current += 1;
+            acceptanceGen.current += 1;
+            acceptanceKeyRef.current = '';
+            setAcceptanceView(null);
+            setReviewUnavailable(false);
+            setReviewLoading(false);
           }}
           showSampleToggle={liveBookEmpty}
           sampleOn={showSampleOnEmpty}
@@ -1647,6 +1670,7 @@ function PrincipalBook({ active }: { active: boolean }) {
         rows={visibleRows}
         acceptanceView={acceptanceView}
         reviewUnavailable={reviewUnavailable}
+        reviewLoading={reviewLoading}
         onAcceptanceSaved={() => { void loadAcceptance(); }}
         onJumpToTask={openRowByTask}
         verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
