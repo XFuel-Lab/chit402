@@ -213,6 +213,8 @@ import {
   appendVoucherEvidenceRows,
 } from './voucher-evidence-store.js';
 import { checkVoucherSweep, sweepHttpStatus } from './voucher-sweep-check.js';
+import { mppAdapterEnabled, mppDuplicateNames, projectMppBookFields } from './mpp-evidence.js';
+import { readMppEvidenceRows, submitMppEvidence } from './mpp-evidence-store.js';
 import {
   unsettledClosureEnabled,
   evaluateUnsettledClosure,
@@ -5680,7 +5682,8 @@ export async function createApp(options = {}) {
     const voucherOn = voucherChannelEvidenceEnabled(process.env);
     const closureOn = unsettledClosureEnabled(process.env);
     const acceptanceOn = buyerAcceptanceEnabled(process.env);
-    if (!voucherOn && !closureOn && !acceptanceOn) return body;
+    const mppOn = mppAdapterEnabled(process.env);
+    if (!voucherOn && !closureOn && !acceptanceOn && !mppOn) return body;
     const next = { ...body };
     if (voucherOn) {
       Object.assign(next, projectVoucherBookFields(readVoucherEvidenceRows(agentId, bookSideStoreOpts())));
@@ -5690,6 +5693,9 @@ export async function createApp(options = {}) {
         ...bookSideStoreOpts(),
         agentId,
       })));
+    }
+    if (mppOn) {
+      Object.assign(next, projectMppBookFields(readMppEvidenceRows(agentId, bookSideStoreOpts()), body));
     }
     if (acceptanceOn) {
       const attached = await attachAcceptanceBookFields(agentId, next, {
@@ -6303,6 +6309,30 @@ export async function createApp(options = {}) {
       });
     } catch (err) {
       return sendPublicInternal(res, err, 'POST book/vouchers/sweep error', 'voucher_sweep_failed', req);
+    }
+  });
+
+  function mppFlagOff(req, res, next) {
+    if (!mppAdapterEnabled(process.env)) return next('route');
+    return privateNoStore()(req, res, next);
+  }
+
+  // Tempo tx_hash or Stripe psp_reference evidence. No stamp, no settlement,
+  // no signature, and no call to Stripe. An oversized body is a 413 from the
+  // global parser before this route runs.
+  app.post('/v1/agents/:agent_id/book/mpp', mppFlagOff, async (req, res) => {
+    try {
+      const gated = gateBookWrite(req, res);
+      if (!gated) return;
+      const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody.toString('utf8') : '';
+      const written = requestBodyHasDuplicateKeys(rawBody)
+        ? mppDuplicateNames()
+        : await submitMppEvidence(gated.id, req.body, bookSideStoreOpts(), req.app?.locals?.mppTempoRpc);
+      return res.status(written.status).json(written.body);
+    } catch (err) {
+      // The error text can quote input, so only its class reaches the log.
+      logger.error({ code: err?.code || err?.name || 'error', reqId: req.id }, 'POST book/mpp error');
+      return res.status(500).json({ error: 'internal', code: 'mpp_submit_failed' });
     }
   });
 

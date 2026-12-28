@@ -66,6 +66,15 @@ export function voucherChannelEvidenceEnabled(env = process.env) {
 }
 
 /**
+ * MPP evidence rows (Tempo tx_hash, Stripe psp_reference). Off unless the env
+ * value is exactly "true" or "1". Silent on /health.
+ */
+export function mppAdapterEnabled(env = process.env) {
+  const value = env?.CHIT_MPP_ADAPTER_ENABLED;
+  return value === 'true' || value === '1';
+}
+
+/**
  * Unsettled-row closure persistence. Off unless a locked env value is on.
  * Accepts `CHIT_UNSETTLED_CLOSURE_ENABLED` (PR 1) and `UNSETTLED_CLOSURE_ENABLED`.
  * Silent on /health. PR 1 trims; `"true"` / `"1"` after trim turn it on.
