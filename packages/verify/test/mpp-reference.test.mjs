@@ -601,9 +601,9 @@ test('CLI: evidence beside a receipt never changes the receipt headline or verdi
   assert.equal(JSON.parse(bad.stdout).result, json.result);
 });
 
-test('receipts checked without --mpp-evidence keep the 0.5.5 verdict shape', () => {
+test('receipts checked without --mpp-evidence keep the 0.5.6 verdict shape', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.5.5');
+  assert.equal(pkg.version, '0.5.6');
   const got = runCli([holderFixture, '--offline', '--json']);
   const body = JSON.parse(got.stdout);
   assert.equal(got.status, body.exit_code);
