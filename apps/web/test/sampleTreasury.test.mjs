@@ -640,8 +640,9 @@ test('policy guards and book source keep pause, sign-in, and sample invariants',
   const modal = read('src/components/BookSignInModal.tsx');
   assert.match(modal, /error \? <p className="book-credential-hint" role="alert">\{error\}<\/p>/);
   assert.match(book, /All spend/);
-  const specimen = read('src/components/BookSpecimenPanel.tsx');
-  assert.equal(specimen.includes('\u2014'), false);
+  assert.equal(book.includes('Classic specimen rows'), false);
+  assert.equal(book.includes('No specimen timestamps in the last 24h'), false);
+  assert.equal(book.includes('BookSpecimenPanel'), false);
 });
 
 test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
@@ -823,6 +824,12 @@ test('sample rows, tree nodes, and sparkline boundaries stay exact', () => {
   assert.doesNotMatch(bookPage, /WeeklyBook/);
   assert.equal(retainBookSearch('view=weekly&session=secret').get('view'), 'weekly');
   assert.equal(retainBookSearch('view=weekly&session=secret').get('session'), null);
+  assert.match(bookPage, /function tabFromView\(view: string \| null\): TreasuryTab \{\n  if \(view === 'rows'\) return 'rows';\n  if \(view === 'tree'\) return 'tree';\n  return 'overview';\n\}/);
+  assert.match(bookPage, /const tab = tabFromView\(searchParams\.get\('view'\)\)/);
+  assert.match(bookPage, /useState<BookWindowPreset>\('7d'\)/);
+  assert.match(bookPage, /Who paid which call/);
+  assert.equal(bookPage.includes('Classic specimen rows'), false);
+  assert.equal(bookPage.includes('No specimen timestamps in the last 24h'), false);
 });
 
 test('hidden spend stays out of the sparkline and proof details', () => {
