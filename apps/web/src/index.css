@@ -1151,6 +1151,42 @@ select.input {
   border-radius: 8px;
 }
 .book-lineage-arrow { color: #00d4ff; font-size: 0.75rem; }
+.book-proof-strip {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0 0 1rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid rgba(0, 212, 255, 0.22);
+  border-radius: 10px;
+  background: rgba(0, 212, 255, 0.05);
+}
+.book-proof-check {
+  display: grid;
+  gap: 0.15rem;
+}
+.book-proof-k {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.book-proof-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.book-flag-form {
+  display: grid;
+  gap: 0.55rem;
+}
+.book-refund-link,
+.book-refund-chip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin-top: 0.35rem;
+  color: #f5d08a;
+  font-size: 0.78rem;
+}
 .book-proof-details { margin-top: 1rem; }
 .book-proof-details pre {
   white-space: pre-wrap;

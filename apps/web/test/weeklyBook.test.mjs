@@ -1,10 +1,7 @@
 /**
  * Weekly /book view. Offline: dummy session strings, no network.
  */
-import { createRequire } from 'node:module';
-import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32 } from 'node:zlib';
@@ -133,43 +130,6 @@ function row(extra = {}) {
   };
 }
 
-const require = createRequire(fileUrl('../package.json'));
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-const screenFile = join(webRoot, 'test', '.weekly-book-screen.mjs');
-const { build } = require('esbuild');
-await build({
-  absWorkingDir: webRoot,
-  entryPoints: ['src/components/WeeklyBook.tsx'],
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  outfile: screenFile,
-  jsx: 'automatic',
-  external: ['react', 'react/jsx-runtime', 'react-dom', 'react-router-dom'],
-  logLevel: 'silent',
-});
-const { WeeklyBookScreen } = await import(pathToFileURL(screenFile).href);
-const React = require('react');
-const { renderToStaticMarkup } = require('react-dom/server');
-const { MemoryRouter } = require('react-router-dom');
-
-function renderScreen(props) {
-  return renderToStaticMarkup(
-    React.createElement(
-      MemoryRouter,
-      null,
-      React.createElement(WeeklyBookScreen, {
-        agentId: '7',
-        loadState: 'ready',
-        error: null,
-        exportMessage: null,
-        onExport: () => {},
-        receiptHref: (taskId) => `/receipt/${encodeURIComponent(taskId)}`,
-        ...props,
-      }),
-    ),
-  );
-}
 
 test('T15 pinned from and to are shared by the book read and the export', async () => {
   const now = Date.parse('2026-12-18T15:37:08.123Z');
@@ -279,19 +239,6 @@ test('T15 pinned from and to are shared by the book read and the export', async 
   assert.equal(exportSeen.init.headers['X-XFuel-Session'], SESSION);
   assert.equal(exportSeen.url.includes(SESSION), false);
 
-  const page = read('../src/components/WeeklyBook.tsx');
-  assert.equal((page.match(/from: pin\.from/g) || []).length, 2);
-  assert.equal((page.match(/to: pin\.to/g) || []).length, 2);
-
-  const html = renderScreen({
-    model: weeklyScreenModel({
-      entries: [row()],
-      summary: weeklySummary({ from: pin.from, to: pin.to }),
-    }),
-  });
-  const bounds = visibleText(elementByTestId(html, 'weekly-bounds'));
-  assert.ok(bounds.includes(pin.from), bounds);
-  assert.ok(bounds.includes(pin.to), bounds);
   assert.equal(loaded.data.summary.from, pin.from);
   assert.equal(loaded.data.summary.to, pin.to);
 });
@@ -304,11 +251,6 @@ test('T11 incomplete coverage never says complete and shows count unavailable', 
   };
   assert.equal(weeklyCoverageCopy(book.coverage, 1), 'count unavailable');
   assert.equal(/complete/i.test(weeklyCoverageCopy(book.coverage, 1)), false);
-  const html = renderScreen({ model: weeklyScreenModel(book) });
-  const coverage = visibleText(elementByTestId(html, 'weekly-coverage'));
-  assert.match(coverage, /count unavailable/);
-  assert.equal(/complete/i.test(coverage), false);
-  assert.equal(/paid calls/i.test(coverage), false);
 });
 
 test('T14 a Nano summary count shows the Nano caption and rows are not counted in the browser', () => {
@@ -329,8 +271,6 @@ test('T14 a Nano summary count shows the Nano caption and rows are not counted i
   };
   const caption = weeklyNanoCaption(present);
   assert.equal(caption, 'Includes 1 Nano payment, not in USDC spend.');
-  const html = renderScreen({ model: weeklyScreenModel(present) });
-  assert.match(visibleText(elementByTestId(html, 'weekly-nano')), /Includes 1 Nano payment, not in USDC spend\./);
 
   const ignored = {
     entries: [row({
@@ -360,18 +300,6 @@ test('T16 a payee label is literal text, capped at 24 characters, with the full 
   assert.equal(cell.display, XSS.slice(0, 24));
   assert.equal(cell.display.length, 24);
   assert.equal(cell.title, XSS);
-  const html = renderScreen({ model: weeklyScreenModel(book) });
-  assert.equal(/<img\b/i.test(html), false);
-  assert.equal(html.includes('dangerouslySetInnerHTML'), false);
-  const spans = [...html.matchAll(/<span class="weekly-payee" title="([^"]*)">([^<]*)<\/span>/g)];
-  assert.ok(spans.length >= 1);
-  for (const span of spans) {
-    assert.equal(unescapeHtml(span[1]), XSS);
-    assert.equal(unescapeHtml(span[2]), XSS.slice(0, 24));
-    assert.equal(unescapeHtml(span[2]).includes('alert(1)'), false);
-  }
-  const page = read('../src/components/WeeklyBook.tsx');
-  assert.equal(page.includes('dangerouslySetInnerHTML'), false);
 });
 
 test('T18 truncation names the newest 200 rows and never says all', () => {
@@ -384,12 +312,6 @@ test('T18 truncation names the newest 200 rows and never says all', () => {
   assert.equal(copy, `Showing 200 of 250 rows. ${WEEKLY_EXPORT_LIMIT_COPY}`);
   assert.equal(/\ball\b/i.test(copy), false);
   assert.equal(/complete/i.test(copy), false);
-  const html = renderScreen({ model: weeklyScreenModel(book) });
-  const coverage = visibleText(elementByTestId(html, 'weekly-coverage'));
-  assert.match(coverage, /Showing 200 of 250 rows/);
-  assert.match(coverage, /CSV, JSON and HTML export hold up to the newest 200 rows of this window/);
-  assert.equal(/\ball\b/i.test(coverage), false);
-  assert.equal(/complete/i.test(coverage), false);
 });
 
 test('T20 a response without weekly fields keeps HUB and does not invent payee totals', () => {
@@ -420,14 +342,6 @@ test('T20 a response without weekly fields keeps HUB and does not invent payee t
   assert.equal(model.topPayees.unavailable, true);
   assert.notEqual(model.payees.value, '2');
   assert.notEqual(model.payees.value, '9');
-  const html = renderScreen({ model });
-  const text = visibleText(html);
-  assert.match(elementByTestId(html, 'weekly-ready'), /<th>HUB<\/th>/);
-  assert.equal(text.includes('Vendors paid'), false);
-  assert.equal(text.includes('vendors_paid'), false);
-  assert.equal(text.includes('should-not-use'), false);
-  assert.match(visibleText(elementByTestId(html, 'weekly-payees')), /unavailable/);
-  assert.match(visibleText(elementByTestId(html, 'weekly-top')), /unavailable/);
 });
 
 test('T21 owed amounts that cannot be read are partial or unavailable, never $0', () => {
@@ -451,16 +365,6 @@ test('T21 owed amounts that cannot be read are partial or unavailable, never $0'
   assert.equal(none.includes('$'), false);
   assert.equal(none.includes('$0'), false);
 
-  const partialHtml = renderScreen({
-    model: weeklyScreenModel({ entries: [row()], summary: partialSummary }),
-  });
-  assert.match(visibleText(elementByTestId(partialHtml, 'weekly-owed')), /partial, 2 owed amounts unavailable/);
-  const noneHtml = renderScreen({
-    model: weeklyScreenModel({ entries: [row()], summary: noneSummary }),
-  });
-  const owed = visibleText(elementByTestId(noneHtml, 'weekly-owed'));
-  assert.match(owed, /amount unavailable/);
-  assert.equal(owed.includes('$'), false);
 });
 
 test('T25 a null payee on a weekly row is unlabeled under PAYEE', () => {
@@ -473,11 +377,6 @@ test('T25 a null payee on a weekly row is unlabeled under PAYEE', () => {
   const model = weeklyScreenModel(book);
   assert.equal(model.column, 'PAYEE');
   assert.equal(model.rows[0].payee.display, 'unlabeled');
-  const html = renderScreen({ model });
-  assert.match(html, /<th>PAYEE<\/th>/);
-  assert.equal(html.includes('HiddenHub'), false);
-  const spans = [...html.matchAll(/<span class="weekly-payee" title="([^"]*)">([^<]*)<\/span>/g)];
-  assert.ok(spans.some((span) => unescapeHtml(span[2]) === 'unlabeled'));
 });
 
 test('a non-200 error is not an empty week, and HTTP 200 with no rows is', async () => {
@@ -521,45 +420,24 @@ test('a non-200 error is not an empty week, and HTTP 200 with no rows is', async
     }),
     coverage: { complete: true, universe_count: 0, truncated: false },
   };
-  const emptyHtml = renderScreen({ model: weeklyScreenModel(emptyBook) });
-  const emptyText = visibleText(emptyHtml);
-  assert.match(emptyText, new RegExp(WEEKLY_EMPTY_COPY.replace(/[.]/g, '\\.')));
-  assert.match(emptyHtml, /href="\/docs\/chit-in-15-lines"/);
-  assert.match(emptyText, /Quickstart/);
-  assert.equal(emptyText.includes('Possession required'), false);
-  assert.equal(emptyText.includes('Wrong possession or unknown agent'), false);
-
-  const errorHtml = renderScreen({
-    loadState: 'error',
-    error: 'forbidden',
-    model: weeklyScreenModel(emptyBook),
-  });
-  const errorText = visibleText(errorHtml);
-  assert.match(errorText, /Wrong possession or unknown agent/);
-  assert.equal(errorText.includes(WEEKLY_EMPTY_COPY), false);
-  assert.equal(errorText.includes('Quickstart'), false);
-
-  const unauthHtml = renderScreen({ loadState: 'error', error: 'unauth', model: null });
-  assert.match(visibleText(unauthHtml), /Possession required/);
-  assert.equal(visibleText(unauthHtml).includes(WEEKLY_EMPTY_COPY), false);
+  assert.equal(weeklyScreenModel(emptyBook).empty, true);
   assert.equal(bookErrorCopy('forbidden').body, 'The session does not match this agent_id, or the agent does not exist. There is no public index. Check both values from your register response.');
   assert.match(read('../src/pages/Book.tsx'), /There is no public index\. Check both values from your register response\./);
 });
 
-test('the default /book page is the weekly summary', () => {
-  assert.equal(isWeeklyBookView('weekly'), true);
-  assert.equal(isWeeklyBookView('Weekly'), true);
-  assert.equal(isWeeklyBookView(null), true);
-  assert.equal(isWeeklyBookView(''), true);
-  assert.equal(isWeeklyBookView('rows'), false);
+test('the cream Weekly summary login is gone from /book', () => {
   const book = read('../src/pages/Book.tsx');
   const principal = book.slice(book.indexOf('function PrincipalBook'));
-  assert.match(book, /isWeeklyBookView\(searchParams\.get\('view'\)\)/);
+  assert.doesNotMatch(book, /WeeklyBook/);
+  assert.doesNotMatch(book, /Weekly summary/);
+  assert.doesNotMatch(book, /view=weekly/);
+  assert.match(book, /BookSignInModal/);
   assert.match(principal, /fetchAgentBook/);
   assert.match(principal, /BookKpiStrip/);
   assert.match(principal, /Who paid which call/);
   assert.match(principal, /handleExport\('csv', true\)/);
   assert.match(principal, /All spend/);
+  assert.match(principal, /Download Accountant Pack|handleAccountantPack/);
   assert.doesNotMatch(principal, /fetchWeeklyBook/);
   assert.doesNotMatch(principal, /WEEKLY BOOK/);
   assert.doesNotMatch(book, /GET\|POST \/v1\/agents\/:agent_id\/book/);
@@ -569,24 +447,6 @@ test('the default /book page is the weekly summary', () => {
   assert.match(strip, /Vendors paid/);
   assert.match(strip, /Checked/);
   assert.doesNotMatch(strip, /33\.3%/);
-  const weekly = read('../src/components/WeeklyBook.tsx');
-  assert.match(weekly, /Download Accountant Pack/);
-  assert.match(weekly, /Example week|EXAMPLE_WEEK_LABEL/);
-  assert.match(weekly, /Copy link/);
-  const exampleHtml = renderScreen({
-    loadState: 'idle',
-    model: null,
-    specimenModel: weeklyScreenModel({
-      entries: [
-        row({ task_id: 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15', evidence: 'collected' }),
-        row({ task_id: 'chit-specimen-02-policy-block', evidence: 'policy_blocked' }),
-      ],
-      summary: weeklySummary(),
-    }),
-  });
-  assert.match(exampleHtml, /chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15/);
-  assert.equal(exampleHtml.includes('chit-specimen-02-policy-block'), false);
-  assert.match(exampleHtml, /specimen row/);
 });
 
 test('/book and /book/ send Referrer-Policy no-referrer in both vercel configs', () => {
@@ -620,7 +480,7 @@ test('weekly copy has no em dash', () => {
   const files = [
     '../src/lib/weeklyBook.mjs',
     '../src/lib/weeklyBook.d.mts',
-    '../src/components/WeeklyBook.tsx',
+    '../src/pages/Book.tsx',
   ];
   for (const rel of files) {
     assert.equal(read(rel).includes(EM), false, rel);
@@ -1049,9 +909,7 @@ test('plain-English weekly summary keeps trust tiers and currencies apart', () =
   assert.match(noneSelf, /1 checked\./);
   assert.equal(noneSelf.includes('self-reported'), false);
 
-  const html = renderScreen({ model: weeklyScreenModel(mixed) });
-  assert.match(visibleText(html), /This week: \$1\.5 across 2 calls to 1 vendor/);
-  assert.match(html, /Copy link/);
+  assert.match(weeklyHumanSummary(mixed), /This week: \$1\.5 across 2 calls to 1 vendor/);
   assert.equal(receiptShareUrl('chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 'https://www.chit402.com/r/chit-aaaaaaaa');
 });
 
@@ -1340,6 +1198,3 @@ test('pack rows keep rails, partial coverage, share URLs, and escaped HTML', () 
   assert.equal(recorded.includes('1 checked'), false);
 });
 
-test.after(() => {
-  rmSync(screenFile, { force: true });
-});

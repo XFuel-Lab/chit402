@@ -9,6 +9,7 @@ import {
   spendStatusLabel,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
+import { linkedRefundInfo } from '../lib/bookPhase2.mjs';
 
 function CompactCopy({ url }: { url: string }) {
   const [copied, setCopied] = useState(false);
@@ -35,12 +36,14 @@ export default function BookSpendFeed({
   shareHref,
   canVerify,
   onOpen,
+  onJumpToTask,
 }: {
   rows: TreasuryRow[];
   verifyHref: (taskId: string) => string;
   shareHref: (taskId: string) => string;
   canVerify?: (taskId: string) => boolean;
   onOpen: (row: TreasuryRow) => void;
+  onJumpToTask?: (taskId: string) => void;
 }) {
   if (!rows.length) {
     return <p className="book-empty-teach">No spend in this period. Widen the window to see earlier calls.</p>;
@@ -64,6 +67,7 @@ export default function BookSpendFeed({
             const verified = status === 'Verified';
             const hideAmount = rowHidesAmount(row);
             const hideReceipt = rowHidesReceipt(row);
+            const refund = linkedRefundInfo(row, rows);
             return (
               <tr
                 key={row.task_id}
@@ -71,7 +75,38 @@ export default function BookSpendFeed({
                 onClick={() => onOpen(row)}
               >
                 <td data-label="Agent">{row.agent_name || row.agent_id || 'Agent'}</td>
-                <td data-label="What it bought">{row.what_bought || 'Paid call'}</td>
+                <td data-label="What it bought">
+                  {row.what_bought || 'Paid call'}
+                  {refund.kind !== 'none' ? (
+                    <div className="book-refund-chip">
+                      <span>{refund.label}</span>
+                      {refund.kind === 'charge' && refund.refundId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.refundId as string);
+                          }}
+                        >
+                          Open refund
+                        </button>
+                      ) : null}
+                      {refund.kind === 'refund' && refund.originalId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.originalId as string);
+                          }}
+                        >
+                          Open original charge
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </td>
                 <td data-label="Amount & rail">
                   {hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable')}
                   {' '}
