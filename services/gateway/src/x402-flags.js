@@ -95,6 +95,15 @@ export function buyerAcceptanceEnabled(env = process.env) {
   return env?.CHIT_BUYER_ACCEPTANCE_ENABLED === '1';
 }
 
+/**
+ * Read-only acceptance evidence packet. Off unless the env value is exactly
+ * "true" or "1". Silent on /health.
+ */
+export function acceptancePacketEnabled(env = process.env) {
+  const value = env?.CHIT_ACCEPTANCE_PACKET_ENABLED;
+  return value === 'true' || value === '1';
+}
+
 export function allowUnboundFrom(cfg) {
   if (cfg && Object.prototype.hasOwnProperty.call(cfg, 'allowUnboundPayments')) {
     return cfg.allowUnboundPayments === true;

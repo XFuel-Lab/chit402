@@ -23,7 +23,7 @@ import { getProvider } from './provider.js';
 import { getWebhookRegistry, WebhookDispatcher, WEBHOOK_EVENTS } from './webhooks.js';
 import { resolveRail, runX402Handshake, priceUSDCResolved, quoteResolved, resolvePricingModel, extractPaymentHeader, extractPaymentNonce, withStampAttempt } from './x402-server.js';
 import { setX402PaymentResponseHeaders } from './x402-adapter.js';
-import { isBindingRefusal, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter, stampFailureBody, decisionHoldResult, assertX402Boot, bindingEnforced, samePayee, tfuelBuyerRailAllowed } from './x402-flags.js';
+import { isBindingRefusal, paymentFailureBody, paymentFailureStatus, setHoldRetryAfter, stampFailureBody, decisionHoldResult, assertX402Boot, bindingEnforced, samePayee, tfuelBuyerRailAllowed, acceptancePacketEnabled } from './x402-flags.js';
 import { assertV13Boot } from './v13-flags.js';
 import { wireV13Runtime } from './v13-boot.js';
 import { anchorStallStatus, legacyUnreleasedEpochs, stopV13AnchorScheduler, v13AnchorHealth } from './v13-anchor-scheduler.js';
@@ -229,6 +229,7 @@ import {
   buyerAcceptanceEnabled,
   canonicalAgentId as canonicalAcceptanceAgentId,
   publicErrorBody,
+  receiptRefFromJws,
 } from './buyer-acceptance.js';
 import {
   writeAcceptance,
@@ -239,6 +240,10 @@ import {
   attachAcceptanceBookFields,
   acceptanceFailureStatus,
 } from './buyer-acceptance-api.js';
+import {
+  parsePacketReceiptTarget,
+  buildAcceptanceEvidencePacket,
+} from './acceptance-evidence-packet.js';
 import { coverageForLedger } from './export-coverage.js';
 import { isMcpHttpPath, mcpHttpEnabled, mountMcpHttp } from './mcp-http.js';
 import {
@@ -6526,6 +6531,85 @@ export async function createApp(options = {}) {
       });
     } catch (err) {
       return sendPublicInternal(res, err, 'GET book/acceptance error', 'buyer_acceptance_read_failed', req);
+    }
+  });
+
+  function acceptancePacketFlagOff(req, res, next) {
+    if (!acceptancePacketEnabled(process.env)) return next('route');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.set('X-Content-Type-Options', 'nosniff');
+    return privateNoStore({ vary: ['Authorization', 'Cookie'] })(req, res, next);
+  }
+
+  function storedReceiptJws(taskId, ledgerRow) {
+    const snap = ledgerRow?.receipt_snapshot;
+    const fromSnap = snap?.issuer_signature?.jws || snap?.issuerSignature?.jws || null;
+    if (typeof fromSnap === 'string' && fromSnap) return fromSnap;
+    try {
+      const task = _findTask(getAIListener(), taskId);
+      const fromTask = task?.issuerSignature?.jws || task?.issuer_signature?.jws || null;
+      if (typeof fromTask === 'string' && fromTask) return fromTask;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function ownedLedgerRows(agentId) {
+    const id = Number(agentId);
+    if (!Number.isInteger(id) || id < 1) return [];
+    return (usageSettled.entries || []).filter((row) => Number(row?.agent_id) === id);
+  }
+
+  function findOwnedPacketReceipt(agentId, target) {
+    if (target.receipt_id) {
+      const row = usageSettled.findByTask(target.receipt_id);
+      if (!row || Number(row.agent_id) !== Number(agentId)) {
+        return { ok: false, status: 404, error: 'not_found' };
+      }
+      const jws = storedReceiptJws(row.task_id, row);
+      if (!jws) return { ok: false, status: 503, error: 'unavailable' };
+      return { ok: true, receipt_jws: jws, payment_ref: row.payment_ref || null };
+    }
+    let missingJws = false;
+    for (const row of ownedLedgerRows(agentId)) {
+      const jws = storedReceiptJws(row.task_id, row);
+      if (!jws) {
+        missingJws = true;
+        continue;
+      }
+      if (receiptRefFromJws(jws) === target.receipt_ref) {
+        return { ok: true, receipt_jws: jws, payment_ref: row.payment_ref || null };
+      }
+    }
+    if (missingJws) return { ok: false, status: 503, error: 'unavailable' };
+    return { ok: false, status: 404, error: 'not_found' };
+  }
+
+  app.get('/v1/agents/:agent_id/book/acceptance/packet', acceptancePacketFlagOff, async (req, res) => {
+    try {
+      if (!acceptancePacketEnabled(process.env)) {
+        return res.status(404).json({ error: 'not_found' });
+      }
+      const gated = gateAcceptanceWrite(req, res);
+      if (!gated) return;
+      const target = parsePacketReceiptTarget(req.query);
+      if (!target.ok) {
+        return res.status(target.status).json(publicErrorBody(target.error));
+      }
+      const owned = findOwnedPacketReceipt(gated.id, target);
+      if (!owned.ok) {
+        return res.status(owned.status).json(publicErrorBody(owned.error));
+      }
+      const built = await buildAcceptanceEvidencePacket(gated.id, owned, acceptanceStoreOpts(req));
+      if (!built.ok) {
+        const status = Number(built.status);
+        const safe = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 503;
+        return res.status(safe).json(publicErrorBody(built.error || 'unavailable'));
+      }
+      return res.status(200).json(built.packet);
+    } catch (err) {
+      return sendPublicInternal(res, err, 'GET book/acceptance/packet error', 'acceptance_packet_read_failed', req);
     }
   });
 
