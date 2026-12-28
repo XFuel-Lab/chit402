@@ -185,6 +185,34 @@ test('cap vs final total uses authorized max, then daily cap, and omits when abs
   assert.equal(formatCapUsd('5000000'), '$5.00');
   assert.equal(formatCapUsd('2000'), '$0.002');
   assert.equal(formatCapUsd('0'), '$0.00');
+  assert.equal(
+    capVsFinalLine({ evidence: 'UNVERIFIED', payment: { amount: '6400000' } }, { dailyCapAtomic: '5000000' }),
+    '',
+  );
+  assert.equal(
+    capVsFinalLine({ evidence: 'policy_blocked', payment: { amount: '40000' } }, { dailyCapAtomic: '5000000' }),
+    '',
+  );
+  assert.equal(
+    capVsFinalLine({ evidence: 'ARRIVAL_UNVERIFIED', payment: { amount: '40000' }, max_amount: '100000' }),
+    '',
+  );
+  assert.equal(
+    capVsFinalLine({ payment: { amount: '6000000' } }, { dailyCapAtomic: '5000000' }),
+    'Final total: $6 (above your $5.00 daily cap)',
+  );
+  assert.equal(
+    capVsFinalLine({ payment: { amount: '5000000' } }, { dailyCapAtomic: '5000000' }),
+    'Final total: $5 (within your $5.00 daily cap)',
+  );
+  assert.equal(
+    capVsFinalLine({ payment: { amount: '120000' }, max_amount: '100000' }),
+    'Final total: $0.12 (above the $0.10 authorized max)',
+  );
+  assert.equal(
+    capVsFinalLine({ payment: { amount: '3000000' } }, { hourlyCapAtomic: '2000000' }),
+    'Final total: $3 (above your $2.00 hourly cap)',
+  );
 });
 
 test('public receipt pages never render caps, remaining budget, Stripe ids, or dispute state', () => {
@@ -250,6 +278,16 @@ test('double-charge flag needs the same seller, amount, and intent or nonce insi
   assert.equal(doubleChargeIds([nonceA, nonceB]).size, 2);
   const refund = { ...right, act: 'refund', task_id: 'r' };
   assert.equal(doubleChargeIds([left, refund]).size, 0);
+  const blocked = { ...left, task_id: 'blocked', evidence: 'policy_blocked', collected: false };
+  const collected = { ...right, collected: true, evidence: 'collected' };
+  assert.equal(doubleChargeIds([blocked, collected]).size, 0);
+  const unverified = { ...left, task_id: 'pending', evidence: 'UNVERIFIED', collected: false };
+  assert.equal(doubleChargeIds([unverified, collected]).size, 0);
+  const replay = { ...right, task_id: 'replay', idempotent_replay: true, replay_of: 'a' };
+  assert.equal(doubleChargeIds([{ ...left, collected: true, evidence: 'collected' }, replay]).size, 0);
+  const paidA = { ...left, collected: true, evidence: 'collected' };
+  const paidB = { ...right, collected: true, evidence: 'collected' };
+  assert.equal(doubleChargeIds([paidA, paidB]).size, 2);
   assert.deepEqual(doubleChargeAlerts([left]), []);
   assert.equal(sellerMatchKey(left), 'name:design shop');
 });

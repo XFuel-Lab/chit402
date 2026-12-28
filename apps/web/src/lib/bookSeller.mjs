@@ -3,7 +3,7 @@
  * flags for /book. Derived in the UI from fields the book already has.
  * Nothing here is a signed receipt field.
  */
-import { formatUsd } from './agentBookCore.mjs';
+import { formatUsd, resolveRowEvidence } from './agentBookCore.mjs';
 
 export const HOUSE_SELLER_NAME = 'XFuel Lab / Chit402';
 export const HOUSE_STAMP_ATOMIC = '2000';
@@ -353,27 +353,62 @@ function spendCapOf(caps, row) {
   return firstText([row?.cap_atomic, row?.spend_cap]);
 }
 
+function amountHidden(row) {
+  const evidence = resolveRowEvidence(row);
+  return evidence === 'policy_blocked'
+    || evidence === 'UNVERIFIED'
+    || evidence === 'ARRIVAL_UNVERIFIED';
+}
+
+function capRelation(amountAtomic, capAtomic, withinLabel, aboveLabel) {
+  const amount = atomicOf(amountAtomic);
+  const cap = atomicOf(capAtomic);
+  if (amount == null || cap == null || cap <= 0n) return '';
+  return amount <= cap ? withinLabel : aboveLabel;
+}
+
 export function capVsFinalLine(row, caps = null, options = {}) {
   if (options.publicPage === true) return '';
   if (!row || typeof row !== 'object') return '';
+  if (amountHidden(row)) return '';
   const amount = text(paymentOf(row).amount ?? row.amount);
   if (!amount || atomicOf(amount) == null) return '';
   const finalTotal = formatUsd(amount);
   const authorized = authorizedMaxOf(row);
   if (authorized && atomicOf(authorized) != null && atomicOf(authorized) > 0n) {
-    return `Final total: ${finalTotal} (authorized up to ${formatCapUsd(authorized)})`;
+    return capRelation(
+      amount,
+      authorized,
+      `Final total: ${finalTotal} (authorized up to ${formatCapUsd(authorized)})`,
+      `Final total: ${finalTotal} (above the ${formatCapUsd(authorized)} authorized max)`,
+    );
   }
   const daily = dailyCapOf(caps);
   if (daily && atomicOf(daily) != null && atomicOf(daily) > 0n) {
-    return `Final total: ${finalTotal} (within your ${formatCapUsd(daily)} daily cap)`;
+    return capRelation(
+      amount,
+      daily,
+      `Final total: ${finalTotal} (within your ${formatCapUsd(daily)} daily cap)`,
+      `Final total: ${finalTotal} (above your ${formatCapUsd(daily)} daily cap)`,
+    );
   }
   const hourly = hourlyCapOf(caps);
   if (hourly && atomicOf(hourly) != null && atomicOf(hourly) > 0n) {
-    return `Final total: ${finalTotal} (within your ${formatCapUsd(hourly)} hourly cap)`;
+    return capRelation(
+      amount,
+      hourly,
+      `Final total: ${finalTotal} (within your ${formatCapUsd(hourly)} hourly cap)`,
+      `Final total: ${finalTotal} (above your ${formatCapUsd(hourly)} hourly cap)`,
+    );
   }
   const spend = spendCapOf(caps, row);
   if (spend && atomicOf(spend) != null && atomicOf(spend) > 0n) {
-    return `Final total: ${finalTotal} (within your ${formatCapUsd(spend)} cap)`;
+    return capRelation(
+      amount,
+      spend,
+      `Final total: ${finalTotal} (within your ${formatCapUsd(spend)} cap)`,
+      `Final total: ${finalTotal} (above your ${formatCapUsd(spend)} cap)`,
+    );
   }
   return '';
 }
@@ -412,6 +447,19 @@ function rowTimeMs(row) {
 function isChargeRow(row) {
   if (!row || typeof row !== 'object') return false;
   if (row.act === 'refund' || row.evidence === 'refund_owed' || row.event === 'refund_owed') return false;
+  if (row.idempotent_replay === true || text(row.replay_of)) return false;
+  const evidence = resolveRowEvidence(row);
+  if (
+    evidence === 'policy_blocked'
+    || evidence === 'UNVERIFIED'
+    || evidence === 'ARRIVAL_UNVERIFIED'
+    || evidence === 'RECORDED_BY_SETTLE'
+    || evidence === 'inflow_claimed'
+    || evidence === 'openrouter_reported'
+  ) {
+    return false;
+  }
+  if (row.collected === false) return false;
   const amount = text(paymentOf(row).amount ?? row.amount);
   return Boolean(amount && atomicOf(amount) != null && atomicOf(amount) > 0n);
 }
