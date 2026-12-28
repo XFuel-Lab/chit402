@@ -276,6 +276,20 @@ function trustKid(kid: string, at: unknown, trust: Trust): { ok: true; jwk: Es25
   return { ok: false, reason: 'kid_not_in_history' };
 }
 
+function packetIssuedAt(packet: Record<string, unknown>): string | null {
+  if (typeof packet.issued_at === 'string' && packet.issued_at.trim() !== '') return packet.issued_at;
+  if (isPlainObject(packet.clock) && typeof packet.clock.issued_at === 'string' && packet.clock.issued_at.trim() !== '') {
+    return packet.clock.issued_at;
+  }
+  const rows = Array.isArray(packet.rows) ? packet.rows : [];
+  let latest: string | null = null;
+  for (const row of rows) {
+    if (!isPlainObject(row) || typeof row.received_at !== 'string' || row.received_at.trim() === '') continue;
+    if (!latest || row.received_at > latest) latest = row.received_at;
+  }
+  return latest;
+}
+
 function verifyPacketIssuer(
   packet: Record<string, unknown>,
   digest: string,
@@ -288,10 +302,9 @@ function verifyPacketIssuer(
   const header = readJwsHeader(packet.issuer_jws);
   const kid = typeof header?.kid === 'string' ? header.kid : '';
   if (!kid) return { ok: false, reason: 'issuer_jws_invalid' };
-  const at = typeof packet.issued_at === 'string' ? packet.issued_at : packet.clock && isPlainObject(packet.clock)
-    ? (packet.clock as { issued_at?: unknown }).issued_at
-    : null;
-  const trusted = trustKid(kid, at ?? '2026-01-01T00:00:00.000Z', trust);
+  const at = packetIssuedAt(packet);
+  if (!at) return { ok: false, reason: 'issued_at_required' };
+  const trusted = trustKid(kid, at, trust);
   if (!trusted.ok) return trusted;
   const verified = verifyIssuerJws(packet.issuer_jws, trusted.jwk, { expectTyp: [ISSUER_ACCEPTANCE_PACKET_TYP] });
   if (!verified.valid || !verified.payload) return { ok: false, reason: verified.reason || 'issuer_jws_invalid' };
@@ -468,12 +481,13 @@ export function deriveAcceptancePacketState(
     .map((dispute) => latestBuyerResolution(related, rowDigestOf(dispute)))
     .filter((row): row is Record<string, unknown> => !!row);
   const lastBuyerResolution = buyerResolved.length ? buyerResolved[buyerResolved.length - 1] : null;
-  if (lastBuyerResolution && lastBuyerResolution.resolution === 'upheld') {
+  const upheldResolution = [...buyerResolved].reverse().find((row) => row.resolution === 'upheld') || null;
+  if (upheldResolution) {
     return {
       derived_state: 'reversed',
       derived_label: 'reversed',
       release_hint: 'refund_to_buyer',
-      trigger: triggerOf('dispute_resolution', lastBuyerResolution, ctx.clock),
+      trigger: triggerOf('dispute_resolution', upheldResolution, ctx.clock),
       clock: ctx.clock,
       resolutions,
       acceptance_bytes_sha256: acceptanceHash,
@@ -505,24 +519,7 @@ export function deriveAcceptancePacketState(
   }
 
   if (lastBuyerResolution && lastBuyerResolution.resolution === 'rejected') {
-    const window = windowSeconds(ctx.offer_window_s);
-    const paymentTs = ctx.payment_block?.timestamp;
-    const chainTs = ctx.clock.timestamp;
-    const timedOut = window != null
-      && Number.isSafeInteger(paymentTs)
-      && Number.isSafeInteger(chainTs)
-      && chainTs! >= paymentTs! + window;
-    if (timedOut) {
-      return {
-        derived_state: 'timed_out_released',
-        derived_label: PACKET_TIMEOUT_LABEL,
-        release_hint: 'release_to_seller',
-        trigger: triggerOf('dispute_resolution', lastBuyerResolution, ctx.clock),
-        clock: ctx.clock,
-        resolutions,
-        acceptance_bytes_sha256: acceptanceHash,
-      };
-    }
+    // The buyer answered. Silence timeout wording does not apply.
     return {
       derived_state: 'unaccepted',
       derived_label: 'unaccepted',

@@ -21,6 +21,7 @@ const { syntheticIssuerKey } = await import('./fixtures/slot-typing/synthetic-ke
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const holderFixture = fileURLToPath(new URL('./offline-data/v13-holder.json', import.meta.url));
+const issuedReceiptFixture = fileURLToPath(new URL('./fixtures/chit-4d6e8331.json', import.meta.url));
 
 const TX = `0x${'ab'.repeat(32)}`;
 const TX_REV = `0x${'cd'.repeat(32)}`;
@@ -662,6 +663,124 @@ test('parse, digest, missing issuer, journal order, and terms digest fail closed
   });
   assert.equal(text.exit_code, 0);
   assert.equal(text.derived_state, 'unaccepted');
+});
+
+test('missing issued_at uses a packet-bound row time, and no bound time fails closed', async () => {
+  const row = await acceptanceRow();
+  const withRow = sealPacket({
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+    issued_at: null,
+  });
+  delete withRow.issued_at;
+  const digest = packetApi.canonicalAcceptancePacketDigest(withRow);
+  withRow.issuer_jws = signIssuer({
+    schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
+    packet_digest: digest,
+    receipt_ref: withRow.receipt_ref,
+    attests: packetApi.PACKET_ISSUER_ATTESTS,
+  }, packetApi.ISSUER_ACCEPTANCE_PACKET_TYP);
+  const rowGot = await verifyPacket(withRow);
+  assert.equal(rowGot.exit_code, 0, JSON.stringify(rowGot));
+  assert.equal(rowGot.derived_state, 'accepted');
+
+  const empty = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    offer_window_s: null,
+    issued_at: null,
+  });
+  delete empty.issued_at;
+  const emptyDigest = packetApi.canonicalAcceptancePacketDigest(empty);
+  empty.issuer_jws = signIssuer({
+    schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
+    packet_digest: emptyDigest,
+    receipt_ref: empty.receipt_ref,
+    attests: packetApi.PACKET_ISSUER_ATTESTS,
+  }, packetApi.ISSUER_ACCEPTANCE_PACKET_TYP);
+  const emptyGot = await verifyPacket(empty);
+  assert.equal(emptyGot.exit_code, 1);
+  assert.equal(emptyGot.reason, 'issued_at_required');
+  assert.equal(emptyGot.release_hint, 'none');
+});
+
+test('an earlier buyer-upheld dispute is not overwritten by a later rejection', async () => {
+  const first = await disputeRow(RECEIPT_REF, { row_nonce: '21'.repeat(32), received_at: '2026-12-25T00:00:02.000Z' });
+  const upheld = await resolutionRow(first.row_digest, {
+    resolution: 'upheld',
+    row_nonce: '22'.repeat(32),
+    received_at: '2026-12-25T00:00:03.000Z',
+  });
+  const second = await disputeRow(RECEIPT_REF, { row_nonce: '23'.repeat(32), received_at: '2026-12-25T00:00:04.000Z' });
+  const rejected = await resolutionRow(second.row_digest, {
+    resolution: 'rejected',
+    row_nonce: '24'.repeat(32),
+    received_at: '2026-12-25T00:00:05.000Z',
+  });
+  const packet = sealPacket({
+    rows: [first, upheld, second, rejected],
+    derived_state: 'reversed',
+    release_hint: 'refund_to_buyer',
+    trigger: 'dispute_resolution',
+  });
+  const got = await verifyPacket(packet);
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'reversed');
+  assert.equal(got.release_hint, 'refund_to_buyer');
+  assert.equal(got.trigger.kind, 'dispute_resolution');
+  assert.equal(got.trigger.row_digest, engine.rowDigestOf(upheld));
+});
+
+test('a buyer-rejected dispute is not later labeled as silence timeout', async () => {
+  const dispute = await disputeRow(RECEIPT_REF);
+  const rejected = await resolutionRow(dispute.row_digest, { resolution: 'rejected' });
+  const packet = sealPacket({
+    rows: [dispute, rejected],
+    derived_state: 'unaccepted',
+    release_hint: 'release_to_seller',
+    trigger: 'dispute_resolution',
+    clock: clock(PAYMENT_TS + WINDOW_S + 10),
+  });
+  const got = await verifyPacket(packet);
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'unaccepted');
+  assert.equal(got.derived_label, 'unaccepted');
+  assert.equal(got.derived_label.includes('silence'), false);
+  assert.notEqual(got.derived_state, 'timed_out_released');
+  assert.equal(got.release_hint, 'release_to_seller');
+  assert.equal(got.trigger.kind, 'dispute_resolution');
+});
+
+test('identity bundle beside a packet keeps the identity-updated receipt verdict', () => {
+  const holder = JSON.parse(readFileSync(issuedReceiptFixture, 'utf8'));
+  const bundle = writeTemp('bundle.json', {
+    schema: 'x402.identity_bundle.v1',
+    receipt: holder,
+    rows: [],
+  });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    offer_window_s: null,
+  });
+  const file = writeTemp('packet.json', packet);
+  const plain = runCli([bundle, '--offline', '--json']);
+  const withPacket = runCli([bundle, '--offline', '--json', '--acceptance-packet', file]);
+  assert.equal(withPacket.status, plain.status);
+  const plainBody = JSON.parse(plain.stdout);
+  const packetBody = JSON.parse(withPacket.stdout);
+  assert.equal(packetBody.exit_code, plainBody.exit_code);
+  assert.equal(packetBody.result, plainBody.result);
+  assert.equal(Object.prototype.hasOwnProperty.call(plainBody, 'identity'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(packetBody, 'identity'), true);
+  assert.deepEqual(packetBody.identity, plainBody.identity);
+  assert.equal(Object.prototype.hasOwnProperty.call(packetBody, 'acceptance_packet'), true);
 });
 
 test('CLI packet flag is opt-in and a missing file fails closed', () => {

@@ -785,7 +785,7 @@ export async function runCli(): Promise<number> {
   if (mppCheck) return printWithMpp(verdict, args.json, local.receipt ?? outcome.receipt, await runMppEvidence(mppCheck));
   if (packetText != null) {
     return printWithPacket(
-      outcome.verdict,
+      verdict,
       args.json,
       local.receipt ?? outcome.receipt,
       await runAcceptancePacket({
