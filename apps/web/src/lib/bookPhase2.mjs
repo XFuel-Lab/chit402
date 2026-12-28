@@ -297,6 +297,82 @@ function originalChargeId(row) {
   return text(row?.refund_of || row?.original_task_id || (isRefundRecord(row) ? row?.parent_ref : ''));
 }
 
+function addPaymentKey(keys, value) {
+  const raw = text(value).toLowerCase();
+  if (!raw) return;
+  keys.add(raw);
+  const tx = txHashFromPaymentRef(raw);
+  if (tx) {
+    keys.add(tx);
+    keys.add(tx.slice(2));
+  }
+}
+
+function chargePaymentKeys(row) {
+  const keys = new Set();
+  addPaymentKey(keys, row?.payment?.ref);
+  addPaymentKey(keys, row?.payment?.tx_hash);
+  if (isPlainObject(row?.payment_ref)) addPaymentKey(keys, row.payment_ref.tx_hash);
+  else addPaymentKey(keys, row?.payment_ref);
+  return keys;
+}
+
+function refundPaymentKeys(row) {
+  const keys = chargePaymentKeys(row);
+  if (isPlainObject(row?.refund)) {
+    addPaymentKey(keys, row.refund.payment_ref);
+    addPaymentKey(keys, row.refund.tx_hash);
+  }
+  return keys;
+}
+
+function paymentKeysOverlap(left, right) {
+  if (!left.size || !right.size) return false;
+  for (const key of left) {
+    if (right.has(key)) return true;
+  }
+  return false;
+}
+
+function uniqueChargeForRefundPayment(row, list) {
+  const refundKeys = refundPaymentKeys(row);
+  if (!refundKeys.size) return null;
+  const matches = list.filter((item) => (
+    item
+    && typeof item === 'object'
+    && item.task_id
+    && item.task_id !== row.task_id
+    && !isRefundRecord(item)
+    && paymentKeysOverlap(refundKeys, chargePaymentKeys(item))
+  ));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function uniqueRefundForChargePayment(row, list) {
+  const chargeKeys = chargePaymentKeys(row);
+  if (!chargeKeys.size) return null;
+  const matches = list.filter((item) => (
+    item
+    && typeof item === 'object'
+    && item.task_id
+    && item.task_id !== row.task_id
+    && isRefundRecord(item)
+    && paymentKeysOverlap(chargeKeys, refundPaymentKeys(item))
+  ));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function refundRowForCharge(row, list, refundIdHint) {
+  if (refundIdHint) {
+    return list.find((item) => item && item.task_id === refundIdHint && isRefundRecord(item))
+      || list.find((item) => item && item.task_id === refundIdHint)
+      || null;
+  }
+  return list.find((item) => item && item.task_id !== row.task_id && isRefundRecord(item) && (
+    originalChargeId(item) === row.task_id
+  )) || uniqueRefundForChargePayment(row, list);
+}
+
 export function linkedRefundInfo(row, rows) {
   const list = Array.isArray(rows) ? rows : [];
   if (!row || typeof row !== 'object') {
@@ -306,7 +382,8 @@ export function linkedRefundInfo(row, rows) {
     const originalId = originalChargeId(row);
     const original = originalId
       ? list.find((item) => item && item.task_id === originalId)
-      : list.find((item) => item && item.task_id !== row.task_id && refundLinkId(item) === row.task_id);
+      : list.find((item) => item && item.task_id !== row.task_id && refundLinkId(item) === row.task_id)
+        || uniqueChargeForRefundPayment(row, list);
     return {
       kind: 'refund',
       originalId: original?.task_id || originalId || null,
@@ -316,12 +393,7 @@ export function linkedRefundInfo(row, rows) {
   }
   const refundIdHint = refundLinkId(row);
   if (row.refund_status === 'owed' || row.refund || refundIdHint) {
-    const refund = refundIdHint
-      ? list.find((item) => item && item.task_id === refundIdHint && isRefundRecord(item))
-        || list.find((item) => item && item.task_id === refundIdHint)
-      : list.find((item) => item && item.task_id !== row.task_id && isRefundRecord(item) && (
-        originalChargeId(item) === row.task_id
-      ));
+    const refund = refundRowForCharge(row, list, refundIdHint);
     return {
       kind: 'charge',
       originalId: row.task_id,
@@ -329,9 +401,7 @@ export function linkedRefundInfo(row, rows) {
       label: 'This charge has a linked refund',
     };
   }
-  const child = list.find((item) => item && item.task_id !== row.task_id && isRefundRecord(item) && (
-    originalChargeId(item) === row.task_id
-  ));
+  const child = refundRowForCharge(row, list, '');
   if (child) {
     return {
       kind: 'charge',
@@ -350,7 +420,6 @@ export function flagOffStatus(status) {
 export function reviewErrorMessage(status, fallback = REVIEW_SAVE_FAILED) {
   if (flagOffStatus(status)) return REVIEW_UNAVAILABLE;
   if (status === 401 || status === 403) return 'Open your book with the book key, then try again.';
-  if (status === 409) return REVIEW_IMMUTABLE;
   return fallback;
 }
 
@@ -654,6 +723,8 @@ export function downloadJsonFile(payload, filename) {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
+  document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
