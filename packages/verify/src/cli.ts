@@ -21,6 +21,7 @@ import { evaluateBuyerAcceptance, parseBuyerAcceptanceText, receiptRefFromJws, A
 import {
   evaluateAcceptanceEvidencePacket,
   parseAcceptanceEvidencePacketText,
+  sanitizePacketText,
   PACKET_OFFLINE_LABEL,
   type AcceptanceEvidencePacketReport,
 } from './acceptance-evidence-packet.js';
@@ -478,10 +479,15 @@ export async function runCli(): Promise<number> {
     acceptanceText = read.text;
   }
   let packetText: string | null = null;
+  let packetReadError: { reason: string; message: string } | null = null;
   if (args.acceptancePacketFile) {
     const read = readCapped(args.acceptancePacketFile, 2 * 1024 * 1024, 'packet');
-    if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
-    packetText = read.text;
+    if (!read.ok) {
+      if (args.positionals.length === 1) packetReadError = { reason: read.reason, message: read.message };
+      else return lockedError(args.json, 1, read.message, read.reason);
+    } else {
+      packetText = read.text;
+    }
   }
   let mppText: string | null = null;
   if (args.mppEvidenceFile) {
@@ -664,19 +670,21 @@ export async function runCli(): Promise<number> {
   }
   if (rowsText == null && policyText == null && lineageText == null && voucherText == null && acceptanceText == null) {
     if (mppCheck) return printWithMpp(outcome.verdict, args.json, outcome.receipt ?? local.receipt, await runMppEvidence(mppCheck));
-    if (packetText != null) {
+    if (packetText != null || packetReadError) {
       return printWithPacket(
         outcome.verdict,
         args.json,
         outcome.receipt ?? local.receipt,
-        await runAcceptancePacket({
-          json: false,
-          offline: args.offline,
-          packetText,
-          issuerHistoryBytes,
-          receiptJws: carriedReceiptJws(outcome.receipt ?? local.receipt),
-          silent: true,
-        }),
+        packetReadError
+          ? packetReadFailure(packetReadError)
+          : await runAcceptancePacket({
+            json: false,
+            offline: args.offline,
+            packetText: packetText as string,
+            issuerHistoryBytes,
+            receiptJws: carriedReceiptJws(outcome.receipt ?? local.receipt),
+            silent: true,
+          }),
       );
     }
     return printLocked(outcome.verdict, args.json, outcome.receipt ?? local.receipt);
@@ -783,19 +791,21 @@ export async function runCli(): Promise<number> {
     return combined;
   }
   if (mppCheck) return printWithMpp(verdict, args.json, local.receipt ?? outcome.receipt, await runMppEvidence(mppCheck));
-  if (packetText != null) {
+  if (packetText != null || packetReadError) {
     return printWithPacket(
       verdict,
       args.json,
       local.receipt ?? outcome.receipt,
-      await runAcceptancePacket({
-        json: false,
-        offline: args.offline,
-        packetText,
-        issuerHistoryBytes,
-        receiptJws: carriedReceiptJws(local.receipt ?? outcome.receipt),
-        silent: true,
-      }),
+      packetReadError
+        ? packetReadFailure(packetReadError)
+        : await runAcceptancePacket({
+          json: false,
+          offline: args.offline,
+          packetText: packetText as string,
+          issuerHistoryBytes,
+          receiptJws: carriedReceiptJws(local.receipt ?? outcome.receipt),
+          silent: true,
+        }),
     );
   }
   return printLocked(verdict, args.json, local.receipt ?? outcome.receipt, receiptFailed);
@@ -811,16 +821,47 @@ async function runMppEvidence(input: { text: string; offline: boolean; rpcUrl: s
   });
 }
 
+function printedPacketField(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return sanitizePacketText(value);
+}
+
 function printPacketReport(report: AcceptanceEvidencePacketReport): void {
   const headline = report.exit_code === 0 ? 'VERIFIED' : report.exit_code === 1 ? 'INVALID' : 'COULD_NOT_CHECK';
   console.log(`Acceptance packet: ${headline}`);
-  if (report.derived_state) console.log(`derived_state: ${report.derived_state}`);
-  if (report.derived_label) console.log(report.derived_label);
-  console.log(`release_hint: ${report.release_hint}`);
-  console.log(`trigger: ${report.trigger.kind}`);
-  if (report.clock) console.log(`clock: ${report.clock.source}`);
-  if (report.label) console.log(report.label);
-  if (report.reason) console.log(report.reason);
+  if (report.derived_state) console.log(`derived_state: ${printedPacketField(report.derived_state)}`);
+  if (report.derived_label) console.log(printedPacketField(report.derived_label));
+  console.log(`release_hint: ${printedPacketField(report.release_hint)}`);
+  console.log(`trigger: ${printedPacketField(report.trigger.kind)}`);
+  if (report.clock) console.log(`clock: ${printedPacketField(report.clock.source)}`);
+  if (report.label) console.log(printedPacketField(report.label));
+  if (report.reason) console.log(printedPacketField(report.reason));
+}
+
+function packetReadFailure(error: { reason: string; message: string }): { exit_code: 1; report: AcceptanceEvidencePacketReport } {
+  return {
+    exit_code: 1,
+    report: {
+      result: 'invalid',
+      exit_code: 1,
+      reason: error.reason === 'unreadable' ? 'packet_unreadable' : error.reason,
+      label: null,
+      schema: null,
+      receipt_ref: null,
+      derived_state: null,
+      derived_label: null,
+      release_hint: 'none',
+      trigger: { kind: 'none', row_digest: null, block_number: null, block_hash: null },
+      clock: null,
+      terms_digest: null,
+      row_count: 0,
+      resolutions: [],
+      acceptance_bytes_sha256: null,
+      packet_digest: null,
+      issuer_attests: null,
+      rows_report: null,
+    },
+  };
 }
 
 async function runAcceptancePacket(input: {
@@ -892,8 +933,8 @@ async function runAcceptancePacket(input: {
       receipt_jws: input.receiptJws ?? null,
     })
     : {
-      result: parsed.reason === 'unknown_packet_schema' ? 'could_not_check' as const : 'invalid' as const,
-      exit_code: (parsed.reason === 'unknown_packet_schema' ? 2 : 1) as 1 | 2,
+      result: 'invalid' as const,
+      exit_code: 1 as const,
       reason: parsed.reason,
       label: null,
       schema: null,
@@ -947,7 +988,9 @@ function printWithPacket(
 function carriedReceiptJws(receipt: unknown): string | null {
   if (!receipt || typeof receipt !== 'object') return null;
   const jws = (receipt as { issuer_signature?: { jws?: unknown } }).issuer_signature?.jws;
-  return typeof jws === 'string' && jws.length > 0 ? jws : null;
+  if (typeof jws === 'string' && jws.length > 0) return jws;
+  const publicJws = (receipt as { public_attestation?: { jws?: unknown } }).public_attestation?.jws;
+  return typeof publicJws === 'string' && publicJws.length > 0 ? publicJws : null;
 }
 
 /** The receipt verdict, unchanged, then the evidence. The two are not bound to each other. */

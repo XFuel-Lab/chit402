@@ -37,7 +37,11 @@ import {
 import { isOffline, withOffline } from './offline.js';
 import { decodeJwsPayload } from './payer.js';
 import { prepareExternalText } from './v13/json-keys.js';
-import type { BuyerAcceptanceChainReader } from './buyer-acceptance-chain.js';
+import {
+  readFinalizedHead,
+  readFinalizedPayment,
+  type BuyerAcceptanceChainReader,
+} from './buyer-acceptance-chain.js';
 
 export const ACCEPTANCE_EVIDENCE_PACKET_SCHEMA = 'chit402.acceptance_evidence_packet.v1';
 export const ISSUER_ACCEPTANCE_PACKET_TYP = 'chit402-acceptance-evidence-packet+jwt';
@@ -276,18 +280,28 @@ function trustKid(kid: string, at: unknown, trust: Trust): { ok: true; jwk: Es25
   return { ok: false, reason: 'kid_not_in_history' };
 }
 
+/** Strip terminal escapes, ASCII controls, and Unicode bidi overrides. */
+export function sanitizePacketText(value: string): string {
+  return value
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b./g, '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+}
+
+function receivedAtMs(value: unknown): number | null {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function packetIssuedAt(packet: Record<string, unknown>): string | null {
   if (typeof packet.issued_at === 'string' && packet.issued_at.trim() !== '') return packet.issued_at;
   if (isPlainObject(packet.clock) && typeof packet.clock.issued_at === 'string' && packet.clock.issued_at.trim() !== '') {
     return packet.clock.issued_at;
   }
-  const rows = Array.isArray(packet.rows) ? packet.rows : [];
-  let latest: string | null = null;
-  for (const row of rows) {
-    if (!isPlainObject(row) || typeof row.received_at !== 'string' || row.received_at.trim() === '') continue;
-    if (!latest || row.received_at > latest) latest = row.received_at;
-  }
-  return latest;
+  return null;
 }
 
 function verifyPacketIssuer(
@@ -332,7 +346,7 @@ function namedClock(
   const blockHash = typeof (sourceBlock?.hash ?? sourceBlock?.block_hash) === 'string'
     ? String(sourceBlock?.hash ?? sourceBlock?.block_hash)
     : null;
-  const source = fromInput
+  const rawSource = fromInput
     ? 'caller_finalized_block'
     : fromPacket
       ? (typeof (fromPacket as { source?: unknown }).source === 'string'
@@ -341,6 +355,7 @@ function namedClock(
       : fromRow
         ? 'row_finalized_block'
         : 'unnamed';
+  const source = sanitizePacketText(rawSource) || 'unnamed';
   return {
     clock: {
       source,
@@ -365,31 +380,39 @@ function paymentBlockOf(
   return fromRow ? fromRow as { number?: number; hash?: string; timestamp?: number } : null;
 }
 
+function packetWindowPresent(packet: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(packet, 'offer_window_s')
+    && packet.offer_window_s != null
+    && packet.offer_window_s !== '';
+}
+
 function offerWindowOf(
-  packet: Record<string, unknown>,
   input: AcceptanceEvidencePacketInput,
-  rows: Record<string, unknown>[],
   receiptClaims: Record<string, unknown> | null,
 ): number | null {
   const fromInput = windowSeconds(input.offer_window_s);
   if (fromInput != null) return fromInput;
+  return offerWindowFromReceipt(receiptClaims);
+}
+
+function offerWindowMismatch(
+  packet: Record<string, unknown>,
+  receiptClaims: Record<string, unknown> | null,
+): boolean {
+  if (!packetWindowPresent(packet)) return false;
   const fromPacket = windowSeconds(packet.offer_window_s);
-  if (fromPacket != null) return fromPacket;
   const fromReceipt = offerWindowFromReceipt(receiptClaims);
-  if (fromReceipt != null) return fromReceipt;
-  for (const row of rows) {
-    const nested = windowSeconds(row.offer_window_s);
-    if (nested != null) return nested;
-  }
-  return null;
+  if (fromPacket == null) return true;
+  return fromPacket !== fromReceipt;
 }
 
 function journalOrdered(rows: Record<string, unknown>[]): boolean {
-  let previous = '';
+  let previous: number | null = null;
   for (const row of rows) {
-    const at = typeof row.received_at === 'string' ? row.received_at : '';
-    if (previous && at && at < previous) return false;
-    if (at) previous = at;
+    const at = receivedAtMs(row.received_at);
+    if (at == null) return false;
+    if (previous != null && at < previous) return false;
+    previous = at;
   }
   return true;
 }
@@ -575,8 +598,45 @@ function claimedMismatch(packet: Record<string, unknown>, derived: DerivedPacket
       ? packet.trigger
       : isPlainObject(packet.trigger) ? packet.trigger.kind : null;
     if (claimed != null && claimed !== derived.trigger.kind) return 'claimed_state_mismatch';
+    if (isPlainObject(packet.trigger)) {
+      if (packet.trigger.row_digest != null) {
+        const claimedDigest = canonicalHex32(packet.trigger.row_digest);
+        if (claimedDigest !== derived.trigger.row_digest) return 'claimed_state_mismatch';
+      }
+      if (packet.trigger.block_number != null) {
+        const claimedNumber = safeInt(packet.trigger.block_number);
+        if (claimedNumber !== derived.trigger.block_number) return 'claimed_state_mismatch';
+      }
+      if (packet.trigger.block_hash != null) {
+        const claimedHash = typeof packet.trigger.block_hash === 'string'
+          ? packet.trigger.block_hash.trim().toLowerCase()
+          : '';
+        const derivedHash = typeof derived.trigger.block_hash === 'string'
+          ? derived.trigger.block_hash.trim().toLowerCase()
+          : '';
+        if (!claimedHash || claimedHash !== derivedHash) return 'claimed_state_mismatch';
+      }
+    }
   }
   return null;
+}
+
+function paymentRefOf(rows: Record<string, unknown>[]): AcceptancePaymentRef | null {
+  const found = rows.map((row) => row.payment_ref).find(isPlainObject);
+  return found ? found as unknown as AcceptancePaymentRef : null;
+}
+
+function packetClockPastHead(
+  packet: Record<string, unknown>,
+  live: { number: number; hash: string; timestamp: number },
+): boolean {
+  const clock = isPlainObject(packet.clock) ? packet.clock : null;
+  if (!clock) return false;
+  const timestamp = safeInt(clock.timestamp);
+  const number = safeInt(clock.number ?? clock.block_number);
+  if (timestamp != null && timestamp > live.timestamp) return true;
+  if (number != null && number > live.number) return true;
+  return false;
 }
 
 async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<AcceptanceEvidencePacketReport> {
@@ -584,8 +644,7 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
   if (input.packetText != null) {
     const parsed = parseAcceptanceEvidencePacketText(input.packetText);
     if (!parsed.ok) {
-      const exit = parsed.reason === 'packet_input_limit_exceeded' ? 1 : 1;
-      return failReport(exit, parsed.reason);
+      return failReport(1, parsed.reason);
     }
     document = parsed.document;
   }
@@ -608,13 +667,18 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
   }
 
   const receiptJws = typeof document.receipt_jws === 'string' ? document.receipt_jws : '';
+  if (!isCanonicalCompactEs256(receiptJws)) {
+    return failReport(1, 'receipt_jws_invalid', { schema, row_count: rows.length });
+  }
   const computedRef = receiptRefFromJws(receiptJws);
   const claimedRef = canonicalHex32(document.receipt_ref);
   if (!computedRef || !claimedRef || computedRef !== claimedRef) {
     return failReport(1, 'receipt_ref_mismatch', { schema, receipt_ref: claimedRef, row_count: rows.length });
   }
-  if (input.receipt_jws && receiptRefFromJws(input.receipt_jws) !== computedRef) {
-    return failReport(1, 'receipt_ref_mismatch', { schema, receipt_ref: claimedRef, row_count: rows.length });
+  if (input.receipt_jws) {
+    if (!isCanonicalCompactEs256(input.receipt_jws) || receiptRefFromJws(input.receipt_jws) !== computedRef) {
+      return failReport(1, 'receipt_ref_mismatch', { schema, receipt_ref: claimedRef, row_count: rows.length });
+    }
   }
 
   if (!journalOrdered(rows)) {
@@ -624,6 +688,7 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
   const digest = canonicalAcceptancePacketDigest(document);
   if (!digest) return failReport(1, 'packet_unreadable', { schema, receipt_ref: claimedRef, row_count: rows.length });
 
+  let clockNamed = namedClock(document, input, rows);
   const trust: Trust = {
     history: input.history ?? null,
     jwks: input.jwks ?? null,
@@ -636,21 +701,84 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
       receipt_ref: claimedRef,
       row_count: rows.length,
       packet_digest: digest,
+      clock: clockNamed.clock,
     });
   }
 
   const receiptClaims = decodeJwsPayload(receiptJws);
-  const clockNamed = namedClock(document, input, rows);
-  const paymentBlock = paymentBlockOf(document, input, rows);
-  const offerWindow = offerWindowOf(document, input, rows, receiptClaims);
-  const paymentRef = rows.map((row) => row.payment_ref).find(isPlainObject) as AcceptancePaymentRef | undefined;
+  if (offerWindowMismatch(document, receiptClaims)) {
+    return failReport(1, 'offer_window_mismatch', {
+      schema,
+      receipt_ref: claimedRef,
+      row_count: rows.length,
+      packet_digest: digest,
+      clock: clockNamed.clock,
+    });
+  }
+
+  const offline = input.offline === true || isOffline();
+  let paymentBlock = paymentBlockOf(document, input, rows);
+  const offerWindow = offerWindowOf(input, receiptClaims);
+  const paymentRef = paymentRefOf(rows);
+
+  if (!offline) {
+    const head = await readFinalizedHead({ reader: input.reader, rpcUrl: input.rpcUrl });
+    if (!head.ok) {
+      return failReport(2, head.reason || 'rpc_unavailable', {
+        schema,
+        receipt_ref: claimedRef,
+        row_count: rows.length,
+        packet_digest: digest,
+        clock: clockNamed.clock,
+      });
+    }
+    const live = head.finalized_block;
+    if (packetClockPastHead(document, live)) {
+      return failReport(1, 'clock_not_finalized', {
+        schema,
+        receipt_ref: claimedRef,
+        row_count: rows.length,
+        packet_digest: digest,
+        clock: {
+          source: 'live_finalized_head',
+          timestamp: live.timestamp,
+          block_number: live.number,
+          block_hash: live.hash,
+        },
+      });
+    }
+    clockNamed = {
+      clock: {
+        source: 'live_finalized_head',
+        timestamp: live.timestamp,
+        block_number: live.number,
+        block_hash: live.hash,
+      },
+      finalized: live,
+    };
+    if (paymentRef) {
+      const livePay = await readFinalizedPayment(paymentRef, { reader: input.reader, rpcUrl: input.rpcUrl });
+      if (!livePay.ok) {
+        return failReport(livePay.status === 502 ? 2 : 1, livePay.error === 'COULD_NOT_CHECK' ? (livePay.reason || 'rpc_unavailable') : livePay.error, {
+          schema,
+          receipt_ref: claimedRef,
+          row_count: rows.length,
+          packet_digest: digest,
+          clock: clockNamed.clock,
+        });
+      }
+      paymentBlock = livePay.payment_block;
+    } else {
+      paymentBlock = null;
+    }
+  }
 
   const rowsReport = await evaluateBuyerAcceptance({
     rows,
     history: input.history,
     jwks: input.jwks,
     trustedKids: input.trustedKids,
-    offline: input.offline === true || isOffline(),
+    offline,
     rpcUrl: input.rpcUrl,
     reader: input.reader,
     receipt_ref: claimedRef,
@@ -768,7 +896,6 @@ async function evaluateNow(input: AcceptanceEvidencePacketInput): Promise<Accept
     });
   }
 
-  const offline = input.offline === true || isOffline();
   return {
     result: 'verified',
     exit_code: 0,

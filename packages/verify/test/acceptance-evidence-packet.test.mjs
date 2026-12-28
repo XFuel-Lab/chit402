@@ -17,11 +17,14 @@ await import('./dist-built.mjs');
 const engine = await import('../dist/buyer-acceptance.js');
 const packetApi = await import('../dist/acceptance-evidence-packet.js');
 const exported = await import('../dist/index.js');
+const jwsApi = await import('../dist/jws.js');
 const { syntheticIssuerKey } = await import('./fixtures/slot-typing/synthetic-key.mjs');
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const holderFixture = fileURLToPath(new URL('./offline-data/v13-holder.json', import.meta.url));
 const issuedReceiptFixture = fileURLToPath(new URL('./fixtures/chit-4d6e8331.json', import.meta.url));
+const publicShellTape = JSON.parse(readFileSync(new URL('./corpus/tapes/public.json', import.meta.url), 'utf8'));
+const publicShell = JSON.parse(publicShellTape.entries['GET https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15?format=json'].body);
 
 const TX = `0x${'ab'.repeat(32)}`;
 const TX_REV = `0x${'cd'.repeat(32)}`;
@@ -35,19 +38,33 @@ const PAYEE = `0x${'22'.repeat(20)}`;
 const buyer = new Wallet(`0x${'77'.repeat(32)}`);
 const other = new Wallet(`0x${'88'.repeat(32)}`);
 const issuer = syntheticIssuerKey('acceptance-evidence-packet verify');
-const RECEIPT_JWS = 'carried-receipt-jws-bytes-for-packet-v1';
-const RECEIPT_REF = createHash('sha256').update(RECEIPT_JWS).digest('hex');
 const PAYMENT_TS = 1_700_000_000;
 const WINDOW_S = 90;
 
-function signIssuer(payload, typ) {
-  const header = { alg: 'ES256', typ, kid: issuer.kid };
+function signIssuer(payload, typ, headerPatch = {}) {
+  const header = { alg: 'ES256', typ, kid: issuer.kid, ...headerPatch };
   const encoded = Buffer.from(JSON.stringify(header)).toString('base64url');
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const input = `${encoded}.${body}`;
   const sig = sign('sha256', Buffer.from(input), { key: issuer.privateKey, dsaEncoding: 'ieee-p1363' });
   return `${input}.${sig.toString('base64url')}`;
 }
+
+function receiptBundle(claims = { offer_window_s: WINDOW_S }) {
+  const jws = signIssuer({ task_id: 'packet-receipt', ...claims }, 'chit402-receipt+jwt');
+  return {
+    jws,
+    ref: createHash('sha256').update(jws).digest('hex'),
+    window: Object.prototype.hasOwnProperty.call(claims, 'offer_window_s') ? claims.offer_window_s : null,
+  };
+}
+
+const DEFAULT_RECEIPT = receiptBundle();
+const NO_WINDOW_RECEIPT = receiptBundle({ task_id: 'packet-receipt-no-window' });
+const WINDOW_20_RECEIPT = receiptBundle({ offer_window_s: 20 });
+const WINDOW_0_RECEIPT = receiptBundle({ offer_window_s: 0 });
+const RECEIPT_JWS = DEFAULT_RECEIPT.jws;
+const RECEIPT_REF = DEFAULT_RECEIPT.ref;
 
 function history() {
   return {
@@ -142,7 +159,7 @@ async function acceptanceRow(patch = {}) {
 
 async function disputeRow(pointsTo, patch = {}) {
   const fields = {
-    receipt_ref: RECEIPT_REF,
+    receipt_ref: patch.receipt_ref || RECEIPT_REF,
     payment_ref: paymentRef(),
     points_to: pointsTo,
     reason: 'wrong_model',
@@ -223,18 +240,18 @@ function reversalRow(pointsTo) {
   });
 }
 
-function sealPacket(body) {
+function sealPacket(body, receipt = DEFAULT_RECEIPT) {
   const packet = {
     schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
-    receipt_ref: RECEIPT_REF,
-    receipt_jws: RECEIPT_JWS,
+    receipt_ref: receipt.ref,
+    receipt_jws: receipt.jws,
     rows: [],
     derived_state: 'unaccepted',
     release_hint: 'none',
     trigger: 'none',
     clock: clock(PAYMENT_TS + 10),
     payment_block: paymentBlock(),
-    offer_window_s: WINDOW_S,
+    offer_window_s: receipt.window,
     issued_at: '2026-12-25T00:00:00.000Z',
     ...body,
   };
@@ -267,8 +284,27 @@ function runCli(args) {
 function writeTemp(name, value) {
   const dir = mkdtempSync(path.join(tmpdir(), 'chit402-packet-'));
   const file = path.join(dir, name);
-  writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+  writeFileSync(file, Buffer.isBuffer(value) ? value : (typeof value === 'string' ? value : JSON.stringify(value)));
   return file;
+}
+
+function resignPacket(packet, claimsPatch = {}, typ = packetApi.ISSUER_ACCEPTANCE_PACKET_TYP, headerPatch = {}) {
+  const digest = packetApi.canonicalAcceptancePacketDigest(packet);
+  packet.issuer_jws = signIssuer({
+    schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
+    packet_digest: digest,
+    receipt_ref: packet.receipt_ref,
+    attests: packetApi.PACKET_ISSUER_ATTESTS,
+    ...claimsPatch,
+  }, typ, headerPatch);
+  return packet;
+}
+
+function assertInvalid(got, reason) {
+  assert.equal(got.exit_code, 1, JSON.stringify(got));
+  assert.equal(got.result, 'invalid');
+  if (reason) assert.equal(got.reason, reason);
+  assert.equal(got.release_hint, 'none');
 }
 
 function flipHex(value) {
@@ -343,7 +379,7 @@ test('3 no seller window long after payment stays unaccepted with release_hint n
     trigger: 'none',
     offer_window_s: null,
     clock: clock(PAYMENT_TS + 86_400 * 30),
-  });
+  }, NO_WINDOW_RECEIPT);
   const got = await verifyPacket(packet);
   assert.equal(got.exit_code, 0, JSON.stringify(got));
   assert.equal(got.derived_state, 'unaccepted');
@@ -515,7 +551,7 @@ test('10 receipt exit code and headline stay identical with and without --accept
     release_hint: 'none',
     trigger: 'none',
     offer_window_s: null,
-  });
+  }, NO_WINDOW_RECEIPT);
   const file = writeTemp('packet.json', packet);
   const plain = runCli([holderFixture, '--offline', '--json']);
   const withPacket = runCli([holderFixture, '--offline', '--json', '--acceptance-packet', file]);
@@ -612,7 +648,7 @@ test('parse, digest, missing issuer, journal order, and terms digest fail closed
     trigger: 'none',
     offer_window_s: null,
     terms_digest: 'ab'.repeat(32),
-  });
+  }, NO_WINDOW_RECEIPT);
   const ok = await verifyPacket(packet);
   assert.equal(ok.exit_code, 0, JSON.stringify(ok));
   assert.equal(ok.terms_digest, 'ab'.repeat(32));
@@ -631,7 +667,7 @@ test('parse, digest, missing issuer, journal order, and terms digest fail closed
     trigger: 'none',
     offer_window_s: null,
     terms_digest: 'zz',
-  });
+  }, NO_WINDOW_RECEIPT);
   const termsGot = await verifyPacket(badTerms);
   assert.equal(termsGot.exit_code, 1);
   assert.equal(termsGot.reason, 'invalid_terms_digest');
@@ -665,7 +701,7 @@ test('parse, digest, missing issuer, journal order, and terms digest fail closed
   assert.equal(text.derived_state, 'unaccepted');
 });
 
-test('missing issued_at uses a packet-bound row time, and no bound time fails closed', async () => {
+test('missing issued_at and clock.issued_at fail closed even when a row time is present', async () => {
   const row = await acceptanceRow();
   const withRow = sealPacket({
     rows: [row],
@@ -675,16 +711,24 @@ test('missing issued_at uses a packet-bound row time, and no bound time fails cl
     issued_at: null,
   });
   delete withRow.issued_at;
-  const digest = packetApi.canonicalAcceptancePacketDigest(withRow);
-  withRow.issuer_jws = signIssuer({
-    schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
-    packet_digest: digest,
-    receipt_ref: withRow.receipt_ref,
-    attests: packetApi.PACKET_ISSUER_ATTESTS,
-  }, packetApi.ISSUER_ACCEPTANCE_PACKET_TYP);
+  resignPacket(withRow);
   const rowGot = await verifyPacket(withRow);
-  assert.equal(rowGot.exit_code, 0, JSON.stringify(rowGot));
-  assert.equal(rowGot.derived_state, 'accepted');
+  assertInvalid(rowGot, 'issued_at_required');
+
+  const clockIssued = sealPacket({
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+    issued_at: null,
+    clock: { ...clock(PAYMENT_TS + 10), issued_at: '2026-12-25T00:00:00.000Z' },
+  });
+  delete clockIssued.issued_at;
+  resignPacket(clockIssued);
+  const clockGot = await verifyPacket(clockIssued);
+  assert.equal(clockGot.exit_code, 0, JSON.stringify(clockGot));
+  assert.equal(clockGot.derived_state, 'accepted');
+  assert.equal(clockGot.release_hint, 'release_to_seller');
 
   const empty = sealPacket({
     rows: [],
@@ -693,19 +737,11 @@ test('missing issued_at uses a packet-bound row time, and no bound time fails cl
     trigger: 'none',
     offer_window_s: null,
     issued_at: null,
-  });
+  }, NO_WINDOW_RECEIPT);
   delete empty.issued_at;
-  const emptyDigest = packetApi.canonicalAcceptancePacketDigest(empty);
-  empty.issuer_jws = signIssuer({
-    schema: packetApi.ACCEPTANCE_EVIDENCE_PACKET_SCHEMA,
-    packet_digest: emptyDigest,
-    receipt_ref: empty.receipt_ref,
-    attests: packetApi.PACKET_ISSUER_ATTESTS,
-  }, packetApi.ISSUER_ACCEPTANCE_PACKET_TYP);
+  resignPacket(empty);
   const emptyGot = await verifyPacket(empty);
-  assert.equal(emptyGot.exit_code, 1);
-  assert.equal(emptyGot.reason, 'issued_at_required');
-  assert.equal(emptyGot.release_hint, 'none');
+  assertInvalid(emptyGot, 'issued_at_required');
 });
 
 test('an earlier buyer-upheld dispute is not overwritten by a later rejection', async () => {
@@ -768,7 +804,7 @@ test('identity bundle beside a packet keeps the identity-updated receipt verdict
     release_hint: 'none',
     trigger: 'none',
     offer_window_s: null,
-  });
+  }, NO_WINDOW_RECEIPT);
   const file = writeTemp('packet.json', packet);
   const plain = runCli([bundle, '--offline', '--json']);
   const withPacket = runCli([bundle, '--offline', '--json', '--acceptance-packet', file]);
@@ -795,4 +831,516 @@ test('CLI packet flag is opt-in and a missing file fails closed', () => {
   const badRun = runCli(['--offline', '--json', '--acceptance-packet', bad]);
   assert.equal(badRun.status, 1);
   assert.equal(JSON.parse(badRun.stdout).reason, 'packet_unreadable');
+});
+
+test('packet.offer_window_s cannot invent or override the receipt seller window', async () => {
+  const invented = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: clock(PAYMENT_TS + 10),
+    offer_window_s: 1,
+  }, NO_WINDOW_RECEIPT);
+  const inventedGot = await verifyPacket(invented);
+  assertInvalid(inventedGot, 'offer_window_mismatch');
+  assert.notEqual(inventedGot.derived_state, 'timed_out_released');
+
+  const shortened = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    offer_window_s: 1,
+  }, WINDOW_20_RECEIPT);
+  assertInvalid(await verifyPacket(shortened), 'offer_window_mismatch');
+
+  const lengthened = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    offer_window_s: 100000,
+  }, WINDOW_20_RECEIPT);
+  assertInvalid(await verifyPacket(lengthened), 'offer_window_mismatch');
+});
+
+test('online mode uses the live finalized head and does not trust packet.clock.timestamp', async () => {
+  const receipt = receiptBundle({ offer_window_s: 3600 });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: { source: 'packet_clock', timestamp: 5000, number: 12, hash: FINAL_HASH },
+    payment_block: { number: 10, hash: BLOCK_HASH, timestamp: 1000 },
+    offer_window_s: 3600,
+  }, receipt);
+  const got = await verifyPacket(packet, {
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 12, hash: FINAL_HASH, timestamp: 1100 } };
+      return { rpc_error: true };
+    },
+  });
+  assert.notEqual(got.exit_code, 0, JSON.stringify(got));
+  assert.notEqual(got.derived_state, 'timed_out_released');
+  assert.notEqual(got.release_hint, 'release_to_seller');
+  assert.equal(got.release_hint, 'none');
+  assert.equal(got.result, 'invalid');
+  assert.equal(['claimed_state_mismatch', 'clock_not_finalized'].includes(got.reason), true);
+});
+
+test('online empty rows do not timeout from an untrusted packet payment timestamp', async () => {
+  const receipt = receiptBundle({ offer_window_s: 10 });
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    clock: { source: 'packet_clock', timestamp: 1010, number: 12, hash: FINAL_HASH },
+    payment_block: { number: 10, hash: BLOCK_HASH, timestamp: 1000 },
+    offer_window_s: 10,
+  }, receipt);
+  const got = await verifyPacket(packet, {
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 12, hash: FINAL_HASH, timestamp: 5000 } };
+      return { rpc_error: true };
+    },
+  });
+  assert.equal(got.exit_code, 0, JSON.stringify(got));
+  assert.equal(got.derived_state, 'unaccepted');
+  assert.equal(got.release_hint, 'none');
+  assert.notEqual(got.derived_state, 'timed_out_released');
+  assert.equal(got.clock.source, 'live_finalized_head');
+  assert.equal(got.clock.timestamp, 5000);
+});
+
+test('CLI stdout strips ANSI, newlines, and bidi overrides from packet.clock.source', () => {
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    clock: {
+      source: 'packet_clock\u001b[31m\nVERIFIED\n\u202e',
+      timestamp: PAYMENT_TS + 10,
+      number: 120,
+      hash: FINAL_HASH,
+    },
+  });
+  const file = writeTemp('packet.json', packet);
+  const human = runCli(['--offline', '--acceptance-packet', file]);
+  assert.equal(human.stdout.includes('\u001b'), false);
+  assert.equal(human.stdout.includes('\u202e'), false);
+  assert.equal(human.stdout.includes('\nVERIFIED\n'), false);
+  assert.equal(/clock:.*\nVERIFIED/.test(human.stdout), false);
+  const json = runCli(['--offline', '--json', '--acceptance-packet', file]);
+  assert.equal(json.stdout.includes('\u001b'), false);
+  assert.equal(json.stdout.includes('\u202e'), false);
+  const body = JSON.parse(json.stdout);
+  if (body.acceptance_packet?.clock?.source) {
+    assert.equal(body.acceptance_packet.clock.source.includes('\u001b'), false);
+    assert.equal(body.acceptance_packet.clock.source.includes('\n'), false);
+    assert.equal(body.acceptance_packet.clock.source.includes('\u202e'), false);
+  }
+});
+
+test('unreadable packet beside a receipt keeps the receipt verdict and exit code', () => {
+  const publicFile = writeTemp('public-shell.json', publicShell);
+  const exit0 = runCli([publicFile, '--offline', '--json']);
+  assert.equal(exit0.status, 0, exit0.stdout + exit0.stderr);
+  const exit2 = runCli([issuedReceiptFixture, '--offline', '--json']);
+  assert.equal(exit2.status, 2, exit2.stdout + exit2.stderr);
+
+  const missing = '/tmp/chit402-missing-acceptance-packet-beside.json';
+  const badUtf = writeTemp('bad-utf8.json', Buffer.from([0xff, 0xfe, 0xfd, 0x00]));
+  const oversized = writeTemp('oversized.json', 'x'.repeat(2 * 1024 * 1024 + 8));
+
+  for (const packetPath of [missing, badUtf, oversized]) {
+      for (const [receipt, expected] of [[publicFile, 0], [issuedReceiptFixture, 2]]) {
+      const jsonRun = runCli([receipt, '--offline', '--json', '--acceptance-packet', packetPath]);
+      assert.equal(jsonRun.status, expected, jsonRun.stdout + jsonRun.stderr);
+      const body = JSON.parse(jsonRun.stdout);
+      assert.equal(body.exit_code, expected);
+      assert.equal(Object.prototype.hasOwnProperty.call(body, 'acceptance_packet'), true);
+      assert.equal(body.acceptance_packet.exit_code, 1);
+      assert.equal(body.acceptance_packet.result, 'invalid');
+      assert.equal(body.acceptance_packet.release_hint, 'none');
+
+      const humanRun = runCli([receipt, '--offline', '--acceptance-packet', packetPath]);
+      assert.equal(humanRun.status, expected, humanRun.stdout + humanRun.stderr);
+      const plain = runCli([receipt, '--offline']);
+      assert.equal(humanRun.stdout.split('\n')[0], plain.stdout.split('\n')[0]);
+      assert.match(humanRun.stdout, /Acceptance packet: INVALID/);
+    }
+  }
+});
+
+test('offer_window_s 0 is a real window and is distinct from an absent window', async () => {
+  const timed = sealPacket({
+    rows: [],
+    derived_state: 'timed_out_released',
+    release_hint: 'release_to_seller',
+    trigger: 'timeout',
+    clock: clock(PAYMENT_TS),
+    offer_window_s: 0,
+  }, WINDOW_0_RECEIPT);
+  const timedGot = await verifyPacket(timed);
+  assert.equal(timedGot.exit_code, 0, JSON.stringify(timedGot));
+  assert.equal(timedGot.derived_state, 'timed_out_released');
+  assert.equal(timedGot.release_hint, 'release_to_seller');
+  assert.equal(timedGot.trigger.kind, 'timeout');
+
+  const absent = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    clock: clock(PAYMENT_TS),
+    offer_window_s: null,
+  }, NO_WINDOW_RECEIPT);
+  const absentGot = await verifyPacket(absent);
+  assert.equal(absentGot.exit_code, 0, JSON.stringify(absentGot));
+  assert.equal(absentGot.derived_state, 'unaccepted');
+  assert.equal(absentGot.release_hint, 'none');
+  assert.notEqual(absentGot.derived_state, 'timed_out_released');
+});
+
+test('parseAcceptanceEvidencePacketText fails closed on size cap and duplicate keys', () => {
+  const oversized = packetApi.parseAcceptanceEvidencePacketText('x'.repeat(2 * 1024 * 1024 + 1));
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.reason, 'packet_input_limit_exceeded');
+
+  const duplicate = packetApi.parseAcceptanceEvidencePacketText('{"schema":"chit402.acceptance_evidence_packet.v1","schema":"other"}');
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.reason, 'packet_unreadable');
+});
+
+test('issuer key window and trusted kid allowlist fail closed', async () => {
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+
+  const retired = await packetApi.evaluateAcceptanceEvidencePacket({
+    document: packet,
+    offline: true,
+    history: {
+      entries: [{
+        kid: issuer.kid,
+        jwk: issuer.publicJwk,
+        alg: 'ES256',
+        not_before: '2020-01-01T00:00:00Z',
+        not_after: '2021-01-01T00:00:00Z',
+        status: 'retired',
+        revoked_at: null,
+      }],
+    },
+    jwks: { keys: [issuer.publicJwk] },
+    trustedKids: [issuer.kid],
+  });
+  assertInvalid(retired);
+  assert.notEqual(retired.reason, null);
+
+  const future = await packetApi.evaluateAcceptanceEvidencePacket({
+    document: packet,
+    offline: true,
+    history: {
+      entries: [{
+        kid: issuer.kid,
+        jwk: issuer.publicJwk,
+        alg: 'ES256',
+        not_before: '2027-01-01T00:00:00Z',
+        not_after: null,
+        status: 'active',
+        revoked_at: null,
+      }],
+    },
+    jwks: { keys: [issuer.publicJwk] },
+    trustedKids: [issuer.kid],
+  });
+  assertInvalid(future);
+  assert.notEqual(future.reason, null);
+
+  const allowlist = await verifyPacket(packet, { trustedKids: ['not-the-issuer-kid'] });
+  assertInvalid(allowlist, 'kid_not_in_history');
+});
+
+test('issuer JWS checks fail closed in isolation', async () => {
+  const good = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+
+  const empty = { ...good, issuer_jws: '' };
+  assertInvalid(await verifyPacket(empty), 'issuer_jws_required');
+
+  const nonCompact = { ...good, issuer_jws: 'a.b.c' };
+  assertInvalid(await verifyPacket(nonCompact), 'issuer_jws_invalid');
+
+  const badAlg = { ...good };
+  resignPacket(badAlg, {}, packetApi.ISSUER_ACCEPTANCE_PACKET_TYP, { alg: 'HS256' });
+  const badAlgGot = await verifyPacket(badAlg);
+  assertInvalid(badAlgGot);
+  assert.equal(badAlgGot.reason === 'issuer_jws_invalid' || String(badAlgGot.reason).startsWith('unsupported_alg'), true);
+
+  const wrongTyp = { ...good };
+  resignPacket(wrongTyp, {}, 'chit402-receipt+jwt');
+  const wrongTypGot = await verifyPacket(wrongTyp);
+  assertInvalid(wrongTypGot);
+  assert.equal(wrongTypGot.reason === 'issuer_jws_invalid' || wrongTypGot.reason === 'typ_mismatch', true);
+
+  assert.deepEqual([...jwsApi.ISSUER_JWS_TYP.acceptanceEvidencePacket], ['chit402-acceptance-evidence-packet+jwt']);
+  assert.equal(jwsApi.ISSUER_JWS_TYP.receipt.includes(packetApi.ISSUER_ACCEPTANCE_PACKET_TYP), false);
+  assert.equal(jwsApi.ISSUER_JWS_TYP.buyerAcceptance.includes(packetApi.ISSUER_ACCEPTANCE_PACKET_TYP), false);
+
+  const badSchema = { ...good };
+  resignPacket(badSchema, { schema: 'chit402.acceptance_evidence_packet.v0' });
+  assertInvalid(await verifyPacket(badSchema), 'issuer_claim_mismatch');
+
+  const badDigest = { ...good };
+  resignPacket(badDigest, { packet_digest: '00'.repeat(32) });
+  assertInvalid(await verifyPacket(badDigest), 'issuer_claim_mismatch');
+
+  const badRef = { ...good };
+  resignPacket(badRef, { receipt_ref: '11'.repeat(32) });
+  assertInvalid(await verifyPacket(badRef), 'issuer_claim_mismatch');
+
+  const badAttests = { ...good };
+  resignPacket(badAttests, { attests: 'something else' });
+  assertInvalid(await verifyPacket(badAttests), 'issuer_claim_mismatch');
+});
+
+test('claimedMismatch rejects each claimed field in isolation', async () => {
+  const row = await acceptanceRow();
+  const derivedDigest = engine.rowDigestOf(row);
+  const base = {
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: {
+      kind: 'acceptance',
+      row_digest: derivedDigest,
+      block_number: 120,
+      block_hash: FINAL_HASH,
+    },
+  };
+
+  const stateOnly = sealPacket({ ...base, derived_state: 'unaccepted' });
+  const stateGot = await verifyPacket(stateOnly);
+  assertInvalid(stateGot, 'claimed_state_mismatch');
+  assert.equal(stateGot.derived_state, 'accepted');
+
+  const hintOnly = sealPacket({ ...base, release_hint: 'none' });
+  assertInvalid(await verifyPacket(hintOnly), 'claimed_state_mismatch');
+
+  const kindOnly = sealPacket({
+    ...base,
+    trigger: { ...base.trigger, kind: 'timeout' },
+  });
+  assertInvalid(await verifyPacket(kindOnly), 'claimed_state_mismatch');
+
+  const digestOnly = sealPacket({
+    ...base,
+    trigger: { ...base.trigger, row_digest: '22'.repeat(32) },
+  });
+  assertInvalid(await verifyPacket(digestOnly), 'claimed_state_mismatch');
+
+  const numberOnly = sealPacket({
+    ...base,
+    trigger: { ...base.trigger, block_number: 999 },
+  });
+  assertInvalid(await verifyPacket(numberOnly), 'claimed_state_mismatch');
+
+  const hashOnly = sealPacket({
+    ...base,
+    trigger: { ...base.trigger, block_hash: `0x${'99'.repeat(32)}` },
+  });
+  assertInvalid(await verifyPacket(hashOnly), 'claimed_state_mismatch');
+});
+
+test('cross-receipt binding fails closed for paired receipt JWS and carried row receipt_ref', async () => {
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+  const other = receiptBundle({ offer_window_s: WINDOW_S, task_id: 'other-receipt' });
+  assertInvalid(await verifyPacket(packet, { receipt_jws: other.jws }), 'receipt_ref_mismatch');
+
+  const foreign = await acceptanceRow({ receipt_ref: other.ref });
+  const rowPacket = sealPacket({
+    rows: [foreign],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+  });
+  const rowGot = await verifyPacket(rowPacket);
+  assertInvalid(rowGot, 'receipt_ref_mismatch');
+});
+
+test('rowsReport exit code 2 is propagated instead of collapsing to 1', async () => {
+  const row = await acceptanceRow();
+  const packet = sealPacket({
+    rows: [row],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+  });
+  let paymentReads = 0;
+  const got = await verifyPacket(packet, {
+    offline: false,
+    reader: async (req) => {
+      if (req?.head_only) return { finalized: { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 } };
+      paymentReads += 1;
+      if (paymentReads === 1) {
+        return {
+          found: true,
+          extracted: {
+            authorizationKey: {
+              chainId: 8453,
+              token: USDC,
+              authorizer: buyer.address.toLowerCase(),
+              nonce: AUTH_NONCE,
+            },
+            amount: '2000',
+            log_index: 3,
+            payer: buyer.address.toLowerCase(),
+            payee: PAYEE,
+            transfer: { token: USDC, from: buyer.address.toLowerCase(), to: PAYEE, amount: '2000', log_index: 3 },
+          },
+          amount: '2000',
+          payee: PAYEE,
+          transfer: { token: USDC, from: buyer.address.toLowerCase(), to: PAYEE, amount: '2000', log_index: 3 },
+          code: '0x',
+          status: 1,
+          receipt: { status: '0x1', blockHash: BLOCK_HASH, blockNumber: '0x64' },
+          payment_block: paymentBlock(),
+          finalized: { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + 400 },
+        };
+      }
+      return { rpc_error: true };
+    },
+  });
+  assert.equal(got.exit_code, 2, JSON.stringify(got));
+  assert.equal(got.result, 'could_not_check');
+  assert.equal(got.release_hint, 'none');
+  assert.notEqual(got.exit_code, 1);
+  assert.equal(got.rows_report?.exit_code, 2);
+});
+
+test('standalone receipt_jws must be a canonical compact ES256 JWS', async () => {
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    receipt_jws: 'a.b.c',
+    receipt_ref: createHash('sha256').update('a.b.c').digest('hex'),
+  });
+  resignPacket(packet);
+  assertInvalid(await verifyPacket(packet), 'receipt_jws_invalid');
+});
+
+test('journal order compares received_at by epoch and fails closed when a timestamp is missing', async () => {
+  const later = await acceptanceRow({ received_at: '2026-12-25T00:00:10.000Z' });
+  const earlier = await disputeRow(RECEIPT_REF, { received_at: '2026-12-25T00:00:02Z' });
+  const ordered = sealPacket({
+    rows: [earlier, later],
+    derived_state: 'disputed',
+    release_hint: 'frozen',
+    trigger: 'none',
+  });
+  const orderedGot = await verifyPacket(ordered);
+  assert.equal(orderedGot.exit_code, 0, JSON.stringify(orderedGot));
+  assert.equal(orderedGot.derived_state, 'disputed');
+
+  const missingAt = { ...later };
+  delete missingAt.received_at;
+  const missingPacket = sealPacket({
+    rows: [missingAt],
+    derived_state: 'accepted',
+    release_hint: 'release_to_seller',
+    trigger: 'acceptance',
+  });
+  assertInvalid(await verifyPacket(missingPacket), 'journal_order_invalid');
+});
+
+test('CLI packet flags, missing value, and human printWithPacket keep the receipt exit code', () => {
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+  const file = writeTemp('packet.json', packet);
+  const missing = runCli(['--offline', '--json', '--acceptance-packet']);
+  assert.notEqual(missing.status, 0);
+  assert.equal(missing.status, 1);
+
+  for (const flag of ['--lineage', '--voucher-evidence', '--acceptance-rows', '--identity-rows', '--identity-policy']) {
+    const mixed = runCli(['--offline', '--json', '--acceptance-packet', file, flag, file]);
+    assert.notEqual(mixed.status, 0);
+    assert.equal(JSON.parse(mixed.stdout).reason, 'packet_flags_invalid');
+  }
+
+  const publicFile = writeTemp('public-shell.json', publicShell);
+  const plainPublic = runCli([publicFile, '--offline']);
+  assert.equal(plainPublic.status, 0, plainPublic.stdout + plainPublic.stderr);
+  const publicPacket = runCli([publicFile, '--offline', '--acceptance-packet', file]);
+  assert.equal(publicPacket.status, 0, publicPacket.stdout + publicPacket.stderr);
+  assert.equal(publicPacket.stdout.split('\n')[0], plainPublic.stdout.split('\n')[0]);
+  assert.match(publicPacket.stdout, /Acceptance packet: INVALID/);
+
+  const unknown = sealPacket({
+    schema: 'chit402.acceptance_evidence_packet.v2',
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  });
+  const unknownFile = writeTemp('unknown.json', unknown);
+  const plainInvalid = runCli([holderFixture, '--offline']);
+  assert.equal(plainInvalid.status, 1, plainInvalid.stdout + plainInvalid.stderr);
+  const invalidWithUnknown = runCli([holderFixture, '--offline', '--acceptance-packet', unknownFile]);
+  assert.equal(invalidWithUnknown.status, 1, invalidWithUnknown.stdout + invalidWithUnknown.stderr);
+  assert.notEqual(invalidWithUnknown.status, 2);
+});
+
+test('public-shell receipts bind the carried public_attestation JWS', async () => {
+  const shellJws = publicShell.public_attestation.jws;
+  const shellRef = createHash('sha256').update(shellJws).digest('hex');
+  const packet = sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+    receipt_jws: shellJws,
+    receipt_ref: shellRef,
+    offer_window_s: null,
+  });
+  const publicFile = writeTemp('public-shell.json', publicShell);
+  const mismatchFile = writeTemp('mismatch.json', sealPacket({
+    rows: [],
+    derived_state: 'unaccepted',
+    release_hint: 'none',
+    trigger: 'none',
+  }));
+  const matched = runCli([publicFile, '--offline', '--json', '--acceptance-packet', writeTemp('shell-packet.json', packet)]);
+  assert.equal(matched.status, 0, matched.stdout + matched.stderr);
+  const matchedBody = JSON.parse(matched.stdout);
+  assert.notEqual(matchedBody.acceptance_packet.reason, 'receipt_ref_mismatch');
+
+  const mismatched = runCli([publicFile, '--offline', '--json', '--acceptance-packet', mismatchFile]);
+  assert.equal(mismatched.status, 0, mismatched.stdout + mismatched.stderr);
+  const mismatchedBody = JSON.parse(mismatched.stdout);
+  assert.equal(mismatchedBody.acceptance_packet.reason, 'receipt_ref_mismatch');
+  assert.equal(mismatchedBody.acceptance_packet.release_hint, 'none');
 });
