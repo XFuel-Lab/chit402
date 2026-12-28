@@ -110,6 +110,15 @@ function assertPaymentTx(packet, expected) {
   assert.strictEqual(packet.payment_ref.tx_hash, expected);
 }
 
+function dropDurableTask(taskId) {
+  const store = getAIListener().activeTasks;
+  store.delete(taskId);
+  const file = path.join(process.env.TASK_STORE_DIR, `${encodeURIComponent(taskId)}.json`);
+  fs.rmSync(file, { force: true });
+  assert.strictEqual(store.has(taskId), false);
+  assert.strictEqual(store.get(taskId), undefined);
+}
+
 function foreignSignedReceiptJws(claims) {
   initIssuerKey();
   const issued = signJws(claims, { typ: 'chit402-receipt+jwt' });
@@ -1317,7 +1326,7 @@ test('owned receipt lookup falls back across snapshot and task signature fields'
   const snapOnly = nextIds();
   const snapReceipt = await persistReceipt(identity, snapOnly, receiptJws(snapOnly));
   ledgerRow(snapOnly.taskId).receipt_snapshot = { issuerSignature: { jws: snapReceipt.jws } };
-  getAIListener().activeTasks.delete(snapOnly.taskId);
+  dropDurableTask(snapOnly.taskId);
   const fromSnap = await getPacket(identity, { receipt_id: snapOnly.taskId });
   assert.strictEqual(fromSnap.status, 200, fromSnap.text);
   assert.strictEqual(fromSnap.body.receipt_jws, snapReceipt.jws);
@@ -2022,8 +2031,7 @@ test('acceptance store flag off returns no rows and packet route gates stay exac
   assert.strictEqual(wrongAgent.body, null);
 
   ledgerRow(ids.taskId).receipt_snapshot = { issuer_signature: { jws: receipt.jws } };
-  getAIListener().activeTasks.delete(ids.taskId);
-  assert.strictEqual(getAIListener().activeTasks.has(ids.taskId), false);
+  dropDurableTask(ids.taskId);
   assert.strictEqual(Object.prototype.hasOwnProperty.call(ledgerRow(ids.taskId).receipt_snapshot, 'issuerSignature'), false);
   const snakeSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: ids.taskId }));
   assert.strictEqual(snakeSnap.status, 200, snakeSnap.text);
@@ -2034,8 +2042,7 @@ test('acceptance store flag off returns no rows and packet route gates stay exac
   const camelIds = nextIds();
   const camelReceipt = await persistReceipt(identity, camelIds, receiptJws(camelIds));
   ledgerRow(camelIds.taskId).receipt_snapshot = { issuerSignature: { jws: camelReceipt.jws } };
-  getAIListener().activeTasks.delete(camelIds.taskId);
-  assert.strictEqual(getAIListener().activeTasks.has(camelIds.taskId), false);
+  dropDurableTask(camelIds.taskId);
   assert.strictEqual(Object.prototype.hasOwnProperty.call(ledgerRow(camelIds.taskId).receipt_snapshot, 'issuer_signature'), false);
   const camelSnap = await callNoThrowAsync(() => getPacket(identity, { receipt_id: camelIds.taskId }));
   assert.strictEqual(camelSnap.status, 200, camelSnap.text);
