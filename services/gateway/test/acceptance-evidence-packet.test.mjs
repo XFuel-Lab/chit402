@@ -40,6 +40,9 @@ const verifyAcceptanceEvidencePacket = verifyPacketApi.evaluateAcceptanceEvidenc
 
 const PACKET_FLAG = 'CHIT_ACCEPTANCE_PACKET_ENABLED';
 const ACCEPT_FLAG = 'CHIT_BUYER_ACCEPTANCE_ENABLED';
+const ACCEPT_DIR_FLAG = 'CHIT_BUYER_ACCEPTANCE_DIR';
+const REQUEST_TIMEOUT_MS = 5000;
+const parseAcceptancePacketQuery = packetApi.parsePacketReceiptTarget;
 const BLOCK_HASH = `0x${'44'.repeat(32)}`;
 const FINAL_HASH = `0x${'55'.repeat(32)}`;
 const REV_HASH = `0x${'66'.repeat(32)}`;
@@ -69,6 +72,14 @@ function storeOpts() {
 async function json(res) {
   const text = await res.text();
   return { status: res.status, text, body: text ? JSON.parse(text) : null, headers: res.headers };
+}
+
+function requestSignal() {
+  return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+}
+
+async function getJson(url, headers = {}) {
+  return json(await fetch(url, { headers, signal: requestSignal() }));
 }
 
 function enablePacket(value = '1') {
@@ -227,6 +238,7 @@ async function postJson(pathname, body, headers = {}) {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
+    signal: requestSignal(),
   }));
 }
 
@@ -236,9 +248,42 @@ function packetUrl(agent, query) {
 }
 
 async function getPacket(agent, query, headers = {}) {
-  return json(await fetch(packetUrl(agent, query), {
-    headers: { 'x-xfuel-session': agent.session, ...headers },
-  }));
+  return getJson(packetUrl(agent, query), {
+    'x-xfuel-session': agent.session,
+    ...headers,
+  });
+}
+
+function ledgerRow(taskId) {
+  return app.locals.__test.usageSettled.findByTask(taskId);
+}
+
+function journalPath(agentId, dir = path.join(process.env.AGENTS_DIR, 'buyer-acceptance')) {
+  return path.join(dir, `${agentId}.jsonl`);
+}
+
+function writeJournal(agentId, rows, dir) {
+  const file = journalPath(agentId, dir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+}
+
+function clockCtx(overrides = {}) {
+  return {
+    receipt_ref: 'aa'.repeat(32),
+    offer_window_s: WINDOW_S,
+    payment_block: { timestamp: PAYMENT_TS },
+    clock: {
+      timestamp: PAYMENT_TS + 10,
+      block_number: 120,
+      block_hash: FINAL_HASH,
+    },
+    ...overrides,
+  };
+}
+
+function digestOf(label) {
+  return label.repeat(64).slice(0, 64);
 }
 
 function issuerHeaders() {
@@ -299,6 +344,8 @@ after(async () => {
 beforeEach(() => {
   disablePacket();
   disableAcceptance();
+  delete process.env[ACCEPT_DIR_FLAG];
+  delete process.env.ISSUER_SIGNER;
   live = liveState();
   installReader();
   store.resetBuyerAcceptanceStoreOpenCount();
@@ -317,33 +364,33 @@ test('packet flag defaults off, stays silent on /health, and flag-off GET is an 
   const health = JSON.stringify(publicHealthBody({}));
   assert.equal(health.includes('ACCEPTANCE_PACKET'), false);
   assert.equal(health.includes('acceptance_packet'), false);
-  const healthOff = await json(await fetch(`${base}/health`));
+  const healthOff = await getJson(`${base}/health`);
   assert.equal(healthOff.status, 200);
   assert.equal(healthOff.text.includes('ACCEPTANCE_PACKET'), false);
   assert.equal(healthOff.text.includes('acceptance_packet'), false);
 
-  const unmatched = await json(await fetch(`${base}/v1/agents/${identity.agent_id}/book/does-not-exist`, {
-    headers: { 'x-xfuel-session': identity.session },
-  }));
-  const missing = await json(await fetch(
+  const unmatched = await getJson(`${base}/v1/agents/${identity.agent_id}/book/does-not-exist`, {
+    'x-xfuel-session': identity.session,
+  });
+  const missing = await getJson(
     `${base}/v1/agents/${identity.agent_id}/book/acceptance/packet?receipt_ref=${'aa'.repeat(32)}`,
-    { headers: { 'x-xfuel-session': identity.session } },
-  ));
+    { 'x-xfuel-session': identity.session },
+  );
   assert.equal(missing.status, 404);
   assert.equal(missing.text, '{"error":"not_found"}');
   assert.equal(missing.text, unmatched.text);
   assert.equal(missing.headers.get('cache-control'), unmatched.headers.get('cache-control'));
 
   process.env[PACKET_FLAG] = 'yes';
-  const stillOff = await json(await fetch(
+  const stillOff = await getJson(
     `${base}/v1/agents/${identity.agent_id}/book/acceptance/packet?receipt_ref=${'aa'.repeat(32)}`,
-    { headers: { 'x-xfuel-session': identity.session } },
-  ));
+    { 'x-xfuel-session': identity.session },
+  );
   assert.equal(stillOff.status, 404);
   assert.equal(stillOff.text, unmatched.text);
 
   enablePacket('1');
-  const healthOn = await json(await fetch(`${base}/health`));
+  const healthOn = await getJson(`${base}/health`);
   assert.equal(healthOn.status, 200);
   assert.equal(healthOn.text, healthOff.text);
   disablePacket();
@@ -371,13 +418,13 @@ test('unauthenticated, wrong agent, missing, malformed, and unknown receipts fai
   const jws = receiptJws(ids);
   const receipt = await persistReceipt(identity, ids, jws);
 
-  const noSession = await json(await fetch(packetUrl(identity, { receipt_ref: receipt.receipt_ref })));
+  const noSession = await getJson(packetUrl(identity, { receipt_ref: receipt.receipt_ref }));
   assert.equal(noSession.status, 401);
   assertPacketHeaders(noSession);
 
-  const wrongAgent = await json(await fetch(packetUrl(identity, { receipt_ref: receipt.receipt_ref }), {
-    headers: { 'x-xfuel-session': otherIdentity.session },
-  }));
+  const wrongAgent = await getJson(packetUrl(identity, { receipt_ref: receipt.receipt_ref }), {
+    'x-xfuel-session': otherIdentity.session,
+  });
   assert.equal(wrongAgent.status, 403);
 
   const otherReceiptIds = nextIds();
@@ -662,4 +709,605 @@ test('pending chain finality fails the packet closed without a client error', as
   assert.equal(pending.body.error, 'unavailable');
   assert.equal(pending.text.includes('payment_not_finalized'), false);
   assert.equal(pending.text.includes(receipt.receipt_ref), false);
+});
+
+test('packet flag truth table accepts only exact true or 1', () => {
+  assert.strictEqual(flags.acceptancePacketEnabled({ [PACKET_FLAG]: 'true' }), true);
+  assert.strictEqual(flags.acceptancePacketEnabled({ [PACKET_FLAG]: '1' }), true);
+  for (const value of ['TRUE', 'yes', 'on', '0', 'false', '', ' true ', undefined]) {
+    assert.strictEqual(flags.acceptancePacketEnabled({ [PACKET_FLAG]: value }), false);
+  }
+  assert.strictEqual(flags.acceptancePacketEnabled({}), false);
+});
+
+test('query parser fails closed for null, arrays, both targets, and bad ids', () => {
+  const cases = [
+    [null, 'receipt_target_required'],
+    [undefined, 'receipt_target_required'],
+    [{}, 'receipt_target_required'],
+    [{ receipt_id: { foo: 1 } }, 'invalid_receipt_id'],
+    [{ receipt_id: ['a'] }, 'invalid_receipt_id'],
+    [{ receipt_ref: [`0x${'ab'.repeat(32)}`] }, 'invalid_receipt_ref'],
+    [{ receipt_id: 'x', receipt_ref: `0x${'ab'.repeat(32)}` }, 'receipt_target_required'],
+    [{ receipt_id: '   ' }, 'invalid_receipt_id'],
+    [{ receipt_ref: '   ' }, 'invalid_receipt_ref'],
+    [{ receipt_ref: 'not-hex' }, 'invalid_receipt_ref'],
+    [{ receipt_ref: 'ab'.repeat(31) }, 'invalid_receipt_ref'],
+    [{ receipt_id: '' }, 'invalid_receipt_id'],
+    [{ receipt_id: ` ${'a'.repeat(8)}` }, 'invalid_receipt_id'],
+  ];
+  for (const [query, error] of cases) {
+    let parsed;
+    assert.doesNotThrow(() => {
+      parsed = parseAcceptancePacketQuery(query);
+    });
+    assert.deepStrictEqual(parsed, { ok: false, status: 400, error });
+  }
+
+  const id200 = 'a'.repeat(200);
+  assert.deepStrictEqual(parseAcceptancePacketQuery({ receipt_id: id200 }), {
+    ok: true,
+    receipt_id: id200,
+  });
+  assert.deepStrictEqual(parseAcceptancePacketQuery({ receipt_id: 'a'.repeat(201) }), {
+    ok: false,
+    status: 400,
+    error: 'invalid_receipt_id',
+  });
+});
+
+test('packet route returns exact 400 for missing, dual, and invalid targets', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  await persistReceipt(identity, ids, receiptJws(ids));
+
+  const missing = await getPacket(identity, {});
+  assert.strictEqual(missing.status, 400);
+  assert.strictEqual(missing.body.error, 'receipt_target_required');
+
+  const both = await getPacket(identity, {
+    receipt_id: ids.taskId,
+    receipt_ref: 'aa'.repeat(32),
+  });
+  assert.strictEqual(both.status, 400);
+  assert.strictEqual(both.body.error, 'receipt_target_required');
+
+  const badId = await getPacket(identity, { receipt_id: 'a'.repeat(201) });
+  assert.strictEqual(badId.status, 400);
+  assert.strictEqual(badId.body.error, 'invalid_receipt_id');
+
+  const badRef = await getPacket(identity, { receipt_ref: 'not-a-receipt-ref' });
+  assert.strictEqual(badRef.status, 400);
+  assert.strictEqual(badRef.body.error, 'invalid_receipt_ref');
+
+  const okLen = await getPacket(identity, { receipt_id: 'a'.repeat(200) });
+  assert.strictEqual(okLen.status, 404);
+  assert.strictEqual(okLen.body.error, 'not_found');
+});
+
+test('window parsing and timeout boundaries derive exact packet state', () => {
+  const base = clockCtx();
+  const timed = packetApi.deriveAcceptancePacketState([], {
+    ...base,
+    offer_window_s: 90,
+    clock: { ...base.clock, timestamp: PAYMENT_TS + 90 },
+  });
+  assert.strictEqual(timed.derived_state, 'timed_out_released');
+  assert.strictEqual(timed.release_hint, 'release_to_seller');
+
+  const fromString = packetApi.deriveAcceptancePacketState([], {
+    ...base,
+    offer_window_s: '90',
+    clock: { ...base.clock, timestamp: PAYMENT_TS + 90 },
+  });
+  assert.strictEqual(fromString.derived_state, 'timed_out_released');
+
+  const before = packetApi.deriveAcceptancePacketState([], {
+    ...base,
+    offer_window_s: 90,
+    clock: { ...base.clock, timestamp: PAYMENT_TS + 89 },
+  });
+  assert.strictEqual(before.derived_state, 'unaccepted');
+  assert.strictEqual(before.release_hint, 'none');
+
+  const zero = packetApi.deriveAcceptancePacketState([], {
+    ...base,
+    offer_window_s: 0,
+    clock: { ...base.clock, timestamp: PAYMENT_TS },
+  });
+  assert.strictEqual(zero.derived_state, 'timed_out_released');
+
+  for (const offer_window_s of [
+    'PT90S',
+    '2023-11-14T22:13:20.000Z',
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    '',
+    null,
+    undefined,
+    { seconds: 90 },
+    ['90'],
+  ]) {
+    const derived = packetApi.deriveAcceptancePacketState([], {
+      ...base,
+      offer_window_s,
+      clock: { ...base.clock, timestamp: PAYMENT_TS + 10_000 },
+    });
+    assert.strictEqual(derived.derived_state, 'unaccepted');
+    assert.strictEqual(derived.release_hint, 'none');
+  }
+});
+
+test('invalid finalized block numbers become null trigger block_number', () => {
+  const receiptRef = 'aa'.repeat(32);
+  for (const number of ['nope', -1, 1.5, '', null, { n: 1 }]) {
+    const derived = packetApi.deriveAcceptancePacketState([{
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receiptRef,
+      received_at: '2023-11-14T22:13:25.000Z',
+      finalized_block: { number, hash: FINAL_HASH },
+      row_digest: digestOf('a'),
+    }], clockCtx({ receipt_ref: receiptRef }));
+    assert.strictEqual(derived.derived_state, 'accepted');
+    assert.strictEqual(derived.trigger.block_number, null);
+  }
+});
+
+test('related-row chains include linked digests and skip unrelated reversals', () => {
+  const receiptRef = 'aa'.repeat(32);
+  const otherRef = 'bb'.repeat(32);
+  const r1 = digestOf('1');
+  const r2 = digestOf('2');
+  const r3 = digestOf('3');
+  const r4 = digestOf('4');
+  const rows = [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receiptRef,
+      received_at: '2023-11-14T22:13:21.000Z',
+      row_digest: r1,
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: receiptRef,
+      points_to: r1,
+      received_at: '2023-11-14T22:13:22.000Z',
+      row_digest: r2,
+      finalized_block: { number: 121, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.RESOLUTION_SCHEMA,
+      points_to: r2,
+      resolution: 'upheld',
+      buyer_sig: '0xsig',
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: r3,
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: r3,
+      received_at: '2023-11-14T22:13:24.000Z',
+      row_digest: r4,
+      finalized_block: { number: 123, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: otherRef,
+      points_to: digestOf('9'),
+      received_at: '2023-11-14T22:13:25.000Z',
+      row_digest: digestOf('8'),
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: digestOf('8'),
+      received_at: '2023-11-14T22:13:26.000Z',
+      row_digest: digestOf('7'),
+    },
+  ];
+
+  const upheld = packetApi.deriveAcceptancePacketState(rows, clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(upheld.derived_state, 'reversed');
+  assert.strictEqual(upheld.release_hint, 'refund_to_buyer');
+  assert.strictEqual(upheld.trigger.kind, 'dispute_resolution');
+  assert.strictEqual(upheld.trigger.row_digest, r3);
+
+  const reversalChain = [
+    rows[0],
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: r1,
+      received_at: '2023-11-14T22:13:22.000Z',
+      row_digest: r2,
+      finalized_block: { number: 121, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: r2,
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: r3,
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: receiptRef,
+      points_to: r3,
+      received_at: '2023-11-14T22:13:24.000Z',
+      row_digest: r4,
+      finalized_block: { number: 123, hash: FINAL_HASH },
+    },
+  ];
+  const reversed = packetApi.deriveAcceptancePacketState(reversalChain, clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(reversed.derived_state, 'reversed');
+  assert.strictEqual(reversed.release_hint, 'refund_to_buyer');
+  assert.strictEqual(reversed.trigger.kind, 'reversal');
+  assert.strictEqual(reversed.trigger.row_digest, r4);
+
+  const rejected = packetApi.deriveAcceptancePacketState([
+    rows[1],
+    { ...rows[2], resolution: 'rejected' },
+  ], clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(rejected.derived_state, 'unaccepted');
+  assert.strictEqual(rejected.release_hint, 'release_to_seller');
+  assert.strictEqual(rejected.trigger.kind, 'dispute_resolution');
+
+  const open = packetApi.deriveAcceptancePacketState([rows[0], rows[1]], clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(open.derived_state, 'disputed');
+  assert.strictEqual(open.release_hint, 'frozen');
+
+  const accepted = packetApi.deriveAcceptancePacketState([rows[0]], clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(accepted.derived_state, 'accepted');
+  assert.strictEqual(accepted.release_hint, 'release_to_seller');
+
+  const pending = packetApi.deriveAcceptancePacketState([], clockCtx({ receipt_ref: receiptRef }));
+  assert.strictEqual(pending.derived_state, 'unaccepted');
+  assert.strictEqual(pending.release_hint, 'none');
+
+  const timeout = packetApi.deriveAcceptancePacketState([], clockCtx({
+    receipt_ref: receiptRef,
+    clock: { timestamp: PAYMENT_TS + WINDOW_S, block_number: 120, block_hash: FINAL_HASH },
+  }));
+  assert.strictEqual(timeout.derived_state, 'timed_out_released');
+  assert.strictEqual(timeout.release_hint, 'release_to_seller');
+});
+
+test('receipt window strings time out only when the parser accepts seconds', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  live = liveState({
+    finalized: { number: 120, hash: FINAL_HASH, timestamp: PAYMENT_TS + WINDOW_S },
+  });
+  installReader();
+
+  const numeric = nextIds();
+  const numericReceipt = await persistReceipt(identity, numeric, receiptJws(numeric, { offer_window_s: '90' }));
+  const timed = await getPacket(identity, { receipt_ref: numericReceipt.receipt_ref });
+  assert.strictEqual(timed.status, 200, timed.text);
+  assert.strictEqual(timed.body.derived_state, 'timed_out_released');
+  assert.strictEqual(timed.body.release_hint, 'release_to_seller');
+  assert.strictEqual(timed.body.offer_window_s, 90);
+
+  const iso = nextIds();
+  const isoReceipt = await persistReceipt(identity, iso, receiptJws(iso, { offer_window_s: 'PT90S' }));
+  const pending = await getPacket(identity, { receipt_ref: isoReceipt.receipt_ref });
+  assert.strictEqual(pending.status, 200, pending.text);
+  assert.strictEqual(pending.body.derived_state, 'unaccepted');
+  assert.strictEqual(pending.body.release_hint, 'none');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(pending.body, 'offer_window_s'), false);
+});
+
+test('packet journal keeps a four-row linked chain and drops an unrelated reversal chain', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+  const other = 'bb'.repeat(32);
+  const r1 = digestOf('1');
+  const r2 = digestOf('2');
+  const r3 = digestOf('3');
+  const r4 = digestOf('4');
+  writeJournal(identity.agent_id, [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at: '2023-11-14T22:13:21.000Z',
+      row_digest: r1,
+      finalized_block: { number: 120, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      points_to: r1,
+      received_at: '2023-11-14T22:13:22.000Z',
+      row_digest: r2,
+      finalized_block: { number: 121, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.RESOLUTION_SCHEMA,
+      points_to: r2,
+      resolution: 'rejected',
+      buyer_sig: '0xsig',
+      received_at: '2023-11-14T22:13:23.000Z',
+      row_digest: r3,
+      finalized_block: { number: 122, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      points_to: r3,
+      received_at: '2023-11-14T22:13:24.000Z',
+      row_digest: r4,
+      finalized_block: { number: 123, hash: FINAL_HASH },
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      receipt_ref: other,
+      points_to: digestOf('9'),
+      received_at: '2023-11-14T22:13:25.000Z',
+      row_digest: digestOf('8'),
+    },
+    {
+      schema: engine.REVERSAL_SCHEMA,
+      points_to: digestOf('8'),
+      received_at: '2023-11-14T22:13:26.000Z',
+      row_digest: digestOf('7'),
+    },
+  ]);
+
+  const packet = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(packet.status, 200, packet.text);
+  assert.deepStrictEqual(packet.body.rows.map((row) => row.row_digest), [r1, r2, r3, r4]);
+  assert.strictEqual(packet.body.rows.length, 4);
+  assert.strictEqual(packet.body.rows.some((row) => row.row_digest === digestOf('8')), false);
+  assert.strictEqual(packet.body.rows.some((row) => row.row_digest === digestOf('7')), false);
+});
+
+test('payment ref parsing accepts leading-zero hashes and rejects bad lengths', async () => {
+  enablePacket('1');
+  const leading = `0x0${'a'.repeat(63)}`;
+  const ids = nextIds();
+  const jws = receiptJws(ids, {
+    payment: { ref: `eip155:8453:${leading}`, rail: 'usdc', amount: '2000', log_index: 3 },
+  });
+  const built = await packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: jws,
+    payment_ref: null,
+  }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+  assert.strictEqual(built.ok, true, JSON.stringify(built));
+  assert.strictEqual(built.packet.payment_ref.tx_hash, leading);
+  assert.strictEqual(built.packet.payment_ref.log_index, 3);
+
+  const mixed = `0x${'Ab'.repeat(32)}`;
+  const mixedBuilt = await packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: receiptJws(nextIds(), {
+      payment: { ref: mixed, rail: 'usdc', amount: '2000', log_index: '3' },
+    }),
+  }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+  assert.strictEqual(mixedBuilt.ok, true, JSON.stringify(mixedBuilt));
+  assert.strictEqual(mixedBuilt.packet.payment_ref.tx_hash, mixed.toLowerCase());
+
+  for (const payment of [
+    { ref: `0x${'a'.repeat(65)}`, log_index: 3 },
+    { ref: `0x${'a'.repeat(63)}`, log_index: 3 },
+    { ref: `base:${ids.tx}` },
+    { ref: `base:${ids.tx}`, log_index: 1.5 },
+    { ref: `base:${ids.tx}`, log_index: -1 },
+    { ref: 'not-a-hash', log_index: 3 },
+  ]) {
+    const rejected = await packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+      receipt_jws: receiptJws(nextIds(), { payment: { rail: 'usdc', amount: '2000', ...payment } }),
+    }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+    assert.strictEqual(rejected.ok, true, JSON.stringify(rejected));
+    assert.strictEqual(rejected.packet.payment_ref, null);
+  }
+
+  assert.strictEqual(engine.canonicalTxHash(`0x${'a'.repeat(65)}`), null);
+  assert.strictEqual(engine.canonicalTxHash(`0x${'a'.repeat(63)}`), null);
+  assert.strictEqual(engine.canonicalTxHash('not-a-hash'), null);
+});
+
+test('payment log index or tx mismatch fails the packet with exact 503', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receipt.receipt_ref,
+    payment_ref: { chain_id: 8453, tx_hash: ids.tx, log_index: 9 },
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('c'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const logMismatch = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(logMismatch.status, 503);
+  assert.strictEqual(logMismatch.body.error, 'unavailable');
+
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receipt.receipt_ref,
+    payment_ref: { chain_id: 8453, tx_hash: `0x${'ee'.repeat(32)}`, log_index: 3 },
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('d'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }]);
+  const txMismatch = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(txMismatch.status, 503);
+  assert.strictEqual(txMismatch.body.error, 'unavailable');
+});
+
+test('packet reads the acceptance journal from CHIT_BUYER_ACCEPTANCE_DIR', async () => {
+  enablePacket('1');
+  const side = fs.mkdtempSync(path.join(os.tmpdir(), 'acceptance-packet-side-'));
+  process.env[ACCEPT_DIR_FLAG] = side;
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+  writeJournal(identity.agent_id, [{
+    schema: engine.ACCEPTANCE_SCHEMA,
+    receipt_ref: receipt.receipt_ref,
+    payment_ref: receipt.payment_ref,
+    received_at: '2023-11-14T22:13:25.000Z',
+    row_digest: digestOf('e'),
+    finalized_block: { number: 120, hash: FINAL_HASH },
+  }], side);
+
+  const built = await packetApi.buildAcceptanceEvidencePacket(identity.agent_id, {
+    receipt_jws: receipt.jws,
+    payment_ref: receipt.payment_ref,
+  }, { env: process.env });
+  assert.strictEqual(built.ok, true, JSON.stringify(built));
+  assert.strictEqual(built.packet.derived_state, 'accepted');
+  assert.strictEqual(built.packet.rows.length, 1);
+  fs.rmSync(side, { recursive: true, force: true });
+  delete process.env[ACCEPT_DIR_FLAG];
+});
+
+test('fail-closed packet paths return exact 503 unavailable', async () => {
+  enablePacket('1');
+  enableAcceptance();
+  const ids = nextIds();
+  const receipt = await persistReceipt(identity, ids, receiptJws(ids));
+
+  getAIListener().activeTasks.set(ids.taskId, {
+    taskId: ids.taskId,
+    status: 'completed',
+    issuerSignature: { jws: 'not-a-canonical-jws' },
+    intent: { paymentRef: `base:${ids.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+  const nonCanonical = await getPacket(identity, { receipt_id: ids.taskId });
+  assert.strictEqual(nonCanonical.status, 503);
+  assert.strictEqual(nonCanonical.body.error, 'unavailable');
+
+  const tampered = `${receipt.jws.slice(0, -2)}aa`;
+  getAIListener().activeTasks.set(ids.taskId, {
+    taskId: ids.taskId,
+    status: 'completed',
+    issuerSignature: { jws: tampered },
+    intent: { paymentRef: `base:${ids.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+  const badSig = await getPacket(identity, { receipt_id: ids.taskId });
+  assert.strictEqual(badSig.status, 503);
+  assert.strictEqual(badSig.body.error, 'unavailable');
+
+  getAIListener().activeTasks.set(ids.taskId, {
+    taskId: ids.taskId,
+    status: 'completed',
+    issuerSignature: { jws: receipt.jws },
+    intent: { paymentRef: `base:${ids.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+
+  process.env.ISSUER_SIGNER = 'kms';
+  const noKey = await getPacket(identity, { receipt_id: ids.taskId });
+  assert.strictEqual(noKey.status, 503);
+  assert.strictEqual(noKey.body.error, 'unavailable');
+  delete process.env.ISSUER_SIGNER;
+
+  writeJournal(identity.agent_id, [
+    {
+      schema: engine.ACCEPTANCE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      received_at: '2023-11-14T22:13:26.000Z',
+      row_digest: digestOf('f'),
+    },
+    {
+      schema: engine.DISPUTE_SCHEMA,
+      receipt_ref: receipt.receipt_ref,
+      payment_ref: receipt.payment_ref,
+      points_to: digestOf('f'),
+      received_at: '2023-11-14T22:13:25.000Z',
+      row_digest: digestOf('0'),
+    },
+  ]);
+  const unordered = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(unordered.status, 503);
+  assert.strictEqual(unordered.body.error, 'unavailable');
+  fs.rmSync(path.join(process.env.AGENTS_DIR, 'buyer-acceptance'), { recursive: true, force: true });
+
+  live = liveState({ failRpc: true });
+  installReader();
+  const rpc = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(rpc.status, 503);
+  assert.strictEqual(rpc.body.error, 'unavailable');
+
+  live = liveState({ finalized: { number: 50, hash: FINAL_HASH, timestamp: PAYMENT_TS + 10 } });
+  installReader();
+  const pending = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(pending.status, 503);
+  assert.strictEqual(pending.body.error, 'unavailable');
+
+  live = liveState({ finalized: { number: 120, hash: 'bad', timestamp: PAYMENT_TS + 10 } });
+  installReader();
+  const head = await getPacket(identity, { receipt_ref: receipt.receipt_ref });
+  assert.strictEqual(head.status, 503);
+  assert.strictEqual(head.body.error, 'unavailable');
+});
+
+test('owned receipt lookup falls back across snapshot and task signature fields', async () => {
+  enablePacket('1');
+  enableAcceptance();
+
+  const emptySnap = nextIds();
+  const emptyReceipt = await persistReceipt(identity, emptySnap, receiptJws(emptySnap));
+  ledgerRow(emptySnap.taskId).receipt_snapshot = {};
+  const fromTask = await getPacket(identity, { receipt_id: emptySnap.taskId });
+  assert.strictEqual(fromTask.status, 200, fromTask.text);
+  assert.strictEqual(fromTask.body.receipt_jws, emptyReceipt.jws);
+
+  const badSnap = nextIds();
+  const badReceipt = await persistReceipt(identity, badSnap, receiptJws(badSnap));
+  ledgerRow(badSnap.taskId).receipt_snapshot = { issuerSignature: { jws: 12345 } };
+  const fromTaskAfterBadSnap = await getPacket(identity, { receipt_id: badSnap.taskId });
+  assert.strictEqual(fromTaskAfterBadSnap.status, 200, fromTaskAfterBadSnap.text);
+  assert.strictEqual(fromTaskAfterBadSnap.body.receipt_jws, badReceipt.jws);
+
+  const snapOnly = nextIds();
+  const snapReceipt = await persistReceipt(identity, snapOnly, receiptJws(snapOnly));
+  ledgerRow(snapOnly.taskId).receipt_snapshot = { issuerSignature: { jws: snapReceipt.jws } };
+  getAIListener().activeTasks.delete(snapOnly.taskId);
+  const fromSnap = await getPacket(identity, { receipt_id: snapOnly.taskId });
+  assert.strictEqual(fromSnap.status, 200, fromSnap.text);
+  assert.strictEqual(fromSnap.body.receipt_jws, snapReceipt.jws);
+
+  const snake = nextIds();
+  const snakeReceipt = await persistReceipt(identity, snake, receiptJws(snake));
+  getAIListener().activeTasks.set(snake.taskId, {
+    taskId: snake.taskId,
+    status: 'completed',
+    issuer_signature: { jws: snakeReceipt.jws },
+    intent: { paymentRef: `base:${snake.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+  const fromSnake = await getPacket(identity, { receipt_id: snake.taskId });
+  assert.strictEqual(fromSnake.status, 200, fromSnake.text);
+  assert.strictEqual(fromSnake.body.receipt_jws, snakeReceipt.jws);
+
+  const broken = nextIds();
+  await persistReceipt(identity, broken, receiptJws(broken));
+  getAIListener().activeTasks.set(broken.taskId, {
+    taskId: broken.taskId,
+    status: 'completed',
+    issuerSignature: { jws: 12345 },
+    intent: { paymentRef: `base:${broken.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
+  const unknown = await getPacket(identity, { receipt_ref: 'ff'.repeat(32) });
+  assert.strictEqual(unknown.status, 503);
+  assert.strictEqual(unknown.body.error, 'unavailable');
+  getAIListener().activeTasks.set(broken.taskId, {
+    taskId: broken.taskId,
+    status: 'completed',
+    issuerSignature: { jws: receiptJws(broken) },
+    intent: { paymentRef: `base:${broken.tx}` },
+    meta: { agentId: identity.agent_id, agent_id: identity.agent_id },
+  });
 });
