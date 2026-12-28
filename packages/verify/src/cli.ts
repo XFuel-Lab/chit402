@@ -18,6 +18,13 @@ import { evaluateLineage } from './lineage-rows.js';
 import { evaluateMppEvidence, mppEvidenceLines, mppHoldReport, parseMppEvidenceText, type MppEvidenceReport } from './mpp-reference.js';
 import { evaluateVoucherEvidence, parseVoucherEvidenceText, VOUCHER_OFFLINE_LABEL } from './voucher-evidence.js';
 import { evaluateBuyerAcceptance, parseBuyerAcceptanceText, receiptRefFromJws, ACCEPTANCE_OFFLINE_LABEL, type BuyerAcceptanceReport } from './buyer-acceptance.js';
+import {
+  evaluateAcceptanceEvidencePacket,
+  parseAcceptanceEvidencePacketText,
+  sanitizePacketText,
+  PACKET_OFFLINE_LABEL,
+  type AcceptanceEvidencePacketReport,
+} from './acceptance-evidence-packet.js';
 import { historyPrefixExtends, loadBundledIssuerHistory, verifyIssuerHistoryDocument, type IssuerHistoryDocument } from './issuer-history.js';
 import { setOffline } from './offline.js';
 import { prepareExternalText, utf8WasReplaced } from './v13/json-keys.js';
@@ -67,6 +74,7 @@ Flags:
   --signed-head <file>      Signed tree head used with --lineage when a receipt has no embedded head.
   --voucher-evidence <file> PayAI / x402 batch-settlement voucher-channel evidence. Checked only when this flag is passed.
   --acceptance-rows <file>  Buyer acceptance, dispute, resolution, and reversal rows. Checked only when this flag is passed.
+  --acceptance-packet <file>  chit402.acceptance_evidence_packet.v1. Checked only when this flag is passed, alone or beside one receipt. A receipt keeps its own verdict.
   --mpp-evidence <file>     chit402.mpp_evidence.v1: a Tempo tx_hash or a Stripe psp_reference. Checked only when this flag is passed, alone or beside one receipt.
                             A Stripe reference is VERIFIED_DECLARED: the holder declared it, and it is not checked on chain or with the processor. A receipt keeps its own verdict.
   --tempo-rpc <url>         Tempo JSON-RPC used with --mpp-evidence. Default https://rpc.tempo.xyz
@@ -159,6 +167,12 @@ function removedFlagMessage(argv: string[]): string | null {
       i += 1;
       continue;
     }
+    if (arg === '--acceptance-packet') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return '--acceptance-packet needs a file';
+      i += 1;
+      continue;
+    }
     if (arg === '--mpp-evidence') {
       const value = argv[i + 1];
       if (!value || value.startsWith('-')) return '--mpp-evidence needs a file';
@@ -193,6 +207,7 @@ function parseLocked(argv: string[]): {
   signedHeadFile: string | null;
   voucherEvidenceFile: string | null;
   acceptanceRowsFile: string | null;
+  acceptancePacketFile: string | null;
   mppEvidenceFile: string | null;
   tempoRpcUrl: string | null;
   positionals: string[];
@@ -212,6 +227,7 @@ function parseLocked(argv: string[]): {
     signedHeadFile: null as string | null,
     voucherEvidenceFile: null as string | null,
     acceptanceRowsFile: null as string | null,
+    acceptancePacketFile: null as string | null,
     mppEvidenceFile: null as string | null,
     tempoRpcUrl: null as string | null,
     positionals: [] as string[],
@@ -242,6 +258,8 @@ function parseLocked(argv: string[]): {
       parsed.voucherEvidenceFile = argv[++i];
     } else if (arg === '--acceptance-rows' && argv[i + 1]) {
       parsed.acceptanceRowsFile = argv[++i];
+    } else if (arg === '--acceptance-packet' && argv[i + 1]) {
+      parsed.acceptancePacketFile = argv[++i];
     } else if (arg === '--mpp-evidence' && argv[i + 1]) {
       parsed.mppEvidenceFile = argv[++i];
     } else if (arg === '--tempo-rpc' && argv[i + 1]) {
@@ -358,6 +376,7 @@ export async function runCli(): Promise<number> {
   if (removed === '--identity-rows needs a file' || removed === '--identity-policy needs a file'
     || removed === '--lineage needs a file' || removed === '--signed-head needs a file'
     || removed === '--voucher-evidence needs a file' || removed === '--acceptance-rows needs a file'
+    || removed === '--acceptance-packet needs a file'
     || removed === '--mpp-evidence needs a file' || removed === '--tempo-rpc needs an http or https URL') {
     return lockedError(jsonEarly, 1, removed, 'unreadable');
   }
@@ -380,14 +399,18 @@ export async function runCli(): Promise<number> {
   if (args.tempoRpcUrl && !args.mppEvidenceFile) {
     return lockedError(args.json, 1, '--tempo-rpc requires --mpp-evidence', 'mpp_flags_invalid');
   }
-  if (args.mppEvidenceFile && (args.lineageFile || args.voucherEvidenceFile || args.acceptanceRowsFile)) {
+  if (args.mppEvidenceFile && (args.lineageFile || args.voucherEvidenceFile || args.acceptanceRowsFile || args.acceptancePacketFile)) {
     return lockedError(args.json, 1, '--mpp-evidence is checked alone or beside one receipt', 'mpp_flags_invalid');
+  }
+  if (args.acceptancePacketFile && (args.lineageFile || args.voucherEvidenceFile || args.acceptanceRowsFile
+    || args.identityRowsFile || args.identityPolicyFile || args.releasedFile || args.servedResponseFile || args.servedSalt)) {
+    return lockedError(args.json, 1, '--acceptance-packet is checked alone or beside one receipt', 'packet_flags_invalid');
   }
   if (args.mppEvidenceFile && args.positionals.length === 0 && (args.identityRowsFile || args.identityPolicyFile
     || args.issuerHistoryFile || args.releasedFile || args.servedResponseFile || args.servedSalt)) {
     return lockedError(args.json, 1, 'Without a receipt, --mpp-evidence takes only --tempo-rpc, --offline, and --json', 'mpp_flags_invalid');
   }
-  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile && !args.mppEvidenceFile) {
+  if (args.positionals.length === 0 && !args.lineageFile && !args.voucherEvidenceFile && !args.acceptanceRowsFile && !args.acceptancePacketFile && !args.mppEvidenceFile) {
     console.log(HELP);
     return 1;
   }
@@ -455,6 +478,17 @@ export async function runCli(): Promise<number> {
     if (!read.ok) return lockedError(args.json, 1, read.message, read.reason);
     acceptanceText = read.text;
   }
+  let packetText: string | null = null;
+  let packetReadError: { reason: string; message: string } | null = null;
+  if (args.acceptancePacketFile) {
+    const read = readCapped(args.acceptancePacketFile, 2 * 1024 * 1024, 'packet');
+    if (!read.ok) {
+      if (args.positionals.length === 1) packetReadError = { reason: read.reason, message: read.message };
+      else return lockedError(args.json, 1, read.message, read.reason);
+    } else {
+      packetText = read.text;
+    }
+  }
   let mppText: string | null = null;
   if (args.mppEvidenceFile) {
     const read = readCapped(args.mppEvidenceFile, 256 * 1024, 'mpp');
@@ -474,6 +508,15 @@ export async function runCli(): Promise<number> {
     signedHeadText = read.text;
   }
   const mppCheck = mppText == null ? null : { text: mppText, offline: args.offline, rpcUrl: args.tempoRpcUrl };
+  if (args.positionals.length === 0 && packetText != null) {
+    const packet = await runAcceptancePacket({
+      json: args.json,
+      offline: args.offline,
+      packetText,
+      issuerHistoryBytes,
+    });
+    return packet.exit_code;
+  }
   if (args.positionals.length === 0 && mppCheck) {
     const report = await runMppEvidence(mppCheck);
     if (args.json) console.log(JSON.stringify(report, null, 2));
@@ -627,6 +670,23 @@ export async function runCli(): Promise<number> {
   }
   if (rowsText == null && policyText == null && lineageText == null && voucherText == null && acceptanceText == null) {
     if (mppCheck) return printWithMpp(outcome.verdict, args.json, outcome.receipt ?? local.receipt, await runMppEvidence(mppCheck));
+    if (packetText != null || packetReadError) {
+      return printWithPacket(
+        outcome.verdict,
+        args.json,
+        outcome.receipt ?? local.receipt,
+        packetReadError
+          ? packetReadFailure(packetReadError)
+          : await runAcceptancePacket({
+            json: false,
+            offline: args.offline,
+            packetText: packetText as string,
+            issuerHistoryBytes,
+            receiptJws: carriedReceiptJws(outcome.receipt ?? local.receipt),
+            silent: true,
+          }),
+      );
+    }
     return printLocked(outcome.verdict, args.json, outcome.receipt ?? local.receipt);
   }
 
@@ -731,6 +791,23 @@ export async function runCli(): Promise<number> {
     return combined;
   }
   if (mppCheck) return printWithMpp(verdict, args.json, local.receipt ?? outcome.receipt, await runMppEvidence(mppCheck));
+  if (packetText != null || packetReadError) {
+    return printWithPacket(
+      verdict,
+      args.json,
+      local.receipt ?? outcome.receipt,
+      packetReadError
+        ? packetReadFailure(packetReadError)
+        : await runAcceptancePacket({
+          json: false,
+          offline: args.offline,
+          packetText: packetText as string,
+          issuerHistoryBytes,
+          receiptJws: carriedReceiptJws(local.receipt ?? outcome.receipt),
+          silent: true,
+        }),
+    );
+  }
   return printLocked(verdict, args.json, local.receipt ?? outcome.receipt, receiptFailed);
 }
 
@@ -742,6 +819,178 @@ async function runMppEvidence(input: { text: string; offline: boolean; rpcUrl: s
     offline: input.offline,
     rpcUrl: input.rpcUrl ?? undefined,
   });
+}
+
+function printedPacketField(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return sanitizePacketText(value);
+}
+
+function printPacketReport(report: AcceptanceEvidencePacketReport): void {
+  const headline = report.exit_code === 0 ? 'VERIFIED' : report.exit_code === 1 ? 'INVALID' : 'COULD_NOT_CHECK';
+  console.log(`Acceptance packet: ${headline}`);
+  if (report.derived_state) console.log(`derived_state: ${printedPacketField(report.derived_state)}`);
+  if (report.derived_label) console.log(printedPacketField(report.derived_label));
+  console.log(`release_hint: ${printedPacketField(report.release_hint)}`);
+  console.log(`trigger: ${printedPacketField(report.trigger.kind)}`);
+  if (report.clock) console.log(`clock: ${printedPacketField(report.clock.source)}`);
+  if (report.label) console.log(printedPacketField(report.label));
+  if (report.reason) console.log(printedPacketField(report.reason));
+}
+
+function packetReadFailure(error: { reason: string; message: string }): { exit_code: 1; report: AcceptanceEvidencePacketReport } {
+  return {
+    exit_code: 1,
+    report: {
+      result: 'invalid',
+      exit_code: 1,
+      reason: error.reason === 'unreadable' ? 'packet_unreadable' : error.reason,
+      label: null,
+      schema: null,
+      receipt_ref: null,
+      derived_state: null,
+      derived_label: null,
+      release_hint: 'none',
+      trigger: { kind: 'none', row_digest: null, block_number: null, block_hash: null },
+      clock: null,
+      terms_digest: null,
+      row_count: 0,
+      resolutions: [],
+      acceptance_bytes_sha256: null,
+      packet_digest: null,
+      issuer_attests: null,
+      rows_report: null,
+    },
+  };
+}
+
+async function runAcceptancePacket(input: {
+  json: boolean;
+  offline: boolean;
+  packetText: string;
+  issuerHistoryBytes: string | null;
+  history?: IssuerHistoryDocument | null;
+  receiptJws?: string | null;
+  silent?: boolean;
+}): Promise<{ exit_code: 0 | 1 | 2; report: AcceptanceEvidencePacketReport }> {
+  const parsed = parseAcceptanceEvidencePacketText(input.packetText);
+  const bundled = loadBundledIssuerHistory().document;
+  let history: IssuerHistoryDocument | null = input.history ?? bundled;
+  if (!input.history && input.issuerHistoryBytes) {
+    const preparedHistory = prepareExternalText(input.issuerHistoryBytes);
+    let accepted: IssuerHistoryDocument | null = null;
+    if (!preparedHistory.utf8Replaced && !preparedHistory.scan.duplicate && !preparedHistory.scan.loneSurrogate && !preparedHistory.scan.unscannable) {
+      try {
+        const doc = JSON.parse(preparedHistory.text) as IssuerHistoryDocument;
+        const signed = verifyIssuerHistoryDocument(doc);
+        if (signed.valid && historyPrefixExtends(bundled, doc)) accepted = doc;
+      } catch {
+        accepted = null;
+      }
+    }
+    if (!accepted) {
+      const report: AcceptanceEvidencePacketReport = {
+        result: 'invalid',
+        exit_code: 1,
+        reason: 'issuer_history_invalid',
+        label: null,
+        schema: null,
+        receipt_ref: null,
+        derived_state: null,
+        derived_label: null,
+        release_hint: 'none',
+        trigger: { kind: 'none', row_digest: null, block_number: null, block_hash: null },
+        clock: null,
+        terms_digest: null,
+        row_count: 0,
+        resolutions: [],
+        acceptance_bytes_sha256: null,
+        packet_digest: null,
+        issuer_attests: null,
+        rows_report: null,
+      };
+      if (!input.silent) {
+        if (input.json) {
+          console.log(JSON.stringify({
+            exit_code: 1,
+            result: 'invalid',
+            reason: report.reason,
+            acceptance_packet: report,
+          }, null, 2));
+        } else {
+          printPacketReport(report);
+        }
+      }
+      return { exit_code: 1, report };
+    }
+    history = accepted;
+  }
+  const report = parsed.ok
+    ? await evaluateAcceptanceEvidencePacket({
+      document: parsed.document,
+      history,
+      offline: input.offline,
+      receipt_jws: input.receiptJws ?? null,
+    })
+    : {
+      result: 'invalid' as const,
+      exit_code: 1 as const,
+      reason: parsed.reason,
+      label: null,
+      schema: null,
+      receipt_ref: null,
+      derived_state: null,
+      derived_label: null,
+      release_hint: 'none' as const,
+      trigger: { kind: 'none' as const, row_digest: null, block_number: null, block_hash: null },
+      clock: null,
+      terms_digest: null,
+      row_count: 0,
+      resolutions: [],
+      acceptance_bytes_sha256: null,
+      packet_digest: null,
+      issuer_attests: null,
+      rows_report: null,
+    };
+  if (!input.silent) {
+    if (input.json) {
+      console.log(JSON.stringify({
+        exit_code: report.exit_code,
+        result: report.result,
+        reason: report.reason,
+        label: report.label ?? (report.exit_code === 0 && input.offline ? PACKET_OFFLINE_LABEL : report.label),
+        acceptance_packet: report,
+      }, null, 2));
+    } else {
+      printPacketReport(report);
+    }
+  }
+  return { exit_code: report.exit_code, report };
+}
+
+/** Receipt verdict and exit code stay unchanged. The packet is reported beside it. */
+function printWithPacket(
+  verdict: VerifyVerdict,
+  json: boolean,
+  receipt: unknown,
+  packet: { exit_code: 0 | 1 | 2; report: AcceptanceEvidencePacketReport },
+): number {
+  if (json) {
+    console.log(JSON.stringify({ ...verdict, acceptance_packet: packet.report }, null, 2));
+    return verdict.exit_code;
+  }
+  printLocked(verdict, false, receipt);
+  printPacketReport(packet.report);
+  console.log('The acceptance packet is separate from the receipt. The receipt verdict is unchanged.');
+  return verdict.exit_code;
+}
+
+function carriedReceiptJws(receipt: unknown): string | null {
+  if (!receipt || typeof receipt !== 'object') return null;
+  const jws = (receipt as { issuer_signature?: { jws?: unknown } }).issuer_signature?.jws;
+  if (typeof jws === 'string' && jws.length > 0) return jws;
+  const publicJws = (receipt as { public_attestation?: { jws?: unknown } }).public_attestation?.jws;
+  return typeof publicJws === 'string' && publicJws.length > 0 ? publicJws : null;
 }
 
 /** The receipt verdict, unchanged, then the evidence. The two are not bound to each other. */
@@ -757,23 +1006,23 @@ function printWithMpp(verdict: VerifyVerdict, json: boolean, receipt: unknown, r
   return combined;
 }
 
-function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' | 'mpp' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
+function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' | 'packet' | 'mpp' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : kind === 'acceptance' ? 'acceptance rows file' : kind === 'mpp' ? 'MPP evidence file' : 'signed head file';
+    const label = kind === 'identity' ? 'identity file' : kind === 'lineage' ? 'lineage file' : kind === 'voucher' ? 'voucher evidence file' : kind === 'acceptance' ? 'acceptance rows file' : kind === 'packet' ? 'acceptance packet file' : kind === 'mpp' ? 'MPP evidence file' : 'signed head file';
     return { ok: false, reason: 'unreadable', message: `Error reading ${label}: ${message}` };
   }
   if (bytes.length > max) {
-    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : kind === 'acceptance' ? 'acceptance_input_limit_exceeded' : kind === 'mpp' ? 'mpp_input_limit_exceeded' : 'lineage_input_limit_exceeded';
-    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : kind === 'acceptance' ? 'The acceptance rows file is too large.' : kind === 'mpp' ? 'The MPP evidence file is too large.' : 'The identity input is too large.';
+    const reason = kind === 'identity' ? 'identity_input_limit_exceeded' : kind === 'voucher' ? 'voucher_input_limit_exceeded' : kind === 'acceptance' ? 'acceptance_input_limit_exceeded' : kind === 'packet' ? 'packet_input_limit_exceeded' : kind === 'mpp' ? 'mpp_input_limit_exceeded' : 'lineage_input_limit_exceeded';
+    const message = kind === 'signed-head' ? 'The signed head file is too large.' : kind === 'lineage' ? 'The lineage input is too large.' : kind === 'voucher' ? 'The voucher evidence file is too large.' : kind === 'acceptance' ? 'The acceptance rows file is too large.' : kind === 'packet' ? 'The acceptance packet file is too large.' : kind === 'mpp' ? 'The MPP evidence file is too large.' : 'The identity input is too large.';
     return { ok: false, reason, message };
   }
   if (utf8WasReplaced(bytes)) {
-    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : kind === 'acceptance' ? 'acceptance_unreadable' : kind === 'mpp' ? 'mpp_unreadable' : 'invalid_row_schema';
-    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : kind === 'acceptance' ? 'The acceptance rows file is invalid.' : kind === 'mpp' ? 'The MPP evidence file is invalid.' : 'The identity file is invalid.';
+    const reason = kind === 'signed-head' ? 'signature_invalid' : kind === 'lineage' ? 'invalid_lineage_bundle_schema' : kind === 'voucher' ? 'voucher_unreadable' : kind === 'acceptance' ? 'acceptance_unreadable' : kind === 'packet' ? 'packet_unreadable' : kind === 'mpp' ? 'mpp_unreadable' : 'invalid_row_schema';
+    const message = kind === 'signed-head' ? 'The signed head file is invalid.' : kind === 'lineage' ? 'The lineage file is invalid.' : kind === 'voucher' ? 'The voucher evidence file is invalid.' : kind === 'acceptance' ? 'The acceptance rows file is invalid.' : kind === 'packet' ? 'The acceptance packet file is invalid.' : kind === 'mpp' ? 'The MPP evidence file is invalid.' : 'The identity file is invalid.';
     return { ok: false, reason, message };
   }
   return { ok: true, text: prepareExternalText(bytes).text };
