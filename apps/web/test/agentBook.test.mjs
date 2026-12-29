@@ -21,6 +21,7 @@ const {
   evidenceBadgeTone,
   evidenceHint,
   replayParentTaskId,
+  payeeOfRow,
   BOOK_EVIDENCE,
 } = await import('../src/lib/agentBookCore.mjs');
 
@@ -261,4 +262,9 @@ test('replayParentTaskId resolves canonical task', () => {
     'a',
   );
   assert.equal(replayParentTaskId({ task_id: 'solo' }), 'solo');
+});
+
+test('payeeOfRow reads a top-level payTo', () => {
+  assert.equal(payeeOfRow({ payTo: '0xVendorTop' }), '0xvendortop');
+  assert.equal(payeeOfRow({ payment: { payTo: '0xVendorPay' } }), '0xvendorpay');
 });

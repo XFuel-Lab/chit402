@@ -582,6 +582,41 @@ select.input {
   gap: 0.5rem;
   margin-top: 1rem;
 }
+.book-seller-line {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0.55rem 0 0.85rem;
+}
+.book-seller-line-compact {
+  margin: 0.35rem 0 0;
+}
+.book-seller-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.book-seller-k {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.book-seller-value {
+  font-weight: 600;
+}
+.book-seller-address {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+.book-seller-refund,
+.book-seller-cap,
+.book-seller-double {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+.book-seller-double {
+  color: #f5d08a;
+}
 .book-specimen-panel { margin-bottom: 1.5rem; }
 .book-specimen-banner p {
   margin: 0.65rem 0 0;
@@ -1160,9 +1195,21 @@ select.input {
   border-radius: 10px;
   background: rgba(0, 212, 255, 0.05);
 }
+.book-proof-checks {
+  display: grid;
+  gap: 0.7rem;
+}
+.book-proof-strip-two .book-proof-checks {
+  grid-template-columns: 1fr 1fr;
+}
 .book-proof-check {
   display: grid;
   gap: 0.15rem;
+}
+@media (max-width: 28rem) {
+  .book-proof-strip-two .book-proof-checks {
+    grid-template-columns: 1fr;
+  }
 }
 .book-proof-k {
   color: var(--text-muted);

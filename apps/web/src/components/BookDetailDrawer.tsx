@@ -20,7 +20,6 @@ import {
   acceptanceTypedData,
   approveBody,
   disputeTypedData,
-  downloadJsonFile,
   fetchDisputePack,
   flagBody,
   linkedRefundInfo,
@@ -32,7 +31,11 @@ import {
   saveAcceptanceReview,
   sha256HexUtf8,
 } from '../lib/bookPhase2.mjs';
+import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
+import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
+import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
+import BookSellerLine from './BookSellerLine';
 
 type AcceptanceView = {
   available?: boolean;
@@ -58,6 +61,7 @@ export default function BookDetailDrawer({
   onRetryReview,
   onJumpToTask,
   onClose,
+  caps = null,
 }: {
   row: TreasuryRow | null;
   verifyHref: (taskId: string) => string;
@@ -77,6 +81,7 @@ export default function BookDetailDrawer({
   onRetryReview?: () => void;
   onJumpToTask?: (taskId: string) => void;
   onClose: () => void;
+  caps?: BookCapContext | null;
 }) {
   const [flagOpen, setFlagOpen] = useState(false);
   const [flagReason, setFlagReason] = useState(FLAG_REASONS[0].id);
@@ -111,6 +116,7 @@ export default function BookDetailDrawer({
     [row, acceptanceView, reviewUnavailable, reviewPending, reviewError, rows],
   );
   const refund = useMemo(() => (row ? linkedRefundInfo(row, rows) : null), [row, rows]);
+  const flaggedIds = useMemo(() => doubleChargeIds(rows), [rows]);
 
   if (!row || !strip) return null;
   const receiptId = row.task_id;
@@ -121,8 +127,19 @@ export default function BookDetailDrawer({
   const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
   const reviewReady = !reviewBlocked && !reviewUnavailable;
   const acceptedKey = strip.accepted.key;
+  const reviewUi = bookReviewSurface({
+    enabled: bookReviewControlsEnabled(),
+    sampleOnly,
+    live,
+    hideReceipt,
+    reviewUnavailable,
+    reviewError,
+  });
 
   async function loadPacket() {
+    if (!reviewUi.fetchPacket) {
+      return { ok: false as const, unavailable: true, message: REVIEW_UNAVAILABLE };
+    }
     return fetchDisputePack(apiV1, { agentId, session, receiptId });
   }
 
@@ -204,7 +221,7 @@ export default function BookDetailDrawer({
   }
 
   async function handleApprove() {
-    if (!canAct || !reviewReady || busy || acceptedKey === 'flagged' || acceptedKey === 'approved' || acceptedKey === 'reversed') return;
+    if (!reviewUi.showApprove || !canAct || !reviewReady || busy || acceptedKey === 'flagged' || acceptedKey === 'approved' || acceptedKey === 'reversed') return;
     const gen = actionGen.current;
     setBusy('approve');
     setMessage(null);
@@ -236,7 +253,7 @@ export default function BookDetailDrawer({
   }
 
   async function handleFlag() {
-    if (!canAct || !reviewReady || busy) return;
+    if (!reviewUi.showFlag || !canAct || !reviewReady || busy) return;
     if (!flagOpen) {
       setFlagOpen(true);
       setMessage(null);
@@ -274,18 +291,17 @@ export default function BookDetailDrawer({
   }
 
   async function handleDownloadPack() {
-    if (!canAct || busy) return;
+    if (!reviewUi.showDisputePack || !canAct || busy) return;
     const gen = actionGen.current;
     setBusy('pack');
     setMessage(null);
     try {
-      const packed = await fetchDisputePack(apiV1, { agentId, session, receiptId });
+      const packed = await downloadDisputePackForReceipt({ apiV1, agentId, session, receiptId });
       if (gen !== actionGen.current) return;
       if (!packed.ok) {
-        setMessage(packed.message || PACK_UNAVAILABLE);
+        setMessage(packed.message);
         return;
       }
-      downloadJsonFile(packed.packet, packed.filename);
       setMessage('Dispute pack downloaded.');
     } catch {
       if (gen === actionGen.current) setMessage(PACK_UNAVAILABLE);
@@ -308,34 +324,38 @@ export default function BookDetailDrawer({
           <button type="button" className="book-ghost-action" aria-label="Close" onClick={onClose}>Close</button>
         </div>
 
-        <section className="book-proof-strip" aria-label="Receipt checks">
-          <div className="book-proof-check">
-            <span className="book-proof-k">Paid once</span>
-            <strong>{strip.paidOnce.label}</strong>
-          </div>
-          <div className="book-proof-check">
-            <span className="book-proof-k">Verified offline</span>
-            <strong>{strip.verifiedOffline.label}</strong>
-            {!hideReceipt ? (
-              <a href={checkHref(row.task_id)}>Check this receipt</a>
+        <section className={reviewUi.twoChecks ? 'book-proof-strip book-proof-strip-two' : 'book-proof-strip'} aria-label="Receipt checks">
+          <div className="book-proof-checks">
+            <div className="book-proof-check">
+              <span className="book-proof-k">Paid once</span>
+              <strong>{strip.paidOnce.label}</strong>
+            </div>
+            <div className="book-proof-check">
+              <span className="book-proof-k">Verified offline</span>
+              <strong>{strip.verifiedOffline.label}</strong>
+              {reviewUi.showCheckLink ? (
+                <a href={checkHref(row.task_id)}>Check this receipt</a>
+              ) : null}
+            </div>
+            {reviewUi.showAcceptedCheck ? (
+              <div className="book-proof-check">
+                <span className="book-proof-k">Accepted / Flagged</span>
+                <strong>{strip.accepted.label}</strong>
+              </div>
             ) : null}
           </div>
-          <div className="book-proof-check">
-            <span className="book-proof-k">Accepted / Flagged</span>
-            <strong>{strip.accepted.label}</strong>
-          </div>
-          {hideReceipt ? (
+          {reviewUi.showPolicyNotice ? (
             <p className="book-muted">This hop was blocked by policy. No receipt was issued.</p>
-          ) : sampleOnly || !live ? (
+          ) : reviewUi.showSampleNotice ? (
             <p className="book-muted">{REVIEW_SAMPLE}</p>
-          ) : (
+          ) : reviewUi.showApprove || reviewUi.showDisputePack ? (
             <>
-              {reviewUnavailable ? (
+              {reviewUi.showUnavailableNotice ? (
                 <p className="book-muted">{REVIEW_UNAVAILABLE}</p>
-              ) : reviewError ? (
+              ) : reviewUi.showReviewError ? (
                 <p className="book-muted" role="status">
                   {reviewError}
-                  {onRetryReview ? (
+                  {reviewUi.showRetry && onRetryReview ? (
                     <>
                       {' '}
                       <button type="button" className="book-ghost-action" onClick={() => onRetryReview()}>
@@ -346,7 +366,7 @@ export default function BookDetailDrawer({
                 </p>
               ) : null}
               <div className="book-proof-actions">
-                {reviewUnavailable ? null : (
+                {reviewUi.showApprove ? (
                   <>
                     <button
                       type="button"
@@ -365,19 +385,21 @@ export default function BookDetailDrawer({
                       {busy === 'flag' ? 'Saving' : 'Flag issue'}
                     </button>
                   </>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={Boolean(busy)}
-                  onClick={() => void handleDownloadPack()}
-                >
-                  {busy === 'pack' ? 'Preparing' : 'Download Dispute Pack'}
-                </button>
+                ) : null}
+                {reviewUi.showDisputePack ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={Boolean(busy)}
+                    onClick={() => void handleDownloadPack()}
+                  >
+                    {busy === 'pack' ? 'Preparing' : 'Download Dispute Pack'}
+                  </button>
+                ) : null}
               </div>
             </>
-          )}
-          {flagOpen && canAct && reviewReady ? (
+          ) : null}
+          {reviewUi.showFlagForm && flagOpen && canAct && reviewReady ? (
             <div className="book-flag-form">
               <label className="book-field">
                 <span className="book-field-label">What went wrong</span>
@@ -437,6 +459,13 @@ export default function BookDetailDrawer({
             ) : null}
           </p>
         ) : null}
+
+        <BookSellerLine
+          row={row}
+          caps={caps}
+          showCap
+          doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
+        />
 
         <dl className="book-drawer-summary">
           <div>
