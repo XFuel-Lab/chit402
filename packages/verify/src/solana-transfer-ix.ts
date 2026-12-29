@@ -31,6 +31,7 @@ import {
   isSolanaBase58Pubkey,
   type SolanaRpcGetTransactionResult,
 } from './solana-payer.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 export const SOL_TRANSFER_NULLIFIER_DOMAIN = 'chit402/sol-transfer/v1';
 export const TRANSFER_IX_OFFLINE_LABEL = 'transfer_ix_signed_not_chain_checked';
@@ -39,7 +40,6 @@ export const TRANSFER_IX_INNER_NULL = 0xffff;
 const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 const CANONICAL_AMOUNT = /^(0|[1-9][0-9]*)$/;
-const SOLANA_SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 export interface SolanaTransferIx {
@@ -123,12 +123,12 @@ export function paymentRefCluster(ref: string | null | undefined): {
   if (typeof ref !== 'string' || ref.length === 0 || ref !== ref.trim() || /\s/.test(ref)) return null;
   if (ref.startsWith('solana-devnet:')) {
     const signature = ref.slice('solana-devnet:'.length);
-    if (!SOLANA_SIGNATURE.test(signature)) return null;
+    if (!isSolanaSignature(signature)) return null;
     return { cluster: 'devnet', signature, genesis: SOLANA_GENESIS.devnet };
   }
   if (ref.startsWith('solana:')) {
     const signature = ref.slice('solana:'.length);
-    if (!SOLANA_SIGNATURE.test(signature)) return null;
+    if (!isSolanaSignature(signature)) return null;
     return { cluster: 'mainnet-beta', signature, genesis: SOLANA_GENESIS['mainnet-beta'] };
   }
   return null;

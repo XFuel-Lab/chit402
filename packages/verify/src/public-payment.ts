@@ -34,6 +34,7 @@ import { jsonRpc } from './rpc-deadline.js';
 import { BASE_RPC_URL, ERC20_TRANSFER_TOPIC } from './base-payer.js';
 import { BASE_ANCHOR_MIN_CONFIRMATIONS } from './anchor-witness.js';
 import { SOLANA_RPC_URL } from './solana-payer.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 /** keccak256("AuthorizationUsed(address,bytes32)") */
 export const EIP3009_AUTHORIZATION_USED_TOPIC = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5';
@@ -192,8 +193,14 @@ function matchNoncedAuthorization(
   return { state: 'pass', reason: null, from: authorizer };
 }
 
-const SOLANA_PUBLIC_REF = /^solana:([1-9A-HJ-NP-Za-km-z]{64,88})$/;
 const SOLANA_PUBKEY = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+function solanaPublicSignature(ref: unknown): string | null {
+  if (typeof ref !== 'string' || !ref.startsWith('solana:')) return null;
+  const signature = ref.slice('solana:'.length);
+  return isSolanaSignature(signature) ? signature : null;
+}
+
 const SPL_TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const SPL_TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 
@@ -405,9 +412,8 @@ function resolveSender(
 }
 
 export async function verifyPublicSolanaPayment(input: PublicPaymentInput): Promise<PublicPaymentOutcome> {
-  const match = SOLANA_PUBLIC_REF.exec(input.ref || '');
-  if (!match) return unsupportedRail();
-  const signature = match[1];
+  const signature = solanaPublicSignature(input.ref || '');
+  if (!signature) return unsupportedRail();
   if (!isSolanaPubkey(input.asset) || !isSolanaPubkey(input.payee)) return mismatch();
   const expectedAmount = parsePositiveAmount(input.settledAmount);
   if (expectedAmount == null) return mismatch();
@@ -490,6 +496,6 @@ export async function verifyPublicSolanaPayment(input: PublicPaymentInput): Prom
 export async function verifyPublicPayment(input: PublicPaymentInput): Promise<PublicPaymentOutcome> {
   const ref = input.ref || '';
   if (/^base:0x[0-9a-f]{64}$/.test(ref)) return verifyPublicBasePayment(input);
-  if (SOLANA_PUBLIC_REF.test(ref)) return verifyPublicSolanaPayment(input);
+  if (solanaPublicSignature(ref)) return verifyPublicSolanaPayment(input);
   return unsupportedRail();
 }
