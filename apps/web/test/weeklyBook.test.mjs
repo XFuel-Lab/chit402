@@ -167,7 +167,7 @@ test('weekly copy has no em dash', () => {
   assert.equal(BOOK_OPEN_COPY.includes(EM), false);
 });
 
-test('Accountant Pack ZIP has the four files, CSV formula safety, and no session leak', () => {
+test('Accountant Pack ZIP has the pack files, CSV formula safety, and no session leak', () => {
   const session = 'sess-secret-should-never-leak';
   const book = {
     agent_id: 7,
@@ -193,6 +193,8 @@ test('Accountant Pack ZIP has the four files, CSV formula safety, and no session
   const entries = readZipEntries(zip);
   assert.deepEqual(entries.map((entry) => entry.name), [
     'weekly-spend.csv',
+    'quickbooks.csv',
+    'xero.csv',
     'book-audit.json',
     'weekly-report.html',
     'README.txt',
@@ -388,6 +390,8 @@ test('Accountant Pack ZIP headers and CRCs verify without the pack reader', () =
   });
   assert.deepEqual(verifyZipIndependently(zip), [
     'weekly-spend.csv',
+    'quickbooks.csv',
+    'xero.csv',
     'book-audit.json',
     'weekly-report.html',
     'README.txt',

@@ -3,13 +3,21 @@
  * Never writes a session token, bearer token, or other secret.
  */
 import { formatUsd } from './agentBookCore.mjs';
+import { resolveSeller } from './bookSeller.mjs';
+import { withoutLiveSample } from './sampleTreasury.mjs';
 
 export const ACCOUNTANT_PACK_FILES = [
   'weekly-spend.csv',
+  'quickbooks.csv',
+  'xero.csv',
   'book-audit.json',
   'weekly-report.html',
   'README.txt',
 ];
+
+const USDC_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453']);
+const ATOMIC_INT = /^(0|[1-9][0-9]*)$/;
+const CHECKED_PAID_EVIDENCE = new Set(['collected', 'foreign_ingest']);
 
 const SECRET_KEY_RE = /^(session|session_token|sessionToken|bearer|authorization|token|secret|password|api[_-]?key)$/i;
 const SHARE_ORIGIN = 'https://www.chit402.com';
@@ -36,6 +44,13 @@ export function csvSafeCell(value) {
   if (/^[=+\-@\t\r]/.test(s) || /^[=+\-@]/.test(trimmed)) s = `'${s}`;
   if (/[",\n\r]/.test(s) || s.startsWith("'")) return `"${s.replace(/"/g, '""')}"`;
   return s;
+}
+
+/** Amount cells stay numeric. Formula escaping is for text only. */
+export function csvAmountCell(value) {
+  const s = String(value ?? '');
+  if (/^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(s)) return s;
+  return csvSafeCell(s);
 }
 
 function evidenceOf(row) {
@@ -252,6 +267,151 @@ export function weeklySpendCsv(entries, apiHost, book = null, receiptUrlFor = nu
   return `${lines.join('\n')}\n`;
 }
 
+function isLinkedRefundRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  return row.act === 'refund'
+    || row.evidence === 'refund_owed'
+    || row.event === 'refund_owed';
+}
+
+function isUsdcRail(row) {
+  return USDC_RAILS.has(rowRail(row).toLowerCase());
+}
+
+function integerAtomicAmount(row) {
+  const amount = rowAmount(row);
+  if (!amount || !ATOMIC_INT.test(amount)) return null;
+  return amount;
+}
+
+/**
+ * Checked paid USDC spend: collected or foreign_ingest, collected not false,
+ * USDC rail, valid integer atomic amount. Reported, unverified, blocked,
+ * inflow, and other rails stay out.
+ */
+export function isFinanceExportRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  const evidence = evidenceOf(row);
+  if (!CHECKED_PAID_EVIDENCE.has(evidence)) return false;
+  if (row.collected === false) return false;
+  if (!isUsdcRail(row)) return false;
+  const amount = integerAtomicAmount(row);
+  if (amount == null || amount === '0') return false;
+  return true;
+}
+
+export function atomicToUsdcDecimal(atomic) {
+  const raw = String(atomic ?? '').trim();
+  if (!ATOMIC_INT.test(raw) && !/^-[1-9][0-9]*$/.test(raw)) return '';
+  const n = BigInt(raw);
+  const neg = n < 0n;
+  const abs = neg ? -n : n;
+  const whole = abs / 1_000_000n;
+  const frac = abs % 1_000_000n;
+  const fracStr = frac.toString().padStart(6, '0').replace(/0+$/, '');
+  const body = fracStr ? `${whole.toString()}.${fracStr}` : whole.toString();
+  return neg ? `-${body}` : body;
+}
+
+function bankStatementDate(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${year}/${month}/${day}`;
+}
+
+function sellerRowForPack(row) {
+  if (row?.sample === true) return row;
+  return withoutLiveSample(row);
+}
+
+export function financeSellerName(row) {
+  const seller = resolveSeller(sellerRowForPack(row));
+  const name = seller?.display || seller?.name || '';
+  return name || 'Unknown seller';
+}
+
+export function financeCostCenter(row, book = null) {
+  const name = row?.agent_name != null ? String(row.agent_name).trim() : '';
+  if (name) return name;
+  if (row?.agent_id != null && String(row.agent_id).trim() !== '') return String(row.agent_id).trim();
+  if (book?.agent_id != null && String(book.agent_id).trim() !== '') return String(book.agent_id).trim();
+  return '';
+}
+
+function financeAmountDecimal(row) {
+  const atomic = integerAtomicAmount(row);
+  if (atomic == null) return '';
+  const signed = isLinkedRefundRow(row) ? atomic : `-${atomic}`;
+  return atomicToUsdcDecimal(signed);
+}
+
+function financeMemo(row, book, apiHost, receiptUrlFor) {
+  const seller = financeSellerName(row);
+  const costCenter = financeCostCenter(row, book);
+  const url = packReceiptUrl(row, apiHost, receiptUrlFor);
+  const kind = isLinkedRefundRow(row) ? 'Refund' : 'Paid';
+  const parts = [kind, seller];
+  if (costCenter) parts.push(`cost center ${costCenter}`);
+  if (url) parts.push(url);
+  return parts.join(' ');
+}
+
+function financeExportRows(entries, book, apiHost, receiptUrlFor) {
+  const rows = [];
+  for (const row of Array.isArray(entries) ? entries : []) {
+    if (!isFinanceExportRow(row)) continue;
+    const amount = financeAmountDecimal(row);
+    if (!amount) continue;
+    rows.push({
+      date: bankStatementDate(row?.collected_at),
+      amount,
+      payee: financeSellerName(row),
+      description: financeMemo(row, book, apiHost, receiptUrlFor),
+      reference: financeCostCenter(row, book),
+    });
+  }
+  return rows;
+}
+
+/**
+ * QuickBooks Online 3-column bank CSV: Date, Description, Amount.
+ * Spend is negative. A linked refund row is positive.
+ */
+export function quickbooksCsv(entries, apiHost, book = null, receiptUrlFor = null) {
+  const lines = ['Date,Description,Amount'];
+  for (const row of financeExportRows(entries, book, apiHost, receiptUrlFor)) {
+    lines.push([
+      csvSafeCell(row.date),
+      csvSafeCell(row.description),
+      csvAmountCell(row.amount),
+    ].join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Xero bank statement CSV: *Date, *Amount, Payee, Description, Reference.
+ * Spend is negative. A linked refund row is positive.
+ */
+export function xeroCsv(entries, apiHost, book = null, receiptUrlFor = null) {
+  const lines = ['*Date,*Amount,Payee,Description,Reference'];
+  for (const row of financeExportRows(entries, book, apiHost, receiptUrlFor)) {
+    lines.push([
+      csvSafeCell(row.date),
+      csvAmountCell(row.amount),
+      csvSafeCell(row.payee),
+      csvSafeCell(row.description),
+      csvSafeCell(row.reference),
+    ].join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export function bookAuditJson(book, { apiHost, receiptUrlFor } = {}) {
   const clean = stripSecrets(book && typeof book === 'object' ? book : {});
   const entries = Array.isArray(clean.entries) ? clean.entries : [];
@@ -335,9 +495,13 @@ ${coverageNote ? `\n${coverageNote}\n` : ''}
 
 Files
 - weekly-spend.csv: one row per call. Amounts stay in the original units. Trust is Checked, Self-reported, or Could not check.
+- quickbooks.csv: QuickBooks Online 3-column bank statement. Columns are Date, Description, Amount. Amounts are USDC. Spend is negative. A linked refund is positive. Only checked paid USDC rows are included.
+- xero.csv: Xero bank statement. Columns are *Date, *Amount, Payee, Description, Reference. Amounts are USDC. Spend is negative. A linked refund is positive. Only checked paid USDC rows are included.
 - book-audit.json: the same period as structured JSON.
 - weekly-report.html: a printable summary. Open it in a browser.
 - README.txt: this note.
+
+Amounts are USDC. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, and other rails, are still in weekly-spend.csv.
 
 Check a receipt
   npx chit402-verify@latest <receipt-url>
@@ -493,6 +657,8 @@ export function readZipEntries(zipBytes) {
 export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [], receiptUrlFor = null } = {}) {
   const files = [
     { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost, book, receiptUrlFor) },
+    { name: 'quickbooks.csv', data: quickbooksCsv(book?.entries, apiHost, book, receiptUrlFor) },
+    { name: 'xero.csv', data: xeroCsv(book?.entries, apiHost, book, receiptUrlFor) },
     { name: 'book-audit.json', data: bookAuditJson(book, { apiHost, receiptUrlFor }) },
     { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor }) },
     { name: 'README.txt', data: accountantReadme(book) },

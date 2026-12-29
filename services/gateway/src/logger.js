@@ -51,6 +51,10 @@ export const LOG_REDACT = {
     'req.headers["payment-signature"]',
     'headers["payment-signature"]',
     'res.headers["payment-signature"]',
+    'x-chit-ingest-key',
+    'req.headers["x-chit-ingest-key"]',
+    'headers["x-chit-ingest-key"]',
+    'res.headers["x-chit-ingest-key"]',
   ],
   censor: '[Redacted]',
 };

@@ -1,8 +1,12 @@
 import crypto from 'crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import logger from './logger.js';
-import { deriveEvidence, BOOK_EVIDENCE } from './usage-settled.js';
+import { deriveEvidence, BOOK_EVIDENCE, entryVisibleOnBook } from './usage-settled.js';
 import { buildVerifyUrl, explorerUrlForRef } from './receipt.js';
 import { testSwitchesOn } from './test-switch.js';
 import { persistFailed } from './persist-error.js';
@@ -35,7 +39,7 @@ function validateStoredWebhook(key, row) {
   if (!row || typeof row !== 'object' || Array.isArray(row) || row.agent_id !== id) rejectWebhookRow();
   if (typeof row.url !== 'string') rejectWebhookRow();
   try {
-    validateWebhookUrl(row.url);
+    validateStoredWebhookUrl(row.url);
   } catch {
     rejectWebhookRow();
   }
@@ -281,8 +285,7 @@ export function resetBookWebhookRegistry(next = null) {
   _registry = next || null;
 }
 
-/** HTTPS only; localhost allowed only in NODE_ENV=test. */
-export function validateWebhookUrl(url) {
+function parseWebhookUrl(url) {
   if (!url || typeof url !== 'string') {
     throw new Error('url is required');
   }
@@ -292,16 +295,224 @@ export function validateWebhookUrl(url) {
   } catch {
     throw new Error('url must be a valid absolute URL');
   }
+  return parsed;
+}
+
+function assertWebhookProtocol(parsed) {
   const isTest = testSwitchesOn();
   if (parsed.protocol === 'http:') {
     if (!isTest) throw new Error('url must use https');
   } else if (parsed.protocol !== 'https:') {
     throw new Error('url must use https');
   }
+}
+
+/**
+ * Boot-time URL check. Matches the rules that were in force when older
+ * rows were stored, so a tighter save/deliver check cannot refuse the file.
+ */
+export function validateStoredWebhookUrl(url) {
+  const parsed = parseWebhookUrl(url);
+  assertWebhookProtocol(parsed);
   const host = parsed.hostname.toLowerCase();
+  const isTest = testSwitchesOn();
   if (!isTest && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
     throw new Error('localhost urls are not allowed');
   }
+}
+
+function hostnameOf(parsed) {
+  return String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+}
+
+function parseIpv4(ip) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!match) return null;
+  const parts = match.slice(1).map((part) => Number(part));
+  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
+  return parts;
+}
+
+function ipv4Blocked(parts, { allowLoopback = false } = {}) {
+  const [a, b] = parts;
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 127) return !allowLoopback;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function expandIpv6(ip) {
+  const raw = String(ip || '').toLowerCase();
+  if (!raw.includes(':')) return null;
+  const halves = raw.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (head.some((part) => part.includes('.')) || tail.some((part) => part.includes('.'))) {
+    const last = (tail.length ? tail : head).at(-1);
+    const v4 = parseIpv4(last);
+    if (!v4) return null;
+    const mapped = `${v4[0].toString(16)}${v4[1].toString(16).padStart(2, '0')}:${v4[2].toString(16)}${v4[3].toString(16).padStart(2, '0')}`;
+    if (tail.length) tail[tail.length - 1] = mapped;
+    else head[head.length - 1] = mapped;
+    const rebuiltHead = halves[0] && halves[0].includes('.')
+      ? halves[0].replace(last, mapped)
+      : halves[0];
+    const rebuiltTail = halves.length === 2 && halves[1] && halves[1].includes('.')
+      ? halves[1].replace(last, mapped)
+      : (halves[1] || '');
+    return expandIpv6(`${rebuiltHead}${halves.length === 2 ? '::' : ''}${rebuiltTail}`);
+  }
+  const filled = halves.length === 2
+    ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail]
+    : head;
+  if (filled.length !== 8) return null;
+  const nums = filled.map((part) => {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    return Number.parseInt(part, 16);
+  });
+  if (nums.some((part) => part == null)) return null;
+  return nums;
+}
+
+function ipv4FromMapped(parts) {
+  if (!parts) return null;
+  const mapped = parts[0] === 0 && parts[1] === 0 && parts[2] === 0 && parts[3] === 0
+    && parts[4] === 0 && parts[5] === 0xffff;
+  if (!mapped) return null;
+  return [
+    (parts[6] >> 8) & 0xff,
+    parts[6] & 0xff,
+    (parts[7] >> 8) & 0xff,
+    parts[7] & 0xff,
+  ];
+}
+
+function ipv6Blocked(ip, { allowLoopback = false } = {}) {
+  const parts = expandIpv6(ip);
+  if (!parts) return true;
+  const mapped = ipv4FromMapped(parts);
+  if (mapped) return ipv4Blocked(mapped, { allowLoopback });
+  const first = parts[0];
+  if (parts.every((part) => part === 0)) return true;
+  if (parts.slice(0, 7).every((part) => part === 0) && parts[7] === 1) return !allowLoopback;
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  if (first === 0xfd00 && parts[1] === 0x0ec2 && parts[7] === 0x0254) return true;
+  return false;
+}
+
+/** True when an IP literal is private, loopback, link-local, CGNAT, multicast, unspecified, or metadata. */
+export function isBlockedWebhookAddress(address, { allowLoopback = false } = {}) {
+  const ip = String(address || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!ip) return true;
+  if (net.isIP(ip) === 4) {
+    const parts = parseIpv4(ip);
+    return !parts || ipv4Blocked(parts, { allowLoopback });
+  }
+  if (net.isIP(ip) === 6 || ip.includes(':')) {
+    return ipv6Blocked(ip, { allowLoopback });
+  }
+  return false;
+}
+
+function hostIsBlockedLiteral(host, { allowLoopback = false } = {}) {
+  const name = String(host || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!name) return true;
+  if (name === 'localhost' || name.endsWith('.localhost')) return !allowLoopback;
+  if (net.isIP(name)) return isBlockedWebhookAddress(name, { allowLoopback });
+  return false;
+}
+
+/** HTTPS only; localhost allowed only in NODE_ENV=test. Save and deliver use this stricter check. */
+export function validateWebhookUrl(url) {
+  const parsed = parseWebhookUrl(url);
+  assertWebhookProtocol(parsed);
+  if (parsed.username || parsed.password) {
+    throw new Error('url must not include credentials');
+  }
+  const host = hostnameOf(parsed);
+  const allowLoopback = testSwitchesOn();
+  if (!allowLoopback && (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1')) {
+    throw new Error('localhost urls are not allowed');
+  }
+  if (hostIsBlockedLiteral(host, { allowLoopback })) {
+    throw new Error('url host is not allowed');
+  }
+}
+
+export function webhookUrlHost(url) {
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWebhookAddresses(hostname, lookup = dns.promises.lookup) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    return [{ address: host, family: net.isIP(host) }];
+  }
+  const rows = await lookup(host, { all: true });
+  const list = Array.isArray(rows) ? rows : [rows];
+  return list
+    .filter((row) => row && row.address)
+    .map((row) => ({ address: row.address, family: row.family || net.isIP(row.address) }));
+}
+
+export async function assertWebhookDeliveryTarget(url, { lookup } = {}) {
+  validateWebhookUrl(url);
+  const parsed = new URL(url);
+  const host = hostnameOf(parsed);
+  const allowLoopback = testSwitchesOn();
+  const addresses = await resolveWebhookAddresses(host, lookup || dns.promises.lookup);
+  if (addresses.length === 0) {
+    throw new Error('webhook host did not resolve');
+  }
+  for (const row of addresses) {
+    if (isBlockedWebhookAddress(row.address, { allowLoopback })) {
+      throw new Error('webhook host resolved to a blocked address');
+    }
+  }
+  return { parsed, address: addresses[0].address, family: addresses[0].family };
+}
+
+function postPinnedWebhook(parsed, { address, family, headers, body, timeoutMs = 10000 }) {
+  const lib = parsed.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = lib.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'POST',
+      headers: { ...headers, Host: parsed.host },
+      servername: parsed.hostname.replace(/^\[|\]$/g, ''),
+      lookup: (_hostname, options, callback) => {
+        if (options && options.all) {
+          callback(null, [{ address, family }]);
+          return;
+        }
+        callback(null, address, family);
+      },
+    }, (res) => {
+      res.resume();
+      resolve({ status: res.statusCode || 0, headers: res.headers });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('timeout'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
 }
 
 /** @param {string[]|undefined|null} events */
@@ -442,14 +653,17 @@ export function buildBookWebhookEnvelope(entry, baseUrl, { deliveryId = null } =
 
 /**
  * POST a signed envelope. Headers: X-Chit-Signature (+ X-XFuel-Signature alias).
+ * Resolves DNS, refuses blocked addresses, pins the checked address, and does
+ * not follow redirects.
  * @returns {Promise<{ ok: boolean, status: number|null, error?: string }>}
  */
-export async function deliverBookWebhook(url, envelope, secret, ref = '') {
+export async function deliverBookWebhook(url, envelope, secret, ref = '', deps = {}) {
   const body = JSON.stringify(envelope);
   const headers = {
     'Content-Type': 'application/json',
     'X-Chit-Event': envelope?.event || '',
     'X-XFuel-Event': envelope?.event || '',
+    'X-Chit-Delivery-Id': envelope?.delivery_id || '',
   };
 
   if (secret) {
@@ -460,24 +674,30 @@ export async function deliverBookWebhook(url, envelope, secret, ref = '') {
     headers['X-XFuel-Signature'] = sig;
   }
 
+  const host = webhookUrlHost(url);
   const attempts = 2;
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const res = await fetch(url, {
-        method: 'POST',
+      const target = await assertWebhookDeliveryTarget(url, { lookup: deps.lookup });
+      const res = await postPinnedWebhook(target.parsed, {
+        address: target.address,
+        family: target.family,
         headers,
         body,
-        signal: AbortSignal.timeout(10000),
       });
-      if (res.ok) {
+      if (res.status >= 300 && res.status < 400) {
+        lastError = `HTTP ${res.status}`;
+        logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook redirect refused');
+      } else if (res.status >= 200 && res.status < 300) {
         return { ok: true, status: res.status };
+      } else {
+        lastError = `HTTP ${res.status}`;
+        logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook non-2xx');
       }
-      lastError = `HTTP ${res.status}`;
-      logger.warn({ url, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook non-2xx');
     } catch (err) {
       lastError = err.message?.slice(0, 160) || 'delivery error';
-      logger.warn({ url, attempt, ref, err: lastError, agentId: envelope?.agent_id }, 'Book webhook delivery failed');
+      logger.warn({ host, attempt, ref, err: lastError, agentId: envelope?.agent_id }, 'Book webhook delivery failed');
     }
     if (attempt < attempts) {
       await new Promise(r => setTimeout(r, 500));
@@ -499,6 +719,7 @@ export function scheduleBookWebhook(entry, { registry, baseUrl } = {}) {
 
   const event = bookWebhookEventOf(entry);
   if (!event || !hook.events.has(event)) return;
+  if (!entryVisibleOnBook(entry)) return;
 
   const url = baseUrl || process.env.PUBLIC_BASE_URL || 'https://api.chit402.com';
   const envelope = buildBookWebhookEnvelope(entry, url);
