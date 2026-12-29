@@ -57,6 +57,11 @@ import {
   validateDisputePack,
   verifiedOfflineState,
 } from '../src/lib/bookPhase2.mjs';
+import {
+  BOOK_REVIEW_CONTROLS,
+  bookReviewControlsEnabled,
+  bookReviewSurface,
+} from '../src/lib/bookReviewSwitch.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EM = '\u2014';
@@ -2195,10 +2200,15 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
   assert.match(drawer, /reviewBlocked/);
   assert.match(feed, /linkedRefundInfo/);
   assert.match(feed, /Open refund/);
+  assert.match(book, /bookReviewControlsEnabled/);
+  assert.match(drawer, /bookReviewSurface/);
+  assert.match(feed, /bookReviewSurface/);
   for (const rel of [
     'src/lib/bookPhase2.mjs',
     'src/lib/bookPhase2.d.mts',
     'src/lib/bookAcceptanceSign.ts',
+    'src/lib/bookReviewSwitch.mjs',
+    'src/lib/bookReviewSwitch.d.mts',
     'src/components/BookDetailDrawer.tsx',
     'src/components/BookSpendFeed.tsx',
     'src/pages/Book.tsx',
@@ -2206,6 +2216,144 @@ test('cream Weekly summary login is gone and /book keeps one sign-in', () => {
   ]) {
     assert.equal(read(rel).includes(EM), false, rel);
   }
+});
+
+test('review switch stays off by default and hides sample and live review controls', () => {
+  assert.strictEqual(BOOK_REVIEW_CONTROLS, false);
+  assert.strictEqual(bookReviewControlsEnabled(), false);
+  assert.strictEqual(bookReviewControlsEnabled(false), false);
+  assert.strictEqual(bookReviewControlsEnabled(true), true);
+
+  const sampleOff = bookReviewSurface({ sampleOnly: true, live: false });
+  assert.strictEqual(sampleOff.showPaidOnce, true);
+  assert.strictEqual(sampleOff.showVerifiedOffline, true);
+  assert.strictEqual(sampleOff.showCheckLink, true);
+  assert.strictEqual(sampleOff.showAcceptedCheck, false);
+  assert.strictEqual(sampleOff.showSampleNotice, false);
+  assert.strictEqual(sampleOff.showUnavailableNotice, false);
+  assert.strictEqual(sampleOff.showReviewError, false);
+  assert.strictEqual(sampleOff.showRetry, false);
+  assert.strictEqual(sampleOff.showApprove, false);
+  assert.strictEqual(sampleOff.showFlag, false);
+  assert.strictEqual(sampleOff.showFlagForm, false);
+  assert.strictEqual(sampleOff.showDisputePack, false);
+  assert.strictEqual(sampleOff.fetchAcceptance, false);
+  assert.strictEqual(sampleOff.fetchPacket, false);
+  assert.strictEqual(sampleOff.twoChecks, true);
+
+  const liveOff = bookReviewSurface({
+    sampleOnly: false,
+    live: true,
+    reviewError: 'Could not load review.',
+  });
+  assert.strictEqual(liveOff.showPaidOnce, true);
+  assert.strictEqual(liveOff.showVerifiedOffline, true);
+  assert.strictEqual(liveOff.showCheckLink, true);
+  assert.strictEqual(liveOff.showAcceptedCheck, false);
+  assert.strictEqual(liveOff.showSampleNotice, false);
+  assert.strictEqual(liveOff.showUnavailableNotice, false);
+  assert.strictEqual(liveOff.showReviewError, false);
+  assert.strictEqual(liveOff.showRetry, false);
+  assert.strictEqual(liveOff.showApprove, false);
+  assert.strictEqual(liveOff.showFlag, false);
+  assert.strictEqual(liveOff.showFlagForm, false);
+  assert.strictEqual(liveOff.showDisputePack, false);
+  assert.strictEqual(liveOff.fetchAcceptance, false);
+  assert.strictEqual(liveOff.fetchPacket, false);
+  assert.strictEqual(liveOff.twoChecks, true);
+
+  const blockedOff = bookReviewSurface({ sampleOnly: false, live: true, hideReceipt: true });
+  assert.strictEqual(blockedOff.showPolicyNotice, true);
+  assert.strictEqual(blockedOff.showCheckLink, false);
+  assert.strictEqual(blockedOff.showAcceptedCheck, false);
+  assert.strictEqual(blockedOff.showDisputePack, false);
+
+  const envExample = read('.env.example');
+  const vercel = read('vercel.json');
+  assert.strictEqual(envExample.includes('BOOK_REVIEW'), false);
+  assert.strictEqual(vercel.includes('BOOK_REVIEW'), false);
+  assert.strictEqual(read('src/lib/bookReviewSwitch.mjs').includes('BOOK_REVIEW_CONTROLS = false'), true);
+
+  const book = read('src/pages/Book.tsx');
+  const drawer = read('src/components/BookDetailDrawer.tsx');
+  const feed = read('src/components/BookSpendFeed.tsx');
+  const css = read('src/index.css');
+  assert.strictEqual(book.includes('if (!bookReviewControlsEnabled())'), true);
+  assert.strictEqual(book.indexOf('if (!bookReviewControlsEnabled())') < book.indexOf('fetchAcceptanceView(apiV1'), true);
+  assert.strictEqual(drawer.includes('reviewUi.showAcceptedCheck'), true);
+  assert.strictEqual(drawer.includes('reviewUi.showDisputePack'), true);
+  assert.strictEqual(drawer.includes('reviewUi.showSampleNotice'), true);
+  assert.strictEqual(drawer.includes('reviewUi.fetchPacket'), true);
+  assert.strictEqual(feed.includes('showDisputePack'), true);
+  assert.strictEqual(drawer.includes('Paid once'), true);
+  assert.strictEqual(drawer.includes('Verified offline'), true);
+  assert.strictEqual(drawer.includes('Check this receipt'), true);
+  assert.strictEqual(drawer.includes('This hop was blocked by policy. No receipt was issued.'), true);
+  assert.strictEqual(drawer.includes('BookSellerLine'), true);
+  assert.strictEqual(feed.includes('BookSellerLine'), true);
+  assert.strictEqual(feed.includes('Open refund'), true);
+  assert.strictEqual(css.includes('.book-proof-strip-two .book-proof-checks'), true);
+  assert.strictEqual(css.includes('grid-template-columns: 1fr 1fr'), true);
+});
+
+test('review switch on keeps today\'s sample, live, and unavailable review behavior', () => {
+  const sampleOn = bookReviewSurface({ enabled: true, sampleOnly: true, live: false });
+  assert.strictEqual(sampleOn.showAcceptedCheck, true);
+  assert.strictEqual(sampleOn.showSampleNotice, true);
+  assert.strictEqual(sampleOn.showApprove, false);
+  assert.strictEqual(sampleOn.showFlag, false);
+  assert.strictEqual(sampleOn.showDisputePack, false);
+  assert.strictEqual(sampleOn.fetchAcceptance, false);
+  assert.strictEqual(sampleOn.twoChecks, false);
+
+  const liveOn = bookReviewSurface({ enabled: true, sampleOnly: false, live: true });
+  assert.strictEqual(liveOn.showAcceptedCheck, true);
+  assert.strictEqual(liveOn.showSampleNotice, false);
+  assert.strictEqual(liveOn.showApprove, true);
+  assert.strictEqual(liveOn.showFlag, true);
+  assert.strictEqual(liveOn.showFlagForm, true);
+  assert.strictEqual(liveOn.showDisputePack, true);
+  assert.strictEqual(liveOn.fetchAcceptance, true);
+  assert.strictEqual(liveOn.fetchPacket, true);
+  assert.strictEqual(liveOn.showUnavailableNotice, false);
+  assert.strictEqual(liveOn.twoChecks, false);
+
+  const liveError = bookReviewSurface({
+    enabled: true,
+    sampleOnly: false,
+    live: true,
+    reviewError: 'Could not load review.',
+  });
+  assert.strictEqual(liveError.showReviewError, true);
+  assert.strictEqual(liveError.showRetry, true);
+  assert.strictEqual(liveError.showApprove, true);
+  assert.strictEqual(liveError.showDisputePack, true);
+
+  const unavailable = bookReviewSurface({
+    enabled: true,
+    sampleOnly: false,
+    live: true,
+    reviewUnavailable: true,
+  });
+  assert.strictEqual(unavailable.showUnavailableNotice, true);
+  assert.strictEqual(unavailable.showApprove, false);
+  assert.strictEqual(unavailable.showFlag, false);
+  assert.strictEqual(unavailable.showFlagForm, false);
+  assert.strictEqual(unavailable.showDisputePack, true);
+  assert.strictEqual(unavailable.showAcceptedCheck, true);
+  assert.strictEqual(unavailable.fetchAcceptance, true);
+
+  const blockedOn = bookReviewSurface({
+    enabled: true,
+    sampleOnly: false,
+    live: true,
+    hideReceipt: true,
+  });
+  assert.strictEqual(blockedOn.showAcceptedCheck, true);
+  assert.strictEqual(blockedOn.showPolicyNotice, true);
+  assert.strictEqual(blockedOn.showApprove, false);
+  assert.strictEqual(blockedOn.showDisputePack, false);
+  assert.strictEqual(blockedOn.showCheckLink, false);
 });
 
 test('trimming, case, refund links, and fallback helpers stay pinned', async () => {

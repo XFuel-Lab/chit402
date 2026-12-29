@@ -23,6 +23,7 @@ export default function BookSellerLine({
   const capLine = showCap ? capVsFinalLine(row, caps) : '';
   const [copied, setCopied] = useState(false);
   const seller = model.seller;
+  if (model.hidden) return null;
 
   return (
     <div className={compact ? 'book-seller-line book-seller-line-compact' : 'book-seller-line'}>

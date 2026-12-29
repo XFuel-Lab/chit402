@@ -12,6 +12,7 @@ import {
 import { linkedRefundInfo, PACK_UNAVAILABLE } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import BookSellerLine from './BookSellerLine';
 
 function CompactCopy({ url }: { url: string }) {
@@ -72,7 +73,13 @@ export default function BookSpendFeed({
 
   async function handleDownloadPack(row: TreasuryRow) {
     const hideReceipt = rowHidesReceipt(row);
-    const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
+    const reviewUi = bookReviewSurface({
+      enabled: bookReviewControlsEnabled(),
+      sampleOnly,
+      live,
+      hideReceipt,
+    });
+    const canAct = reviewUi.showDisputePack && agentId > 0 && Boolean(session);
     if (!canAct || packBusyId) return;
     const gen = actionGen.current;
     setPackBusyId(row.task_id);
@@ -199,7 +206,12 @@ export default function BookSpendFeed({
                     >
                       Details
                     </button>
-                    {live && !sampleOnly && !hideReceipt && agentId > 0 && session ? (
+                    {bookReviewSurface({
+                      enabled: bookReviewControlsEnabled(),
+                      sampleOnly,
+                      live,
+                      hideReceipt,
+                    }).showDisputePack && agentId > 0 && session ? (
                       <button
                         type="button"
                         className="book-ghost-action"

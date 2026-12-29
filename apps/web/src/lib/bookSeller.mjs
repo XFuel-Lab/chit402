@@ -14,13 +14,36 @@ export const DOUBLE_CHARGE_FLAG = 'Possible double charge';
 export const DOUBLE_CHARGE_WINDOW_MS = 90 * 1000;
 export const SELLER_LABEL = 'Seller (from receipt data, not signed)';
 
-const HOUSE_HUBS = new Set(['chit402', 'xfuel', 'xfuel-lab']);
+const HOUSE_HUBS = new Set(['chit402', 'chit', 'xfuel', 'xfuel-lab']);
 const HOUSE_PAYEES = new Set([
   'chit402',
+  'chit',
   'xfuel',
+  'xfuel-lab',
   'xfuel lab',
   'xfuel lab / chit402',
   HOUSE_PAYEE_ADDRESS,
+]);
+const HOUSE_PAID_EVIDENCE = new Set([
+  'collected',
+  'ingest_stamp',
+  'board_stamp',
+  'refund_owed',
+  'RECORDED_BY_SETTLE',
+]);
+const HIDDEN_SELLER_EVIDENCE = new Set([
+  'policy_blocked',
+  'inflow_claimed',
+  'inflow_correction',
+  'a2a_escrow',
+  'board_post',
+  'board_comment',
+  'board_ops',
+  'board_bid',
+  'board_pick',
+  'board_close',
+  'UNVERIFIED',
+  'ARRIVAL_UNVERIFIED',
 ]);
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -201,7 +224,7 @@ function classifyHubValue(value) {
   return { status: 'absent', raw: '' };
 }
 
-function identityEntriesOf(row) {
+function identityEntriesOf(row, options = {}) {
   const entries = [];
   for (const value of nameIdentityFieldsOf(row)) {
     entries.push({ role: 'name', ...classifyIdentityValue(value, 'name') });
@@ -214,8 +237,10 @@ function identityEntriesOf(row) {
   ]) {
     entries.push({ role: 'host', ...classifyIdentityValue(value, 'host') });
   }
-  for (const value of hubIdentityFieldsOf(row)) {
-    entries.push({ role: 'hub', ...classifyHubValue(value) });
+  if (options.includeHub !== false) {
+    for (const value of hubIdentityFieldsOf(row)) {
+      entries.push({ role: 'hub', ...classifyHubValue(value) });
+    }
   }
   for (const value of [row?.endpoint, routeOf(row).resource, row?.resource]) {
     entries.push({ role: 'path', ...classifyIdentityValue(value, 'path') });
@@ -224,6 +249,20 @@ function identityEntriesOf(row) {
     entries.push({ role: 'payee', ...classifyIdentityValue(value, 'payee') });
   }
   return entries.filter((entry) => entry.status !== 'absent');
+}
+
+function explicitEvidenceOf(row) {
+  return typeof row.evidence === 'string' ? row.evidence : '';
+}
+
+function isSampleTreasuryRow(row) {
+  return row.sample === true;
+}
+
+export function sellerLineHidden(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (isSampleTreasuryRow(row)) return false;
+  return HIDDEN_SELLER_EVIDENCE.has(explicitEvidenceOf(row));
 }
 
 function thirdPartySellerOf(entries) {
@@ -320,35 +359,13 @@ function namedHubOf(row) {
   return '';
 }
 
-function unknownSeller() {
-  return {
-    kind: 'unknown',
-    name: 'Unknown seller',
-    display: 'Unknown seller',
-    full: '',
-    copyValue: '',
-    isAddress: false,
-  };
-}
-
-export function resolveSeller(row) {
-  if (!row || typeof row !== 'object') return unknownSeller();
-  if (isHouseStampFee(row)) return houseSeller();
-  if (isOpenRouterBroadcastRow(row)) {
-    return {
-      kind: 'openrouter',
-      name: 'OpenRouter',
-      display: 'OpenRouter',
-      full: 'OpenRouter',
-      copyValue: 'OpenRouter',
-      isAddress: false,
-    };
-  }
-  const entries = identityEntriesOf(row);
+function sellerFromIdentity(row, options = {}) {
+  const entries = identityEntriesOf(row, options);
   const third = thirdPartySellerOf(entries);
   if (third) return third;
-  if (entries.some((entry) => entry.status === 'unparsed')) return unknownSeller();
-  if (entries.some((entry) => entry.status === 'house')) return houseSeller();
+  if (entries.some(function (entry) { return entry.status === 'unparsed'; })) return unknownSeller();
+  if (options.housePaid === true) return houseSeller();
+  if (entries.some(function (entry) { return entry.status === 'house'; })) return houseSeller();
   const hub = namedHubOf(row);
   if (hub) {
     return {
@@ -363,6 +380,48 @@ export function resolveSeller(row) {
   return unknownSeller();
 }
 
+function resolveForeignIngestSeller(row) {
+  const hub = lower(routeOf(row).hub || row.hub);
+  if (hub === 'nano') return unknownSeller();
+  const seller = sellerFromIdentity(row);
+  if (seller.kind === 'house') return unknownSeller();
+  return seller;
+}
+
+function resolveHousePaidSeller(row) {
+  return sellerFromIdentity(row, { includeHub: false, housePaid: true });
+}
+
+function unknownSeller() {
+  return {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  };
+}
+
+export function resolveSeller(row) {
+  if (!row || typeof row !== 'object') return unknownSeller();
+  if (isOpenRouterBroadcastRow(row)) {
+    return {
+      kind: 'openrouter',
+      name: 'OpenRouter',
+      display: 'OpenRouter',
+      full: 'OpenRouter',
+      copyValue: 'OpenRouter',
+      isAddress: false,
+    };
+  }
+  const evidence = explicitEvidenceOf(row);
+  if (evidence === 'foreign_ingest') return resolveForeignIngestSeller(row);
+  if (isHouseStampFee(row)) return houseSeller();
+  if (HOUSE_PAID_EVIDENCE.has(evidence)) return resolveHousePaidSeller(row);
+  return sellerFromIdentity(row);
+}
+
 export function sellerMatchKey(row) {
   const seller = resolveSeller(row);
   if (seller.kind === 'unknown') return '';
@@ -371,13 +430,23 @@ export function sellerMatchKey(row) {
 }
 
 export function refundOwnerLine(row) {
+  if (sellerLineHidden(row)) return '';
   if (isOpenRouterBroadcastRow(row)) return REFUND_THROUGH_OPENROUTER;
   return REFUND_THROUGH_SELLER;
 }
 
 export function sellerLineModel(row) {
+  if (sellerLineHidden(row)) {
+    return {
+      hidden: true,
+      label: '',
+      seller: unknownSeller(),
+      refundLine: '',
+    };
+  }
   const seller = resolveSeller(row);
   return {
+    hidden: false,
     label: SELLER_LABEL,
     seller,
     refundLine: refundOwnerLine(row),
@@ -465,6 +534,7 @@ function capRelation(amountAtomic, capAtomic, withinLabel, aboveLabel) {
 export function capVsFinalLine(row, caps = null, options = {}) {
   if (options.publicPage === true) return '';
   if (!row || typeof row !== 'object') return '';
+  if (sellerLineHidden(row)) return '';
   if (amountHidden(row)) return '';
   const amount = text(paymentOf(row).amount ?? row.amount);
   if (!amount || atomicOf(amount) == null) return '';
@@ -521,6 +591,7 @@ export function publicReceiptOmitsPrivateMoney(markup) {
 }
 
 export function serializeBookMoneyView(row, caps = null, options = {}) {
+  if (sellerLineHidden(row)) return '';
   const model = sellerLineModel(row);
   const capLine = capVsFinalLine(row, caps, options);
   return [model.label, model.seller.display, model.refundLine, capLine].filter(Boolean).join('\n');

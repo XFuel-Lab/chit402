@@ -235,7 +235,7 @@ export function sampleTreasuryEntries(now = Date.now()) {
         { agent_id: 'agent-c', name: 'Design buyer', amount: '7200000', rail: 'stripe', verified: true },
       ],
     },
-  ];
+  ].map((row) => ({ ...row, sample: true }));
 }
 
 export function railLabel(rail) {

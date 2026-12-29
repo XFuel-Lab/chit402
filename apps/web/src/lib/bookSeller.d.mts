@@ -17,6 +17,7 @@ export interface SellerView {
 }
 
 export interface SellerLineModel {
+  hidden: boolean;
   label: string;
   seller: SellerView;
   refundLine: string;
@@ -43,6 +44,7 @@ export function isOpenRouterBroadcastRow(row: unknown): boolean;
 export function isHouseStampFee(row: unknown): boolean;
 export function resolveSeller(row: unknown): SellerView;
 export function sellerMatchKey(row: unknown): string;
+export function sellerLineHidden(row: unknown): boolean;
 export function refundOwnerLine(row: unknown): string;
 export function sellerLineModel(row: unknown): SellerLineModel;
 export function formatCapUsd(atomic: unknown): string;

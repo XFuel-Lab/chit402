@@ -1195,9 +1195,21 @@ select.input {
   border-radius: 10px;
   background: rgba(0, 212, 255, 0.05);
 }
+.book-proof-checks {
+  display: grid;
+  gap: 0.7rem;
+}
+.book-proof-strip-two .book-proof-checks {
+  grid-template-columns: 1fr 1fr;
+}
 .book-proof-check {
   display: grid;
   gap: 0.15rem;
+}
+@media (max-width: 28rem) {
+  .book-proof-strip-two .book-proof-checks {
+    grid-template-columns: 1fr;
+  }
 }
 .book-proof-k {
   color: var(--text-muted);

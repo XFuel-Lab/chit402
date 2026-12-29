@@ -27,12 +27,13 @@ import {
   refundOwnerLine,
   resolveSeller,
   rowHasDoubleChargeFlag,
+  sellerLineHidden,
   sellerLineModel,
   sellerMatchKey,
   serializeBookMoneyView,
   shortenPayeeAddress,
 } from '../src/lib/bookSeller.mjs';
-import { liveEntriesToTreasuryRows } from '../src/lib/sampleTreasury.mjs';
+import { liveEntriesToTreasuryRows, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EM = '\u2014';
@@ -171,6 +172,7 @@ test('house $0.002 stamp names Chit402 only for the house payee', () => {
   assert.deepStrictEqual(must(() => resolveSeller(stampRow())), namedSeller('house', 'Chit402'));
   assert.strictEqual(must(() => refundOwnerLine(stampRow())), 'Refunds go through the seller');
   assert.deepStrictEqual(must(() => sellerLineModel(stampRow())), {
+    hidden: false,
     label: 'Seller (from receipt data, not signed)',
     seller: namedSeller('house', 'Chit402'),
     refundLine: 'Refunds go through the seller',
@@ -541,7 +543,7 @@ test('openrouter broadcast detection and refund sub-line are exact', () => {
   };
   assert.strictEqual(must(() => isOpenRouterBroadcastRow(byok)), false);
   assert.strictEqual(must(() => refundOwnerLine(byok)), REFUND_THROUGH_SELLER);
-  assert.deepStrictEqual(must(() => resolveSeller(byok)), namedSeller('name', 'openrouter'));
+  assert.deepStrictEqual(must(() => resolveSeller(byok)), namedSeller('house', 'Chit402'));
 });
 
 test('formatCapUsd returns exact strings at amount boundaries', () => {
@@ -907,7 +909,7 @@ test('live book mapping keeps payTo and max_amount for seller and cap lines', ()
   }], 7));
   assert.strictEqual(mapped[0].payment.payTo, FOREIGN);
   assert.strictEqual(mapped[0].payment.max_amount, '100000');
-  assert.deepStrictEqual(must(() => resolveSeller(mapped[0])), namedSeller('domain', 'api.shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller(mapped[0])), addressSeller(FOREIGN));
   assert.strictEqual(
     must(() => capVsFinalLine(mapped[0])),
     'Final total: $0.04 (authorized up to $0.10)',
@@ -1974,8 +1976,9 @@ test('unknown sellers are never matched as double charges', () => {
     intent_id: 'same-bare',
     collected_at: '2026-12-28T12:00:20.000Z',
   });
-  assert.strictEqual(must(() => sellerMatchKey(bareLeft)), '');
-  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([bareLeft, bareRight]))), []);
+  assert.strictEqual(must(() => sellerMatchKey(bareLeft)), 'name:chit402');
+  assert.deepStrictEqual(must(() => resolveSeller(bareLeft)), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([bareLeft, bareRight]))), ['bare-a', 'bare-b']);
 });
 
 test('an unparseable non-path domain still blocks the house label', () => {
@@ -2269,8 +2272,16 @@ test('a house identity always displays Chit402', () => {
     { payee: PAYEE, payment: { amount: '40000' } },
     { hub: 'xfuel', payment: { amount: '40000' } },
     { route: { hub: 'xfuel-lab' }, payment: { amount: '40000' } },
+    { hub: 'chit', payment: { amount: '40000' } },
+    { hub: 'xfuel-lab', payment: { amount: '40000' } },
     { merchant_name: 'XFuel', payment: { amount: '40000' } },
+    { merchant_name: 'xfuel-lab', payment: { amount: '40000' } },
+    { merchant_name: 'chit', payment: { amount: '40000' } },
+    { merchant: 'chit', payment: { amount: '40000' } },
+    { seller_name: 'xfuel-lab', payment: { amount: '40000' } },
     { payee: 'XFuel Lab', payment: { amount: '40000' } },
+    { payee: 'xfuel-lab', payment: { amount: '40000' } },
+    { payee: 'chit', payment: { amount: '40000' } },
   ]) {
     const seller = must(() => resolveSeller(row));
     assert.strictEqual(seller.display, 'Chit402');
@@ -2306,4 +2317,284 @@ test('formatCapUsd pads a short fractional dollar string to two places', () => {
   assert.strictEqual(must(() => formatCapUsd('1100000')), '$1.10');
   assert.strictEqual(must(() => formatCapUsd('10000')), '$0.01');
   assert.strictEqual(must(() => formatCapUsd('0')), '$0.00');
+});
+
+test('hub and route.hub pair with other identity fields using exact displays', () => {
+  const cases = [
+    [{ hub: 'chit402', merchant_name: 'Shop', payment: { amount: '40000' } }, namedSeller('merchant', 'Shop')],
+    [{ route: { hub: 'chit402' }, payee: 'Shop', payment: { amount: '40000' } }, namedSeller('name', 'Shop')],
+    [{ hub: 'shop.example', merchant_name: 'Chit402', payment: { amount: '40000' } }, namedSeller('domain', 'shop.example')],
+    [{ route: { hub: 'shop.example' }, payee: PAYEE, payment: { amount: '40000' } }, namedSeller('domain', 'shop.example')],
+    [{ hub: 'openrouter', payment: { amount: '40000' } }, namedSeller('name', 'openrouter')],
+    [{ route: { hub: 'theta' }, payment: { amount: '40000' } }, namedSeller('name', 'theta')],
+    [{ hub: 'chit', payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ route: { hub: 'xfuel-lab' }, payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ hub: 'openrouter', merchant_name: 'Chit402', payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ evidence: 'collected', hub: 'openrouter', payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ evidence: 'collected', route: { hub: 'theta' }, payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ evidence: 'collected', hub: 'openrouter', payee: 'Shop', payment: { amount: '40000' } }, namedSeller('name', 'Shop')],
+    [{ evidence: 'collected', route: { hub: 'akash' }, merchant_domain: 'shop.example', payment: { amount: '40000' } }, namedSeller('domain', 'shop.example')],
+    [{ evidence: 'collected', hub: 'theta', merchant_name: 'xfuel-lab', payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ evidence: 'collected', route: { hub: 'akash' }, payee: 'chit', payment: { amount: '40000' } }, namedSeller('house', 'Chit402')],
+    [{ evidence: 'foreign_ingest', hub: 'shop.example', payment: { amount: '40000' } }, namedSeller('domain', 'shop.example')],
+    [{ evidence: 'foreign_ingest', route: { hub: 'pay.shop.example' }, payment: { amount: '40000' } }, namedSeller('domain', 'pay.shop.example')],
+  ];
+  for (const [row, expected] of cases) {
+    assert.deepStrictEqual(must(() => resolveSeller(row)), expected);
+  }
+});
+
+test('control characters in path values are not treated as path-only', () => {
+  const house = {
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000' },
+  };
+  const unknown = {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  };
+  assert.strictEqual('/v\t/evil.com'.indexOf('\t') % 2, 0);
+  assert.strictEqual('/\u0001v/evil.com'.indexOf('\u0001') % 2, 1);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    resource: '/v\t/evil.com',
+  })), unknown);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    resource: '/v1\u0001/evil.com',
+  })), unknown);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    resource: '/\u0001v/evil.com',
+  })), unknown);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    endpoint: '/v\u0001/evil.com',
+  })), unknown);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    resource: '/\t\\evil.com',
+  })), namedSeller('domain', 'evil.com'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    ...house,
+    resource: '/\\\tevil.com',
+  })), namedSeller('domain', 'evil.com'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    ...house,
+    resource: '/\\\tevil.com',
+  })), false);
+});
+
+function liveBookRow(evidence, over = {}) {
+  const hideAmount = evidence === 'UNVERIFIED' || evidence === 'ARRIVAL_UNVERIFIED';
+  const row = {
+    task_id: over.task_id || `live-${evidence || 'none'}`,
+    evidence,
+    payment: {
+      ref: 'base:0xabc',
+      rail: 'usdc',
+      amount: hideAmount ? null : (over.amount || '40000'),
+    },
+    collected_at: '2026-12-29T12:00:00.000Z',
+    collected: evidence === 'collected' || evidence === 'foreign_ingest',
+  };
+  if (over.hub || over.model) {
+    row.route = {};
+    if (over.hub) row.route.hub = over.hub;
+    if (over.model) row.route.model = over.model;
+  }
+  if (over.payee) row.payee = over.payee;
+  if (over.sample) row.sample = true;
+  if (evidence === 'openrouter_reported') row.source = 'openrouter_broadcast';
+  if (evidence === 'RECORDED_BY_SETTLE') {
+    row.recorded_by = 'settle';
+    row.arrival_status = 'pending';
+    row.collected = false;
+  }
+  if (evidence === 'refund_owed') {
+    row.refund_status = 'owed';
+    row.collected = false;
+  }
+  if (evidence === 'ingest_stamp' || evidence === 'board_stamp') row.collected = evidence === 'board_stamp';
+  return row;
+}
+
+function assertLiveSeller(row, expected) {
+  const mapped = must(() => liveEntriesToTreasuryRows([row], 7))[0];
+  for (const candidate of [row, mapped]) {
+    if (expected.hidden) {
+      assert.strictEqual(must(() => sellerLineHidden(candidate)), true);
+      assert.deepStrictEqual(must(() => sellerLineModel(candidate)), {
+        hidden: true,
+        label: '',
+        seller: {
+          kind: 'unknown',
+          name: 'Unknown seller',
+          display: 'Unknown seller',
+          full: '',
+          copyValue: '',
+          isAddress: false,
+        },
+        refundLine: '',
+      });
+      assert.strictEqual(must(() => refundOwnerLine(candidate)), '');
+      assert.strictEqual(must(() => capVsFinalLine(candidate, { dailyCapAtomic: '5000000' })), '');
+      assert.strictEqual(must(() => serializeBookMoneyView(candidate, { dailyCapAtomic: '5000000' })), '');
+    } else {
+      assert.strictEqual(must(() => sellerLineHidden(candidate)), false);
+      assert.deepStrictEqual(must(() => resolveSeller(candidate)), expected.seller);
+      assert.strictEqual(must(() => sellerLineModel(candidate).hidden), false);
+      assert.strictEqual(must(() => sellerLineModel(candidate).label), SELLER_LABEL);
+      assert.strictEqual(must(() => sellerLineModel(candidate).seller.display), expected.seller.display);
+      assert.strictEqual(must(() => sellerLineModel(candidate).refundLine), expected.refund);
+      assert.strictEqual(must(() => refundOwnerLine(candidate)), expected.refund);
+      const amount = candidate.payment?.amount;
+      const capLine = amount === '2000'
+        ? 'Final total: $0.002 (within your $5.00 daily cap)'
+        : 'Final total: $0.04 (within your $5.00 daily cap)';
+      assert.strictEqual(must(() => capVsFinalLine(candidate, { dailyCapAtomic: '5000000' })), capLine);
+      assert.strictEqual(
+        must(() => serializeBookMoneyView(candidate, { dailyCapAtomic: '5000000' })),
+        [SELLER_LABEL, expected.seller.display, expected.refund, capLine].join('\n'),
+      );
+    }
+  }
+}
+
+test('live rowOf-shaped rows resolve the same seller before and after book mapping', () => {
+  const house = namedSeller('house', 'Chit402');
+  const unknown = {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  };
+  const visibleHouse = { seller: house, refund: REFUND_THROUGH_SELLER };
+  const cases = [
+    [liveBookRow('collected'), visibleHouse],
+    [liveBookRow('collected', { hub: 'chit', model: 'chit402/register' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'openrouter', model: 'openai/gpt-4.1-mini' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'theta', model: 'qwen' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'akash', model: 'llama' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'openrouter', payee: 'Shop' }), { seller: namedSeller('name', 'Shop'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('ingest_stamp', { amount: '2000' }), visibleHouse],
+    [liveBookRow('ingest_stamp', { amount: '2000', hub: 'openrouter' }), visibleHouse],
+    [liveBookRow('board_stamp', { amount: '2000' }), visibleHouse],
+    [liveBookRow('board_stamp', { amount: '2000', hub: 'theta' }), visibleHouse],
+    [liveBookRow('refund_owed', { amount: '40000', hub: 'openrouter' }), visibleHouse],
+    [liveBookRow('refund_owed', { amount: '2000', hub: 'chit402' }), visibleHouse],
+    [liveBookRow('RECORDED_BY_SETTLE', { hub: 'openrouter', model: 'gpt' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'openrouter', payee: 'chit' }), visibleHouse],
+    [liveBookRow('collected', { hub: 'theta', payee: 'xfuel-lab' }), visibleHouse],
+    [liveBookRow('foreign_ingest', { hub: 'api.shop.example', model: 'quote' }), { seller: namedSeller('domain', 'api.shop.example'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest'), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { hub: 'nano' }), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { hub: 'nano', payee: 'Shop' }), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { hub: 'chit402' }), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { hub: 'chit' }), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { payee: 'chit' }), { seller: unknown, refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('foreign_ingest', { payee: 'Shop' }), { seller: namedSeller('name', 'Shop'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('openrouter_reported', { hub: 'openrouter', model: 'anthropic/claude-sonnet-4' }), { seller: namedSeller('openrouter', 'OpenRouter'), refund: REFUND_THROUGH_OPENROUTER }],
+    [liveBookRow('voucher_channel_unsettled', { hub: 'openrouter' }), { seller: namedSeller('name', 'openrouter'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('voucher_channel_swept', { hub: 'theta' }), { seller: namedSeller('name', 'theta'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('mpp_tempo_unchecked', { hub: 'akash' }), { seller: namedSeller('name', 'akash'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('mpp_tempo_chain_checked', { hub: 'akash' }), { seller: namedSeller('name', 'akash'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('mpp_psp_reported', { hub: 'stripe' }), { seller: namedSeller('name', 'stripe'), refund: REFUND_THROUGH_SELLER }],
+    [liveBookRow('policy_blocked', { hub: 'chit402' }), { hidden: true }],
+    [liveBookRow('inflow_claimed'), { hidden: true }],
+    [liveBookRow('inflow_correction'), { hidden: true }],
+    [liveBookRow('a2a_escrow'), { hidden: true }],
+    [liveBookRow('board_post'), { hidden: true }],
+    [liveBookRow('board_comment'), { hidden: true }],
+    [liveBookRow('board_ops'), { hidden: true }],
+    [liveBookRow('board_bid'), { hidden: true }],
+    [liveBookRow('board_pick'), { hidden: true }],
+    [liveBookRow('board_close'), { hidden: true }],
+    [liveBookRow('UNVERIFIED', { hub: 'stripe', payee: 'Icon shop' }), { hidden: true }],
+    [liveBookRow('ARRIVAL_UNVERIFIED', { hub: 'openrouter' }), { hidden: true }],
+  ];
+  for (const [row, expected] of cases) {
+    assertLiveSeller(row, expected);
+  }
+  const noEvidence = {
+    task_id: 'legacy',
+    route: { hub: 'openrouter' },
+    payment: { amount: '40000' },
+  };
+  assert.deepStrictEqual(must(() => resolveSeller(noEvidence)), namedSeller('name', 'openrouter'));
+  assert.strictEqual(must(() => sellerLineHidden(noEvidence)), false);
+  const numericEvidence = {
+    task_id: 'numeric',
+    evidence: 1,
+    route: { hub: 'openrouter' },
+    payment: { amount: '40000' },
+  };
+  assert.deepStrictEqual(must(() => resolveSeller(numericEvidence)), namedSeller('name', 'openrouter'));
+  assert.strictEqual(must(() => sellerLineHidden(numericEvidence)), false);
+  assert.strictEqual(must(() => sellerLineHidden(null)), false);
+  assert.strictEqual(must(() => sellerLineHidden(undefined)), false);
+  assert.strictEqual(must(() => sellerLineHidden('policy_blocked')), false);
+  assert.strictEqual(must(() => sellerLineHidden({ evidence: 'UNVERIFIED', sample: false, payee: 'Icon shop' })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    evidence: 'collected',
+    merchant_domain: 'shop.ex4mple',
+    route: { hub: 'openrouter' },
+    payment: { amount: '40000' },
+  })), unknown);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    evidence: 'collected',
+    source: 'openrouter_broadcast',
+    route: { hub: 'openrouter' },
+    payment: { amount: '40000' },
+  })), namedSeller('openrouter', 'OpenRouter'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    hub: 'chit',
+    payment: { amount: '2000' },
+  })), true);
+});
+
+test('sample treasury rows keep their current seller displays', () => {
+  const expected = {
+    'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15': 'Chit402',
+    'chit-sample-solana-standup-brief': 'Research API',
+    'chit-sample-solana-rpc-quote': 'Solana RPC',
+    'chit-sample-base-router-call': 'Chit402',
+    'chit-sample-base-weekly-refund': 'Chit402',
+    'chit-sample-card-design-pack': 'Design shop',
+    'chit-sample-card-stock-icons': 'Icon shop',
+    'chit-sample-base-eval-run': 'Design shop',
+    'chit-sample-solana-archive': 'Archive search',
+    'chit-sample-card-print-proof': 'Print shop',
+  };
+  const rows = must(() => sampleTreasuryEntries(Date.parse('2026-12-29T12:00:00.000Z')));
+  assert.strictEqual(rows.length, 10);
+  for (const row of rows) {
+    assert.strictEqual(row.sample, true);
+    assert.strictEqual(must(() => sellerLineHidden(row)), false);
+    assert.strictEqual(must(() => resolveSeller(row)).display, expected[row.task_id]);
+    assert.strictEqual(must(() => sellerLineModel(row)).hidden, false);
+    assert.strictEqual(must(() => refundOwnerLine(row)), REFUND_THROUGH_SELLER);
+  }
+  const icons = rows.find((row) => row.task_id === 'chit-sample-card-stock-icons');
+  assert.strictEqual(icons.evidence, 'UNVERIFIED');
+  assert.strictEqual(icons.payee, 'Icon shop');
+  assert.strictEqual(must(() => serializeBookMoneyView(icons)).includes('Icon shop'), true);
+});
+
+test('book seller line hides when the model is hidden', () => {
+  const line = read('src/components/BookSellerLine.tsx');
+  assert.strictEqual(line.includes('if (model.hidden) return null;'), true);
+  const feed = read('src/components/BookSpendFeed.tsx');
+  const drawer = read('src/components/BookDetailDrawer.tsx');
+  const book = read('src/pages/Book.tsx');
+  assert.strictEqual(feed.includes('BookSellerLine'), true);
+  assert.strictEqual(drawer.includes('BookSellerLine'), true);
+  assert.strictEqual(book.includes('BookSellerLine'), true);
+  assert.strictEqual(book.includes('book.entries.map'), true);
 });

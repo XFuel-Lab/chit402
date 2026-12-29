@@ -51,6 +51,7 @@ import {
 import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
 import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
 import { fetchAcceptanceView } from '../lib/bookPhase2.mjs';
+import { bookReviewControlsEnabled } from '../lib/bookReviewSwitch.mjs';
 import { doubleChargeAlerts, rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
 import BookSellerLine from '../components/BookSellerLine';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
@@ -784,6 +785,16 @@ function PrincipalBook({ active }: { active: boolean }) {
     const agentId = Number(agentIdInput.trim());
     const session = sessionInput.trim();
     const key = `${agentId}:${session}`;
+    if (!bookReviewControlsEnabled()) {
+      if (gen !== acceptanceGen.current) return;
+      acceptanceKeyRef.current = '';
+      setAcceptanceView(null);
+      setReviewUnavailable(false);
+      setReviewLoading(false);
+      setReviewSettled(false);
+      setReviewError(null);
+      return;
+    }
     if (!liveReady || !Number.isInteger(agentId) || agentId < 1 || !session) {
       if (gen !== acceptanceGen.current) return;
       acceptanceKeyRef.current = '';
