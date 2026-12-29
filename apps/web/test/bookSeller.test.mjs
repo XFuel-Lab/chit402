@@ -257,6 +257,23 @@ test('a $0.002 chit402 hub row with a third-party payTo is not the house seller'
     route: { hub: 'chit402', model: 'receipt' },
     payment: { amount: '2000', payTo: PAYEE },
   })), true);
+  const laterHouseHost = {
+    payee: PAYEE,
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000', payTo: 'api.chit402.com' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(laterHouseHost)), true);
+  assert.deepStrictEqual(must(() => resolveSeller(laterHouseHost)), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    payee: PAYEE,
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000', payTo: 'https://api.chit402.com/v1/pay' },
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: PAYEE,
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000', payTo: 'api.chit402.com.' },
+  })), namedSeller('house', 'Chit402'));
 });
 
 test('a $0.002 foreign merchant is not treated as the house stamp seller', () => {

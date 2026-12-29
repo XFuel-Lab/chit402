@@ -203,7 +203,7 @@ export function isHouseStampFee(row) {
     if (!raw) continue;
     const payee = lower(raw);
     if (isPayeeAddress(raw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
-    if (!HOUSE_PAYEES.has(payee) && !isPayeeAddress(raw)) return false;
+    if (!isHouseLabel(raw) && !isPayeeAddress(raw)) return false;
   }
   const payeeRaw = firstText(payeeFieldsOf(row));
   const payee = lower(payeeRaw);
