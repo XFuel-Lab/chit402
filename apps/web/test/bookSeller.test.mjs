@@ -1990,22 +1990,34 @@ test('a host with a path and no scheme still resolves to that host', () => {
   })), namedSeller('domain', 'pay.shop.example'));
 });
 
-test('a domain-shaped payee is not treated as a payee name', () => {
+test('a domain-shaped payee shows that host and beats a house merchant name', () => {
   assert.deepStrictEqual(must(() => resolveSeller({
     payee: 'shop.example',
     payment: { amount: '40000' },
-  })), {
-    kind: 'unknown',
-    name: 'Unknown seller',
-    display: 'Unknown seller',
-    full: '',
-    copyValue: '',
-    isAddress: false,
-  });
+  })), namedSeller('domain', 'shop.example'));
   assert.strictEqual(must(() => sellerMatchKey({
     payee: 'shop.example',
     payment: { amount: '40000' },
-  })), '');
+  })), 'name:shop.example');
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    payee: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    payment: { amount: '40000', payTo: 'https://checkout.shop.example/pay' },
+  })), namedSeller('domain', 'checkout.shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    payee: 'api.chit402.com',
+    payment: { amount: '40000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Design shop',
+    payee: 'other.example',
+    payment: { amount: '40000' },
+  })), namedSeller('merchant', 'Design shop'));
 });
 
 test('formatCapUsd pads a short fractional dollar string to two places', () => {

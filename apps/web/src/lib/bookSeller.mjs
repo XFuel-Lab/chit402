@@ -238,6 +238,14 @@ function thirdPartyPayeeNameOf(row) {
   return '';
 }
 
+function thirdPartyPayeeHostOf(row) {
+  for (const value of payeeFieldsOf(row)) {
+    const host = domainOf(value);
+    if (host && !isHouseHost(host)) return host;
+  }
+  return '';
+}
+
 function houseSeller() {
   return {
     kind: 'house',
@@ -337,13 +345,15 @@ export function resolveSeller(row) {
     };
   }
   const domain = merchantDomainOf(row);
-  if (domain && !isHouseHost(domain)) {
+  const payeeHost = thirdPartyPayeeHostOf(row);
+  const thirdPartyHost = (domain && !isHouseHost(domain)) ? domain : payeeHost;
+  if (thirdPartyHost) {
     return {
       kind: 'domain',
-      name: domain,
-      display: domain,
-      full: domain,
-      copyValue: domain,
+      name: thirdPartyHost,
+      display: thirdPartyHost,
+      full: thirdPartyHost,
+      copyValue: thirdPartyHost,
       isAddress: false,
     };
   }
