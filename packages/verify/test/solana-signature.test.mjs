@@ -282,6 +282,10 @@ test('isSolanaSignature decodes base58 and requires 64 bytes', () => {
   for (const bad of [null, undefined, 12, {}, [], '', '0OIl', '5'.repeat(63)]) {
     assert.equal(isSolanaSignature(bad), false, String(bad));
   }
+  const started = Date.now();
+  assert.equal(isSolanaSignature('5'.repeat(200_000)), false);
+  assert.equal(isSolanaSignature('1'.repeat(200_000)), false);
+  assert.ok(Date.now() - started < 1000, 'a long input must fail without a full decode');
 });
 
 test('voucher payout_tx requires a 64-byte Solana signature', () => {
