@@ -986,7 +986,7 @@ test('house payee address and receipt model still resolve to the house seller', 
   assert.deepStrictEqual(must(() => resolveSeller({
     payee: PAYEE,
     payment: { amount: '40000', rail: 'base' },
-  })), addressSeller(PAYEE));
+  })), namedSeller('house', 'Chit402'));
 });
 
 test('boundary cases pin house stamp, caps, charges, and regex edges', () => {
@@ -1131,7 +1131,7 @@ test('trim and lowercase keep padded mixed-case addresses and names matching', (
   assert.deepStrictEqual(must(() => resolveSeller({
     payee: paddedPayee,
     payment: { amount: '40000', payTo: paddedPayee },
-  })), addressSeller(mixedPayee));
+  })), namedSeller('house', 'Chit402'));
   assert.deepStrictEqual(must(() => resolveSeller({
     payee: paddedNano,
     payment: { amount: '1', rail: 'nano' },
@@ -1144,11 +1144,11 @@ test('trim and lowercase keep padded mixed-case addresses and names matching', (
   assert.strictEqual(must(() => sellerMatchKey({ payee: 'Design Shop' })), 'name:design shop');
   assert.strictEqual(
     must(() => sellerMatchKey({ payee: paddedPayee })),
-    `addr:${PAYEE}`,
+    'name:chit402',
   );
   assert.strictEqual(
     must(() => sellerMatchKey({ payee: mixedPayee })),
-    `addr:${PAYEE}`,
+    'name:chit402',
   );
   const left = chargeRow({
     payee: '  Design Shop  ',
@@ -1661,7 +1661,7 @@ test('house domain labels stay house, and a parsed third-party host beats an unp
   assert.deepStrictEqual(must(() => resolveSeller({
     merchant_domain: 'api.chit402.com',
     payment: { amount: '40000' },
-  })), namedSeller('domain', 'api.chit402.com'));
+  })), namedSeller('house', 'Chit402'));
   assert.deepStrictEqual(must(() => resolveSeller({
     merchant_domain: 'shop.example',
     resource: 'not-a-domain',
@@ -2097,6 +2097,207 @@ test('a domain-shaped payee shows that host and beats a house merchant name', ()
     payee: 'other.example',
     payment: { amount: '40000' },
   })), namedSeller('merchant', 'Design shop'));
+});
+
+const SELLER_IDENTITY_FIELDS = [
+  ['merchant_name'],
+  ['merchant'],
+  ['seller_name'],
+  ['seller'],
+  ['payment', 'merchant_name'],
+  ['payment', 'merchant'],
+  ['merchant_domain'],
+  ['domain'],
+  ['endpoint_host'],
+  ['payment', 'domain'],
+  ['route', 'resource'],
+  ['resource'],
+  ['endpoint'],
+  ['payee'],
+  ['pay_to'],
+  ['payment', 'payee'],
+  ['payTo'],
+  ['payment', 'payTo'],
+  ['payment', 'pay_to'],
+];
+
+const HOUSE_IDENTITY_VALUES = {
+  name: 'Chit402',
+  address: PAYEE,
+  host: 'api.chit402.com',
+  url: 'https://api.chit402.com/v1/pay',
+};
+
+const THIRD_IDENTITY_VALUES = {
+  name: { value: 'Shop', display: 'Shop' },
+  address: { value: FOREIGN, display: shortenPayeeAddress(FOREIGN) },
+  host: { value: 'shop.example', display: 'shop.example' },
+  url: { value: 'https://checkout.shop.example/pay', display: 'checkout.shop.example' },
+};
+
+function setIdentityField(row, path, value) {
+  let cursor = row;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const key = path[i];
+    if (!cursor[key] || typeof cursor[key] !== 'object') cursor[key] = {};
+    cursor = cursor[key];
+  }
+  cursor[path[path.length - 1]] = value;
+}
+
+function identityRow(amount, hub) {
+  return {
+    route: { hub, model: 'receipt' },
+    payment: { amount },
+  };
+}
+
+function showsThirdParty(seller, third) {
+  if (seller.display === 'Chit402' || seller.display === 'Unknown seller') return false;
+  return seller.display === third.display
+    || seller.display === third.value
+    || seller.name === third.display
+    || seller.name === third.value
+    || seller.full === third.value;
+}
+
+test('a third-party identity wins over a house identity in every field pair and order', () => {
+  const forms = ['name', 'address', 'host', 'url'];
+  const failures = [];
+  for (const amount of ['2000', '40000']) {
+    for (let i = 0; i < SELLER_IDENTITY_FIELDS.length; i += 1) {
+      for (let j = 0; j < SELLER_IDENTITY_FIELDS.length; j += 1) {
+        if (i === j) continue;
+        for (const houseForm of forms) {
+          for (const thirdForm of forms) {
+            const third = THIRD_IDENTITY_VALUES[thirdForm];
+            const row = identityRow(amount, 'chit402');
+            setIdentityField(row, SELLER_IDENTITY_FIELDS[i], HOUSE_IDENTITY_VALUES[houseForm]);
+            setIdentityField(row, SELLER_IDENTITY_FIELDS[j], third.value);
+            const seller = must(() => resolveSeller(row));
+            if (!showsThirdParty(seller, third)) {
+              failures.push(`${amount} ${SELLER_IDENTITY_FIELDS[i].join('.')} = ${houseForm} / ${SELLER_IDENTITY_FIELDS[j].join('.')} = ${thirdForm} -> ${seller.display}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.deepStrictEqual(failures, []);
+});
+
+test('rows whose identity fields are all house values show Chit402 in every order', () => {
+  const forms = ['name', 'address', 'host', 'url'];
+  const failures = [];
+  for (const amount of ['2000', '40000']) {
+    for (const houseForm of forms) {
+      for (const reverse of [false, true]) {
+        const row = identityRow(amount, 'chit402');
+        const fields = reverse ? [...SELLER_IDENTITY_FIELDS].reverse() : SELLER_IDENTITY_FIELDS;
+        for (const path of fields) setIdentityField(row, path, HOUSE_IDENTITY_VALUES[houseForm]);
+        const seller = must(() => resolveSeller(row));
+        if (seller.display !== 'Chit402' || seller.kind !== 'house') {
+          failures.push(`${amount} all ${houseForm} reverse=${reverse} -> ${seller.kind} ${seller.display}`);
+        }
+      }
+    }
+    for (let shift = 0; shift < forms.length; shift += 1) {
+      const row = identityRow(amount, 'chit402');
+      SELLER_IDENTITY_FIELDS.forEach((path, index) => {
+        setIdentityField(row, path, HOUSE_IDENTITY_VALUES[forms[(index + shift) % forms.length]]);
+      });
+      const seller = must(() => resolveSeller(row));
+      if (seller.display !== 'Chit402' || seller.kind !== 'house') {
+        failures.push(`${amount} rotated house forms shift=${shift} -> ${seller.kind} ${seller.display}`);
+      }
+    }
+  }
+  assert.deepStrictEqual(failures, []);
+});
+
+test('smuggled path values name the parsed host on every house hub', () => {
+  const forms = [
+    '/\\evil.com',
+    '/\\\\evil.com',
+    '/\t/evil.com',
+    '/\n/evil.com',
+    '/\r/evil.com',
+  ];
+  for (const hub of ['chit402', 'xfuel', 'xfuel-lab']) {
+    for (const resource of forms) {
+      const row = {
+        route: { hub, model: 'receipt' },
+        resource,
+        payment: { amount: '2000' },
+      };
+      assert.strictEqual(must(() => isHouseStampFee(row)), false);
+      assert.deepStrictEqual(must(() => resolveSeller(row)), namedSeller('domain', 'evil.com'));
+    }
+  }
+});
+
+test('path-only handling stays on resource and endpoint fields', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: '/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: '/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt', resource: '/v1/chat/completions' },
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  for (const row of [
+    { merchant_domain: '/v1/chat/completions', route: { hub: 'chit402', model: 'receipt' }, payment: { amount: '2000' } },
+    { domain: '/v1/chat/completions', payment: { amount: '40000' } },
+    { endpoint_host: '/v1/chat/completions', payment: { amount: '40000' } },
+    { payment: { amount: '40000', domain: '/v1/chat/completions' } },
+  ]) {
+    const seller = must(() => resolveSeller(row));
+    assert.strictEqual(seller.display === 'Chit402', false);
+    assert.strictEqual(seller.kind, 'unknown');
+  }
+});
+
+test('a house identity always displays Chit402', () => {
+  for (const row of [
+    { merchant_domain: 'api.chit402.com', payment: { amount: '40000' } },
+    { payee: PAYEE, payment: { amount: '40000' } },
+    { hub: 'xfuel', payment: { amount: '40000' } },
+    { route: { hub: 'xfuel-lab' }, payment: { amount: '40000' } },
+    { merchant_name: 'XFuel', payment: { amount: '40000' } },
+    { payee: 'XFuel Lab', payment: { amount: '40000' } },
+  ]) {
+    const seller = must(() => resolveSeller(row));
+    assert.strictEqual(seller.display, 'Chit402');
+    assert.strictEqual(seller.kind, 'house');
+    assert.strictEqual(/xfuel/i.test(seller.display), false);
+  }
+});
+
+test('a top-level payTo is read like the other payee fields', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payTo: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    payee: PAYEE,
+    payTo: 'shop.example',
+    payment: { amount: '2000' },
+  })), false);
+});
+
+test('a path-shaped resource does not replace a readable payee name', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Shop',
+    resource: '/shop.example/x',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
 });
 
 test('formatCapUsd pads a short fractional dollar string to two places', () => {

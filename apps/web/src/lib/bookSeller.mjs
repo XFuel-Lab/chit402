@@ -57,18 +57,39 @@ export function shortenPayeeAddress(value) {
   return `${raw.slice(0, 6)}...${raw.slice(-4)}`;
 }
 
+const PATH_ONLY_BASE = 'https://path-only.invalid';
+
+function isCleanAsciiPath(raw) {
+  if (!raw.startsWith('/') || raw.startsWith('//')) return false;
+  if (raw.includes('\\')) return false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
+
 function isPathOnly(value) {
   const raw = text(value);
-  return raw.startsWith('/') && !raw.startsWith('//');
+  if (!isCleanAsciiPath(raw)) return false;
+  try {
+    return new URL(raw, PATH_ONLY_BASE).hostname === 'path-only.invalid';
+  } catch {
+    return false;
+  }
 }
 
 function hostFromUrl(value) {
   const raw = text(value);
   if (!raw || isPathOnly(raw)) return '';
   try {
-    const href = raw.startsWith('//') ? `https:${raw}` : (raw.includes('://') ? raw : `https://${raw}`);
-    const url = new URL(href);
-    return url.hostname || '';
+    let url;
+    if (raw.startsWith('//')) url = new URL(`https:${raw}`);
+    else if (raw.includes('://')) url = new URL(raw);
+    else if (raw.startsWith('/')) url = new URL(raw, PATH_ONLY_BASE);
+    else url = new URL(`https://${raw}`);
+    const host = url.hostname || '';
+    return host === 'path-only.invalid' ? '' : host;
   } catch {
     return '';
   }
@@ -108,6 +129,7 @@ function payeeFieldsOf(row) {
   return [
     row?.payee,
     row?.pay_to,
+    row?.payTo,
     paymentOf(row).payee,
     paymentOf(row).payTo,
     paymentOf(row).pay_to,
@@ -129,8 +151,8 @@ function isHouseLabel(value) {
   return Boolean(host && isHouseHost(host));
 }
 
-function thirdPartyLabelOf(row) {
-  const names = [
+function nameIdentityFieldsOf(row) {
+  return [
     row?.merchant_name,
     row?.merchant,
     row?.seller_name,
@@ -138,48 +160,116 @@ function thirdPartyLabelOf(row) {
     paymentOf(row).merchant_name,
     paymentOf(row).merchant,
   ];
-  for (const value of names) {
-    const raw = text(value);
-    if (!raw) continue;
-    if (isHouseLabel(raw)) continue;
-    return raw;
-  }
-  const endpoint = text(row?.endpoint);
-  if (endpoint && !isPathOnly(endpoint) && !isHouseLabel(endpoint)) return endpoint;
-  const domains = sellerDomainFieldsOf(row);
-  for (const value of domains) {
-    const raw = text(value);
-    if (!raw || isPathOnly(raw)) continue;
-    const host = domainOf(raw);
-    if (host) {
-      if (!isHouseHost(host)) return host;
-      continue;
-    }
-    if (isHouseLabel(raw) || isPayeeAddress(raw)) continue;
-    return raw;
-  }
-  return '';
 }
 
-function sellerDomainFieldsOf(row) {
-  return [
+function hubIdentityFieldsOf(row) {
+  return [routeOf(row).hub, row?.hub];
+}
+
+function isReadableIdentityName(value) {
+  const raw = text(value);
+  return /^[A-Z][A-Za-z0-9]*(?: [A-Za-z0-9]+)*$/.test(raw);
+}
+
+function classifyIdentityValue(value, role) {
+  const raw = text(value);
+  if (!raw) return { status: 'absent', raw: '' };
+  if (role === 'path' && isPathOnly(raw)) return { status: 'absent', raw: '' };
+  if (isHouseLabel(raw)) {
+    return {
+      status: 'house',
+      raw,
+      host: domainOf(raw),
+      address: isPayeeAddress(raw) ? raw : '',
+    };
+  }
+  const host = domainOf(raw);
+  if (host) return { status: 'third', form: 'host', raw, host };
+  if (isPayeeAddress(raw)) return { status: 'third', form: 'address', raw };
+  if ((role === 'host' || role === 'path') && !isReadableIdentityName(raw)) return { status: 'unparsed', raw };
+  return { status: 'third', form: 'name', raw };
+}
+
+function classifyHubValue(value) {
+  const raw = text(value);
+  if (!raw) return { status: 'absent', raw: '' };
+  if (HOUSE_HUBS.has(lower(raw)) || isHouseLabel(raw)) {
+    return { status: 'house', raw, host: domainOf(raw), address: '' };
+  }
+  const host = domainOf(raw);
+  if (host) return { status: 'third', form: 'host', raw, host };
+  return { status: 'absent', raw: '' };
+}
+
+function identityEntriesOf(row) {
+  const entries = [];
+  for (const value of nameIdentityFieldsOf(row)) {
+    entries.push({ role: 'name', ...classifyIdentityValue(value, 'name') });
+  }
+  for (const value of [
     row?.merchant_domain,
     row?.domain,
     row?.endpoint_host,
     paymentOf(row).domain,
-    routeOf(row).resource,
-    row?.resource,
-  ];
+  ]) {
+    entries.push({ role: 'host', ...classifyIdentityValue(value, 'host') });
+  }
+  for (const value of hubIdentityFieldsOf(row)) {
+    entries.push({ role: 'hub', ...classifyHubValue(value) });
+  }
+  for (const value of [row?.endpoint, routeOf(row).resource, row?.resource]) {
+    entries.push({ role: 'path', ...classifyIdentityValue(value, 'path') });
+  }
+  for (const value of payeeFieldsOf(row)) {
+    entries.push({ role: 'payee', ...classifyIdentityValue(value, 'payee') });
+  }
+  return entries.filter((entry) => entry.status !== 'absent');
 }
 
-function unparsedIdentityOf(row) {
-  for (const value of [...sellerDomainFieldsOf(row), row?.endpoint]) {
-    const raw = text(value);
-    if (!raw || isPathOnly(raw)) continue;
-    if (domainOf(raw) || isPayeeAddress(raw) || isHouseLabel(raw)) continue;
-    return raw;
+function thirdPartySellerOf(entries) {
+  const merchant = entries.find((entry) => entry.status === 'third' && entry.form === 'name' && entry.role === 'name');
+  if (merchant) {
+    return {
+      kind: 'merchant',
+      name: merchant.raw,
+      display: merchant.raw,
+      full: merchant.raw,
+      copyValue: merchant.raw,
+      isAddress: false,
+    };
   }
-  return '';
+  const host = entries.find((entry) => entry.status === 'third' && entry.form === 'host');
+  if (host) {
+    return {
+      kind: 'domain',
+      name: host.host,
+      display: host.host,
+      full: host.host,
+      copyValue: host.host,
+      isAddress: false,
+    };
+  }
+  const named = entries.find((entry) => entry.status === 'third' && entry.form === 'name');
+  if (named) {
+    return {
+      kind: 'name',
+      name: named.raw,
+      display: named.raw,
+      full: named.raw,
+      copyValue: named.raw,
+      isAddress: false,
+    };
+  }
+  const address = entries.find((entry) => entry.status === 'third' && entry.form === 'address');
+  if (!address) return null;
+  return {
+    kind: 'address',
+    name: address.raw,
+    display: shortenPayeeAddress(address.raw),
+    full: address.raw,
+    copyValue: address.raw,
+    isAddress: true,
+  };
 }
 
 export function isOpenRouterBroadcastRow(row) {
@@ -198,57 +288,15 @@ export function isHouseStampFee(row) {
   if (isOpenRouterBroadcastRow(row)) return false;
   const amount = text(paymentOf(row).amount ?? row.amount);
   if (amount !== HOUSE_STAMP_ATOMIC) return false;
-  for (const value of payeeFieldsOf(row)) {
-    const raw = text(value);
-    if (!raw) continue;
-    const payee = lower(raw);
-    if (isPayeeAddress(raw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
-    if (!isHouseLabel(raw) && !isPayeeAddress(raw)) return false;
-  }
+  const entries = identityEntriesOf(row);
+  if (entries.some((entry) => entry.status === 'third' || entry.status === 'unparsed')) return false;
   const payeeRaw = firstText(payeeFieldsOf(row));
-  const payee = lower(payeeRaw);
-  if (thirdPartyLabelOf(row)) return false;
-  if (isHouseLabel(payeeRaw)) return true;
+  if (payeeRaw && isHouseLabel(payeeRaw)) return true;
   const hub = lower(routeOf(row).hub || row.hub);
   const model = lower(routeOf(row).model || row.model);
-  if (HOUSE_HUBS.has(hub) && (!payee || isHouseLabel(payeeRaw))) return true;
-  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub)) && (!payee || isHouseLabel(payeeRaw))) return true;
+  if (HOUSE_HUBS.has(hub) && (!payeeRaw || isHouseLabel(payeeRaw))) return true;
+  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub)) && (!payeeRaw || isHouseLabel(payeeRaw))) return true;
   return false;
-}
-
-function merchantNameOf(row, allowHouse = false) {
-  const names = [
-    row?.merchant_name,
-    row?.merchant,
-    row?.seller_name,
-    row?.seller,
-    paymentOf(row).merchant_name,
-    paymentOf(row).merchant,
-  ];
-  for (const value of names) {
-    const raw = text(value);
-    if (!raw || isPayeeAddress(raw)) continue;
-    if (!allowHouse && isHouseLabel(raw)) continue;
-    return raw;
-  }
-  return '';
-}
-
-function thirdPartyPayeeNameOf(row) {
-  for (const value of payeeFieldsOf(row)) {
-    const raw = text(value);
-    if (!raw || isPayeeAddress(raw) || domainOf(raw) || isHouseLabel(raw)) continue;
-    return raw;
-  }
-  return '';
-}
-
-function thirdPartyPayeeHostOf(row) {
-  for (const value of payeeFieldsOf(row)) {
-    const host = domainOf(value);
-    if (host && !isHouseHost(host)) return host;
-  }
-  return '';
 }
 
 function houseSeller() {
@@ -262,57 +310,11 @@ function houseSeller() {
   };
 }
 
-function merchantDomainOf(row) {
-  const values = [
-    row?.merchant_domain,
-    row?.domain,
-    row?.endpoint_host,
-    paymentOf(row).domain,
-    routeOf(row).hub,
-    row?.hub,
-    row?.endpoint,
-    routeOf(row).resource,
-    row?.resource,
-  ];
-  let house = '';
-  for (const value of values) {
-    const host = domainOf(value);
-    if (!host) continue;
-    if (isHouseHost(host)) {
-      if (!house) house = host;
-      continue;
-    }
-    return host;
-  }
-  return house;
-}
-
-function payeeAddressOf(row) {
-  const candidates = [...payeeFieldsOf(row), row?.endpoint];
-  let house = '';
-  for (const value of candidates) {
-    if (!isPayeeAddress(value)) continue;
-    const raw = text(value);
-    if (lower(raw) !== HOUSE_PAYEE_ADDRESS) return raw;
-    if (!house) house = raw;
-  }
-  return house;
-}
-
-function namedPayeeOf(row) {
-  for (const value of payeeFieldsOf(row)) {
-    const raw = text(value);
-    if (!raw) continue;
-    if (isPayeeAddress(raw)) continue;
-    if (domainOf(raw)) continue;
-    return raw;
-  }
-  if (payeeAddressOf(row)) return '';
+function namedHubOf(row) {
   for (const value of [routeOf(row).hub, row?.hub]) {
     const raw = text(value);
     if (!raw) continue;
-    if (isPayeeAddress(raw)) continue;
-    if (domainOf(raw)) continue;
+    if (isPayeeAddress(raw) || domainOf(raw) || HOUSE_HUBS.has(lower(raw)) || isHouseLabel(raw)) continue;
     return raw;
   }
   return '';
@@ -342,83 +344,20 @@ export function resolveSeller(row) {
       isAddress: false,
     };
   }
-  const merchant = merchantNameOf(row);
-  if (merchant && !isPayeeAddress(merchant)) {
-    return {
-      kind: 'merchant',
-      name: merchant,
-      display: merchant,
-      full: merchant,
-      copyValue: merchant,
-      isAddress: false,
-    };
-  }
-  const domain = merchantDomainOf(row);
-  const payeeHost = thirdPartyPayeeHostOf(row);
-  const thirdPartyHost = (domain && !isHouseHost(domain)) ? domain : payeeHost;
-  if (thirdPartyHost) {
-    return {
-      kind: 'domain',
-      name: thirdPartyHost,
-      display: thirdPartyHost,
-      full: thirdPartyHost,
-      copyValue: thirdPartyHost,
-      isAddress: false,
-    };
-  }
-  const payeeName = thirdPartyPayeeNameOf(row);
-  if (payeeName) {
+  const entries = identityEntriesOf(row);
+  const third = thirdPartySellerOf(entries);
+  if (third) return third;
+  if (entries.some((entry) => entry.status === 'unparsed')) return unknownSeller();
+  if (entries.some((entry) => entry.status === 'house')) return houseSeller();
+  const hub = namedHubOf(row);
+  if (hub) {
     return {
       kind: 'name',
-      name: payeeName,
-      display: payeeName,
-      full: payeeName,
-      copyValue: payeeName,
+      name: hub,
+      display: hub,
+      full: hub,
+      copyValue: hub,
       isAddress: false,
-    };
-  }
-  const address = payeeAddressOf(row);
-  if (address && lower(address) !== HOUSE_PAYEE_ADDRESS) {
-    return {
-      kind: 'address',
-      name: address,
-      display: shortenPayeeAddress(address),
-      full: address,
-      copyValue: address,
-      isAddress: true,
-    };
-  }
-  if (unparsedIdentityOf(row)) return unknownSeller();
-  if (merchantNameOf(row, true)) return houseSeller();
-  if (domain) {
-    return {
-      kind: 'domain',
-      name: domain,
-      display: domain,
-      full: domain,
-      copyValue: domain,
-      isAddress: false,
-    };
-  }
-  const named = namedPayeeOf(row);
-  if (named) {
-    return {
-      kind: 'name',
-      name: named,
-      display: named,
-      full: named,
-      copyValue: named,
-      isAddress: false,
-    };
-  }
-  if (address) {
-    return {
-      kind: 'address',
-      name: address,
-      display: shortenPayeeAddress(address),
-      full: address,
-      copyValue: address,
-      isAddress: true,
     };
   }
   return unknownSeller();

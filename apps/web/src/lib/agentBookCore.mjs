@@ -141,7 +141,7 @@ export function entriesInWindow(entries, from, to) {
 
 /** Distinct payee: explicit counterparty, otherwise hub / endpoint host. */
 export function payeeOfRow(row) {
-  const explicit = row?.payee || row?.pay_to || row?.endpoint
+  const explicit = row?.payee || row?.pay_to || row?.payTo || row?.endpoint
     || row?.payment?.payTo || row?.payment?.pay_to;
   if (explicit != null && String(explicit).trim()) return String(explicit).trim().toLowerCase();
   const hub = row?.hub || row?.route?.hub;
