@@ -134,8 +134,20 @@ function thirdPartyLabelOf(row) {
     return raw;
   }
   const endpoint = text(row?.endpoint);
-  if (!endpoint || isHouseLabel(endpoint)) return '';
-  return endpoint;
+  if (endpoint && !isHouseLabel(endpoint)) return endpoint;
+  const domains = [
+    row?.merchant_domain,
+    row?.domain,
+    row?.endpoint_host,
+    paymentOf(row).domain,
+    routeOf(row).resource,
+    row?.resource,
+  ];
+  for (const value of domains) {
+    const host = domainOf(value);
+    if (host && !isHouseHost(host)) return host;
+  }
+  return '';
 }
 
 export function isOpenRouterBroadcastRow(row) {

@@ -1452,6 +1452,48 @@ test('a chit402 hub $0.002 row naming a third party in merchant, seller, or endp
   })), true);
 });
 
+test('a chit402 hub $0.002 row naming a third party only in a domain field is not Chit402', () => {
+  const stamp = (extra) => {
+    const { route, payment, ...rest } = extra;
+    return {
+      route: { hub: 'chit402', model: 'receipt', ...(route || {}) },
+      payment: { amount: '2000', ...(payment || {}) },
+      ...rest,
+    };
+  };
+  const cases = [
+    [{ merchant_domain: 'Shop.Example' }, 'shop.example'],
+    [{ domain: '  pay.shop.example  ' }, 'pay.shop.example'],
+    [{ endpoint_host: 'API.shop.example' }, 'api.shop.example'],
+    [{ payment: { domain: 'checkout.shop.example' } }, 'checkout.shop.example'],
+    [{ route: { resource: 'https://pay.shop.example/v1' } }, 'pay.shop.example'],
+    [{ resource: 'https://tools.example.com/run' }, 'tools.example.com'],
+  ];
+  for (const [extra, host] of cases) {
+    const row = stamp(extra);
+    assert.strictEqual(must(() => isHouseStampFee(row)), false);
+    assert.deepStrictEqual(must(() => resolveSeller(row)), namedSeller('domain', host));
+  }
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ merchant_domain: 'api.chit402.com' }))), true);
+  assert.deepStrictEqual(
+    must(() => resolveSeller(stamp({ merchant_domain: 'api.chit402.com' }))),
+    namedSeller('house', 'Chit402'),
+  );
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ domain: 'chit402.com' }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ endpoint_host: 'www.chit402.com' }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ payment: { domain: 'pay.chit402.com' } }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({
+    route: { resource: 'https://api.chit402.com/v1/pay' },
+  }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ resource: 'https://chit402.com/pay' }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ merchant_domain: '' , domain: 'shop.example' }))), false);
+  assert.deepStrictEqual(
+    must(() => resolveSeller(stamp({ merchant_domain: '', domain: 'shop.example' }))),
+    namedSeller('domain', 'shop.example'),
+  );
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ resource: 'not-a-domain' }))), true);
+});
+
 test('empty-string fields fall through to the next alias', () => {
   assert.strictEqual(must(() => isOpenRouterBroadcastRow({
     kind: '',
