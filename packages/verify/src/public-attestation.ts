@@ -18,6 +18,7 @@ import { jcsCanonicalize } from './jcs.js';
 import { isCanonicalCompactEs256, jwkThumbprint, isEs256PublicJwk, PUBLIC_RECEIPT_TYP, type Es256Jwk } from './jws.js';
 import { epochHistoryKeyAllowed, type IssuerHistoryDocument } from './issuer-history.js';
 import { USDC_ADDRESSES } from './base-payer.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 export { PUBLIC_RECEIPT_TYP };
 export const PUBLIC_RECEIPT_TAG = 'chit402.public_receipt.v1';
@@ -78,7 +79,10 @@ const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const AMOUNT = /^[1-9][0-9]{0,77}$/;
 const HEX32 = /^[0-9a-f]{64}$/;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const SOLANA_REF = /^solana:[1-9A-HJ-NP-Za-km-z]{64,88}$/;
+
+function isSolanaPublicRef(ref: string): boolean {
+  return ref.startsWith('solana:') && isSolanaSignature(ref.slice('solana:'.length));
+}
 
 function plainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -116,7 +120,7 @@ export function checkPublicReceiptClaims(claims: unknown): { ok: boolean; detail
   const payment = claims.payment;
   if (!plainObject(payment) || !exactKeys(payment, PUBLIC_RECEIPT_PAYMENT_KEYS)) return { ok: false, detail: 'payment keys' };
   if (payment.rail !== 'usdc') return { ok: false, detail: 'payment.rail' };
-  if (typeof payment.ref === 'string' && SOLANA_REF.test(payment.ref)) {
+  if (typeof payment.ref === 'string' && isSolanaPublicRef(payment.ref)) {
     // Shape only. The payment check reads the finalized Solana transaction.
     if (typeof payment.asset !== 'string' || !BASE58.test(payment.asset)) return { ok: false, detail: 'payment.asset' };
     if (typeof payment.payee !== 'string' || !BASE58.test(payment.payee)) return { ok: false, detail: 'payment.payee' };

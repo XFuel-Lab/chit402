@@ -26,6 +26,7 @@ import {
   type PublicReceiptClaims,
 } from './public-attestation.js';
 import { hasLoneSurrogate, prepareExternalText } from './v13/json-keys.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 const ROW_SCHEMA = 'x402.identity_row.v1';
 const POLICY_SCHEMA = 'chit402.identity_policy.v1';
@@ -465,7 +466,7 @@ function paymentFromClaims(claims: Record<string, unknown>, payer: string | null
     txRef = evmHash(split.tx.startsWith('0x') || split.tx.startsWith('0X') ? split.tx : `0x${split.tx}`);
     asset = rawAsset ? evmAddr(rawAsset) : null;
   } else if (split && split.solana) {
-    txRef = solanaWord(split.tx, 64, 88) ? split.tx : null;
+    txRef = isSolanaSignature(split.tx) ? split.tx : null;
     asset = rawAsset && solanaWord(rawAsset, 32, 44) ? rawAsset : null;
   }
   let payerNorm: string | null = null;
@@ -762,7 +763,7 @@ function readPosition(value: unknown): boolean {
     return sameKeys(value, ['form', 'cluster', 'slot', 'signature', 'block_hash', 'tx_index', 'instruction_index'])
       && typeof value.cluster === 'string' && value.cluster.startsWith('solana:')
       && safeInt(value.slot)
-      && typeof value.signature === 'string' && solanaWord(value.signature, 64, 88)
+      && typeof value.signature === 'string' && isSolanaSignature(value.signature)
       && typeof value.block_hash === 'string' && solanaWord(value.block_hash, 32, 44)
       && (value.tx_index === null || safeInt(value.tx_index))
       && (value.instruction_index === null || safeInt(value.instruction_index));
