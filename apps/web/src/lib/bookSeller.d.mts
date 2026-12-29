@@ -52,6 +52,15 @@ export function capVsFinalLine(
   options?: { publicPage?: boolean },
 ): string;
 export function publicReceiptOmitsPrivateMoney(markup: unknown): boolean;
-export function doubleChargeIds(rows: unknown, windowMs?: number): Set<string>;
+export function serializeBookMoneyView(
+  row: unknown,
+  caps?: BookCapContext | null,
+  options?: { publicPage?: boolean },
+): string;
+export function doubleChargeIds(
+  rows: unknown,
+  windowMs?: number,
+  options?: { maxSteps?: number; clock?: (row: unknown) => number },
+): Set<string>;
 export function rowHasDoubleChargeFlag(row: unknown, rows: unknown, windowMs?: number): boolean;
 export function doubleChargeAlerts(rows: unknown, windowMs?: number): string[];

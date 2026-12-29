@@ -9,7 +9,7 @@ import {
   spendStatusLabel,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
-import { linkedRefundInfo } from '../lib/bookPhase2.mjs';
+import { linkedRefundInfo, PACK_UNAVAILABLE } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
 import BookSellerLine from './BookSellerLine';
@@ -87,7 +87,7 @@ export default function BookSpendFeed({
       if (gen !== actionGen.current) return;
       setPackMessage(packed.ok ? 'Dispute pack downloaded.' : packed.message);
     } catch {
-      if (gen === actionGen.current) setPackMessage('Dispute pack unavailable.');
+      if (gen === actionGen.current) setPackMessage(PACK_UNAVAILABLE);
     } finally {
       if (gen === actionGen.current) setPackBusyId(null);
     }

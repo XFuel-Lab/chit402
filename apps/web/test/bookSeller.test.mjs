@@ -29,6 +29,7 @@ import {
   rowHasDoubleChargeFlag,
   sellerLineModel,
   sellerMatchKey,
+  serializeBookMoneyView,
   shortenPayeeAddress,
 } from '../src/lib/bookSeller.mjs';
 import { liveEntriesToTreasuryRows } from '../src/lib/sampleTreasury.mjs';
@@ -846,6 +847,8 @@ test('book UI shows seller, refund owner, reused dispute pack download, and no e
   assert.strictEqual(feed.includes('Download Dispute Pack'), true);
   assert.strictEqual(feed.includes('downloadDisputePackForReceipt'), true);
   assert.strictEqual(feed.includes('actionGen'), true);
+  assert.strictEqual(feed.includes('PACK_UNAVAILABLE'), true);
+  assert.strictEqual(feed.includes('Dispute pack unavailable.'), false);
   assert.strictEqual(drawer.includes('BookSellerLine'), true);
   assert.strictEqual(drawer.includes('downloadDisputePackForReceipt'), true);
   assert.strictEqual(drawer.includes('Download Dispute Pack'), true);
@@ -1030,4 +1033,579 @@ test('unknown seller still names the refund owner without inventing a merchant',
   });
   assert.strictEqual(must(() => refundOwnerLine({ payment: { amount: '1000' } })), REFUND_THROUGH_SELLER);
   assert.strictEqual(must(() => resolveSeller(null).display), 'Unknown seller');
+});
+
+test('trim and lowercase keep padded mixed-case addresses and names matching', () => {
+  const paddedPayee = `  0x${PAYEE.slice(2).toUpperCase()}  `;
+  const mixedPayee = `0x${PAYEE.slice(2).toUpperCase()}`;
+  const paddedNano = `  ${NANO.toUpperCase()}  `;
+  const paddedName = '  Design Shop  ';
+  assert.strictEqual(must(() => isPayeeAddress(paddedPayee)), true);
+  assert.strictEqual(must(() => isPayeeAddress(mixedPayee)), true);
+  assert.strictEqual(must(() => isPayeeAddress(paddedNano)), true);
+  assert.strictEqual(must(() => isPayeeAddress(` ${NANO} `)), true);
+  assert.strictEqual(must(() => isPayeeAddress(NANO.toUpperCase())), true);
+  assert.strictEqual(must(() => isHouseStampFee(stampRow({
+    payee: paddedPayee,
+    payment: { amount: '  2000  ', payTo: paddedPayee },
+  }))), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: paddedPayee,
+    payment: { amount: '40000', payTo: paddedPayee },
+  })), addressSeller(mixedPayee));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: paddedNano,
+    payment: { amount: '1', rail: 'nano' },
+  })), addressSeller(NANO.toUpperCase()));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: paddedName,
+    payment: { amount: '40000' },
+  })), namedSeller('merchant', 'Design Shop'));
+  assert.strictEqual(must(() => sellerMatchKey({ payee: paddedName })), 'name:design shop');
+  assert.strictEqual(must(() => sellerMatchKey({ payee: 'Design Shop' })), 'name:design shop');
+  assert.strictEqual(
+    must(() => sellerMatchKey({ payee: paddedPayee })),
+    `addr:${PAYEE}`,
+  );
+  assert.strictEqual(
+    must(() => sellerMatchKey({ payee: mixedPayee })),
+    `addr:${PAYEE}`,
+  );
+  const left = chargeRow({
+    payee: '  Design Shop  ',
+    intent_id: '  Intent-9  ',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const right = chargeRow({
+    task_id: 'b',
+    payee: 'design shop',
+    intent_id: 'intent-9',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), ['a', 'b']);
+});
+
+test('empty-string amounts stay distinct from undefined and zero', () => {
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    amount: '2000',
+    payment: { amount: '' },
+  })), false);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    amount: '2000',
+    payment: {},
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    amount: '2000',
+    payment: { amount: undefined },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '0' },
+  })), false);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000' },
+  })), true);
+
+  assert.strictEqual(
+    must(() => capVsFinalLine({ amount: '40000', payment: { amount: '' } }, { dailyCapAtomic: '5000000' })),
+    '',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ amount: '40000', payment: {} }, { dailyCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ amount: '40000', payment: { amount: undefined } }, { dailyCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '0' } }, { dailyCapAtomic: '5000000' })),
+    'Final total: $0.00 (within your $5.00 daily cap)',
+  );
+
+  const collected = chargeRow({ task_id: 'paid', collected_at: '2026-12-28T12:00:20.000Z' });
+  const emptyPay = chargeRow({
+    task_id: 'empty-pay',
+    amount: '40000',
+    payment: { amount: '' },
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([emptyPay, collected]))), []);
+  const missingPay = chargeRow({
+    task_id: 'missing-pay',
+    amount: '40000',
+    payment: {},
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([missingPay, collected]))), ['missing-pay', 'paid']);
+  const zeroPay = chargeRow({
+    task_id: 'zero-pay',
+    amount: '40000',
+    payment: { amount: '0' },
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([zeroPay, collected]))), []);
+  const emptyMatchA = chargeRow({
+    task_id: 'ea',
+    amount: '40000',
+    payment: { amount: '' },
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const emptyMatchB = chargeRow({
+    task_id: 'eb',
+    amount: '40000',
+    payment: { amount: '' },
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([emptyMatchA, emptyMatchB]))), []);
+});
+
+test('agent cap and book cap branches stay distinct and fall through when empty', () => {
+  const row = { payment: { amount: '40000' }, agent_id: 'agent-c' };
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { agentCaps: { 'agent-c': '40000000' }, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { agentCaps: { 'agent-c': '' }, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { agentCaps: { 'agent-c': '   ' }, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { agentCaps: { 'agent-other': '40000000' }, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000' } }, { agentCaps: { 'agent-c': '40000000' }, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { bookCapAtomic: '', cap: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { bookCapAtomic: '   ', spendCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, cap_atomic: '7000000' }, { bookCapAtomic: '' })),
+    'Final total: $0.04 (within your $7.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000' }, spend_cap: '8000000' }, {})),
+    'Final total: $0.04 (within your $8.00 cap)',
+  );
+});
+
+test('one-atomic-unit cap boundaries distinguish at cap, cap minus one, and cap plus one', () => {
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' }, max_amount: '1' })),
+    'Final total: $0.000001 (authorized up to $0.000001)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2' }, max_amount: '1' })),
+    'Final total: $0.000002 (above the $0.000001 authorized max)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' }, max_amount: '2' })),
+    'Final total: $0.000001 (authorized up to $0.000002)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { dailyCapAtomic: '1' })),
+    'Final total: $0.000001 (within your $0.000001 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2' } }, { dailyCapAtomic: '1' })),
+    'Final total: $0.000002 (above your $0.000001 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { dailyCapAtomic: '2' })),
+    'Final total: $0.000001 (within your $0.000002 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { hourlyCapAtomic: '1' })),
+    'Final total: $0.000001 (within your $0.000001 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2' } }, { hourlyCapAtomic: '1' })),
+    'Final total: $0.000002 (above your $0.000001 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { hourlyCapAtomic: '2' })),
+    'Final total: $0.000001 (within your $0.000002 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { bookCapAtomic: '1' })),
+    'Final total: $0.000001 (within your $0.000001 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2' } }, { bookCapAtomic: '1' })),
+    'Final total: $0.000002 (above your $0.000001 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' } }, { bookCapAtomic: '2' })),
+    'Final total: $0.000001 (within your $0.000002 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '1' }, max_amount: '0' }, { dailyCapAtomic: '1' })),
+    'Final total: $0.000001 (within your $0.000001 daily cap)',
+  );
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '1' } }, { dailyCapAtomic: '0' })), '');
+});
+
+test('delegated pairs need both the parent field and the matching task id', () => {
+  const parent = chargeRow({ task_id: 'parent', collected_at: '2026-12-28T12:00:00.000Z' });
+  const childRef = chargeRow({
+    task_id: 'child-ref',
+    parent_ref: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  const childTask = chargeRow({
+    task_id: 'child-task',
+    parent_task_id: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, childRef]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, childTask]))), []);
+  const onlyParentField = chargeRow({
+    task_id: 'only-parent',
+    parent_ref: 'someone-else',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, onlyParentField]))), ['only-parent', 'parent']);
+  const blankParent = chargeRow({
+    task_id: 'blank-parent',
+    parent_ref: '   ',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, blankParent]))), ['blank-parent', 'parent']);
+  const noTaskParent = chargeRow({
+    task_id: '',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const childOfBlank = chargeRow({
+    task_id: 'child-blank',
+    parent_ref: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([noTaskParent, childOfBlank]))), []);
+  const parentAsChild = chargeRow({
+    task_id: 'parent',
+    parent_ref: 'child-ref',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parentAsChild, childRef]))), []);
+});
+
+test('public page serialization omits caps, remaining budget, and dispute text', () => {
+  const row = {
+    payment: { amount: '40000' },
+    max_amount: '100000',
+    payee: 'Design shop',
+  };
+  const caps = { dailyCapAtomic: '5000000' };
+  const publicView = must(() => serializeBookMoneyView(row, caps, { publicPage: true }));
+  const privateView = must(() => serializeBookMoneyView(row, caps, { publicPage: false }));
+  assert.strictEqual(must(() => capVsFinalLine(row, caps, { publicPage: true })), '');
+  assert.strictEqual(publicView.includes('Final total:'), false);
+  assert.strictEqual(publicView.includes('authorized up to'), false);
+  assert.strictEqual(publicView.includes('daily cap'), false);
+  assert.strictEqual(publicView.includes('hourly cap'), false);
+  assert.strictEqual(/remaining budget/i.test(publicView), false);
+  assert.strictEqual(/dispute state/i.test(publicView), false);
+  assert.strictEqual(/\bpi_[A-Za-z0-9]+/.test(publicView), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney(publicView)), true);
+  assert.strictEqual(privateView.includes('Final total: $0.04 (authorized up to $0.10)'), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney(privateView)), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Final total: $0.04')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('final total: $0.04')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('authorized up to $0.10')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('AUTHORIZED UP TO $0.10')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('within your $5.00 daily cap')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('WITHIN YOUR $5.00 DAILY CAP')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('within your $2.00 hourly cap')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('WITHIN YOUR $2.00 HOURLY CAP')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('remaining budget')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Remaining Budget')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('pi_3NabcXYZ')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('xxpi_3NabcXYZ')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('pi_')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('PI_3NabcXYZ')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('dispute state')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Dispute State')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Seller Chit402')), true);
+});
+
+test('double-charge scan stays bounded and can take an injected clock', () => {
+  const left = chargeRow({
+    collected_at: '',
+    intent_id: 'intent-9',
+  });
+  const right = chargeRow({
+    task_id: 'b',
+    collected_at: '',
+    intent_id: 'intent-9',
+  });
+  const clock = (row) => (row.task_id === 'a' ? 1_000 : 1_020);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), []);
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds([left, right], 90_000, { clock }))),
+    ['a', 'b'],
+  );
+  const timed = chargeRow({ collected_at: '2026-12-28T12:00:00.000Z' });
+  const timedB = chargeRow({ task_id: 'b', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds([timed, timedB], 90_000, { maxSteps: 8 }))),
+    ['a', 'b'],
+  );
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds([timed, timedB], 90_000, { maxSteps: 1 }))),
+    [],
+  );
+  const started = Date.now();
+  const ids = must(() => doubleChargeIds([timed, timedB]));
+  assert.deepStrictEqual(idsOf(ids), ['a', 'b']);
+  assert.strictEqual(Date.now() - started < 1000, true);
+});
+
+test('a chit402 hub $0.002 row naming a third party in merchant, seller, or endpoint is not Chit402', () => {
+  const merchant = {
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_name: 'Design shop',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(merchant)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(merchant)), namedSeller('merchant', 'Design shop'));
+
+  const sellerName = {
+    route: { hub: 'chit402', model: 'receipt' },
+    seller_name: 'Print shop',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(sellerName)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(sellerName)), namedSeller('merchant', 'Print shop'));
+
+  const endpointHost = {
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: 'https://api.shop.example/pay',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(endpointHost)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(endpointHost)), namedSeller('domain', 'api.shop.example'));
+
+  const endpointPayee = {
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: FOREIGN,
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(endpointPayee)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(endpointPayee)), addressSeller(FOREIGN));
+
+  const houseMerchant = {
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_name: 'Chit402',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(houseMerchant)), true);
+  assert.deepStrictEqual(must(() => resolveSeller(houseMerchant)), namedSeller('house', 'Chit402'));
+
+  const houseEndpoint = {
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: 'https://api.chit402.com/v1/pay',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(houseEndpoint)), true);
+  assert.deepStrictEqual(must(() => resolveSeller(houseEndpoint)), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_name: 'XFuel',
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_name: PAYEE,
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    payee: 'XFuel Lab',
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    payee: 'XFuel Lab / Chit402',
+    payment: { amount: '2000' },
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'XFuel Lab',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    endpoint: 'https://chit402.com/pay',
+    payment: { amount: '2000' },
+    route: { model: 'receipt' },
+  })), true);
+});
+
+test('empty-string fields fall through to the next alias', () => {
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({
+    kind: '',
+    job_kind: 'openrouter_broadcast',
+  })), true);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({
+    kind: 'openrouter_broadcast',
+    job_kind: '',
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: '',
+    domain: 'pay.shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: '' },
+    hub: 'local-hub',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'local-hub'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: '',
+    resource: 'https://tools.example.com/run',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'tools.example.com'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: '',
+    route: { resource: 'https://pay.example.com/v1' },
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.example.com'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: '', model: '' },
+    hub: 'chit402',
+    model: 'receipt',
+    payment: { amount: '2000' },
+  })), true);
+  const parent = chargeRow({ task_id: 'parent', collected_at: '2026-12-28T12:00:00.000Z' });
+  const child = chargeRow({
+    task_id: 'child',
+    parent_ref: '',
+    parent_task_id: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, child]))), []);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney(undefined)), true);
+});
+
+test('zero caps fall through to the next cap, and policy objects may omit nested limits', () => {
+  const row = { payment: { amount: '40000' } };
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, max_amount: '0' }, { dailyCapAtomic: '0', hourlyCapAtomic: '2000000' })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { dailyCapAtomic: '0', hourlyCapAtomic: '2000000' })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { dailyCapAtomic: '0', hourlyCapAtomic: '0', bookCapAtomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: { daily_cap: { limit: '5000000' } } })),
+    'Final total: $0.04 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: {} })),
+    '',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: { daily_cap: {} } })),
+    '',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: { hourly_cap: {} }, bookCapAtomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { hourlyCapAtomic: '0', bookCapAtomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: { hourly_cap: { limit: '2000000' } } })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+});
+
+test('delegated mismatch is detected when the child row is scanned first', () => {
+  const parent = chargeRow({ task_id: 'parent', collected_at: '2026-12-28T12:00:20.000Z' });
+  const unrelated = chargeRow({
+    task_id: 'other',
+    parent_ref: 'someone-else',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([unrelated, parent]))), ['other', 'parent']);
+  const onlyRightParent = chargeRow({
+    task_id: 'parent-2',
+    parent_task_id: 'someone-else',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  const left = chargeRow({ task_id: 'left-2', collected_at: '2026-12-28T12:00:00.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, onlyRightParent]))), ['left-2', 'parent-2']);
+});
+
+test('address and domain regexes stay case-sensitive where the alphabet requires it', () => {
+  const withEll = 'So11111111111111111111111111111l';
+  assert.strictEqual(withEll.length, 32);
+  assert.strictEqual(must(() => isPayeeAddress(withEll)), false);
+  const withOh = 'So11111111111111111111111111111O';
+  assert.strictEqual(must(() => isPayeeAddress(withOh)), false);
+  const nanoUpper = NANO.toUpperCase();
+  assert.strictEqual(must(() => isPayeeAddress(nanoUpper)), true);
+  assert.strictEqual(must(() => isPayeeAddress(`0x${'A1b2C3d4E5f6789012345678901234567890abcd'}`)), true);
+  assert.strictEqual(must(() => isPayeeAddress(`0X${'A1b2C3d4E5f6789012345678901234567890abcd'}`)), false);
+  const fake0x = `0x${'A'.repeat(38)}`;
+  assert.strictEqual(fake0x.length, 40);
+  assert.strictEqual(must(() => isPayeeAddress(fake0x)), false);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'Shop.Example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.strictEqual(must(() => formatCapUsd('1000000')), '$1.00');
+  assert.strictEqual(must(() => formatCapUsd('1100000')), '$1.10');
+  assert.strictEqual(must(() => formatCapUsd('1010000')), '$1.01');
+});
+
+test('double-charge default step bound still reaches a late matching pair', () => {
+  const rows = [];
+  for (let i = 0; i < 8; i += 1) {
+    rows.push(chargeRow({
+      task_id: `skip-${i}`,
+      payee: `Shop ${i}`,
+      intent_id: `intent-${i}`,
+      collected_at: '2026-12-28T12:00:00.000Z',
+    }));
+  }
+  rows.push(chargeRow({ task_id: 'late-a', collected_at: '2026-12-28T12:00:10.000Z' }));
+  rows.push(chargeRow({ task_id: 'late-b', collected_at: '2026-12-28T12:00:20.000Z' }));
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds(rows))), ['late-a', 'late-b']);
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds(rows, 90_000, { maxSteps: 0 }))),
+    ['late-a', 'late-b'],
+  );
+  const pairA = chargeRow({ task_id: 'pair-a', collected_at: '2026-12-28T12:00:00.000Z' });
+  const pairB = chargeRow({ task_id: 'pair-b', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds([pairA, pairB], 90_000, { maxSteps: 2 }))),
+    ['pair-a', 'pair-b'],
+  );
+  const view = must(() => serializeBookMoneyView(
+    { payee: 'Design shop', payment: { amount: '40000' }, max_amount: '100000' },
+    null,
+    { publicPage: false },
+  ));
+  assert.strictEqual(view.includes('\n'), true);
+  assert.strictEqual(view.split('\n').length, 4);
 });

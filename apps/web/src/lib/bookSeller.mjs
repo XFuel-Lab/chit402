@@ -103,6 +103,41 @@ function payeeFieldsOf(row) {
   ];
 }
 
+function isHouseHost(host) {
+  const raw = lower(host);
+  return raw === 'chit402.com' || raw.endsWith('.chit402.com');
+}
+
+function isHouseLabel(value) {
+  const raw = text(value);
+  if (!raw) return false;
+  const key = lower(raw);
+  if (HOUSE_PAYEES.has(key) || key === lower(HOUSE_SELLER_NAME)) return true;
+  if (isPayeeAddress(raw) && key === HOUSE_PAYEE_ADDRESS) return true;
+  const host = domainOf(raw);
+  return Boolean(host && isHouseHost(host));
+}
+
+function thirdPartyLabelOf(row) {
+  const names = [
+    row?.merchant_name,
+    row?.merchant,
+    row?.seller_name,
+    row?.seller,
+    paymentOf(row).merchant_name,
+    paymentOf(row).merchant,
+  ];
+  for (const value of names) {
+    const raw = text(value);
+    if (!raw) continue;
+    if (isHouseLabel(raw)) continue;
+    return raw;
+  }
+  const endpoint = text(row?.endpoint);
+  if (!endpoint || isHouseLabel(endpoint)) return '';
+  return endpoint;
+}
+
 export function isOpenRouterBroadcastRow(row) {
   if (!row || typeof row !== 'object') return false;
   const evidence = lower(row.evidence);
@@ -123,6 +158,7 @@ export function isHouseStampFee(row) {
   const payee = lower(payeeRaw);
   if (payeeRaw && isPayeeAddress(payeeRaw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
   if (payee && !HOUSE_PAYEES.has(payee) && !isPayeeAddress(payeeRaw)) return false;
+  if (thirdPartyLabelOf(row)) return false;
   if (HOUSE_PAYEES.has(payee)) return true;
   const hub = lower(routeOf(row).hub || row.hub);
   const model = lower(routeOf(row).model || row.model);
@@ -421,6 +457,12 @@ export function publicReceiptOmitsPrivateMoney(markup) {
   return true;
 }
 
+export function serializeBookMoneyView(row, caps = null, options = {}) {
+  const model = sellerLineModel(row);
+  const capLine = capVsFinalLine(row, caps, options);
+  return [model.label, model.seller.display, model.refundLine, capLine].filter(Boolean).join('\n');
+}
+
 function normalizeToken(value) {
   let raw = lower(value);
   if (raw.startsWith('0x')) raw = raw.slice(2);
@@ -468,9 +510,17 @@ function chargeMatchKey(row) {
   return '';
 }
 
-function rowTimeMs(row) {
-  const ts = Date.parse(text(row?.collected_at));
-  return Number.isFinite(ts) ? ts : null;
+function rowTimeMs(row, clock) {
+  const raw = text(row?.collected_at);
+  if (raw) {
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts)) return ts;
+  }
+  if (typeof clock === 'function') {
+    const ts = clock(row);
+    return Number.isFinite(ts) ? ts : null;
+  }
+  return null;
 }
 
 function parentRefOf(row) {
@@ -509,26 +559,37 @@ function isChargeRow(row) {
   return Boolean(amount && atomicOf(amount) != null && atomicOf(amount) > 0n);
 }
 
-export function doubleChargeIds(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS) {
+export function doubleChargeIds(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS, options = {}) {
   const list = Array.isArray(rows) ? rows : [];
   const flagged = new Set();
   const span = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : DOUBLE_CHARGE_WINDOW_MS;
-  for (let i = 0; i < list.length; i += 1) {
+  const clock = typeof options?.clock === 'function' ? options.clock : null;
+  const limit = list.length;
+  const fallbackSteps = (limit * (limit + 1)) + 1;
+  const maxSteps = Number.isFinite(options?.maxSteps) && options.maxSteps > 0
+    ? options.maxSteps
+    : fallbackSteps;
+  let steps = 0;
+  for (let i = 0; i < limit; i += 1) {
+    steps += 1;
+    if (steps > maxSteps) break;
     const left = list[i];
     if (!isChargeRow(left) || !left.task_id) continue;
     const leftKey = sellerMatchKey(left);
     const leftAmount = text(paymentOf(left).amount ?? left.amount);
     const leftMatch = chargeMatchKey(left);
-    const leftTime = rowTimeMs(left);
+    const leftTime = rowTimeMs(left, clock);
     if (!leftMatch || leftTime == null) continue;
-    for (let j = i + 1; j < list.length; j += 1) {
+    for (let j = i + 1; j < limit; j += 1) {
+      steps += 1;
+      if (steps > maxSteps) break;
       const right = list[j];
       if (!isChargeRow(right) || !right.task_id) continue;
       if (isDelegatedPair(left, right)) continue;
       if (sellerMatchKey(right) !== leftKey) continue;
       if (text(paymentOf(right).amount ?? right.amount) !== leftAmount) continue;
       if (chargeMatchKey(right) !== leftMatch) continue;
-      const rightTime = rowTimeMs(right);
+      const rightTime = rowTimeMs(right, clock);
       if (rightTime == null) continue;
       if (Math.abs(rightTime - leftTime) > span) continue;
       flagged.add(String(left.task_id));
