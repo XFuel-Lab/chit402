@@ -208,11 +208,11 @@ export function isHouseStampFee(row) {
   const payeeRaw = firstText(payeeFieldsOf(row));
   const payee = lower(payeeRaw);
   if (thirdPartyLabelOf(row)) return false;
-  if (HOUSE_PAYEES.has(payee)) return true;
+  if (isHouseLabel(payeeRaw)) return true;
   const hub = lower(routeOf(row).hub || row.hub);
   const model = lower(routeOf(row).model || row.model);
-  if (HOUSE_HUBS.has(hub) && (!payee || HOUSE_PAYEES.has(payee))) return true;
-  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub)) && (!payee || HOUSE_PAYEES.has(payee))) return true;
+  if (HOUSE_HUBS.has(hub) && (!payee || isHouseLabel(payeeRaw))) return true;
+  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub)) && (!payee || isHouseLabel(payeeRaw))) return true;
   return false;
 }
 
