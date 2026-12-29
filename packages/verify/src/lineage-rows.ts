@@ -33,6 +33,7 @@ import {
   inspectReceiptTransferIx,
   transferIxFromPayment,
 } from './solana-transfer-ix.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 const ROW_SCHEMA = 'x402.lineage_row.v1';
 const BUNDLE_SCHEMA = 'x402.lineage_bundle.v1';
@@ -762,7 +763,7 @@ function readSignedPayment(receipt: Record<string, unknown>, trust: Trust): Node
           txRef = evmHash(split.tx.startsWith('0x') || split.tx.startsWith('0X') ? split.tx : `0x${split.tx}`);
           asset = rawAsset ? evmAddr(rawAsset) : null;
         } else if (split && split.solana) {
-          txRef = solanaWord(split.tx, 64, 88) ? split.tx : null;
+          txRef = isSolanaSignature(split.tx) ? split.tx : null;
           asset = rawAsset && solanaWord(rawAsset, 32, 44) ? rawAsset : null;
         }
         const caller = plain(verified.payload.caller_binding) ? verified.payload.caller_binding : null;

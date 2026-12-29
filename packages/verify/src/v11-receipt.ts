@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import type { ReceiptVerification, VerifyReceiptOptions, XFuelReceipt } from './index.js';
 import { decodeJwsPayload } from './payer.js';
 import { classifyReceiptDocument } from './receipt-version.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 export const V11_SIGNED_FIELDS = [
   'v',
@@ -274,7 +275,7 @@ function solanaAccount(value: unknown): boolean {
 }
 
 function solanaTx(value: unknown): boolean {
-  return typeof value === 'string' && value.length >= 64 && value.length <= 128 && BASE58.test(value);
+  return isSolanaSignature(value);
 }
 
 /** payment_unbound plus a sub-reason. Chain, tx, payee, payer, and amounts. */

@@ -13,6 +13,7 @@ import { ERC20_TRANSFER_TOPIC, BASE_RPC_URL } from './base-payer.js';
 import { SOLANA_RPC_URL, fetchSolanaTransactionFinalized, type SolanaRpcGetTransactionResult } from './solana-payer.js';
 import { solanaTransferAccountKeys } from './solana-transfer-ix.js';
 import { prepareExternalText } from './v13/json-keys.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 export const VOUCHER_EVIDENCE_SCHEMA = 'chit402.voucher_evidence.v1';
 export const VOUCHER_OFFLINE_LABEL = 'VOUCHER_UNSWEPT_NOT_CHAIN_CHECKED';
@@ -22,7 +23,6 @@ const EVM_CHANNEL = /^0x[0-9a-f]{64}$/;
 const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const EVM_TX = /^0x[0-9a-fA-F]{64}$/;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const SOL_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const MAX_BYTES = 2 * 1024 * 1024;
 
 export interface CanonicalVoucherKey {
@@ -91,7 +91,7 @@ function isSvmNetwork(network: string): boolean {
 function canonicalPayoutTx(network: string, value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) return null;
   if (isEvmNetwork(network)) return EVM_TX_CANON.test(value) ? value.toLowerCase() : null;
-  if (isSvmNetwork(network)) return SOL_SIG.test(value) ? value : null;
+  if (isSvmNetwork(network)) return isSolanaSignature(value) ? value : null;
   return null;
 }
 
@@ -1068,7 +1068,7 @@ export async function evaluateVoucherEvidence(input: {
       return { ...offline, result: 'could_not_check', exit_code: 2, reason: 'voucher_sweep_tx_missing', label: null };
     }
     const tx = canonicalPayoutTx(network, rawTx);
-    if (!tx || (isEvmNetwork(network) && !EVM_TX.test(tx)) || (isSvmNetwork(network) && !SOL_SIG.test(tx))) {
+    if (!tx || (isEvmNetwork(network) && !EVM_TX.test(tx)) || (isSvmNetwork(network) && !isSolanaSignature(tx))) {
       return { ...offline, result: 'invalid', exit_code: 1, reason: 'voucher_sweep_tx_invalid', label: null };
     }
     const delta = BigInt(canonicalAmount(sweep.settled_delta ?? sweep.settledDelta) || '0');

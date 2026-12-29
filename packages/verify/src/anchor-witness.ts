@@ -26,6 +26,7 @@ import { boundRowHash } from './row-hash.js';
 import { SOLANA_RPC_URL } from './solana-payer.js';
 import { assertOnline, isOfflineError } from './offline.js';
 import { jsonRpc, rpcFailureReason } from './rpc-deadline.js';
+import { isSolanaSignature } from './solana-signature.js';
 
 export const MEMO_PROGRAM_ID = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 export const MEMO_PROGRAM_ID_V1 = 'Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo';
@@ -654,27 +655,9 @@ function mapAnchorRpcError(err: unknown, side: 'base' | 'solana'): string {
   return `${side}_rpc_rejected`;
 }
 
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-/** Decoded byte length of a base58 string, or null when it is not base58. */
-function base58Length(value: string): number | null {
-  if (value.length === 0 || value.length > 100) return null;
-  let n = 0n;
-  for (const ch of value) {
-    const digit = BASE58_ALPHABET.indexOf(ch);
-    if (digit < 0) return null;
-    n = n * 58n + BigInt(digit);
-  }
-  let zeros = 0;
-  while (zeros < value.length && value[zeros] === '1') zeros += 1;
-  let bytes = 0;
-  while (n > 0n) { n >>= 8n; bytes += 1; }
-  return zeros + bytes;
-}
-
 /** A Solana transaction signature: base58 of exactly 64 bytes. */
 export function isSolanaSignatureRef(value: unknown): boolean {
-  return typeof value === 'string' && base58Length(value) === 64;
+  return isSolanaSignature(value);
 }
 
 /** A Base transaction hash: 0x and 64 hex digits. */
