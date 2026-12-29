@@ -267,6 +267,30 @@ async function lineageFor(sig) {
   return { ...report, exit_code: lineageExitCode(report) };
 }
 
+test('decodeBase58 pins the decoded bytes of a known signature', () => {
+  const decoded = decodeBase58(REAL_SIG);
+  assert.deepEqual(Array.from(decoded ?? []), [
+    71, 241, 32, 105, 138, 139, 4, 150, 120, 3, 122, 2, 152, 138, 172, 140,
+    109, 189, 223, 223, 180, 80, 252, 42, 8, 204, 229, 83, 162, 12, 62, 52,
+    174, 204, 79, 198, 101, 1, 207, 249, 111, 5, 3, 112, 247, 248, 117, 162,
+    199, 252, 195, 43, 49, 210, 239, 160, 79, 175, 37, 83, 46, 202, 237, 1,
+  ]);
+  assert.deepEqual(Array.from(decodeBase58('1'.repeat(64)) ?? []), Array(64).fill(0));
+});
+
+test('a public payment ref whose 7-character prefix is not solana: is an unsupported rail', async () => {
+  const input = (ref) => ({
+    ref,
+    asset: SVM_ASSET,
+    payee: SVM_RECIPIENT,
+    settledAmount: '2000',
+  });
+  for (const prefix of ['solanX:', 'xxxxxx:']) {
+    const got = await withOffline(true, () => verifyPublicPayment(input(`${prefix}${REAL_SIG}`)));
+    assert.equal(got.reason, 'public_rail_unsupported', prefix);
+  }
+});
+
 test('isSolanaSignature decodes base58 and requires 64 bytes', () => {
   for (const row of ROWS) {
     assert.equal(isSolanaSignature(row.value), row.ok, row.name);
