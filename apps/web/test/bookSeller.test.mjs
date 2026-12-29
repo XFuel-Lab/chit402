@@ -1751,3 +1751,267 @@ test('double-charge default step bound still reaches a late matching pair', () =
   assert.strictEqual(view.includes('\n'), true);
   assert.strictEqual(view.split('\n').length, 4);
 });
+
+test('a path-only resource or endpoint does not hide a readable payee', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Shop',
+    resource: '/v1/chat/completions',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Shop',
+    endpoint: '/api',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Shop',
+    route: { resource: '/v1/chat/completions' },
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: '/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: '/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt', resource: '/v1/chat/completions' },
+    endpoint: '/api',
+    payment: { amount: '2000' },
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt', resource: '/v1/chat/completions' },
+    endpoint: '/api',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+});
+
+test('a protocol-relative resource is parsed as a host', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: '//shop.example/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: '//shop.example/v1/chat/completions',
+    payment: { amount: '2000' },
+  })), false);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: '//pay.shop.example/api',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.shop.example'));
+});
+
+test('an unparsed domain field falls through to a payee address', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: FOREIGN,
+    resource: 'not-a-domain',
+    payment: { amount: '40000', payTo: FOREIGN },
+  })), addressSeller(FOREIGN));
+  assert.strictEqual(must(() => sellerMatchKey({
+    payee: FOREIGN,
+    resource: 'not-a-domain',
+    payment: { amount: '40000' },
+  })), `addr:${FOREIGN}`);
+});
+
+test('an unparsed domain field does not hide a readable payee name', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Shop',
+    resource: 'not-a-domain',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
+  assert.strictEqual(must(() => sellerMatchKey({
+    payee: 'Shop',
+    resource: 'junk',
+    payment: { amount: '40000' },
+  })), 'name:shop');
+  const stampPayee = {
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: 'not-a-domain',
+    payee: 'Shop',
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(stampPayee)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(stampPayee)), namedSeller('name', 'Shop'));
+});
+
+test('junk resource values do not collapse different payees into one double-charge key', () => {
+  const left = chargeRow({
+    task_id: 'junk-a',
+    payee: 'Shop A',
+    resource: 'junk',
+    intent_id: 'same-junk',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const right = chargeRow({
+    task_id: 'junk-b',
+    payee: 'Shop B',
+    resource: 'junk',
+    intent_id: 'same-junk',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(must(() => resolveSeller(left)), namedSeller('name', 'Shop A'));
+  assert.deepStrictEqual(must(() => resolveSeller(right)), namedSeller('name', 'Shop B'));
+  assert.strictEqual(must(() => sellerMatchKey(left)), 'name:shop a');
+  assert.strictEqual(must(() => sellerMatchKey(right)), 'name:shop b');
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), []);
+});
+
+test('unknown sellers are never matched as double charges', () => {
+  const left = chargeRow({
+    task_id: 'unk-a',
+    payee: '',
+    resource: 'junk',
+    intent_id: 'same-unknown',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const right = chargeRow({
+    task_id: 'unk-b',
+    payee: '',
+    resource: 'junk',
+    intent_id: 'same-unknown',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.strictEqual(must(() => resolveSeller(left)).display, 'Unknown seller');
+  assert.strictEqual(must(() => resolveSeller(right)).display, 'Unknown seller');
+  assert.strictEqual(must(() => sellerMatchKey(left)), '');
+  assert.strictEqual(must(() => sellerMatchKey(right)), '');
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), []);
+  const bareLeft = chargeRow({
+    task_id: 'bare-a',
+    payee: '',
+    intent_id: 'same-bare',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const bareRight = chargeRow({
+    task_id: 'bare-b',
+    payee: '',
+    intent_id: 'same-bare',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.strictEqual(must(() => sellerMatchKey(bareLeft)), '');
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([bareLeft, bareRight]))), []);
+});
+
+test('an unparseable non-path domain still blocks the house label', () => {
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: 'not-a-domain',
+    payment: { amount: '2000' },
+  })), false);
+  assert.strictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: 'not-a-domain',
+    payment: { amount: '2000' },
+  })).display === 'Chit402', false);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    resource: 'shop.ex4mple',
+    payment: { amount: '2000' },
+  })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+});
+
+test('a lone house merchant name displays as Chit402', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    payment: { amount: '40000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    payment: { amount: '40000' },
+  })).display, 'Chit402');
+});
+
+test('a house XFuel merchant name does not yield to hub stripe', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    hub: 'stripe',
+    payment: { amount: '40000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    hub: 'stripe',
+    payment: { amount: '40000' },
+  })).display === 'stripe', false);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    payment: { amount: '40000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => sellerLineModel({
+    merchant_name: 'XFuel',
+    hub: 'stripe',
+    payment: { amount: '40000' },
+  })).seller.display, 'Chit402');
+});
+
+test('a house merchant name still yields when a third-party host or payee is present', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    merchant_domain: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    payee: 'Shop',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'XFuel',
+    merchant_domain: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+});
+
+test('a host with a path and no scheme still resolves to that host', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    resource: 'shop.example/v1',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: 'tools.example.com/run',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'tools.example.com'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { resource: 'pay.shop.example/v1' },
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.shop.example'));
+});
+
+test('a domain-shaped payee is not treated as a payee name', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'shop.example',
+    payment: { amount: '40000' },
+  })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.strictEqual(must(() => sellerMatchKey({
+    payee: 'shop.example',
+    payment: { amount: '40000' },
+  })), '');
+});
+
+test('formatCapUsd pads a short fractional dollar string to two places', () => {
+  assert.strictEqual(must(() => formatCapUsd('1000000')), '$1.00');
+  assert.strictEqual(must(() => formatCapUsd('2000000')), '$2.00');
+  assert.strictEqual(must(() => formatCapUsd('1100000')), '$1.10');
+  assert.strictEqual(must(() => formatCapUsd('10000')), '$0.01');
+  assert.strictEqual(must(() => formatCapUsd('0')), '$0.00');
+});
