@@ -33,9 +33,7 @@ import BookEscrowPanel from '../components/BookEscrowPanel';
 import BookA2AEscrowPanel from '../components/BookA2AEscrowPanel';
 import BookInflowPanel from '../components/BookInflowPanel';
 import BookEvidenceChip from '../components/BookEvidenceChip';
-import BookSpecimenPanel from '../components/BookSpecimenPanel';
 import PrivateSpendCallout from '../components/PrivateSpendCallout';
-import WeeklyBook from '../components/WeeklyBook';
 import BookStatusBar from '../components/BookStatusBar';
 import BookSignInModal from '../components/BookSignInModal';
 import BookAgentCards from '../components/BookAgentCards';
@@ -51,7 +49,8 @@ import {
   saveBookCredentials,
 } from '../lib/bookStorage';
 import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
-import { BOOK_OPEN_COPY, isWeeklyBookView } from '../lib/weeklyBook.mjs';
+import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
+import { fetchAcceptanceView } from '../lib/bookPhase2.mjs';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
 import { buildAgentTree, rowHasLineage } from '../lib/agentTree.mjs';
@@ -162,17 +161,7 @@ function downloadZip(bytes: Uint8Array, filename: string) {
 }
 
 export default function Book() {
-  const [searchParams] = useSearchParams();
-  const view = searchParams.get('view');
-  const weekly = view === 'weekly' && isWeeklyBookView(searchParams.get('view'));
-  return (
-    <>
-      <div hidden={weekly} aria-hidden={weekly}>
-        <PrincipalBook active={!weekly} />
-      </div>
-      {weekly ? <WeeklyBook /> : null}
-    </>
-  );
+  return <PrincipalBook active />;
 }
 
 function PrincipalBook({ active }: { active: boolean }) {
@@ -216,6 +205,18 @@ function PrincipalBook({ active }: { active: boolean }) {
   const [sampleAgents, setSampleAgents] = useState<SampleAgent[]>(() => SAMPLE_AGENTS.map((agent) => ({ ...agent })));
   const [showSampleOnEmpty, setShowSampleOnEmpty] = useState(false);
   const [selectedRow, setSelectedRow] = useState<TreasuryRow | null>(null);
+  const [acceptanceView, setAcceptanceView] = useState<{
+    available: true;
+    acceptance_summary: unknown;
+    acceptance_rows: unknown[];
+    finalized_block: unknown;
+  } | null>(null);
+  const [reviewUnavailable, setReviewUnavailable] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewSettled, setReviewSettled] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const acceptanceGen = useRef(0);
+  const acceptanceKeyRef = useRef('');
   const windowPresetRef = useRef(windowPreset);
   windowPresetRef.current = windowPreset;
   const sampleNow = useMemo(() => Date.now(), []);
@@ -758,12 +759,61 @@ function PrincipalBook({ active }: { active: boolean }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedRow, signInOpen, loadState]);
 
-  const setTab = (next: TreasuryTab | 'weekly') => {
+  const setTab = (next: TreasuryTab) => {
     const params = new URLSearchParams(searchParams);
     if (next === 'overview') params.delete('view');
     else params.set('view', next);
     setSearchParams(params, { replace: true });
   };
+
+  const loadAcceptance = useCallback(async () => {
+    const gen = ++acceptanceGen.current;
+    const agentId = Number(agentIdInput.trim());
+    const session = sessionInput.trim();
+    const key = `${agentId}:${session}`;
+    if (!liveReady || !Number.isInteger(agentId) || agentId < 1 || !session) {
+      if (gen !== acceptanceGen.current) return;
+      acceptanceKeyRef.current = '';
+      setAcceptanceView(null);
+      setReviewUnavailable(false);
+      setReviewLoading(false);
+      setReviewSettled(false);
+      setReviewError(null);
+      return;
+    }
+    if (acceptanceKeyRef.current !== key) {
+      acceptanceKeyRef.current = key;
+      setAcceptanceView(null);
+      setReviewUnavailable(false);
+      setReviewSettled(false);
+      setReviewError(null);
+    }
+    setReviewLoading(true);
+    const result = await fetchAcceptanceView(apiV1, { agentId, session });
+    if (gen !== acceptanceGen.current) return;
+    if (!result.ok) {
+      if (result.unavailable) {
+        setAcceptanceView(null);
+        setReviewUnavailable(true);
+        setReviewError(null);
+      } else {
+        setReviewUnavailable(false);
+        setReviewError(result.message);
+      }
+      setReviewSettled(true);
+      setReviewLoading(false);
+      return;
+    }
+    setAcceptanceView(result.data);
+    setReviewUnavailable(false);
+    setReviewError(null);
+    setReviewSettled(true);
+    setReviewLoading(false);
+  }, [agentIdInput, apiV1, liveReady, sessionInput]);
+
+  useEffect(() => {
+    void loadAcceptance();
+  }, [loadAcceptance]);
 
   const handleAccountantPack = () => {
     if (sampleMode) {
@@ -829,6 +879,13 @@ function PrincipalBook({ active }: { active: boolean }) {
             savedCredentialHintRef.current = null;
             setWindowError(null);
             loadGen.current += 1;
+            acceptanceGen.current += 1;
+            acceptanceKeyRef.current = '';
+            setAcceptanceView(null);
+            setReviewUnavailable(false);
+            setReviewLoading(false);
+            setReviewSettled(false);
+            setReviewError(null);
           }}
           showSampleToggle={liveBookEmpty}
           sampleOn={showSampleOnEmpty}
@@ -872,17 +929,8 @@ function PrincipalBook({ active }: { active: boolean }) {
         <div className="book-view-tabs" role="tablist" aria-label="Book views">
           <button type="button" role="tab" aria-selected={tab === 'overview'} onClick={() => setTab('overview')}>Overview</button>
           <button type="button" role="tab" aria-selected={tab === 'rows'} onClick={() => setTab('rows')}>All spend</button>
-          <button type="button" role="tab" aria-selected={searchParams.get('view') === 'weekly'} onClick={() => setTab('weekly')}>Weekly summary</button>
           <button type="button" role="tab" aria-selected={tab === 'tree'} onClick={() => setTab('tree')}>Agent tree</button>
         </div>
-
-        {loadState !== 'ready' && !sampleMode && <BookSpecimenPanel />}
-        {sampleMode && loadState !== 'ready' ? (
-          <details className="book-classic-specimen">
-            <summary>Classic specimen rows</summary>
-            <BookSpecimenPanel />
-          </details>
-        ) : null}
 
         {loadState === 'error' && fetchError && !sampleMode && (
           <section className="card book-state-card">
@@ -1014,6 +1062,7 @@ function PrincipalBook({ active }: { active: boolean }) {
                 )}
                 canVerify={(taskId) => !sampleMode || taskId === LIVE_RECEIPT_TASK_ID}
                 onOpen={setSelectedRow}
+                onJumpToTask={openRowByTask}
               />
             )}
           </section>
@@ -1621,6 +1670,19 @@ function PrincipalBook({ active }: { active: boolean }) {
       <BookDetailDrawer
         row={selectedRow}
         sampleOnly={Boolean(sampleMode && selectedRow && selectedRow.task_id !== LIVE_RECEIPT_TASK_ID)}
+        live={liveReady && !sampleMode}
+        apiV1={apiV1}
+        agentId={book?.agent_id || 0}
+        session={sessionInput.trim()}
+        rows={sourceRows}
+        acceptanceView={acceptanceView}
+        reviewUnavailable={reviewUnavailable}
+        reviewLoading={reviewLoading}
+        reviewSettled={reviewSettled}
+        reviewError={reviewError}
+        onAcceptanceSaved={() => { void loadAcceptance(); }}
+        onRetryReview={() => { void loadAcceptance(); }}
+        onJumpToTask={openRowByTask}
         verifyHref={(taskId) => verifyUrlFor(taskId, apiHost)}
         checkHref={(taskId) => `/check?id=${encodeURIComponent(taskId)}`}
         onClose={() => setSelectedRow(null)}

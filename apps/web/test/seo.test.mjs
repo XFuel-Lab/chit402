@@ -303,21 +303,23 @@ test('Chit home page has principal-first hero, live receipt row, and 90s door', 
   assert.doesNotMatch(chitHome, /prompt confidentiality/i, 'ChitHome must not claim prompt confidentiality');
 });
 
-test('Book page shows specimen banner and rows before possession', () => {
+test('Book page shows the sample treasury before possession', () => {
   const book = readFileSync(join(root, 'src/pages/Book.tsx'), 'utf8');
-  const specimenPanel = readFileSync(join(root, 'src/components/BookSpecimenPanel.tsx'), 'utf8');
-  const specimen = readFileSync(join(root, 'src/lib/bookSpecimen.ts'), 'utf8');
-  assert.match(book, /BookSpecimenPanel/, 'Book renders specimen panel');
-  const weekly = readFileSync(join(root, 'src/components/WeeklyBook.tsx'), 'utf8');
-  assert.match(weekly, /EXAMPLE_WEEK_LABEL/, 'Weekly book labels the example week');
-  assert.match(weekly, /BOOK_OPEN_COPY/, 'Weekly book uses the plain-English open copy');
-  assert.match(specimen, /Specimen, not live money/, 'Specimen banner copy locked');
-  assert.match(specimen, /LIVE_RECEIPT_COLLECTED_AT/, 'Specimen time comes from the public shell');
-  assert.match(specimen, /LIVE_RECEIPT_PAYMENT_REF/, 'Specimen payment comes from the public shell');
-  assert.doesNotMatch(specimen, /2026-09-05T18:14:09|0xf63e|0x2536|LIVE_RECEIPT_HUB|LIVE_RECEIPT_MODEL/, 'Specimen row does not keep the previous receipt');
+  const liveSpecimen = readFileSync(join(root, 'src/lib/liveReceiptSpecimen.ts'), 'utf8');
+  const sample = readFileSync(join(root, 'src/lib/sampleTreasury.mjs'), 'utf8');
+  assert.equal(existsSync(join(root, 'src/components/BookSpecimenPanel.tsx')), false, 'Classic specimen panel is gone');
+  assert.equal(existsSync(join(root, 'src/lib/bookSpecimen.ts')), false, 'Classic specimen rows file is gone');
+  assert.doesNotMatch(book, /BookSpecimenPanel/, 'Book does not render the classic specimen panel');
+  assert.doesNotMatch(book, /Classic specimen rows/, 'Book does not show classic specimen rows');
+  assert.doesNotMatch(book, /No specimen timestamps in the last 24h/, 'Book does not show stale specimen timestamps');
+  assert.match(book, /sampleTreasuryEntries/, 'Book uses the sample treasury before possession');
+  assert.match(book, /SAMPLE_TREASURY_NOTE/, 'Book uses the sample treasury note');
+  assert.match(book, /BookSignInModal/, 'Book uses the unified principal sign-in');
+  assert.doesNotMatch(book, /WeeklyBook/, 'Book no longer mounts the cream weekly login');
+  assert.match(book, /BOOK_OPEN_COPY/, 'Book uses the plain-English open copy');
+  assert.match(liveSpecimen, /LIVE_RECEIPT_COLLECTED_AT/, 'Live receipt date stays on the public shell');
+  assert.match(sample, /LIVE_RECEIPT_TASK_ID/, 'Sample treasury keeps the live receipt id');
   assert.doesNotMatch(book, /You get nothing without the session/, 'Book must not be lock-only on first visit');
-  assert.match(specimenPanel, /computeBurnRate/, 'Specimen panel previews burn rate');
-  assert.match(specimenPanel, /computeModelMix/, 'Specimen panel previews model mix');
   assert.match(book, /id="what-the-book-is"/, 'Book explains what it is');
   assert.match(book, /client-attested/);
   assert.match(book, /chit402\.refusal\.v1/);
