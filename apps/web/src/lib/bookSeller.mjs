@@ -25,7 +25,7 @@ const HOUSE_PAYEES = new Set([
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const NANO_ADDRESS = /^(nano|xrb)_[13][13-9a-km-uw-z]{59}$/;
-const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
+const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$/i;
 const ATOMIC = /^(0|[1-9][0-9]*)$/;
 const CHARGE_EVIDENCE = new Set(['collected', 'foreign_ingest']);
 
@@ -68,11 +68,16 @@ function hostFromUrl(value) {
   }
 }
 
-function domainOf(value) {
+function stripOneTrailingDot(value) {
   const raw = text(value);
+  return raw.endsWith('.') ? raw.slice(0, -1) : raw;
+}
+
+function domainOf(value) {
+  const raw = stripOneTrailingDot(value);
   if (!raw) return '';
   if (DOMAIN.test(raw)) return raw.toLowerCase();
-  const host = hostFromUrl(raw);
+  const host = stripOneTrailingDot(hostFromUrl(value));
   if (host && DOMAIN.test(host)) return host.toLowerCase();
   return '';
 }
@@ -104,7 +109,7 @@ function payeeFieldsOf(row) {
 }
 
 function isHouseHost(host) {
-  const raw = lower(host);
+  const raw = lower(stripOneTrailingDot(host));
   return raw === 'chit402.com' || raw.endsWith('.chit402.com');
 }
 
@@ -135,7 +140,23 @@ function thirdPartyLabelOf(row) {
   }
   const endpoint = text(row?.endpoint);
   if (endpoint && !isHouseLabel(endpoint)) return endpoint;
-  const domains = [
+  const domains = sellerDomainFieldsOf(row);
+  for (const value of domains) {
+    const raw = text(value);
+    if (!raw) continue;
+    const host = domainOf(raw);
+    if (host) {
+      if (!isHouseHost(host)) return host;
+      continue;
+    }
+    if (isHouseLabel(raw) || isPayeeAddress(raw)) continue;
+    return raw;
+  }
+  return '';
+}
+
+function sellerDomainFieldsOf(row) {
+  return [
     row?.merchant_domain,
     row?.domain,
     row?.endpoint_host,
@@ -143,9 +164,14 @@ function thirdPartyLabelOf(row) {
     routeOf(row).resource,
     row?.resource,
   ];
-  for (const value of domains) {
-    const host = domainOf(value);
-    if (host && !isHouseHost(host)) return host;
+}
+
+function unparsedIdentityOf(row) {
+  for (const value of [...sellerDomainFieldsOf(row), row?.endpoint]) {
+    const raw = text(value);
+    if (!raw) continue;
+    if (domainOf(raw) || isPayeeAddress(raw) || isHouseLabel(raw)) continue;
+    return raw;
   }
   return '';
 }
@@ -180,30 +206,45 @@ export function isHouseStampFee(row) {
 }
 
 function merchantNameOf(row) {
-  return firstText([
+  const names = [
     row?.merchant_name,
     row?.merchant,
     row?.seller_name,
     row?.seller,
     paymentOf(row).merchant_name,
     paymentOf(row).merchant,
-  ]);
+  ];
+  for (const value of names) {
+    const raw = text(value);
+    if (!raw || isPayeeAddress(raw) || isHouseLabel(raw)) continue;
+    return raw;
+  }
+  return '';
 }
 
 function merchantDomainOf(row) {
-  const named = firstText([
+  const values = [
     row?.merchant_domain,
     row?.domain,
     row?.endpoint_host,
     paymentOf(row).domain,
-  ]);
-  const fromNamed = domainOf(named);
-  if (fromNamed) return fromNamed;
-  const hub = text(routeOf(row).hub || row?.hub);
-  const fromHub = domainOf(hub);
-  if (fromHub) return fromHub;
-  const endpoint = text(row?.endpoint || routeOf(row).resource || row?.resource);
-  return domainOf(endpoint);
+    routeOf(row).hub,
+    row?.hub,
+    row?.endpoint,
+    routeOf(row).resource,
+    row?.resource,
+  ];
+  let house = '';
+  for (const value of values) {
+    const host = domainOf(value);
+    if (!host) continue;
+    if (isHouseHost(host)) {
+      if (!house) house = host;
+      continue;
+    }
+    return host;
+  }
+  return house;
 }
 
 function payeeAddressOf(row) {
@@ -278,6 +319,18 @@ export function resolveSeller(row) {
     };
   }
   const domain = merchantDomainOf(row);
+  if (domain && !isHouseHost(domain)) {
+    return {
+      kind: 'domain',
+      name: domain,
+      display: domain,
+      full: domain,
+      copyValue: domain,
+      isAddress: false,
+    };
+  }
+  const unparsed = unparsedIdentityOf(row);
+  if (unparsed) return unknownSeller();
   if (domain) {
     return {
       kind: 'domain',

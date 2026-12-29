@@ -1491,7 +1491,107 @@ test('a chit402 hub $0.002 row naming a third party only in a domain field is no
     must(() => resolveSeller(stamp({ merchant_domain: '', domain: 'shop.example' }))),
     namedSeller('domain', 'shop.example'),
   );
-  assert.strictEqual(must(() => isHouseStampFee(stamp({ resource: 'not-a-domain' }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stamp({ resource: 'not-a-domain' }))), false);
+  assert.strictEqual(must(() => resolveSeller(stamp({ resource: 'not-a-domain' }))).display === 'Chit402', false);
+});
+
+test('trailing-dot and punycode third-party hosts are never labeled Chit402', () => {
+  const examples = [
+    [{ merchant_domain: 'shop.example.' }, 'shop.example'],
+    [{ merchant_domain: 'https://shop.example./v1' }, 'shop.example'],
+    [{ merchant_domain: 'api.chit402.com.evil.com.' }, 'api.chit402.com.evil.com'],
+    [{ resource: 'shop.example.' }, 'shop.example'],
+    [{ merchant_domain: 'xn--e1afmkfd.xn--p1ai' }, 'xn--e1afmkfd.xn--p1ai'],
+  ];
+  for (const hub of ['chit402', 'xfuel', 'xfuel-lab']) {
+    for (const [extra, host] of examples) {
+      const row = {
+        route: { hub, model: 'receipt' },
+        payment: { amount: '2000' },
+        ...extra,
+      };
+      assert.strictEqual(must(() => isHouseStampFee(row)), false);
+      assert.deepStrictEqual(must(() => resolveSeller(row)), namedSeller('domain', host));
+      assert.strictEqual(must(() => resolveSeller(row)).display === 'Chit402', false);
+    }
+    const houseDot = {
+      route: { hub, model: 'receipt' },
+      merchant_domain: 'api.chit402.com.',
+      payment: { amount: '2000' },
+    };
+    assert.strictEqual(must(() => isHouseStampFee(houseDot)), true);
+    assert.deepStrictEqual(must(() => resolveSeller(houseDot)), namedSeller('house', 'Chit402'));
+    const unparsed = {
+      route: { hub, model: 'receipt' },
+      merchant_domain: 'shop.ex4mple',
+      payment: { amount: '2000' },
+    };
+    assert.strictEqual(must(() => isHouseStampFee(unparsed)), false);
+    assert.strictEqual(must(() => resolveSeller(unparsed)).display === 'Chit402', false);
+    assert.deepStrictEqual(must(() => resolveSeller(unparsed)), {
+      kind: 'unknown',
+      name: 'Unknown seller',
+      display: 'Unknown seller',
+      full: '',
+      copyValue: '',
+      isAddress: false,
+    });
+  }
+});
+
+test('a third-party host wins when house and third-party domain fields disagree', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: 'https://shop.example/api',
+    merchant_domain: 'api.chit402.com',
+    payment: { amount: '2000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_domain: 'api.chit402.com',
+    domain: 'shop.example',
+    payment: { amount: '2000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    endpoint: 'https://shop.example/api',
+    merchant_domain: 'api.chit402.com',
+    payment: { amount: '2000' },
+  })), false);
+});
+
+test('a house merchant name yields to a third-party domain on a non-house row', () => {
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: 'Chit402',
+    merchant_domain: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+});
+
+test('house domain labels stay house, and a parsed third-party host beats an unparsed sibling field', () => {
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_domain: 'chit402',
+    payment: { amount: '2000' },
+  })), true);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'chit402', model: 'receipt' },
+    merchant_domain: 'chit402',
+    payment: { amount: '2000' },
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'api.chit402.com',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'api.chit402.com'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop.example',
+    resource: 'not-a-domain',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { hub: 'shop.example', resource: 'https://other.example/v1' },
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
 });
 
 test('empty-string fields fall through to the next alias', () => {
