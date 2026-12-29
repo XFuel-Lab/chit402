@@ -3,10 +3,18 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## 0.5.6 - 2026-12-28
+## 0.5.7 - 2026-12-29
+
+### Added: acceptance evidence packet verifier
+- `--acceptance-packet <file>` checks a `chit402.acceptance_evidence_packet.v1` document. The flag is opt-in, and runs alone or beside one receipt. The reader reuses the Phase 1 buyer-acceptance row checks, re-derives state from the named clock, and never lets an issuer-only resolution move `release_hint`. Unknown packet schema or row type is exit 2. A receipt keeps its own verdict. (#815)
 
 ### Fixed: Solana signatures must decode to 64 bytes
-- Solana transaction signature checks decode base58 and require exactly 64 bytes. A 64-to-88 character window accepted strings that decode to the wrong length, such as `'5'` repeated 64 times. Valid 64-byte signatures keep the same result. Decode stops once the value is longer than 64 bytes. Pubkey checks stay on the existing 32-to-44 character window. `BUILD_DIGEST.txt` moved because the verifier sources changed.
+- Solana transaction signature checks decode base58 and require exactly 64 bytes. A 64-to-88 character window accepted strings that decode to the wrong length, such as `'5'` repeated 64 times. Valid 64-byte signatures keep the same result. Decode stops once the value is longer than 64 bytes. Pubkey checks stay on the existing 32-to-44 character window. `BUILD_DIGEST.txt` moved because the verifier sources changed. (#820)
+
+### Compatibility
+- Existing `0.5.6` receipts stay backward-compatible.
+
+## 0.5.6 - 2026-12-28
 
 ### Changed: human receipt targets and CLI summary
 - `chit402-verify` accepts a bare receipt id, a `/r/` share link, a `/check?id=` link, a `/receipt/` link, or a local `.json` file. Known Chit402 web hosts rewrite to the trusted API receipt. Untrusted hosts and schemes stay refused. Default CLI output keeps the verdict token on the first line and adds a plain-English summary. A failed check is listed under Failed. A receipt id is printed only after a passing verdict, and only from the verified id. Amount, payee, rail, and issued date come from the verified signed claims. Printed values drop terminal escape sequences and control characters. A short-id redirect is accepted only when the full receipt id keeps the same 8-hex prefix. `--offline` refuses a receipt id as well as a URL. `checkReceiptInput` returns the same lines the CLI prints. `--json`, exit codes, and verification checks are unchanged. (#809)
