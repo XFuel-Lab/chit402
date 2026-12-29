@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DOUBLE_CHARGE_FLAG,
   DOUBLE_CHARGE_WINDOW_MS,
+  HOUSE_PAYEE_ADDRESS,
   HOUSE_SELLER_NAME,
   HOUSE_STAMP_ATOMIC,
   REFUND_THROUGH_OPENROUTER,
@@ -37,9 +38,50 @@ const EM = '\u2014';
 const PAYEE = '0x23f713411c30bbd9a989c9cbc22eb0b55f7f7334';
 const FOREIGN = '0x1111111111111111111111111111111111111111';
 const SOLANA = 'SoLanaPayee1111111111111111111111111111111';
+const NANO = 'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3';
 
 function read(rel) {
   return readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n');
+}
+
+function callSafe(fn) {
+  try {
+    return { threw: false, value: fn() };
+  } catch (error) {
+    return { threw: true, error };
+  }
+}
+
+function must(fn) {
+  const result = callSafe(fn);
+  assert.strictEqual(result.threw, false);
+  return result.value;
+}
+
+function idsOf(set) {
+  return [...set].map(String).sort();
+}
+
+function namedSeller(kind, name) {
+  return {
+    kind,
+    name,
+    display: name,
+    full: name,
+    copyValue: name,
+    isAddress: false,
+  };
+}
+
+function addressSeller(full) {
+  return {
+    kind: 'address',
+    name: full,
+    display: full.length <= 12 ? full : `${full.slice(0, 6)}...${full.slice(-4)}`,
+    full,
+    copyValue: full,
+    isAddress: true,
+  };
 }
 
 function stampRow(over = {}) {
@@ -53,18 +95,134 @@ function stampRow(over = {}) {
   };
 }
 
-test('house $0.002 stamp names XFuel Lab / Chit402 as seller', () => {
-  assert.equal(HOUSE_SELLER_NAME, 'XFuel Lab / Chit402');
-  assert.equal(HOUSE_STAMP_ATOMIC, '2000');
-  assert.equal(isHouseStampFee(stampRow()), true);
-  const seller = resolveSeller(stampRow());
-  assert.equal(seller.kind, 'house');
-  assert.equal(seller.name, 'XFuel Lab / Chit402');
-  assert.equal(seller.display, 'XFuel Lab / Chit402');
-  assert.equal(seller.isAddress, false);
-  assert.equal(refundOwnerLine(stampRow()), 'Refunds go through the seller');
-  assert.equal(sellerLineModel(stampRow()).label, 'Seller');
-  assert.equal(SELLER_LABEL, 'Seller');
+function chargeRow(over = {}) {
+  return {
+    task_id: 'a',
+    payee: 'Design shop',
+    intent_id: 'intent-9',
+    evidence: 'collected',
+    collected: true,
+    collected_at: '2026-12-28T12:00:00.000Z',
+    payment: { amount: '40000' },
+    ...over,
+  };
+}
+
+test('house stamp seller name, label, and constants are exact', () => {
+  assert.strictEqual(must(() => HOUSE_SELLER_NAME), 'Chit402');
+  assert.strictEqual(must(() => HOUSE_STAMP_ATOMIC), '2000');
+  assert.strictEqual(must(() => HOUSE_PAYEE_ADDRESS), PAYEE);
+  assert.strictEqual(must(() => SELLER_LABEL), 'Seller (from receipt data, not signed)');
+  assert.strictEqual(must(() => REFUND_THROUGH_SELLER), 'Refunds go through the seller');
+  assert.strictEqual(must(() => REFUND_THROUGH_OPENROUTER), 'Refunds go through OpenRouter under your account billing terms');
+  assert.strictEqual(must(() => DOUBLE_CHARGE_FLAG), 'Possible double charge');
+  assert.strictEqual(must(() => DOUBLE_CHARGE_WINDOW_MS), 90000);
+});
+
+test('payee address detection and shortening use exact values', () => {
+  assert.strictEqual(must(() => isPayeeAddress(PAYEE)), true);
+  assert.strictEqual(must(() => isPayeeAddress(FOREIGN)), true);
+  assert.strictEqual(must(() => isPayeeAddress(SOLANA)), true);
+  assert.strictEqual(must(() => isPayeeAddress(NANO)), true);
+  assert.strictEqual(must(() => isPayeeAddress(`xrb_${NANO.slice(5)}`)), true);
+  assert.strictEqual(must(() => isPayeeAddress('0x111111111111111111111111111111111111111')), false);
+  assert.strictEqual(must(() => isPayeeAddress('0x11111111111111111111111111111111111111111')), false);
+  assert.strictEqual(must(() => isPayeeAddress('0xnotanaddress')), false);
+  assert.strictEqual(must(() => isPayeeAddress('Design shop')), false);
+  assert.strictEqual(must(() => isPayeeAddress('')), false);
+  assert.strictEqual(must(() => isPayeeAddress(null)), false);
+  assert.strictEqual(must(() => isPayeeAddress('abcdefghij')), false);
+  assert.strictEqual(must(() => isPayeeAddress('ABCDEFGHIJKLMNOPQRSTUVWXYZ123456')), false);
+  assert.strictEqual(must(() => isPayeeAddress('11111111111111111111111111111111')), false);
+  const sol32 = 'So111111111111111111111111111111';
+  const sol31 = 'So11111111111111111111111111111';
+  const sol44 = 'So111111111111111111111111111111111111111111';
+  const sol45 = 'So1111111111111111111111111111111111111111111';
+  assert.strictEqual(sol32.length, 32);
+  assert.strictEqual(sol44.length, 44);
+  assert.strictEqual(must(() => isPayeeAddress(sol32)), true);
+  assert.strictEqual(must(() => isPayeeAddress(sol31)), false);
+  assert.strictEqual(must(() => isPayeeAddress(sol44)), true);
+  assert.strictEqual(must(() => isPayeeAddress(sol45)), false);
+  assert.strictEqual(must(() => isPayeeAddress('SoLanaPayee9999999999999999999999999999999')), true);
+  assert.strictEqual(must(() => isPayeeAddress(`${NANO}a`)), false);
+  assert.strictEqual(must(() => isPayeeAddress(NANO.slice(0, -1))), false);
+  const nano1 = `nano_1${NANO.slice(6)}`;
+  const nano2 = `nano_2${NANO.slice(6)}`;
+  const nanoBody1 = `nano_3${NANO.slice(6).replace('t', '1')}`;
+  const nanoBody2 = `nano_3${NANO.slice(6).replace('t', '2')}`;
+  const nanoBody0 = `nano_3${NANO.slice(6).replace('t', '0')}`;
+  assert.strictEqual(must(() => isPayeeAddress(nano1)), true);
+  assert.strictEqual(must(() => isPayeeAddress(nano2)), false);
+  assert.strictEqual(must(() => isPayeeAddress(nanoBody1)), true);
+  assert.strictEqual(must(() => isPayeeAddress(nanoBody2)), false);
+  assert.strictEqual(must(() => isPayeeAddress(nanoBody0)), false);
+  assert.strictEqual(must(() => isPayeeAddress(`0${sol32.slice(1)}`)), false);
+  assert.strictEqual(must(() => shortenPayeeAddress(FOREIGN)), '0x1111...1111');
+  assert.strictEqual(must(() => shortenPayeeAddress('abcdefghijkl')), 'abcdefghijkl');
+  assert.strictEqual(must(() => shortenPayeeAddress('abcdefghijklm')), 'abcdef...jklm');
+  assert.strictEqual(must(() => shortenPayeeAddress('')), '');
+  assert.strictEqual(must(() => shortenPayeeAddress(null)), '');
+});
+
+test('house $0.002 stamp names Chit402 only for the house payee', () => {
+  assert.strictEqual(must(() => isHouseStampFee(stampRow())), true);
+  assert.deepStrictEqual(must(() => resolveSeller(stampRow())), namedSeller('house', 'Chit402'));
+  assert.strictEqual(must(() => refundOwnerLine(stampRow())), 'Refunds go through the seller');
+  assert.deepStrictEqual(must(() => sellerLineModel(stampRow())), {
+    label: 'Seller (from receipt data, not signed)',
+    seller: namedSeller('house', 'Chit402'),
+    refundLine: 'Refunds go through the seller',
+  });
+  assert.strictEqual(must(() => isHouseStampFee(stampRow({
+    payee: PAYEE,
+    payment: { rail: 'base', amount: '2000', payTo: PAYEE },
+  }))), true);
+  assert.strictEqual(must(() => isHouseStampFee(stampRow({
+    payee: PAYEE.toUpperCase(),
+    payment: { amount: '2000', payTo: PAYEE.toUpperCase() },
+  }))), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { model: 'receipt' },
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    hub: 'xfuel',
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee(null)), false);
+  assert.strictEqual(must(() => isHouseStampFee('stamp')), false);
+  assert.strictEqual(must(() => isHouseStampFee(stampRow({ payment: { amount: '2001' } }))), false);
+  assert.strictEqual(must(() => isHouseStampFee(stampRow({ payment: { amount: '1999' } }))), false);
+  assert.strictEqual(must(() => isHouseStampFee({
+    evidence: 'openrouter_reported',
+    payee: 'Chit402',
+    route: { hub: 'chit402' },
+    payment: { amount: '2000' },
+  })), false);
+});
+
+test('a $0.002 chit402 hub row with a third-party payTo is not the house seller', () => {
+  const row = {
+    task_id: 'third-party-stamp',
+    payee: FOREIGN,
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { rail: 'base', amount: '2000', payTo: FOREIGN },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(row)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(row)), addressSeller(FOREIGN));
+  const named = {
+    task_id: 'named-third-party',
+    payee: 'Design shop',
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { amount: '2000' },
+  };
+  assert.strictEqual(must(() => isHouseStampFee(named)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(named)), namedSeller('name', 'Design shop'));
 });
 
 test('a $0.002 foreign merchant is not treated as the house stamp seller', () => {
@@ -75,234 +233,603 @@ test('a $0.002 foreign merchant is not treated as the house stamp seller', () =>
     route: { hub: 'api.shop.example', model: 'quote' },
     payment: { rail: 'base', ref: 'base:fx', amount: '2000', payTo: FOREIGN },
   };
-  assert.equal(isHouseStampFee(row), false);
-  const seller = resolveSeller(row);
-  assert.equal(seller.kind, 'domain');
-  assert.equal(seller.display, 'api.shop.example');
-  assert.notEqual(seller.name, HOUSE_SELLER_NAME);
+  assert.strictEqual(must(() => isHouseStampFee(row)), false);
+  assert.deepStrictEqual(must(() => resolveSeller(row)), namedSeller('domain', 'api.shop.example'));
 });
 
 test('seller prefers merchant name, then domain, then shortened payee', () => {
-  const named = resolveSeller({
+  assert.deepStrictEqual(must(() => resolveSeller({
     merchant_name: 'Design shop',
     payee: FOREIGN,
     route: { hub: 'api.shop.example' },
     payment: { amount: '40000', payTo: FOREIGN },
-  });
-  assert.equal(named.kind, 'merchant');
-  assert.equal(named.display, 'Design shop');
-  assert.equal(named.full, 'Design shop');
-
-  const domain = resolveSeller({
+  })), namedSeller('merchant', 'Design shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant: 'Icon shop',
+    payment: { amount: '40000' },
+  })), namedSeller('merchant', 'Icon shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    seller_name: 'Print shop',
+    payment: { amount: '40000' },
+  })), namedSeller('merchant', 'Print shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    seller: 'Paper shop',
+    payment: { amount: '40000' },
+  })), namedSeller('merchant', 'Paper shop'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payment: { amount: '40000', merchant_name: 'Pay merchant' },
+  })), namedSeller('merchant', 'Pay merchant'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_name: FOREIGN,
+    payee: FOREIGN,
+    payment: { amount: '40000', payTo: FOREIGN },
+  })), addressSeller(FOREIGN));
+  assert.deepStrictEqual(must(() => resolveSeller({
     payee: FOREIGN,
     route: { hub: 'https://api.shop.example/v1/pay' },
     payment: { amount: '40000', payTo: FOREIGN },
-  });
-  assert.equal(domain.kind, 'domain');
-  assert.equal(domain.display, 'api.shop.example');
-
-  const address = resolveSeller({
+  })), namedSeller('domain', 'api.shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'Shop.Example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    domain: 'https://pay.shop.example/x',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: 'https://api.tools.example/run',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'api.tools.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: 'Local desk',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'Local desk'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    hub: 'local-hub',
+    payment: { amount: '40000' },
+  })), namedSeller('name', 'local-hub'));
+  assert.deepStrictEqual(must(() => resolveSeller({
     payee: FOREIGN,
     payment: { amount: '40000', rail: 'base' },
+  })), addressSeller(FOREIGN));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint: FOREIGN,
+    payment: { amount: '40000' },
+  })), addressSeller(FOREIGN));
+  assert.deepStrictEqual(must(() => resolveSeller({ payment: { amount: '1000' } })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
   });
-  assert.equal(address.kind, 'address');
-  assert.equal(address.display, '0x1111...1111');
-  assert.equal(address.full, FOREIGN);
-  assert.equal(address.copyValue, FOREIGN);
-  assert.equal(address.isAddress, true);
-  assert.equal(shortenPayeeAddress(FOREIGN), '0x1111...1111');
-  assert.equal(isPayeeAddress(FOREIGN), true);
-  assert.equal(isPayeeAddress('Design shop'), false);
+  assert.deepStrictEqual(must(() => resolveSeller(null)), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller('row')), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller(5)), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller([])), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint_host: 'a.bc',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'a.bc'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    endpoint_host: 'a.b',
+    payment: { amount: '40000' },
+  })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop1.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop1.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop9.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop9.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: '9shop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', '9shop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 's9hop.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 's9hop.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop0.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop0.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'ab.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'ab.example'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop-1.example',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'shop-1.example'));
+  const label63 = `${'a'.repeat(63)}.example`;
+  const label64 = `${'a'.repeat(64)}.example`;
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: label63,
+    payment: { amount: '40000' },
+  })), namedSeller('domain', label63));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: label64,
+    payment: { amount: '40000' },
+  })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller({
+    merchant_domain: 'shop.ex4mple',
+    payment: { amount: '40000' },
+  })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.deepStrictEqual(must(() => resolveSeller({
+    route: { resource: 'https://pay.example.com/v1' },
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'pay.example.com'));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    resource: 'https://tools.example.com/run',
+    payment: { amount: '40000' },
+  })), namedSeller('domain', 'tools.example.com'));
+  assert.strictEqual(must(() => sellerMatchKey({ payee: 'Design shop' })), 'name:design shop');
+  assert.strictEqual(must(() => sellerMatchKey({ payee: FOREIGN })), `addr:${FOREIGN}`);
 });
 
 test('solana and nano payees stay full on hover and shorten on the line', () => {
-  const sol = resolveSeller({ payee: SOLANA, payment: { amount: '1800000', rail: 'solana' } });
-  assert.equal(sol.kind, 'address');
-  assert.equal(sol.full, SOLANA);
-  assert.equal(sol.display, `${SOLANA.slice(0, 6)}...${SOLANA.slice(-4)}`);
-  const nano = 'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3';
-  assert.equal(isPayeeAddress(nano), true);
-  const nanoSeller = resolveSeller({ payee: nano, payment: { amount: '1', rail: 'nano' } });
-  assert.equal(nanoSeller.kind, 'address');
-  assert.equal(nanoSeller.full, nano);
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: SOLANA,
+    payment: { amount: '1800000', rail: 'solana' },
+  })), addressSeller(SOLANA));
+  assert.deepStrictEqual(must(() => resolveSeller({
+    payee: NANO,
+    payment: { amount: '1', rail: 'nano' },
+  })), addressSeller(NANO));
 });
 
-test('refund sub-line is seller-owned except OpenRouter Broadcast', () => {
-  assert.equal(REFUND_THROUGH_SELLER, 'Refunds go through the seller');
-  assert.equal(REFUND_THROUGH_OPENROUTER, 'Refunds go through OpenRouter under your account billing terms');
+test('openrouter broadcast detection and refund sub-line are exact', () => {
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow(null)), false);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow('row')), false);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({ evidence: 'openrouter_reported' })), true);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({ source: 'openrouter_broadcast' })), true);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({ kind: 'openrouter_broadcast' })), true);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({ job_kind: 'openrouter_broadcast' })), true);
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow({ evidence: 'collected', source: 'book' })), false);
   const shop = { payee: 'Design shop', payment: { amount: '12500000', rail: 'stripe' } };
-  assert.equal(refundOwnerLine(shop), REFUND_THROUGH_SELLER);
-  assert.equal(refundOwnerLine(shop).includes('Chit402'), false);
-  assert.equal(refundOwnerLine(shop).includes('holds'), false);
-
+  assert.strictEqual(must(() => refundOwnerLine(shop)), REFUND_THROUGH_SELLER);
+  assert.strictEqual(must(() => refundOwnerLine(shop).includes('Chit402')), false);
   const reported = {
     evidence: 'openrouter_reported',
     source: 'openrouter_broadcast',
     route: { hub: 'openrouter', model: 'anthropic/claude-sonnet-4' },
     payment: { amount: '8000', rail: 'reported' },
   };
-  assert.equal(isOpenRouterBroadcastRow(reported), true);
-  assert.equal(resolveSeller(reported).display, 'OpenRouter');
-  assert.equal(refundOwnerLine(reported), REFUND_THROUGH_OPENROUTER);
-
+  assert.deepStrictEqual(must(() => resolveSeller(reported)), namedSeller('openrouter', 'OpenRouter'));
+  assert.strictEqual(must(() => refundOwnerLine(reported)), REFUND_THROUGH_OPENROUTER);
   const byok = {
     evidence: 'collected',
     route: { hub: 'openrouter', model: 'openai/gpt-4.1-mini' },
     payment: { amount: '8000', rail: 'base' },
   };
-  assert.equal(isOpenRouterBroadcastRow(byok), false);
-  assert.equal(refundOwnerLine(byok), REFUND_THROUGH_SELLER);
-  assert.equal(resolveSeller(byok).display, 'openrouter');
+  assert.strictEqual(must(() => isOpenRouterBroadcastRow(byok)), false);
+  assert.strictEqual(must(() => refundOwnerLine(byok)), REFUND_THROUGH_SELLER);
+  assert.deepStrictEqual(must(() => resolveSeller(byok)), namedSeller('name', 'openrouter'));
+});
+
+test('formatCapUsd returns exact strings at amount boundaries', () => {
+  assert.strictEqual(must(() => formatCapUsd('0')), '$0.00');
+  assert.strictEqual(must(() => formatCapUsd('1')), '$0.000001');
+  assert.strictEqual(must(() => formatCapUsd('9')), '$0.000009');
+  assert.strictEqual(must(() => formatCapUsd('90')), '$0.00009');
+  assert.strictEqual(must(() => formatCapUsd('19')), '$0.000019');
+  assert.strictEqual(must(() => formatCapUsd('10')), '$0.00001');
+  assert.strictEqual(must(() => formatCapUsd('100')), '$0.0001');
+  assert.strictEqual(must(() => formatCapUsd('1000')), '$0.001');
+  assert.strictEqual(must(() => formatCapUsd('2000')), '$0.002');
+  assert.strictEqual(must(() => formatCapUsd('10000')), '$0.01');
+  assert.strictEqual(must(() => formatCapUsd('100000')), '$0.10');
+  assert.strictEqual(must(() => formatCapUsd('1000000')), '$1.00');
+  assert.strictEqual(must(() => formatCapUsd('5000000')), '$5.00');
+  assert.strictEqual(must(() => formatCapUsd('1230000')), '$1.23');
+  assert.strictEqual(must(() => formatCapUsd(2000)), '$0.002');
+  assert.strictEqual(must(() => formatCapUsd('')), '');
+  assert.strictEqual(must(() => formatCapUsd(null)), '');
+  assert.strictEqual(must(() => formatCapUsd('01')), '');
+  assert.strictEqual(must(() => formatCapUsd('-1')), '');
+  assert.strictEqual(must(() => formatCapUsd('1.5')), '');
+  assert.strictEqual(must(() => formatCapUsd('abc')), '');
 });
 
 test('cap vs final total uses authorized max, then daily cap, and omits when absent', () => {
   const row = { payment: { amount: '40000' } };
-  assert.equal(
-    capVsFinalLine({ ...row, max_amount: '100000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, max_amount: '100000' })),
     'Final total: $0.04 (authorized up to $0.10)',
   );
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '2000' } }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, authorized_max: '100000' })),
+    'Final total: $0.04 (authorized up to $0.10)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, authorized_amount: '100000' })),
+    'Final total: $0.04 (authorized up to $0.10)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000', max_amount: '100000' } })),
+    'Final total: $0.04 (authorized up to $0.10)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000', authorized_max: '100000' } })),
+    'Final total: $0.04 (authorized up to $0.10)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2000' } }, { dailyCapAtomic: '5000000' })),
     'Final total: $0.002 (within your $5.00 daily cap)',
   );
-  assert.equal(capVsFinalLine(row, null), '');
-  assert.equal(capVsFinalLine(row, {}), '');
-  assert.equal(capVsFinalLine(row, { dailyCapAtomic: '0' }), '');
-  assert.equal(capVsFinalLine({ payment: { amount: null } }, { dailyCapAtomic: '5000000' }), '');
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '40000' }, payment_max: true, max_amount: '100000' }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2000' } }, { daily_cap: '5000000' })),
+    'Final total: $0.002 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2000' } }, { daily_cap: { limit: '5000000' } })),
+    'Final total: $0.002 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2000' } }, { policy: { daily_cap: { limit: '5000000' } } })),
+    'Final total: $0.002 (within your $5.00 daily cap)',
+  );
+  assert.strictEqual(must(() => capVsFinalLine(row, null)), '');
+  assert.strictEqual(must(() => capVsFinalLine(row, {})), '');
+  assert.strictEqual(must(() => capVsFinalLine(row, { dailyCapAtomic: '0' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: null } }, { dailyCapAtomic: '5000000' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ amount: '40000' }, { dailyCapAtomic: '5000000' })), 'Final total: $0.04 (within your $5.00 daily cap)');
+  assert.strictEqual(must(() => capVsFinalLine(null, { dailyCapAtomic: '5000000' })), '');
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000' }, payment_max: true, max_amount: '100000' }, { dailyCapAtomic: '5000000' })),
     'Final total: $0.04 (authorized up to $0.10)',
   );
-  assert.equal(
-    capVsFinalLine(row, { hourlyCapAtomic: '2000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { hourlyCapAtomic: '2000000' })),
     'Final total: $0.04 (within your $2.00 hourly cap)',
   );
-  assert.equal(
-    capVsFinalLine({ ...row, agent_id: 'agent-c' }, { agentCaps: { 'agent-c': '40000000' } }),
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { hourly_cap: '2000000' })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { hourly_cap: { limit: '2000000' } })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { policy: { hourly_cap: { limit: '2000000' } } })),
+    'Final total: $0.04 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, agent_id: 'agent-c' }, { agentCaps: { 'agent-c': '40000000' } })),
     'Final total: $0.04 (within your $40.00 cap)',
   );
-  assert.equal(formatCapUsd('100000'), '$0.10');
-  assert.equal(formatCapUsd('5000000'), '$5.00');
-  assert.equal(formatCapUsd('2000'), '$0.002');
-  assert.equal(formatCapUsd('0'), '$0.00');
-  assert.equal(
-    capVsFinalLine({ evidence: 'UNVERIFIED', payment: { amount: '6400000' } }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { bookCapAtomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { cap: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine(row, { spendCapAtomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, cap_atomic: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ ...row, spend_cap: '40000000' })),
+    'Final total: $0.04 (within your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ evidence: 'UNVERIFIED', payment: { amount: '6400000' } }, { dailyCapAtomic: '5000000' })),
     '',
   );
-  assert.equal(
-    capVsFinalLine({ evidence: 'policy_blocked', payment: { amount: '40000' } }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ evidence: 'policy_blocked', payment: { amount: '40000' } }, { dailyCapAtomic: '5000000' })),
     '',
   );
-  assert.equal(
-    capVsFinalLine({ evidence: 'ARRIVAL_UNVERIFIED', payment: { amount: '40000' }, max_amount: '100000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ evidence: 'ARRIVAL_UNVERIFIED', payment: { amount: '40000' }, max_amount: '100000' })),
     '',
   );
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '6000000' } }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '6000000' } }, { dailyCapAtomic: '5000000' })),
     'Final total: $6 (above your $5.00 daily cap)',
   );
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '5000000' } }, { dailyCapAtomic: '5000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '5000000' } }, { dailyCapAtomic: '5000000' })),
     'Final total: $5 (within your $5.00 daily cap)',
   );
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '120000' }, max_amount: '100000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '120000' }, max_amount: '100000' })),
     'Final total: $0.12 (above the $0.10 authorized max)',
   );
-  assert.equal(
-    capVsFinalLine({ payment: { amount: '3000000' } }, { hourlyCapAtomic: '2000000' }),
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '100000' }, max_amount: '100000' })),
+    'Final total: $0.1 (authorized up to $0.10)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '3000000' } }, { hourlyCapAtomic: '2000000' })),
     'Final total: $3 (above your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '2000000' } }, { hourlyCapAtomic: '2000000' })),
+    'Final total: $2 (within your $2.00 hourly cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '50000000' }, agent_id: 'agent-c' }, { agentCaps: { 'agent-c': '40000000' } })),
+    'Final total: $50 (above your $40.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000' }, max_amount: '0' }, { dailyCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 daily cap)',
   );
 });
 
 test('public receipt pages never render caps, remaining budget, Stripe ids, or dispute state', () => {
   const row = { payment: { amount: '40000' }, max_amount: '100000' };
-  assert.equal(capVsFinalLine(row, { dailyCapAtomic: '5000000' }, { publicPage: true }), '');
-  assert.equal(capVsFinalLine(row, { dailyCapAtomic: '5000000' }, { publicPage: false }).startsWith('Final total:'), true);
+  assert.strictEqual(must(() => capVsFinalLine(row, { dailyCapAtomic: '5000000' }, { publicPage: true })), '');
+  assert.strictEqual(must(() => capVsFinalLine(row, { dailyCapAtomic: '5000000' }, { publicPage: false })), 'Final total: $0.04 (authorized up to $0.10)');
+  assert.strictEqual(must(() => capVsFinalLine(row, { dailyCapAtomic: '5000000' }, {})), 'Final total: $0.04 (authorized up to $0.10)');
 
   const live = read('src/components/LiveReceiptCard.tsx');
   const check = read('src/pages/ReceiptCheck.tsx');
   const share = read('src/pages/ReceiptShareRedirect.tsx');
   const board = read('src/pages/Board.tsx');
-  for (const src of [live, check, share, board]) {
-    assert.equal(publicReceiptOmitsPrivateMoney(src), true);
-    assert.equal(src.includes('authorized up to'), false);
-    assert.equal(src.includes('daily cap'), false);
-    assert.equal(src.includes('Final total:'), false);
-    assert.equal(/\bpi_/.test(src), false);
-    assert.equal(src.includes('showCap'), false);
+  const home = read('src/pages/ChitHome.tsx');
+  for (const src of [live, check, share, board, home]) {
+    assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney(src)), true);
+    assert.strictEqual(src.includes('authorized up to'), false);
+    assert.strictEqual(src.includes('daily cap'), false);
+    assert.strictEqual(src.includes('Final total:'), false);
+    assert.strictEqual(/\bpi_/.test(src), false);
+    assert.strictEqual(src.includes('showCap'), false);
+    assert.strictEqual(src.includes('BookSellerLine'), false);
+    assert.strictEqual(src.includes('Seller (from receipt data, not signed)'), false);
   }
-  assert.equal(live.includes('BookSellerLine'), true);
-  assert.equal(check.includes('BookSellerLine'), false);
-  assert.equal(publicReceiptOmitsPrivateMoney('Final total: $0.04 (authorized up to $0.10)'), false);
-  assert.equal(publicReceiptOmitsPrivateMoney('within your $5.00 daily cap'), false);
-  assert.equal(publicReceiptOmitsPrivateMoney('remaining budget'), false);
-  assert.equal(publicReceiptOmitsPrivateMoney('pi_3Nabc'), false);
-  assert.equal(publicReceiptOmitsPrivateMoney('Seller XFuel Lab / Chit402'), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Final total: $0.04 (authorized up to $0.10)')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('authorized up to $0.10')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('within your $5.00 daily cap')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('within your $2.00 hourly cap')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('remaining budget')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Remaining Budget')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('pi_3Nabc')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('dispute state')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Dispute State')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('Seller Chit402')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('')), true);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney(null)), true);
 });
 
 test('double-charge flag needs the same seller, amount, and intent or nonce inside the window', () => {
   const t0 = '2026-12-28T12:00:00.000Z';
   const t1 = '2026-12-28T12:01:00.000Z';
+  const tEdge = '2026-12-28T12:01:30.000Z';
+  const tPast = '2026-12-28T12:01:30.001Z';
   const tFar = '2026-12-28T12:03:00.000Z';
-  const left = {
-    task_id: 'a',
+  const left = chargeRow({ collected_at: t0 });
+  const right = chargeRow({ task_id: 'b', collected_at: t1 });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), ['a', 'b']);
+  assert.strictEqual(must(() => rowHasDoubleChargeFlag(left, [left, right])), true);
+  assert.strictEqual(must(() => rowHasDoubleChargeFlag({ task_id: 'z' }, [left, right])), false);
+  assert.strictEqual(must(() => rowHasDoubleChargeFlag(null, [left, right])), false);
+  assert.deepStrictEqual(must(() => doubleChargeAlerts([left, right])), ['2 receipts look like a double charge.']);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, chargeRow({ task_id: 'edge', collected_at: tEdge })]))), ['a', 'edge']);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, chargeRow({ task_id: 'past', collected_at: tPast })]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, { ...right, payee: 'Icon shop' }]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, { ...right, payment: { amount: '41000' } }]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, { ...right, intent_id: 'intent-8' }]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, { ...right, collected_at: tFar }]))), []);
+  const noIntent = chargeRow({ intent_id: undefined, task_id: 'c', collected_at: t0 });
+  const noIntentB = chargeRow({ intent_id: undefined, task_id: 'd', collected_at: t1 });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([noIntent, noIntentB]))), []);
+  const nonceA = chargeRow({ intent_id: undefined, nonce: 'abc123', task_id: 'e', collected_at: t0 });
+  const nonceB = chargeRow({ intent_id: undefined, nonce: 'abc123', task_id: 'f', collected_at: t1 });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([nonceA, nonceB]))), ['e', 'f']);
+  const refund = chargeRow({ act: 'refund', task_id: 'r', collected_at: t1 });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, refund]))), []);
+  const blocked = chargeRow({ task_id: 'blocked', evidence: 'policy_blocked', collected: false });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([blocked, right]))), []);
+  const unverified = chargeRow({ task_id: 'pending-unverified', evidence: 'UNVERIFIED', collected: false });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([unverified, right]))), []);
+  const replay = chargeRow({ task_id: 'replay', idempotent_replay: true, replay_of: 'a', collected_at: t1 });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, replay]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, chargeRow({ task_id: 'replay2', replay_of: 'a', collected_at: t1 })]))), []);
+  assert.deepStrictEqual(must(() => doubleChargeAlerts([left])), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds(null))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds('rows'))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, { ...right, collected_at: 'not-a-date' }]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([{ ...left, task_id: '' }, right]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right], 0))), ['a', 'b']);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right], -1))), ['a', 'b']);
+  const third = chargeRow({ task_id: 'c3', collected_at: t1 });
+  assert.deepStrictEqual(must(() => doubleChargeAlerts([left, right, third])), ['3 receipts look like a double charge.']);
+});
+
+test('same nonce matches across intent ids and ignores 0x case', () => {
+  const left = chargeRow({
+    intent_id: 'intent-a',
+    nonce: '0xABC123',
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const right = chargeRow({
+    task_id: 'b',
+    intent_id: 'intent-b',
+    nonce: 'abc123',
+    collected_at: '2026-12-28T12:00:30.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), ['a', 'b']);
+  const otherNonce = chargeRow({
+    task_id: 'c',
+    intent_id: 'intent-a',
+    nonce: 'fff000',
+    collected_at: '2026-12-28T12:00:30.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, otherNonce]))), []);
+  const authA = chargeRow({ intent_id: undefined, auth_nonce: '0xDEAD', task_id: 'n1' });
+  const authB = chargeRow({ intent_id: undefined, payment: { amount: '40000', auth_nonce: 'dead' }, task_id: 'n2', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([authA, authB]))), ['n1', 'n2']);
+});
+
+test('rows without intent or nonce fall back to the same payment ref inside the window', () => {
+  const left = chargeRow({
+    intent_id: undefined,
+    payment: { amount: '40000', ref: 'base:0xabc' },
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const right = chargeRow({
+    task_id: 'b',
+    intent_id: undefined,
+    payment: { amount: '40000', ref: 'BASE:0xABC' },
+    collected_at: '2026-12-28T12:00:40.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, right]))), ['a', 'b']);
+  const otherRef = chargeRow({
+    task_id: 'c',
+    intent_id: undefined,
+    payment: { amount: '40000', ref: 'base:0xdef' },
+    collected_at: '2026-12-28T12:00:40.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([left, otherRef]))), []);
+  const txA = chargeRow({ intent_id: undefined, payment: { amount: '40000' }, payment_ref: 'tx-1', task_id: 't1' });
+  const txB = chargeRow({ intent_id: undefined, payment: { amount: '40000' }, payment_ref: 'tx-1', task_id: 't2', collected_at: '2026-12-28T12:00:10.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([txA, txB]))), ['t1', 't2']);
+});
+
+test('a delegated child row is not a double charge of its parent', () => {
+  const parent = chargeRow({ task_id: 'parent', collected_at: '2026-12-28T12:00:00.000Z' });
+  const child = chargeRow({
+    task_id: 'child',
+    parent_ref: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, child]))), []);
+  const childTask = chargeRow({
+    task_id: 'child-2',
+    parent_task_id: 'parent',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, childTask]))), []);
+  const unrelated = chargeRow({
+    task_id: 'other',
+    parent_ref: 'someone-else',
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([parent, unrelated]))), ['other', 'parent']);
+});
+
+test('unknown evidence like pending without collected is not a charge', () => {
+  const pending = chargeRow({
+    task_id: 'pending',
+    evidence: 'pending',
+    collected: undefined,
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  const collected = chargeRow({ task_id: 'paid', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([pending, collected]))), []);
+  const pendingCollected = chargeRow({
+    task_id: 'pending-paid',
+    evidence: 'pending',
+    collected: true,
+    collected_at: '2026-12-28T12:00:20.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, pendingCollected]))), ['paid', 'pending-paid']);
+  const missingEvidence = {
+    task_id: 'legacy',
     payee: 'Design shop',
     intent_id: 'intent-9',
-    collected_at: t0,
+    collected_at: '2026-12-28T12:00:00.000Z',
     payment: { amount: '40000' },
   };
-  const right = { ...left, task_id: 'b', collected_at: t1 };
-  const ids = doubleChargeIds([left, right]);
-  assert.equal(ids.has('a'), true);
-  assert.equal(ids.has('b'), true);
-  assert.equal(ids.size, 2);
-  assert.equal(rowHasDoubleChargeFlag(left, [left, right]), true);
-  assert.deepEqual(doubleChargeAlerts([left, right]), ['2 receipts look like a double charge.']);
-  assert.equal(DOUBLE_CHARGE_FLAG, 'Possible double charge');
-  assert.equal(DOUBLE_CHARGE_WINDOW_MS, 90000);
-
-  const otherSeller = { ...right, payee: 'Icon shop' };
-  assert.equal(doubleChargeIds([left, otherSeller]).size, 0);
-  const otherAmount = { ...right, payment: { amount: '41000' } };
-  assert.equal(doubleChargeIds([left, otherAmount]).size, 0);
-  const otherIntent = { ...right, intent_id: 'intent-8' };
-  assert.equal(doubleChargeIds([left, otherIntent]).size, 0);
-  const late = { ...right, collected_at: tFar };
-  assert.equal(doubleChargeIds([left, late]).size, 0);
-  const noIntent = { ...left, intent_id: undefined, task_id: 'c' };
-  const noIntentB = { ...right, intent_id: undefined, task_id: 'd' };
-  assert.equal(doubleChargeIds([noIntent, noIntentB]).size, 0);
-  const nonceA = { ...noIntent, nonce: 'abc123', task_id: 'e' };
-  const nonceB = { ...noIntentB, nonce: 'abc123', task_id: 'f' };
-  assert.equal(doubleChargeIds([nonceA, nonceB]).size, 2);
-  const refund = { ...right, act: 'refund', task_id: 'r' };
-  assert.equal(doubleChargeIds([left, refund]).size, 0);
-  const blocked = { ...left, task_id: 'blocked', evidence: 'policy_blocked', collected: false };
-  const collected = { ...right, collected: true, evidence: 'collected' };
-  assert.equal(doubleChargeIds([blocked, collected]).size, 0);
-  const unverified = { ...left, task_id: 'pending', evidence: 'UNVERIFIED', collected: false };
-  assert.equal(doubleChargeIds([unverified, collected]).size, 0);
-  const replay = { ...right, task_id: 'replay', idempotent_replay: true, replay_of: 'a' };
-  assert.equal(doubleChargeIds([{ ...left, collected: true, evidence: 'collected' }, replay]).size, 0);
-  const paidA = { ...left, collected: true, evidence: 'collected' };
-  const paidB = { ...right, collected: true, evidence: 'collected' };
-  assert.equal(doubleChargeIds([paidA, paidB]).size, 2);
-  assert.deepEqual(doubleChargeAlerts([left]), []);
-  assert.equal(sellerMatchKey(left), 'name:design shop');
+  const missingEvidenceB = { ...missingEvidence, task_id: 'legacy-b', collected_at: '2026-12-28T12:00:20.000Z' };
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([missingEvidence, missingEvidenceB]))), ['legacy', 'legacy-b']);
+  const zero = chargeRow({ payment: { amount: '0' }, task_id: 'zero' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, zero]))), []);
+  const uncollected = chargeRow({ collected: false, task_id: 'open' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, uncollected]))), []);
+  const arrival = chargeRow({ evidence: 'ARRIVAL_UNVERIFIED', collected: false, task_id: 'arr' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, arrival]))), []);
+  const recorded = chargeRow({ evidence: 'RECORDED_BY_SETTLE', task_id: 'rec' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, recorded]))), []);
+  const inflow = chargeRow({ evidence: 'inflow_claimed', task_id: 'in' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, inflow]))), []);
+  const reported = chargeRow({ evidence: 'openrouter_reported', task_id: 'or' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, reported]))), []);
+  const refundOwed = chargeRow({ evidence: 'refund_owed', task_id: 'ro' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, refundOwed]))), []);
+  const eventRefund = chargeRow({ event: 'refund_owed', task_id: 'er' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, eventRefund]))), []);
+  const foreign = chargeRow({ evidence: 'foreign_ingest', task_id: 'fi', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([collected, foreign]))), ['fi', 'paid']);
 });
 
 test('live book mapping keeps payTo and max_amount for seller and cap lines', () => {
-  const mapped = liveEntriesToTreasuryRows([{
+  const mapped = must(() => liveEntriesToTreasuryRows([{
     task_id: 'live-1',
     payment: { rail: 'base', ref: 'base:tx', amount: '40000', payTo: FOREIGN, max_amount: '100000' },
     route: { hub: 'api.shop.example' },
-  }], 7);
-  assert.equal(mapped[0].payment.payTo, FOREIGN);
-  assert.equal(mapped[0].payment.max_amount, '100000');
-  assert.equal(resolveSeller(mapped[0]).display, 'api.shop.example');
-  assert.equal(
-    capVsFinalLine(mapped[0]),
+  }], 7));
+  assert.strictEqual(mapped[0].payment.payTo, FOREIGN);
+  assert.strictEqual(mapped[0].payment.max_amount, '100000');
+  assert.deepStrictEqual(must(() => resolveSeller(mapped[0])), namedSeller('domain', 'api.shop.example'));
+  assert.strictEqual(
+    must(() => capVsFinalLine(mapped[0])),
     'Final total: $0.04 (authorized up to $0.10)',
   );
 });
@@ -314,22 +841,31 @@ test('book UI shows seller, refund owner, reused dispute pack download, and no e
   const line = read('src/components/BookSellerLine.tsx');
   const helper = read('src/lib/bookDisputePack.ts');
   const seller = read('src/lib/bookSeller.mjs');
-  assert.equal(feed.includes('BookSellerLine'), true);
-  assert.equal(feed.includes('Download Dispute Pack'), true);
-  assert.equal(feed.includes('downloadDisputePackForReceipt'), true);
-  assert.equal(drawer.includes('BookSellerLine'), true);
-  assert.equal(drawer.includes('downloadDisputePackForReceipt'), true);
-  assert.equal(drawer.includes('Download Dispute Pack'), true);
-  assert.equal(book.includes('doubleChargeAlerts'), true);
-  assert.equal(book.includes('BookSellerLine'), true);
-  assert.equal(line.includes('Refunds go through'), false);
-  assert.equal(line.includes('model.refundLine'), true);
-  assert.equal(line.includes('seller.full'), true);
-  assert.equal(helper.includes('fetchDisputePack'), true);
-  assert.equal(helper.includes('downloadJsonFile'), true);
-  assert.equal(seller.includes(HOUSE_SELLER_NAME), true);
-  assert.equal(seller.includes(REFUND_THROUGH_SELLER), true);
-  assert.equal(seller.includes(REFUND_THROUGH_OPENROUTER), true);
+  const live = read('src/components/LiveReceiptCard.tsx');
+  assert.strictEqual(feed.includes('BookSellerLine'), true);
+  assert.strictEqual(feed.includes('Download Dispute Pack'), true);
+  assert.strictEqual(feed.includes('downloadDisputePackForReceipt'), true);
+  assert.strictEqual(feed.includes('actionGen'), true);
+  assert.strictEqual(drawer.includes('BookSellerLine'), true);
+  assert.strictEqual(drawer.includes('downloadDisputePackForReceipt'), true);
+  assert.strictEqual(drawer.includes('Download Dispute Pack'), true);
+  assert.strictEqual(book.includes('doubleChargeAlerts'), true);
+  assert.strictEqual(book.includes('BookSellerLine'), true);
+  assert.strictEqual(book.includes('rows={visibleRows}'), true);
+  assert.strictEqual(book.includes('rows={sourceRows}'), false);
+  assert.strictEqual(line.includes('Refunds go through'), false);
+  assert.strictEqual(line.includes('model.refundLine'), true);
+  assert.strictEqual(line.includes('model.label'), true);
+  assert.strictEqual(line.includes('seller.full'), true);
+  assert.strictEqual(helper.includes('fetchDisputePack'), true);
+  assert.strictEqual(helper.includes('downloadJsonFile'), true);
+  assert.strictEqual(seller.includes(HOUSE_SELLER_NAME), true);
+  assert.strictEqual(seller.includes(SELLER_LABEL), true);
+  assert.strictEqual(seller.includes(REFUND_THROUGH_SELLER), true);
+  assert.strictEqual(seller.includes(REFUND_THROUGH_OPENROUTER), true);
+  assert.strictEqual(seller.includes('XFuel Lab / Chit402'), false);
+  assert.strictEqual(live.includes('BookSellerLine'), false);
+  assert.strictEqual(live.includes('Seller'), false);
   for (const rel of [
     'src/lib/bookSeller.mjs',
     'src/lib/bookSeller.d.mts',
@@ -342,7 +878,7 @@ test('book UI shows seller, refund owner, reused dispute pack download, and no e
     'test/bookSeller.test.mjs',
   ]) {
     const src = read(rel);
-    assert.equal(src.includes(EM), false, rel);
+    assert.strictEqual(src.includes(EM), false, rel);
   }
   for (const rel of [
     'src/lib/bookSeller.mjs',
@@ -352,34 +888,146 @@ test('book UI shows seller, refund owner, reused dispute pack download, and no e
     'src/components/LiveReceiptCard.tsx',
     'src/pages/Book.tsx',
   ]) {
-    assert.equal(/revolutionary|game-changing|trustless|best-in-class/i.test(read(rel)), false, rel);
+    assert.strictEqual(/revolutionary|game-changing|trustless|best-in-class/i.test(read(rel)), false, rel);
   }
 });
 
 test('house payee address and receipt model still resolve to the house seller', () => {
-  const byPayee = resolveSeller({
+  assert.deepStrictEqual(must(() => resolveSeller({
     payee: PAYEE,
     payment: { amount: '2000', rail: 'base' },
-  });
-  assert.equal(byPayee.kind, 'house');
-  assert.equal(byPayee.display, HOUSE_SELLER_NAME);
-  const byModel = resolveSeller({
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
     route: { model: 'receipt' },
     payment: { amount: '2000' },
-  });
-  assert.equal(byModel.kind, 'house');
-  const notStamp = resolveSeller({
+  })), namedSeller('house', 'Chit402'));
+  assert.deepStrictEqual(must(() => resolveSeller({
     payee: PAYEE,
     payment: { amount: '40000', rail: 'base' },
+  })), addressSeller(PAYEE));
+});
+
+test('boundary cases pin house stamp, caps, charges, and regex edges', () => {
+  assert.strictEqual(must(() => isHouseStampFee({ payment: { amount: '2000' } })), false);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { model: 'receipt', hub: 'other-hub' },
+    payment: { amount: '2000' },
+  })), false);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { hub: 'xfuel-lab' },
+    payment: { amount: '2000' },
+  })), true);
+  assert.strictEqual(must(() => isHouseStampFee({
+    route: { model: 'receipt' },
+    payee: PAYEE,
+    payment: { amount: '2000', payTo: PAYEE },
+  })), true);
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: 'abc' } }, { dailyCapAtomic: '5000000' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '9' } }, { dailyCapAtomic: '5000000' })), 'Final total: $0.000009 (within your $5.00 daily cap)');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '0' } }, { dailyCapAtomic: '0' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '40000' } }, { hourlyCapAtomic: '0' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '40000' } }, { bookCapAtomic: '0' })), '');
+  assert.strictEqual(must(() => capVsFinalLine({ payment: { amount: '40000' }, max_amount: '0' })), '');
+  assert.strictEqual(
+    must(() => capVsFinalLine(
+      { payment: { amount: '40000' }, agent_id: 'agent-z' },
+      { agentCaps: { 'agent-c': '40000000' }, bookCapAtomic: '5000000' },
+    )),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(
+    must(() => capVsFinalLine({ payment: { amount: '40000' }, agent_id: 'agent-c' }, { agentCaps: null, bookCapAtomic: '5000000' })),
+    'Final total: $0.04 (within your $5.00 cap)',
+  );
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('pi_9abc')), false);
+  assert.strictEqual(must(() => publicReceiptOmitsPrivateMoney('pi_')), true);
+
+  const collected = chargeRow({ task_id: 'paid', collected_at: '2026-12-28T12:00:20.000Z' });
+  const unverifiedOpen = chargeRow({
+    task_id: 'uv',
+    evidence: 'UNVERIFIED',
+    collected: true,
+    collected_at: '2026-12-28T12:00:00.000Z',
   });
-  assert.equal(notStamp.kind, 'address');
-  assert.equal(notStamp.full, PAYEE);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([unverifiedOpen, collected]))), []);
+  const arrivalOpen = chargeRow({
+    task_id: 'ar2',
+    evidence: 'ARRIVAL_UNVERIFIED',
+    collected: true,
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([arrivalOpen, collected]))), []);
+  const blockedOpen = chargeRow({
+    task_id: 'pb2',
+    evidence: 'policy_blocked',
+    collected: true,
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([blockedOpen, collected]))), []);
+  const reportedA = {
+    task_id: 'or-a',
+    evidence: 'openrouter_reported',
+    collected: true,
+    payee: 'OpenRouter',
+    intent_id: 'intent-9',
+    collected_at: '2026-12-28T12:00:00.000Z',
+    payment: { amount: '40000' },
+  };
+  const reportedB = { ...reportedA, task_id: 'or-b', collected_at: '2026-12-28T12:00:20.000Z' };
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([reportedA, reportedB]))), []);
+  const evidenceOnlyA = {
+    task_id: 'ev-a',
+    evidence: 'collected',
+    payee: 'Design shop',
+    intent_id: 'intent-9',
+    collected_at: '2026-12-28T12:00:00.000Z',
+    payment: { amount: '40000' },
+  };
+  const evidenceOnlyB = { ...evidenceOnlyA, task_id: 'ev-b', collected_at: '2026-12-28T12:00:20.000Z' };
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([evidenceOnlyA, evidenceOnlyB]))), ['ev-a', 'ev-b']);
+  const ingestA = { ...evidenceOnlyA, task_id: 'in-a', evidence: 'foreign_ingest' };
+  const ingestB = { ...evidenceOnlyB, task_id: 'in-b', evidence: 'foreign_ingest' };
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([ingestA, ingestB]))), ['in-a', 'in-b']);
+  const replayFlag = chargeRow({
+    task_id: 'replay-flag',
+    idempotent_replay: true,
+    collected_at: '2026-12-28T12:00:00.000Z',
+  });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([replayFlag, collected]))), []);
+  const zeroA = chargeRow({ task_id: 'z1', payment: { amount: '0' }, collected_at: '2026-12-28T12:00:00.000Z' });
+  const zeroB = chargeRow({ task_id: 'z2', payment: { amount: '0' }, collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([zeroA, zeroB]))), []);
+  const badA = chargeRow({ task_id: 'bad1', payment: { amount: 'abc' }, collected_at: '2026-12-28T12:00:00.000Z' });
+  const badB = chargeRow({ task_id: 'bad2', payment: { amount: 'abc' }, collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([badA, badB]))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([null, collected, chargeRow({ task_id: 'paid-2', collected_at: '2026-12-28T12:00:40.000Z' })]))), ['paid', 'paid-2']);
+  const parent = chargeRow({ task_id: 'parent', collected_at: '2026-12-28T12:00:20.000Z' });
+  const child = chargeRow({ task_id: 'child', parent_ref: 'parent', collected_at: '2026-12-28T12:00:00.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([child, parent]))), []);
+  const midA = chargeRow({ task_id: 'm1', collected_at: '2026-12-28T12:00:10.000Z' });
+  const midB = chargeRow({ task_id: 'm2', collected_at: '2026-12-28T12:00:20.000Z' });
+  const other = chargeRow({ task_id: 'skip', payee: 'Icon shop', collected_at: '2026-12-28T12:00:00.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([other, midA, midB]))), ['m1', 'm2']);
+  const skipMid = chargeRow({ task_id: 'skip-mid', payee: 'Icon shop', collected_at: '2026-12-28T12:00:10.000Z' });
+  const endMatch = chargeRow({ task_id: 'end-match', collected_at: '2026-12-28T12:00:20.000Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([midA, skipMid, endMatch]))), ['end-match', 'm1']);
+  const nearA = chargeRow({ task_id: 'n1', collected_at: '2026-12-28T12:00:00.000Z' });
+  const nearB = chargeRow({ task_id: 'n2', collected_at: '2026-12-28T12:00:00.002Z' });
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([nearA, nearB], 1))), []);
+  assert.deepStrictEqual(idsOf(must(() => doubleChargeIds([nearA, nearB], 2))), ['n1', 'n2']);
+  assert.deepStrictEqual(must(() => doubleChargeAlerts([nearA, nearB], 2)), ['2 receipts look like a double charge.']);
+  assert.deepStrictEqual(must(() => doubleChargeAlerts([nearA])), []);
 });
 
 test('unknown seller still names the refund owner without inventing a merchant', () => {
-  const seller = resolveSeller({ payment: { amount: '1000' } });
-  assert.equal(seller.kind, 'unknown');
-  assert.equal(seller.display, 'Unknown seller');
-  assert.equal(refundOwnerLine({ payment: { amount: '1000' } }), REFUND_THROUGH_SELLER);
-  assert.equal(resolveSeller(null).display, 'Unknown seller');
+  assert.deepStrictEqual(must(() => resolveSeller({ payment: { amount: '1000' } })), {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  });
+  assert.strictEqual(must(() => refundOwnerLine({ payment: { amount: '1000' } })), REFUND_THROUGH_SELLER);
+  assert.strictEqual(must(() => resolveSeller(null).display), 'Unknown seller');
 });

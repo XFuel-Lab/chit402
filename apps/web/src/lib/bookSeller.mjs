@@ -5,13 +5,14 @@
  */
 import { formatUsd, resolveRowEvidence } from './agentBookCore.mjs';
 
-export const HOUSE_SELLER_NAME = 'XFuel Lab / Chit402';
+export const HOUSE_SELLER_NAME = 'Chit402';
 export const HOUSE_STAMP_ATOMIC = '2000';
+export const HOUSE_PAYEE_ADDRESS = '0x23f713411c30bbd9a989c9cbc22eb0b55f7f7334';
 export const REFUND_THROUGH_SELLER = 'Refunds go through the seller';
 export const REFUND_THROUGH_OPENROUTER = 'Refunds go through OpenRouter under your account billing terms';
 export const DOUBLE_CHARGE_FLAG = 'Possible double charge';
 export const DOUBLE_CHARGE_WINDOW_MS = 90 * 1000;
-export const SELLER_LABEL = 'Seller';
+export const SELLER_LABEL = 'Seller (from receipt data, not signed)';
 
 const HOUSE_HUBS = new Set(['chit402', 'xfuel', 'xfuel-lab']);
 const HOUSE_PAYEES = new Set([
@@ -19,13 +20,14 @@ const HOUSE_PAYEES = new Set([
   'xfuel',
   'xfuel lab',
   'xfuel lab / chit402',
-  '0x23f713411c30bbd9a989c9cbc22eb0b55f7f7334',
+  HOUSE_PAYEE_ADDRESS,
 ]);
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const NANO_ADDRESS = /^(nano|xrb)_[13][13-9a-km-uw-z]{59}$/;
 const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
 const ATOMIC = /^(0|[1-9][0-9]*)$/;
+const CHARGE_EVIDENCE = new Set(['collected', 'foreign_ingest']);
 
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
@@ -91,6 +93,16 @@ function routeOf(row) {
   return isPlainObject(row?.route) ? row.route : {};
 }
 
+function payeeFieldsOf(row) {
+  return [
+    row?.payee,
+    row?.pay_to,
+    paymentOf(row).payee,
+    paymentOf(row).payTo,
+    paymentOf(row).pay_to,
+  ];
+}
+
 export function isOpenRouterBroadcastRow(row) {
   if (!row || typeof row !== 'object') return false;
   const evidence = lower(row.evidence);
@@ -107,18 +119,15 @@ export function isHouseStampFee(row) {
   if (isOpenRouterBroadcastRow(row)) return false;
   const amount = text(paymentOf(row).amount ?? row.amount);
   if (amount !== HOUSE_STAMP_ATOMIC) return false;
+  const payeeRaw = firstText(payeeFieldsOf(row));
+  const payee = lower(payeeRaw);
+  if (payeeRaw && isPayeeAddress(payeeRaw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
+  if (payee && !HOUSE_PAYEES.has(payee) && !isPayeeAddress(payeeRaw)) return false;
+  if (HOUSE_PAYEES.has(payee)) return true;
   const hub = lower(routeOf(row).hub || row.hub);
   const model = lower(routeOf(row).model || row.model);
-  const payee = lower(firstText([
-    row.payee,
-    row.pay_to,
-    paymentOf(row).payee,
-    paymentOf(row).payTo,
-    paymentOf(row).pay_to,
-  ]));
-  if (HOUSE_HUBS.has(hub)) return true;
-  if (HOUSE_PAYEES.has(payee)) return true;
-  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub))) return true;
+  if (HOUSE_HUBS.has(hub) && (!payee || HOUSE_PAYEES.has(payee))) return true;
+  if (model === 'receipt' && (!hub || HOUSE_HUBS.has(hub)) && (!payee || HOUSE_PAYEES.has(payee))) return true;
   return false;
 }
 
@@ -150,14 +159,7 @@ function merchantDomainOf(row) {
 }
 
 function payeeAddressOf(row) {
-  const candidates = [
-    row?.payee,
-    row?.pay_to,
-    paymentOf(row).payee,
-    paymentOf(row).payTo,
-    paymentOf(row).pay_to,
-    row?.endpoint,
-  ];
+  const candidates = [...payeeFieldsOf(row), row?.endpoint];
   for (const value of candidates) {
     if (isPayeeAddress(value)) return text(value);
   }
@@ -165,16 +167,15 @@ function payeeAddressOf(row) {
 }
 
 function namedPayeeOf(row) {
-  const candidates = [
-    row?.payee,
-    row?.pay_to,
-    paymentOf(row).payee,
-    paymentOf(row).payTo,
-    paymentOf(row).pay_to,
-    routeOf(row).hub,
-    row?.hub,
-  ];
-  for (const value of candidates) {
+  for (const value of payeeFieldsOf(row)) {
+    const raw = text(value);
+    if (!raw) continue;
+    if (isPayeeAddress(raw)) continue;
+    if (domainOf(raw)) continue;
+    return raw;
+  }
+  if (payeeAddressOf(row)) return '';
+  for (const value of [routeOf(row).hub, row?.hub]) {
     const raw = text(value);
     if (!raw) continue;
     if (isPayeeAddress(raw)) continue;
@@ -184,17 +185,19 @@ function namedPayeeOf(row) {
   return '';
 }
 
+function unknownSeller() {
+  return {
+    kind: 'unknown',
+    name: 'Unknown seller',
+    display: 'Unknown seller',
+    full: '',
+    copyValue: '',
+    isAddress: false,
+  };
+}
+
 export function resolveSeller(row) {
-  if (!row || typeof row !== 'object') {
-    return {
-      kind: 'unknown',
-      name: 'Unknown seller',
-      display: 'Unknown seller',
-      full: '',
-      copyValue: '',
-      isAddress: false,
-    };
-  }
+  if (!row || typeof row !== 'object') return unknownSeller();
   if (isHouseStampFee(row)) {
     return {
       kind: 'house',
@@ -259,14 +262,7 @@ export function resolveSeller(row) {
       isAddress: true,
     };
   }
-  return {
-    kind: 'unknown',
-    name: 'Unknown seller',
-    display: 'Unknown seller',
-    full: '',
-    copyValue: '',
-    isAddress: false,
-  };
+  return unknownSeller();
 }
 
 export function sellerMatchKey(row) {
@@ -425,23 +421,70 @@ export function publicReceiptOmitsPrivateMoney(markup) {
   return true;
 }
 
-function intentOrNonceOf(row) {
-  return firstText([
-    row?.intent_id,
+function normalizeToken(value) {
+  let raw = lower(value);
+  if (raw.startsWith('0x')) raw = raw.slice(2);
+  return raw;
+}
+
+function nonceOf(row) {
+  return normalizeToken(firstText([
     row?.nonce,
     row?.auth_nonce,
     row?.payment_nonce,
     paymentOf(row).nonce,
     paymentOf(row).auth_nonce,
+    paymentOf(row).payment_nonce,
+  ]));
+}
+
+function intentOf(row) {
+  return normalizeToken(firstText([
+    row?.intent_id,
     paymentOf(row).intent_id,
     row?.payment_intent,
     paymentOf(row).payment_intent,
-  ]).toLowerCase();
+  ]));
+}
+
+function paymentRefOf(row) {
+  return normalizeToken(firstText([
+    paymentOf(row).ref,
+    row?.payment_ref,
+    row?.tx,
+    row?.tx_hash,
+    paymentOf(row).tx,
+    paymentOf(row).tx_hash,
+  ]));
+}
+
+function chargeMatchKey(row) {
+  const nonce = nonceOf(row);
+  if (nonce) return `nonce:${nonce}`;
+  const intent = intentOf(row);
+  if (intent) return `intent:${intent}`;
+  const ref = paymentRefOf(row);
+  if (ref) return `ref:${ref}`;
+  return '';
 }
 
 function rowTimeMs(row) {
   const ts = Date.parse(text(row?.collected_at));
   return Number.isFinite(ts) ? ts : null;
+}
+
+function parentRefOf(row) {
+  return text(row?.parent_ref || row?.parent_task_id);
+}
+
+function isDelegatedPair(left, right) {
+  const leftId = text(left?.task_id);
+  const rightId = text(right?.task_id);
+  const leftParent = parentRefOf(left);
+  const rightParent = parentRefOf(right);
+  if (leftParent && rightId && leftParent === rightId) return true;
+  if (rightParent && leftId && rightParent === leftId) return true;
+  return false;
 }
 
 function isChargeRow(row) {
@@ -460,6 +503,8 @@ function isChargeRow(row) {
     return false;
   }
   if (row.collected === false) return false;
+  const rawEvidence = text(row.evidence);
+  if (rawEvidence && !CHARGE_EVIDENCE.has(rawEvidence) && row.collected !== true) return false;
   const amount = text(paymentOf(row).amount ?? row.amount);
   return Boolean(amount && atomicOf(amount) != null && atomicOf(amount) > 0n);
 }
@@ -473,15 +518,16 @@ export function doubleChargeIds(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS) {
     if (!isChargeRow(left) || !left.task_id) continue;
     const leftKey = sellerMatchKey(left);
     const leftAmount = text(paymentOf(left).amount ?? left.amount);
-    const leftIntent = intentOrNonceOf(left);
+    const leftMatch = chargeMatchKey(left);
     const leftTime = rowTimeMs(left);
-    if (!leftIntent || leftTime == null) continue;
+    if (!leftMatch || leftTime == null) continue;
     for (let j = i + 1; j < list.length; j += 1) {
       const right = list[j];
       if (!isChargeRow(right) || !right.task_id) continue;
+      if (isDelegatedPair(left, right)) continue;
       if (sellerMatchKey(right) !== leftKey) continue;
       if (text(paymentOf(right).amount ?? right.amount) !== leftAmount) continue;
-      if (intentOrNonceOf(right) !== leftIntent) continue;
+      if (chargeMatchKey(right) !== leftMatch) continue;
       const rightTime = rowTimeMs(right);
       if (rightTime == null) continue;
       if (Math.abs(rightTime - leftTime) > span) continue;

@@ -1,5 +1,6 @@
 export const HOUSE_SELLER_NAME: string;
 export const HOUSE_STAMP_ATOMIC: string;
+export const HOUSE_PAYEE_ADDRESS: string;
 export const REFUND_THROUGH_SELLER: string;
 export const REFUND_THROUGH_OPENROUTER: string;
 export const DOUBLE_CHARGE_FLAG: string;

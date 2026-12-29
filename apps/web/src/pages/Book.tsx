@@ -1702,7 +1702,7 @@ function PrincipalBook({ active }: { active: boolean }) {
         apiV1={apiV1}
         agentId={book?.agent_id || 0}
         session={sessionInput.trim()}
-        rows={sourceRows}
+        rows={visibleRows}
         acceptanceView={acceptanceView}
         reviewUnavailable={reviewUnavailable}
         reviewLoading={reviewLoading}

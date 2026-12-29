@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   compactCopyLabel,
   compactWhen,
@@ -62,21 +62,35 @@ export default function BookSpendFeed({
 }) {
   const [packBusyId, setPackBusyId] = useState<string | null>(null);
   const [packMessage, setPackMessage] = useState<string | null>(null);
+  const actionGen = useRef(0);
+
+  useEffect(() => {
+    actionGen.current += 1;
+    setPackBusyId(null);
+    setPackMessage(null);
+  }, [rows]);
 
   async function handleDownloadPack(row: TreasuryRow) {
     const hideReceipt = rowHidesReceipt(row);
     const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
     if (!canAct || packBusyId) return;
+    const gen = actionGen.current;
     setPackBusyId(row.task_id);
     setPackMessage(null);
-    const packed = await downloadDisputePackForReceipt({
-      apiV1,
-      agentId,
-      session,
-      receiptId: row.task_id,
-    });
-    setPackBusyId(null);
-    setPackMessage(packed.ok ? 'Dispute pack downloaded.' : packed.message);
+    try {
+      const packed = await downloadDisputePackForReceipt({
+        apiV1,
+        agentId,
+        session,
+        receiptId: row.task_id,
+      });
+      if (gen !== actionGen.current) return;
+      setPackMessage(packed.ok ? 'Dispute pack downloaded.' : packed.message);
+    } catch {
+      if (gen === actionGen.current) setPackMessage('Dispute pack unavailable.');
+    } finally {
+      if (gen === actionGen.current) setPackBusyId(null);
+    }
   }
   if (!rows.length) {
     return <p className="book-empty-teach">No spend in this period. Widen the window to see earlier calls.</p>;
