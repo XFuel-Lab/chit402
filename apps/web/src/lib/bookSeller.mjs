@@ -198,10 +198,15 @@ export function isHouseStampFee(row) {
   if (isOpenRouterBroadcastRow(row)) return false;
   const amount = text(paymentOf(row).amount ?? row.amount);
   if (amount !== HOUSE_STAMP_ATOMIC) return false;
+  for (const value of payeeFieldsOf(row)) {
+    const raw = text(value);
+    if (!raw) continue;
+    const payee = lower(raw);
+    if (isPayeeAddress(raw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
+    if (!HOUSE_PAYEES.has(payee) && !isPayeeAddress(raw)) return false;
+  }
   const payeeRaw = firstText(payeeFieldsOf(row));
   const payee = lower(payeeRaw);
-  if (payeeRaw && isPayeeAddress(payeeRaw) && payee !== HOUSE_PAYEE_ADDRESS) return false;
-  if (payee && !HOUSE_PAYEES.has(payee) && !isPayeeAddress(payeeRaw)) return false;
   if (thirdPartyLabelOf(row)) return false;
   if (HOUSE_PAYEES.has(payee)) return true;
   const hub = lower(routeOf(row).hub || row.hub);
@@ -284,10 +289,14 @@ function merchantDomainOf(row) {
 
 function payeeAddressOf(row) {
   const candidates = [...payeeFieldsOf(row), row?.endpoint];
+  let house = '';
   for (const value of candidates) {
-    if (isPayeeAddress(value)) return text(value);
+    if (!isPayeeAddress(value)) continue;
+    const raw = text(value);
+    if (lower(raw) !== HOUSE_PAYEE_ADDRESS) return raw;
+    if (!house) house = raw;
   }
-  return '';
+  return house;
 }
 
 function namedPayeeOf(row) {
