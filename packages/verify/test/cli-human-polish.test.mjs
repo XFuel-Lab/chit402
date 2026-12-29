@@ -88,7 +88,7 @@ function runCli(args, env = {}) {
 function verifiedVerdict(extra = {}) {
   return {
     ...buildVerifyVerdict({
-      version: '0.5.6',
+      version: '0.5.7',
       receiptId: FULL,
       displayId: FULL,
       signatureValid: true,
@@ -315,7 +315,7 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
   assert.equal(lines.join('\n').includes(EM), false);
 
   const failed = buildVerifyVerdict({
-    version: '0.5.6',
+    version: '0.5.7',
     signatureValid: false,
     signatureChecked: true,
     errors: ['key untrusted'],
@@ -335,7 +335,7 @@ test('human CLI lines keep the verdict token first and add a plain summary', () 
   assert.equal(checkedSummaryLines(failed).some((line) => line.includes('issuer signature failed')), false);
   assert.equal(humanSummaryLines(failed, { task_id: FULL }).some((line) => line.startsWith('Receipt:')), false);
 
-  const unchecked = buildVerifyVerdict({ version: '0.5.6', absentReason: 'receipt_unavailable' });
+  const unchecked = buildVerifyVerdict({ version: '0.5.7', absentReason: 'receipt_unavailable' });
   const uncheckedLines = humanCliLines(unchecked);
   assert.equal(uncheckedLines[0], 'COULD_NOT_CHECK');
   assert.equal(uncheckedLines.includes('The receipt could not be fetched.'), true);
@@ -619,7 +619,7 @@ test('epoch-seconds created_at is ignored and signed numeric issued_at scales to
 });
 
 test('could_not_check fallback hint is printed when no retry line is present', () => {
-  const unchecked = buildVerifyVerdict({ version: '0.5.6', absentReason: 'issuer_history_unavailable' });
+  const unchecked = buildVerifyVerdict({ version: '0.5.7', absentReason: 'issuer_history_unavailable' });
   const lines = humanCliLines(unchecked);
   assert.equal(lines[0], 'COULD_NOT_CHECK');
   assert.equal(lines.includes('Try the check again after the missing piece is available.'), true);
@@ -628,7 +628,7 @@ test('could_not_check fallback hint is printed when no retry line is present', (
 test('INVALID with a receipt id does not print the Receipt line', () => {
   const failed = {
     ...buildVerifyVerdict({
-      version: '0.5.6',
+      version: '0.5.7',
       receiptId: FULL,
       displayId: FULL,
       signatureValid: false,
