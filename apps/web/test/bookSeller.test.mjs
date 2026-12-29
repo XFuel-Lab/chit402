@@ -33,7 +33,7 @@ import {
   serializeBookMoneyView,
   shortenPayeeAddress,
 } from '../src/lib/bookSeller.mjs';
-import { liveEntriesToTreasuryRows, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
+import { liveEntriesToTreasuryRows, sampleTreasuryEntries, withoutLiveSample } from '../src/lib/sampleTreasury.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EM = '\u2014';
@@ -2585,6 +2585,85 @@ test('sample treasury rows keep their current seller displays', () => {
   assert.strictEqual(icons.evidence, 'UNVERIFIED');
   assert.strictEqual(icons.payee, 'Icon shop');
   assert.strictEqual(must(() => serializeBookMoneyView(icons)).includes('Icon shop'), true);
+});
+
+test('a once-computed double-charge lookup flags the same rows as the per-row scan', () => {
+  const mixed = [
+    chargeRow({ task_id: 'pair-a', collected_at: '2026-12-28T12:00:00.000Z' }),
+    chargeRow({ task_id: 'pair-b', collected_at: '2026-12-28T12:00:20.000Z' }),
+    chargeRow({ task_id: 'other-seller', payee: 'Icon shop', collected_at: '2026-12-28T12:00:10.000Z' }),
+    chargeRow({ task_id: '', collected_at: '2026-12-28T12:00:05.000Z' }),
+    { ...chargeRow({ collected_at: '2026-12-28T12:00:08.000Z' }), task_id: undefined },
+    chargeRow({ task_id: 'refund', act: 'refund', collected_at: '2026-12-28T12:00:12.000Z' }),
+    chargeRow({ task_id: 'late', collected_at: '2026-12-28T12:03:00.000Z' }),
+  ];
+  const flagged = must(() => doubleChargeIds(mixed));
+  const lookedUp = mixed
+    .filter((row) => Boolean(row.task_id) && flagged.has(String(row.task_id)))
+    .map((row) => String(row.task_id))
+    .sort();
+  const scanned = mixed
+    .filter((row) => must(() => rowHasDoubleChargeFlag(row, mixed)))
+    .map((row) => String(row.task_id))
+    .sort();
+  assert.deepStrictEqual(lookedUp, ['pair-a', 'pair-b']);
+  assert.deepStrictEqual(scanned, lookedUp);
+  assert.strictEqual(must(() => rowHasDoubleChargeFlag({ task_id: '' }, mixed)), false);
+  assert.strictEqual(must(() => rowHasDoubleChargeFlag({ payee: 'Design shop' }, mixed)), false);
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds(mixed, DOUBLE_CHARGE_WINDOW_MS, { maxSteps: 1 }))),
+    [],
+  );
+  const clockRows = [
+    chargeRow({ task_id: 'clock-a', collected_at: null }),
+    chargeRow({ task_id: 'clock-b', collected_at: null }),
+  ];
+  const clock = (row) => (row.task_id === 'clock-a' ? 1_000 : 1_500);
+  assert.deepStrictEqual(
+    idsOf(must(() => doubleChargeIds(clockRows, DOUBLE_CHARGE_WINDOW_MS, { clock }))),
+    ['clock-a', 'clock-b'],
+  );
+  const feed = read('src/components/BookSpendFeed.tsx');
+  const drawer = read('src/components/BookDetailDrawer.tsx');
+  const book = read('src/pages/Book.tsx');
+  assert.strictEqual(feed.includes('useMemo(() => doubleChargeIds(rows), [rows])'), true);
+  assert.strictEqual(drawer.includes('useMemo(() => doubleChargeIds(rows), [rows])'), true);
+  assert.strictEqual(book.includes('useMemo(() => doubleChargeAlerts(visibleRows), [visibleRows])'), true);
+  assert.strictEqual(book.includes('doubleChargeIds(book?.entries)'), true);
+  assert.strictEqual(feed.includes('rowHasDoubleChargeFlag'), false);
+  assert.strictEqual(drawer.includes('rowHasDoubleChargeFlag'), false);
+  assert.strictEqual(book.includes('rowHasDoubleChargeFlag'), false);
+});
+
+test('a live UNVERIFIED row with sample true still hides the seller line', () => {
+  const live = {
+    task_id: 'live-unverified-sample',
+    evidence: 'UNVERIFIED',
+    sample: true,
+    payee: 'Icon shop',
+    route: { hub: 'stripe', model: 'card-checkout' },
+    payment: { rail: 'stripe', ref: 'stripe:live-icons', amount: null },
+    collected: false,
+  };
+  const mapped = must(() => liveEntriesToTreasuryRows([live], 7))[0];
+  const raw = must(() => withoutLiveSample(live));
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(mapped, 'sample'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(raw, 'sample'), false);
+  assert.strictEqual(must(() => sellerLineHidden(mapped)), true);
+  assert.strictEqual(must(() => sellerLineHidden(raw)), true);
+  assert.strictEqual(must(() => sellerLineModel(mapped)).hidden, true);
+  assert.strictEqual(must(() => sellerLineModel(raw)).hidden, true);
+  assert.strictEqual(must(() => refundOwnerLine(mapped)), '');
+  assert.strictEqual(must(() => refundOwnerLine(raw)), '');
+  assert.strictEqual(must(() => serializeBookMoneyView(mapped)), '');
+  assert.strictEqual(must(() => serializeBookMoneyView(raw)), '');
+  const book = read('src/pages/Book.tsx');
+  assert.strictEqual(book.includes('row={withoutLiveSample(row)}'), true);
+  const sampleIcons = must(() => sampleTreasuryEntries(Date.parse('2026-12-29T12:00:00.000Z')))
+    .find((row) => row.task_id === 'chit-sample-card-stock-icons');
+  assert.strictEqual(sampleIcons.sample, true);
+  assert.strictEqual(must(() => sellerLineHidden(sampleIcons)), false);
+  assert.strictEqual(must(() => resolveSeller(sampleIcons)).display, 'Icon shop');
 });
 
 test('book seller line hides when the model is hidden', () => {

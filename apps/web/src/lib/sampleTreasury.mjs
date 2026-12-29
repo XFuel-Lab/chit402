@@ -485,25 +485,33 @@ export function exceptionAlerts({ agents = [], entries = [] } = {}) {
   return alerts;
 }
 
+export function withoutLiveSample(row) {
+  if (!row || typeof row !== 'object') return row;
+  if (!Object.prototype.hasOwnProperty.call(row, 'sample')) return row;
+  const { sample, ...rest } = row;
+  return rest;
+}
+
 export function liveEntriesToTreasuryRows(entries, agentId) {
   const id = agentId != null ? String(agentId) : 'live';
   return (Array.isArray(entries) ? entries : []).map((row) => {
-    const hub = row?.route?.hub || row?.payee || 'Paid call';
-    const model = row?.route?.model;
-    const what = row?.what_bought
+    const live = withoutLiveSample(row);
+    const hub = live?.route?.hub || live?.payee || 'Paid call';
+    const model = live?.route?.model;
+    const what = live?.what_bought
       || (model ? `${hub} ${model}` : String(hub));
     return {
-      ...row,
-      agent_id: row.agent_id != null ? String(row.agent_id) : id,
-      agent_name: row.agent_name || row.authority?.subject_handle || `Agent ${id}`,
+      ...live,
+      agent_id: live?.agent_id != null ? String(live.agent_id) : id,
+      agent_name: live?.agent_name || live?.authority?.subject_handle || `Agent ${id}`,
       what_bought: what,
-      evidence: rowEvidence(row),
-      collected_at: row?.collected_at ?? null,
+      evidence: rowEvidence(live),
+      collected_at: live?.collected_at ?? null,
       payment: {
-        ...(row?.payment && typeof row.payment === 'object' ? row.payment : {}),
-        rail: row?.payment?.rail || 'usdc',
-        ref: row?.payment?.ref || '',
-        amount: row?.payment?.amount ?? null,
+        ...(live?.payment && typeof live.payment === 'object' ? live.payment : {}),
+        rail: live?.payment?.rail || 'usdc',
+        ref: live?.payment?.ref || '',
+        amount: live?.payment?.amount ?? null,
       },
     };
   });

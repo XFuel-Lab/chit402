@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   compactCopyLabel,
   compactWhen,
@@ -11,7 +11,7 @@ import {
 } from '../lib/sampleTreasury.mjs';
 import { linkedRefundInfo, PACK_UNAVAILABLE } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
-import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import BookSellerLine from './BookSellerLine';
 
@@ -64,6 +64,7 @@ export default function BookSpendFeed({
   const [packBusyId, setPackBusyId] = useState<string | null>(null);
   const [packMessage, setPackMessage] = useState<string | null>(null);
   const actionGen = useRef(0);
+  const flaggedIds = useMemo(() => doubleChargeIds(rows), [rows]);
 
   useEffect(() => {
     actionGen.current += 1;
@@ -137,7 +138,7 @@ export default function BookSpendFeed({
                     caps={caps}
                     showCap
                     compact
-                    doubleCharge={rowHasDoubleChargeFlag(row, rows)}
+                    doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
                   />
                   {refund.kind !== 'none' ? (
                     <div className="book-refund-chip">

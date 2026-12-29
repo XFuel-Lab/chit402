@@ -126,6 +126,7 @@ export function exceptionAlerts(input?: {
   agents?: Array<{ name: string; status?: string; paused?: boolean }>;
   entries?: TreasuryRow[];
 }): string[];
+export function withoutLiveSample(row: unknown): unknown;
 export function liveEntriesToTreasuryRows(entries: unknown[], agentId?: string | number | null): TreasuryRow[];
 export function sampleReceiptUrl(taskId: string, apiHost?: string): string;
 export function sampleAccountantBook(entries: TreasuryRow[], now?: number): Record<string, unknown>;

@@ -703,32 +703,35 @@ export function doubleChargeIds(rows, windowMs = DOUBLE_CHARGE_WINDOW_MS, option
   const maxSteps = Number.isFinite(options?.maxSteps) && options.maxSteps > 0
     ? options.maxSteps
     : fallbackSteps;
+  const prepared = list.map((row) => {
+    if (!isChargeRow(row) || !row.task_id) return null;
+    return {
+      row,
+      key: sellerMatchKey(row),
+      amount: text(paymentOf(row).amount ?? row.amount),
+      match: chargeMatchKey(row),
+      time: rowTimeMs(row, clock),
+    };
+  });
   let steps = 0;
   for (let i = 0; i < limit; i += 1) {
     steps += 1;
     if (steps > maxSteps) break;
-    const left = list[i];
-    if (!isChargeRow(left) || !left.task_id) continue;
-    const leftKey = sellerMatchKey(left);
-    const leftAmount = text(paymentOf(left).amount ?? left.amount);
-    const leftMatch = chargeMatchKey(left);
-    const leftTime = rowTimeMs(left, clock);
-    if (!leftKey || !leftMatch || leftTime == null) continue;
+    const left = prepared[i];
+    if (!left || !left.key || !left.match || left.time == null) continue;
     for (let j = i + 1; j < limit; j += 1) {
       steps += 1;
       if (steps > maxSteps) break;
-      const right = list[j];
-      if (!isChargeRow(right) || !right.task_id) continue;
-      if (isDelegatedPair(left, right)) continue;
-      const rightKey = sellerMatchKey(right);
-      if (!rightKey || rightKey !== leftKey) continue;
-      if (text(paymentOf(right).amount ?? right.amount) !== leftAmount) continue;
-      if (chargeMatchKey(right) !== leftMatch) continue;
-      const rightTime = rowTimeMs(right, clock);
-      if (rightTime == null) continue;
-      if (Math.abs(rightTime - leftTime) > span) continue;
-      flagged.add(String(left.task_id));
-      flagged.add(String(right.task_id));
+      const right = prepared[j];
+      if (!right) continue;
+      if (isDelegatedPair(left.row, right.row)) continue;
+      if (!right.key || right.key !== left.key) continue;
+      if (right.amount !== left.amount) continue;
+      if (right.match !== left.match) continue;
+      if (right.time == null) continue;
+      if (Math.abs(right.time - left.time) > span) continue;
+      flagged.add(String(left.row.task_id));
+      flagged.add(String(right.row.task_id));
     }
   }
   return flagged;

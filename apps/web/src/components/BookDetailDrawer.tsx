@@ -32,7 +32,7 @@ import {
   sha256HexUtf8,
 } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
-import { rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
 import BookSellerLine from './BookSellerLine';
@@ -116,6 +116,7 @@ export default function BookDetailDrawer({
     [row, acceptanceView, reviewUnavailable, reviewPending, reviewError, rows],
   );
   const refund = useMemo(() => (row ? linkedRefundInfo(row, rows) : null), [row, rows]);
+  const flaggedIds = useMemo(() => doubleChargeIds(rows), [rows]);
 
   if (!row || !strip) return null;
   const receiptId = row.task_id;
@@ -463,7 +464,7 @@ export default function BookDetailDrawer({
           row={row}
           caps={caps}
           showCap
-          doubleCharge={rowHasDoubleChargeFlag(row, rows)}
+          doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
         />
 
         <dl className="book-drawer-summary">

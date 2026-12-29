@@ -52,7 +52,7 @@ import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
 import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
 import { fetchAcceptanceView } from '../lib/bookPhase2.mjs';
 import { bookReviewControlsEnabled } from '../lib/bookReviewSwitch.mjs';
-import { doubleChargeAlerts, rowHasDoubleChargeFlag, type BookCapContext } from '../lib/bookSeller.mjs';
+import { doubleChargeAlerts, doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import BookSellerLine from '../components/BookSellerLine';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
 import { LIVE_RECEIPT_TASK_ID } from '../lib/liveReceiptSpecimen';
@@ -80,6 +80,7 @@ import {
   sampleAccountantBook,
   sampleAgentRollup,
   sampleTreasuryEntries,
+  withoutLiveSample,
   sparklineBuckets,
   spendPct,
   sumSpendAtomic,
@@ -719,12 +720,17 @@ function PrincipalBook({ active }: { active: boolean }) {
       : 0;
   const spark = sparklineBuckets(visibleRows, windowPreset, sampleMode ? sampleNow : Date.now());
   const rails = railsInEntries(visibleRows);
+  const chargeAlerts = useMemo(() => doubleChargeAlerts(visibleRows), [visibleRows]);
+  const rawDoubleChargeIds = useMemo(
+    () => doubleChargeIds(book?.entries),
+    [book?.entries],
+  );
   const alerts = [
     ...exceptionAlerts({
       agents: agentCards,
       entries: visibleRows,
     }),
-    ...doubleChargeAlerts(visibleRows),
+    ...chargeAlerts,
   ];
   const capContext: BookCapContext = {
     dailyCapAtomic: sampleMode ? null : policy?.daily_cap?.limit || null,
@@ -1378,11 +1384,11 @@ function PrincipalBook({ active }: { active: boolean }) {
                             <td data-label="Hub">
                               {row.route?.hub ?? 'None'}
                               <BookSellerLine
-                                row={row}
+                                row={withoutLiveSample(row)}
                                 caps={capContext}
                                 showCap
                                 compact
-                                doubleCharge={rowHasDoubleChargeFlag(row, book.entries)}
+                                doubleCharge={Boolean(row.task_id) && rawDoubleChargeIds.has(String(row.task_id))}
                               />
                             </td>
                             <td data-label="Model" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
