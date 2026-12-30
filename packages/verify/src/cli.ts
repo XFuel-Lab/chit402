@@ -699,15 +699,15 @@ export async function runCli(): Promise<number> {
   if (args.requestFile) {
     try {
       sidecarRequestBytes = readSidecarDigestFile(args.requestFile);
-    } catch {
-      return lockedError(args.json, 1, 'The request file could not be read.', 'sidecar_digest_mismatch');
+    } catch (err) {
+      return lockedError(args.json, 1, sidecarDigestFileError(err, 'The request file could not be read.'), 'sidecar_digest_mismatch');
     }
   }
   if (args.responseFile) {
     try {
       sidecarResponseBytes = readSidecarDigestFile(args.responseFile);
-    } catch {
-      return lockedError(args.json, 1, 'The response file could not be read.', 'sidecar_digest_mismatch');
+    } catch (err) {
+      return lockedError(args.json, 1, sidecarDigestFileError(err, 'The response file could not be read.'), 'sidecar_digest_mismatch');
     }
   }
   const outcome = await checkReceiptInput(local.receiptArg, {
@@ -1066,6 +1066,14 @@ function printWithMpp(verdict: VerifyVerdict, json: boolean, receipt: unknown, r
 
 /** Local sidecar digest input. Symlinks, directories, and oversized files are refused. */
 const SIDECAR_DIGEST_FILE_MAX = 8 * 1024 * 1024;
+
+function sidecarDigestFileError(err: unknown, fallback: string): string {
+  const message = err instanceof Error ? err.message : '';
+  if (message === 'sidecar digest input must be a regular file' || message === 'sidecar digest input is too large') {
+    return message;
+  }
+  return fallback;
+}
 
 function readSidecarDigestFile(file: string): Buffer {
   const stat = lstatSync(file);

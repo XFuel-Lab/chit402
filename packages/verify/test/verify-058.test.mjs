@@ -17,7 +17,7 @@ const { verifyReceipt, diffOuterClaims, verdictFromVerification, legacyReceiptFi
 const { TEST_SNAPSHOT, parseLegacyAllowlistForTest } = await import('../dist/internal/test-seam.js');
 const { checkReceiptInput } = await import('../dist/check-input.js');
 const { sidecarDigestHex, signedClaimsAreSidecar, sidecarSaltBytes, checkSidecarDigests, SIDECAR_REQUEST_DOMAIN, SIDECAR_RESPONSE_DOMAIN } = await import('../dist/sidecar-receipt.js');
-const { verdictCopy } = await import('../dist/verdict.js');
+const { verdictCopy, VERDICT_DOC_ANCHORS } = await import('../dist/verdict.js');
 
 const key = syntheticIssuerKey();
 const trustedKids = [key.kid];
@@ -153,6 +153,10 @@ test('a signed sidecar receipt is sidecar_reported, exit 2, never verified', asy
   assert.equal(result.verdict.exit_code, 2);
   assert.equal(result.verdict.result, 'could_not_check');
   assert.equal(result.verdict.reason, 'sidecar_reported');
+  const payerOff = await verifyReceipt(receipt, { ...sidecarOpts, checkPayer: false });
+  assert.equal(payerOff.issuer_signature.valid, true);
+  assert.equal(payerOff.overall, 'partial');
+  assert.notEqual(payerOff.overall, 'verified');
   assert.notEqual(result.verdict.result, 'verified');
   assert.notEqual(result.verdict.result, 'verified_public');
 
@@ -504,6 +508,7 @@ test('a sidecar receipt is refused on the issuer-root v11 path', async () => {
   assert.equal(result.verdict.exit_code, 1);
   assert.equal(result.overall, 'failed');
   assert.equal(result.errors.includes('sidecar_v11_unsupported'), true);
+  assert.equal(result.errors.some((err) => err !== 'sidecar_v11_unsupported'), true);
   assert.notEqual(result.verdict.result, 'verified');
   assert.notEqual(result.verdict.result, 'verified_public');
   assert.notEqual(result.verdict.reason, 'sidecar_reported');
@@ -522,6 +527,32 @@ test('sidecar recognition uses each signed signal, and verdict copy names the la
   assert.match(copy.message, /Nothing was collected/);
   const mismatch = verdictCopy('sidecar_digest_mismatch', 'invalid');
   assert.match(mismatch.message, /does not match the signed digest/);
+  assert.equal(VERDICT_DOC_ANCHORS.includes('sidecar_reported'), true);
+  assert.equal(VERDICT_DOC_ANCHORS.includes('sidecar_digest_mismatch'), true);
+
+  const receipt = sidecarReceipt();
+  const claims = claimsOf(receipt);
+  const mapped = verdictFromVerification({
+    errors: ['sidecar_digest_mismatch'],
+    issuer_signature: { valid: true, checked: true, key_trusted: true, payload: claims },
+    issuer_history: { checked: true, ok: true, reason: null, document: {} },
+    binding: { expected: null, matches: true },
+    claim_mismatches: [],
+    payer: { checked: true, valid: true, outcome: 'pass' },
+    sidecar_digests: { request: 'mismatch', response: null },
+  }, { version: '0.5.8', payerRequired: false, logInclusion: 'pass', anchor: 'pass' });
+  assert.equal(mapped.exit_code, 1);
+  assert.equal(mapped.reason, 'sidecar_digest_mismatch');
+
+  const arrayPayload = verdictFromVerification({
+    errors: [],
+    issuer_signature: { valid: true, checked: true, key_trusted: true, payload: ['sidecar'] },
+    issuer_history: { checked: true, ok: true, reason: null, document: {} },
+    binding: { expected: null, matches: true },
+    claim_mismatches: [],
+    payer: { checked: true, valid: true, outcome: 'pass' },
+  }, { version: '0.5.8', payerRequired: false, logInclusion: 'pass', anchor: 'pass' });
+  assert.notEqual(arrayPayload.reason, 'sidecar_reported');
 });
 
 test('a top-level signed key omitted from the outer receipt is still not a copy', async () => {
@@ -641,6 +672,13 @@ test('a version 10 issuance copy may omit the signed output.hash', async () => {
   assert.equal(result.claim_mismatches.length, 0);
   assert.notEqual(result.verdict.reason, 'claim_mismatch');
   assert.notEqual(result.verdict.exit_code, 1);
+
+  const withPayment = {
+    ...receipt,
+    payment: claims.payment,
+    route: claims.route,
+  };
+  assert.deepEqual(diffOuterClaims(withPayment, claims), []);
 });
 
 test('an unversioned legacy receipt may omit the signed output.hash', async () => {
@@ -808,6 +846,7 @@ test('sidecar salt and digest inputs fail closed', async () => {
   ], { encoding: 'utf8' });
   assert.equal(linked.status, 1);
   assert.equal(JSON.parse(linked.stdout).reason, 'sidecar_digest_mismatch');
+  assert.equal(JSON.parse(linked.stdout).message, 'sidecar digest input must be a regular file');
   const followed = spawnSync(process.execPath, [
     cli, receiptFile, '--offline', '--json',
     '--request-file', requestFile, '--request-salt', REQUEST_SALT,
@@ -833,6 +872,7 @@ test('sidecar salt and digest inputs fail closed', async () => {
   ], { encoding: 'utf8' });
   assert.equal(oversized.status, 1);
   assert.equal(JSON.parse(oversized.stdout).reason, 'sidecar_digest_mismatch');
+  assert.equal(JSON.parse(oversized.stdout).message, 'sidecar digest input is too large');
 
   const sparse = path.join(dir, 'request.sparse');
   const fd = openSync(sparse, 'w');
@@ -847,6 +887,7 @@ test('sidecar salt and digest inputs fail closed', async () => {
   ], { encoding: 'utf8' });
   assert.equal(sparseRun.status, 1);
   assert.equal(JSON.parse(sparseRun.stdout).reason, 'sidecar_digest_mismatch');
+  assert.equal(JSON.parse(sparseRun.stdout).message, 'sidecar digest input is too large');
 });
 
 test('a could_not_check receipt that is not a sidecar report still asks for a retry', async () => {
