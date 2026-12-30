@@ -108,6 +108,7 @@ export interface BookEntry {
   payment: BookPayment;
   route?: BookRoute;
   collected_at: string | null;
+  row_hash?: string | null;
   parent_ref?: string;
   intent_id?: string;
   attempt_index?: number;

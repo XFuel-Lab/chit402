@@ -4,6 +4,31 @@ export function canonicalShortReceiptId(taskId: string | null | undefined): stri
 export function receiptShareUrl(taskId: string | null | undefined, apiHost?: string | null): string;
 export function csvSafeCell(value: unknown): string;
 export function csvAmountCell(value: unknown): string;
+export function stripSecrets(value: unknown): unknown;
+export function utcCollectedAt(iso: unknown): string;
+export function packPeriodBounds(book: unknown): {
+  from: string | null;
+  to: string | null;
+  timezone: string;
+  timestamp: string;
+};
+export function rowInPackPeriod(
+  row: unknown,
+  book: unknown,
+  opts?: { keepUndated?: boolean },
+): boolean;
+export function addDecimalStrings(left: unknown, right: unknown): string;
+export function financeShortId(row: unknown): string;
+export function packRowHash(row: unknown): string;
+export function passRowHashThrough(row: unknown): unknown;
+export function financeRowRef(row: unknown): string;
+export function financeSkipClass(row: unknown, book?: unknown): string | null;
+export function financeExportManifest(book: unknown): string;
+export function assertPackPublicSafe(
+  files: Array<{ name?: string; data?: unknown }>,
+  book: unknown,
+  forbiddenSecrets?: string[],
+): void;
 export function isFinanceExportRow(row: unknown): boolean;
 export function atomicToUsdcDecimal(atomic: unknown): string;
 export function sellerRowForPack(row: unknown): unknown;
