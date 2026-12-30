@@ -49,6 +49,7 @@ const { totalsOf } = await import('../src/agent-book.js');
 const { totalsByTrust } = await import('../../../packages/mcp/shared/book-read.mjs');
 const {
   buildReceipt,
+  canonicalSignedClaims,
   decodeReceiptClaims,
   mergeReceiptView,
   verifyReceiptEcdsaWithJwks,
@@ -1711,6 +1712,23 @@ test('a sidecar view with source and no kind still signs sidecar claims', async 
   assert.equal(claims && claims.verification && claims.verification.status, 'unverified');
 });
 
+test('a sidecar view with kind and no source still signs sidecar claims', async () => {
+  const claims = await canonicalSignedClaims({
+    task_id: 'sidecar-kind-only',
+    kind: 'sidecar',
+    evidence: 'sidecar_reported',
+    reported: { call_id: 'sidecar-kind-only' },
+    payment: { rail: 'reported', collected: false },
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(claims, 'source'), true);
+  assert.equal(claims.source, 'sidecar');
+  assert.equal(claims.evidence, 'sidecar_reported');
+  assert.equal(Boolean(claims.reported) && typeof claims.reported === 'object', true);
+  assert.equal(claims.reported.call_id, 'sidecar-kind-only');
+  assert.equal(claims.verification && claims.verification.status, 'unverified');
+  assert.equal(claims.verification && claims.verification.reason, 'sidecar_reported');
+});
+
 test('a sidecar receipt has a null verify_url', async () => {
   const receipt = await buildReceipt(sidecarTask('sidecar-verify-url'), { signingSecret: 's', skipIssuanceCap: true });
   assert.equal(receipt.verify_url, null);
@@ -1736,6 +1754,18 @@ test('a sidecar receipt with null or missing verification signs the default', as
   assert.equal(kept && kept.verification && kept.verification.reason, 'caller_supplied');
 });
 
+test('a sidecar receipt with array verification signs the default', async () => {
+  const task = sidecarTask('sidecar-verification-array');
+  task.meta.sidecarVerification = ['unverified'];
+  const receipt = await buildReceipt(task, { signingSecret: 's', skipIssuanceCap: true });
+  const claims = decodeReceiptClaims(receipt);
+  const verification = claims && claims.verification;
+  assert.equal(Array.isArray(verification), false);
+  assert.equal(Boolean(verification) && typeof verification === 'object', true);
+  assert.equal(verification && verification.status, 'unverified');
+  assert.equal(verification && verification.reason, 'sidecar_reported');
+});
+
 test('a sidecar receipt signs zero payment amounts', async () => {
   const receipt = await buildReceipt(sidecarTask('sidecar-amounts'), { signingSecret: 's', skipIssuanceCap: true });
   const claims = decodeReceiptClaims(receipt);
@@ -1758,12 +1788,21 @@ test('a delayed sidecar sign still returns one receipt for a concurrent identica
     entered();
     await held;
   });
+  let raceTimer = null;
+  let settleTimer = null;
   try {
     const first = ingest(book, [row], key);
-    await Promise.race([started, new Promise((resolve) => setTimeout(resolve, 500))]);
+    await Promise.race([
+      started,
+      new Promise((resolve) => { raceTimer = setTimeout(resolve, 500); }),
+    ]);
+    clearTimeout(raceTimer);
+    raceTimer = null;
     assert.equal(sawDelay, true);
     const second = ingest(book, [row], key);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => { settleTimer = setTimeout(resolve, 40); });
+    clearTimeout(settleTimer);
+    settleTimer = null;
     release();
     const [one, two] = await Promise.all([first, second]);
     assert.equal(one.status, 200, one.text);
@@ -1773,6 +1812,8 @@ test('a delayed sidecar sign still returns one receipt for a concurrent identica
     assert.equal(stored.length, 1);
     assert.equal(stored[0].receipt_id, one.body.receipts[0].receipt_id);
   } finally {
+    clearTimeout(raceTimer);
+    clearTimeout(settleTimer);
     setSidecarBuildReceiptDelayForTests(null);
     release();
   }
@@ -1799,6 +1840,32 @@ test('cutover pause refuses a new sidecar ingest and still replays a stored row'
   } finally {
     if (prev == null) delete process.env.ISSUER_ROOT_CUTOVER;
     else process.env.ISSUER_ROOT_CUTOVER = prev;
+  }
+});
+
+test('cutover pause refuses ingest without consuming the sidecar sign slot', async () => {
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY = '1';
+  const prev = process.env.ISSUER_ROOT_CUTOVER;
+  process.env.ISSUER_ROOT_CUTOVER = 'pause';
+  try {
+    const book = newBook();
+    const key = (await mint(book)).body.sidecar_key;
+    const refused = await ingest(book, [validRow({ call_id: 'pause-slot' })], key);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.error, 'unavailable');
+    assert.equal(readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR }).length, 0);
+    delete process.env.ISSUER_ROOT_CUTOVER;
+    const accepted = await ingest(book, [validRow({ call_id: 'pause-slot-after' })], key);
+    assert.equal(accepted.status, 200, accepted.text);
+    const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].row.call_id, 'pause-slot-after');
+  } finally {
+    if (prev == null) delete process.env.ISSUER_ROOT_CUTOVER;
+    else process.env.ISSUER_ROOT_CUTOVER = prev;
+    delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+    resetSidecarSignCountsForTests();
   }
 });
 
