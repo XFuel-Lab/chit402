@@ -1312,6 +1312,8 @@ const SIDECAR_TOP_LEVEL = new Set(['usage', 'reported', 'evidence', 'source', 'v
  *
  * Exempt when the signed claims carry no `output.hash`, when the signed
  * version is missing or at most 5, and when the signed version is 10.
+ * A present `payload_version` that is not an integer is not a missing
+ * version, so a string such as "8" does not take the exemption.
  * Version 10 issuance copies publish `output.kind` and leave the signed hash
  * off the outer document. Versions 6 through 9 must carry the signed hash.
  * Stripping `output.hash` from one of those receipts is a mismatch, including
@@ -1321,10 +1323,12 @@ function legacyOutputOmitsHash(
   path: string,
   signedValue: unknown,
   signedVersion: number | null,
+  versionMissing: boolean,
 ): boolean {
   if (path !== 'output.hash') return false;
   if (typeof signedValue !== 'string' || signedValue.length === 0) return true;
-  if (signedVersion === null || signedVersion <= 5) return true;
+  if (signedVersion === null) return versionMissing;
+  if (signedVersion <= 5) return true;
   return signedVersion === 10;
 }
 
@@ -1342,6 +1346,7 @@ function compareSignedNode(
   receipt: Record<string, unknown>,
   sidecar: boolean,
   signedVersion: number | null,
+  versionMissing: boolean,
 ): void {
   if (!isPlain(signed)) return;
   if (!isPlain(outer)) {
@@ -1365,14 +1370,14 @@ function compareSignedNode(
       // signed nulls on the public copy.
       if (sidecar && prefix === '' && SIDECAR_TOP_LEVEL.has(key)) {
         mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
-      } else if (prefix !== '' && (sidecar || sv !== null) && !legacyOutputOmitsHash(path, sv, signedVersion)) {
+      } else if (prefix !== '' && (sidecar || sv !== null) && !legacyOutputOmitsHash(path, sv, signedVersion, versionMissing)) {
         mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
       }
       continue;
     }
     const ov = outer[key];
     if (isPlain(sv) && isPlain(ov)) {
-      compareSignedNode(sv, ov, path, mismatches, receipt, sidecar, signedVersion);
+      compareSignedNode(sv, ov, path, mismatches, receipt, sidecar, signedVersion, versionMissing);
       continue;
     }
     if (!sameLeaf(sv, ov)) {
@@ -1415,7 +1420,7 @@ export function outerClaimReport(
 ): OuterClaimReport {
   if (!claims) return { mismatches: [], notCovered: [] };
   const mismatches: ClaimMismatch[] = [];
-  compareSignedNode(claims, receipt, '', mismatches, receipt as unknown as Record<string, unknown>, signedClaimsAreSidecar(claims), signedPayloadVersion(claims));
+  compareSignedNode(claims, receipt, '', mismatches, receipt as unknown as Record<string, unknown>, signedClaimsAreSidecar(claims), signedPayloadVersion(claims), !Object.prototype.hasOwnProperty.call(claims, 'payload_version'));
   // `receipt_id` is not a v10 signed key. When the outer document names one,
   // it has to be the signed task id. A missing outer key is not a copy.
   if (!Object.prototype.hasOwnProperty.call(claims, 'receipt_id')
@@ -2228,9 +2233,10 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
   const unsupported = (result.errors || []).includes('unsupported_version');
   const digestMismatch = (result.errors || []).includes('sidecar_digest_mismatch');
   const bindingInvalid = result.payer_binding?.checked === true && result.payer_binding.valid === false;
-  const earlierFailure = (result.claim_mismatches || []).length > 0
-    || result.issuer_signature.valid !== true
-    || bindingInvalid;
+  // A digest mismatch names the verdict only when it is the failure. Any
+  // other library error, including one that is not a named check, stays
+  // the reported reason.
+  const earlierFailure = (result.errors || []).some((e) => e !== 'sidecar_digest_mismatch');
   const failureReason = failed
     ? (unsupported ? 'unsupported_version' : digestMismatch && !earlierFailure ? 'sidecar_digest_mismatch' : (bindingInvalid ? 'payer_binding_invalid' : 'invalid'))
     : null;

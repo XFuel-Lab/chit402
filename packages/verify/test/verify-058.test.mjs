@@ -454,6 +454,26 @@ test('an earlier sidecar failure stays ahead of a digest mismatch', async () => 
   assert.equal(result.verdict.exit_code, 1);
   assert.equal(result.verdict.reason, 'claim_mismatch');
   assert.notEqual(result.verdict.reason, 'sidecar_digest_mismatch');
+
+  const inclusionReceipt = sidecarReceipt();
+  const badInclusion = { proof: ['00'.repeat(32)], leaf_index: 0, tree_size: 1 };
+  const inclusionOnly = await verifyReceipt(inclusionReceipt, { ...sidecarOpts, inclusion: badInclusion });
+  assert.equal(inclusionOnly.verdict.exit_code, 1);
+  assert.notEqual(inclusionOnly.verdict.reason, 'sidecar_digest_mismatch');
+  const inclusionAndDigest = await verifyReceipt(inclusionReceipt, {
+    ...sidecarOpts,
+    inclusion: badInclusion,
+    sidecarDigests: {
+      requestBytes: Buffer.from('tampered'),
+      requestSalt: REQUEST_SALT,
+      responseBytes: RESPONSE_BYTES,
+      responseSalt: RESPONSE_SALT,
+    },
+  });
+  assert.equal(inclusionAndDigest.verdict.exit_code, 1);
+  assert.equal(inclusionAndDigest.verdict.reason, inclusionOnly.verdict.reason);
+  assert.notEqual(inclusionAndDigest.verdict.reason, 'sidecar_digest_mismatch');
+  assert.equal(inclusionAndDigest.errors.includes('sidecar_digest_mismatch'), true);
 });
 
 test('an outer sidecar label does not fail a v11 receipt', async () => {
@@ -736,6 +756,32 @@ test('signed claims with no output.hash do not require one on the outer copy', (
   assert.deepEqual(diffOuterClaims(outer, claims), []);
 });
 
+test('an empty-string output.hash on a v8 receipt fails', () => {
+  const claims = {
+    payload_version: 8,
+    output: { hash: '0x' + 'ab'.repeat(32) },
+  };
+  const outer = {
+    payload_version: 8,
+    output: { hash: '' },
+  };
+  const mismatches = diffOuterClaims(outer, claims);
+  assert.equal(mismatches.some((row) => row.field === 'output.hash'), true);
+});
+
+test('a string payload_version does not take the output.hash exemption', () => {
+  const claims = {
+    payload_version: '8',
+    output: { hash: '0x' + 'ab'.repeat(32) },
+  };
+  const outer = {
+    payload_version: '8',
+    output: { kind: 'committed' },
+  };
+  const mismatches = diffOuterClaims(outer, claims);
+  assert.equal(mismatches.some((row) => row.field === 'output.hash'), true);
+});
+
 test('sidecar salt and digest inputs fail closed', async () => {
   assert.equal(sidecarSaltBytes(REQUEST_SALT)?.length, 32);
   assert.equal(sidecarSaltBytes('11'.repeat(31)), null);
@@ -880,7 +926,11 @@ test('sidecar salt and digest inputs fail closed', async () => {
   closeSync(fd);
   const sparseStat = statSync(sparse);
   assert.equal(sparseStat.size, 8 * 1024 * 1024 + 1);
-  assert.equal(sparseStat.blocks * 512 < sparseStat.size, true);
+  // blocks is unset on some platforms, including Windows. The size cap
+  // below still runs on every OS.
+  if (typeof sparseStat.blocks === 'number') {
+    assert.equal(sparseStat.blocks * 512 < sparseStat.size, true);
+  }
   const sparseRun = spawnSync(process.execPath, [
     cli, receiptFile, '--offline', '--json',
     '--request-file', sparse, '--request-salt', REQUEST_SALT,
