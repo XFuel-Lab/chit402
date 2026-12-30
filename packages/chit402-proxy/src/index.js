@@ -592,6 +592,7 @@ export async function start(options = {}) {
 
   async function drain() {
     if (closing) {
+      abandonPendingRecords();
       try { server.close(); } catch { /* ignore */ }
       try { server.closeAllConnections?.(); } catch { /* ignore */ }
       store.close();
@@ -611,6 +612,9 @@ export async function start(options = {}) {
       };
       server.close(() => finish());
       timer = timers.setTimeout(() => {
+        // Count unfinished rows before destroying connections. Close events can
+        // otherwise persist those rows while drain is still waiting to abandon.
+        abandonPendingRecords();
         try { server.closeAllConnections?.(); } catch { /* ignore */ }
         finish();
       }, SHUTDOWN_MS);
