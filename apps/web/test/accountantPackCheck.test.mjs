@@ -214,7 +214,8 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
   assert.equal(live?.amount, '$0.002 USDC');
   assert.equal(skipped.length, weeklyCount - 1);
   assert.equal(skipped.every((row) => row.status === STATUS_SAMPLE), true);
-  assert.equal(skipped.every((row) => row.note === 'Sample row, not checked.'), true);
+  assert.equal(skipped.every((row) => row.note === ''), true);
+  assert.equal(skipped.every((row) => row.note === row.status), false);
   assert.equal(sample.rows.some((row) => row.status === STATUS_NO_RECEIPT), false);
   assert.equal(sample.summary, `1 amount only · ${skipped.length} sample rows not checked`);
   assert.equal(sample.sampleNote, SAMPLE_ROWS_NOTE);
@@ -774,7 +775,7 @@ test('sample rows never fetch, the full receipt id is used, and the chit- prefix
   );
   assert.equal(bareFetches, 0);
   assert.equal(bareSample.rows[0].status, STATUS_SAMPLE);
-  assert.equal(bareSample.rows[0].note, 'Sample row, not checked.');
+  assert.equal(bareSample.rows[0].note, '');
   assert.equal(bareSample.summary, '1 sample row not checked');
   assert.equal(bareSample.totals.spend.USDC, '0');
 

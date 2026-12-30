@@ -754,7 +754,7 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
     return { status: STATUS_UNKNOWN, note: 'Reference not readable.' };
   }
   if (sampleRowSkipped(sample, row, parsed)) {
-    return { status: STATUS_SAMPLE, note: 'Sample row, not checked.' };
+    return { status: STATUS_SAMPLE, note: '' };
   }
   if (row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
     return { status: STATUS_NO_RECEIPT, note: 'No public receipt.' };
