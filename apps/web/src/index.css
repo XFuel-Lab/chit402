@@ -1772,3 +1772,10 @@ select.input {
     transition: none;
   }
 }
+
+@media (max-width: 639px) {
+  .docs-page code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
