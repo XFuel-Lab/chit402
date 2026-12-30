@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +29,19 @@ async function waitForJson(url) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.fail(`chrome debugger did not start at ${url}`);
+}
+
+async function waitForDebuggerPort(profile) {
+  const portFile = join(profile, 'DevToolsActivePort');
+  const start = Date.now();
+  while (Date.now() - start < 8000) {
+    try {
+      const port = Number(readFileSync(portFile, 'utf8').split('\n')[0]);
+      if (Number.isInteger(port) && port > 0) return port;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`chrome debugger did not start in ${profile}`);
 }
 
 function encodeFrame(text, opcode = 0x1) {
@@ -207,7 +220,6 @@ export async function withChromePage(html, viewport, run, label = 'chrome layout
   const dir = mkdtempSync(join(tmpdir(), 'chrome-page-'));
   const file = join(dir, 'page.html');
   writeFileSync(file, html);
-  const port = 9333 + Math.floor(Math.random() * 400);
   const profile = mkdtempSync(join(tmpdir(), 'chrome-profile-'));
   const chrome = spawn(bin, [
     '--headless=new',
@@ -215,12 +227,13 @@ export async function withChromePage(html, viewport, run, label = 'chrome layout
     '--disable-gpu',
     '--disable-dev-shm-usage',
     `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`,
+    '--remote-debugging-port=0',
     `--window-size=${viewport.width},${viewport.height}`,
     'about:blank',
   ], { stdio: 'ignore', detached: true });
   let socket;
   try {
+    const port = await waitForDebuggerPort(profile);
     await waitForJson(`http://127.0.0.1:${port}/json/version`);
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const pageTarget = targets.find((item) => item.type === 'page') || targets[0];
