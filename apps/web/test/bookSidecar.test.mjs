@@ -3,8 +3,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -407,6 +409,9 @@ test('reported sidecar rows never render Verified or a green chip', () => {
   const css = read('src/index.css');
   assert.equal(css.includes('.book-spend-feed tr.book-spend-row-sidecar td[data-label="Agent"]'), true);
   assert.equal(css.includes('.book-spend-feed tr.book-spend-row-sidecar td[data-label="When"]'), true);
+  assert.equal(css.includes('.book-spend-feed:has(.book-spend-row-sidecar) td[data-label="What it bought"]'), true);
+  assert.equal(css.includes('.book-spend-feed:has(.book-spend-row-sidecar) td[data-label="Actions"]'), true);
+  assert.equal(css.includes('.book-spend-feed:has(.book-spend-row-sidecar) td[data-label="Actions"] .book-muted'), true);
   assert.equal(css.includes('white-space: nowrap'), true);
 });
 
@@ -485,6 +490,89 @@ test('a rendered sidecar row has exactly one Reported chip', async () => {
     amounts.push(amount.replace(/<[^>]+>/g, '').trim());
   }
   assert.deepEqual(amounts, ['$0.0042', 'Not reported']);
+});
+
+function chromePath() {
+  return [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].find((path) => existsSync(path)) || '';
+}
+
+test('flag-ON action items share one offsetTop at 1440', async (t) => {
+  const chrome = chromePath();
+  if (!chrome) {
+    t.skip('Chrome is not available for the 1440 action layout check');
+    return;
+  }
+  const paid = {
+    task_id: 'paid-1',
+    agent_id: '1',
+    agent_name: 'Agent 1',
+    what_bought: 'openrouter openrouter/model',
+    collected_at: '2026-12-30T19:30:00.000Z',
+    evidence: 'collected',
+    collected: true,
+    payment: { rail: 'reported', amount: '9000', ref: 'openrouter:1' },
+  };
+  const sidecar = sidecarRowsToTreasuryRows([sidecarRow({
+    receipt_id: 'sidecar-paid',
+    cost_reported: { amount: '0.0042', currency: 'USD' },
+  })], 1)[0];
+  sidecar.agent_name = 'Agent 1';
+  const feed = await renderSpendFeed([paid, sidecar]);
+  const dir = mkdtempSync(join(tmpdir(), 'book-actions-'));
+  const pagePath = join(dir, 'feed.html');
+  const css = read('src/index.css');
+  writeFileSync(pagePath, `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; background: #0b0d12; color: #e5e7eb; }
+.page { width: 1440px; }
+${css}
+</style>
+</head>
+<body>
+<div class="page">${feed}</div>
+<script>
+  const rows = [...document.querySelectorAll('.book-spend-feed tbody tr')].map((tr) => {
+    const items = [...tr.querySelectorAll('.book-row-actions > *')];
+    return {
+      labels: items.map((el) => el.textContent.trim()),
+      tops: [...new Set(items.map((el) => el.offsetTop))],
+    };
+  });
+  document.documentElement.setAttribute('data-action-tops', JSON.stringify(rows));
+</script>
+</body>
+</html>`);
+  try {
+    const dumped = spawnSync(chrome, [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--window-size=1440,1100',
+      '--virtual-time-budget=3000',
+      '--dump-dom',
+      pathToFileURL(pagePath).href,
+    ], { encoding: 'utf8', timeout: 20000 });
+    assert.equal(dumped.status, 0, dumped.stderr || 'chrome dump-dom failed');
+    const match = dumped.stdout.match(/data-action-tops="([^"]*)"/);
+    assert.equal(Boolean(match), true, 'action offsetTop report missing');
+    const rows = JSON.parse(match[1].replaceAll('&quot;', '"'));
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0].labels, ['Verify', 'Copy link', 'Details']);
+    assert.equal(rows[0].tops.length, 1);
+    assert.deepEqual(rows[1].labels, ['No receipt', 'Details']);
+    assert.equal(rows[1].tops.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('public sample book stays free of sidecar rows and reported copy', () => {

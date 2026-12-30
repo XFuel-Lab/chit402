@@ -625,8 +625,16 @@ select.input {
   .book-spend-feed tr.book-spend-row-sidecar td[data-label="When"] {
     white-space: nowrap;
   }
-  .book-spend-feed tr.book-spend-row-sidecar td[data-label="What it bought"] {
+  .book-spend-feed:has(.book-spend-row-sidecar) td[data-label="What it bought"] {
     width: 100%;
+  }
+  .book-spend-feed:has(.book-spend-row-sidecar) td[data-label="Actions"],
+  .book-spend-feed:has(.book-spend-row-sidecar) td[data-label="Actions"] .book-muted {
+    white-space: nowrap;
+  }
+  .book-spend-feed:has(.book-spend-row-sidecar) .book-row-actions {
+    flex-wrap: nowrap;
+    align-items: flex-start;
   }
 }
 .book-sidecar-drawer {
