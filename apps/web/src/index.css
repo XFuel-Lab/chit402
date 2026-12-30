@@ -1653,7 +1653,7 @@ select.input {
     align-items: center;
     justify-content: flex-start;
     flex-wrap: wrap;
-    gap: 0.1rem 0.15rem;
+    gap: 0.1rem 0.1rem;
     margin-top: 0;
     padding-top: 0;
     max-width: 100%;
@@ -1670,7 +1670,7 @@ select.input {
     min-height: 44px;
     min-width: 44px;
     max-width: 100%;
-    padding: 0.4rem 0.55rem;
+    padding: 0.4rem 0.35rem;
     display: inline-flex;
     align-items: center;
     justify-content: center;
