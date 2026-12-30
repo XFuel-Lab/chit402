@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 /**
  * Accountant Pack mutation runner.
- * A mutant is killed only when a test fails with ERR_ASSERTION.
+ * A mutant is killed only when a named test fails with ERR_ASSERTION.
  *
  * From the repo root:
  *   node apps/web/scripts/mutate-accountant-pack.mjs
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
+const repoRoot = resolve(webRoot, '../..');
 const file = resolve(webRoot, 'src/lib/accountantPack.mjs');
-const original = readFileSync(file, 'utf8');
+const pristineDir = mkdtempSync(resolve(tmpdir(), 'accountant-pack-pristine-'));
+const pristine = resolve(pristineDir, 'accountantPack.mjs');
+copyFileSync(file, pristine);
+const original = readFileSync(pristine, 'utf8');
+const treeBefore = gitStatus();
 
 const mutants = [
   { id: 'M01', find: "humanTrustLabel(evidenceOf(row)) !== 'Checked'", replace: "humanTrustLabel(evidenceOf(row)) === 'Checked'", note: 'invert Checked trust gate' },
@@ -47,6 +53,11 @@ const mutants = [
   { id: 'M28', find: "const hashNote = missingHash ? '<span class=\"hash-note\">no log hash</span>' : '';", replace: "const hashNote = '';", note: 'missing hash note is omitted' },
   { id: 'M29', find: "if (!rowShowsVerifiedCheck(row)) continue;", replace: "if (rowShowsVerifiedCheck(row)) continue;", note: 'total unchecked rows only' },
   { id: 'M30', find: "return amount != null && amount !== '0';", replace: "return amount != null || amount !== '0';", note: 'zero amount still checks' },
+  { id: 'M31', find: 'if (!amount || !asset || !formatReportUsd(amount)) {', replace: 'if (!amount || !formatReportUsd(amount)) {', note: 'unknown rail with an amount skips Amount not checked' },
+  { id: 'M32', find: '  if (url) {\n    const withoutUrl = fitQuickbooksDescription(head, seller, costCenter, wrapped);\n    if (withoutUrl) return withoutUrl;\n  }\n', replace: '', note: 'no-URL fallback branch is removed' },
+  { id: 'M33', find: '    if (withoutUrl) return withoutUrl;', replace: '    if (withoutUrl) return null;', note: 'no-URL fallback does not return the wrapped description' },
+  { id: 'M34', find: '  const keptRef = fitQuickbooksDescription(head, seller, costCenter, refTail);', replace: "  const keptRef = fitQuickbooksDescription('', seller, costCenter, refTail);", note: 'kept-ref fallback drops the Paid prefix' },
+  { id: 'M35', find: '  if (!costCenter) return clipMemoField(seller, room);', replace: '  if (!costCenter) return clipMemoField(seller, room - 1);', note: 'seller with no cost center clips one character too many' },
 ];
 
 function applyMutant(mut) {
@@ -65,8 +76,26 @@ function assertionKillers(out) {
     const block = end === -1 ? rest : rest.slice(0, end);
     if (/ERR_ASSERTION/.test(block) && !names.includes(name)) names.push(name);
   }
-  if (!names.length && /ERR_ASSERTION/.test(out)) names.push('ERR_ASSERTION');
   return names;
+}
+
+function gitStatus() {
+  const ran = spawnSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' });
+  if (ran.status !== 0) {
+    console.error('GIT STATUS FAIL');
+    console.error(ran.stderr || ran.stdout || '');
+    process.exit(3);
+  }
+  return ran.stdout;
+}
+
+function restorePristine() {
+  copyFileSync(pristine, file);
+}
+
+function syntaxCheck() {
+  const ran = spawnSync('node', ['--check', file], { encoding: 'utf8' });
+  return { status: ran.status, out: `${ran.stdout || ''}\n${ran.stderr || ''}` };
 }
 
 function runTests() {
@@ -104,8 +133,16 @@ try {
       continue;
     }
     writeFileSync(file, mutated);
+    const checked = syntaxCheck();
+    if (checked.status !== 0) {
+      restorePristine();
+      results.push({ ...mut, result: 'ERROR', killers: [] });
+      console.log(`MUT ${mut.id} ERROR ${mut.note} :: node --check failed`);
+      console.log(checked.out.slice(-800));
+      continue;
+    }
     const ran = runTests();
-    writeFileSync(file, original);
+    restorePristine();
     if (ran.status === 0) {
       results.push({ ...mut, result: 'SURVIVED', killers: [] });
       console.log(`MUT ${mut.id} SURVIVED ${mut.note}`);
@@ -122,7 +159,20 @@ try {
     }
   }
 } finally {
-  writeFileSync(file, original);
+  restorePristine();
+  rmSync(pristineDir, { recursive: true, force: true });
+}
+
+const restored = readFileSync(file, 'utf8');
+const treeAfter = gitStatus();
+if (restored !== original || treeAfter !== treeBefore) {
+  console.error('DIRTY TREE');
+  if (restored !== original) console.error('accountantPack.mjs does not match the pristine copy');
+  if (treeAfter !== treeBefore) {
+    console.error('git status changed during the mutation run');
+    console.error(treeAfter);
+  }
+  process.exit(4);
 }
 
 const applied = results.filter((row) => row.result !== 'NOT_APPLIED');

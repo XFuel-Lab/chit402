@@ -1395,6 +1395,44 @@ test('every QuickBooks Description stays within 255 characters and keeps the Xer
   });
 });
 
+test('unknown rail, receipt wrapper fallback, kept-ref prefix, and seller clip stay exact', () => {
+  const unknownRail = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'theta', amount: '1500000', ref: 'theta:1' } })],
+  });
+  const amountCell = unknownRail.split('data-label="Amount">')[1]?.split('</td>')[0] || '';
+  assert.equal(amountCell, '<span class="amount-unknown">Amount not checked</span>');
+  assert.equal(unknownRail.includes('$1.50'), false);
+
+  const url = 'https://www.chit402.com/r/chit-aaaaaaaa';
+  const wrapperRow = paid({ short_id: 'a'.repeat(180), payee: 'Northwind Seller', agent_name: 'Ops' });
+  const wrapperRef = financeRowRef(wrapperRow);
+  const wrapperDesc = quickbooksDescription(quickbooksCsv([wrapperRow], 'https://api.chit402.com', { agent_id: 7 }));
+  assert.equal(wrapperDesc.length <= 255, true);
+  assert.equal(wrapperDesc.includes(url), false);
+  assert.equal(wrapperDesc.includes(`(Chit receipt ${wrapperRef})`), true);
+  assert.equal(wrapperDesc.startsWith('Paid '), true);
+
+  const keptRow = paid({ short_id: 'a'.repeat(220), payee: 'Northwind Seller', agent_name: 'Ops' });
+  const keptRef = financeRowRef(keptRow);
+  const keptDesc = quickbooksDescription(quickbooksCsv([keptRow], 'https://api.chit402.com', { agent_id: 7 }));
+  assert.equal(keptDesc.length <= 255, true);
+  assert.equal(keptDesc.startsWith('Paid '), true);
+  assert.equal(keptDesc.includes(keptRef), true);
+  assert.equal(keptDesc.includes('(Chit receipt '), false);
+
+  const ref = financeRowRef(paid());
+  const tail = ` ${url} (Chit receipt ${ref})`;
+  const room = 255 - 'Paid '.length - tail.length;
+  const clippedSeller = `${'P'.repeat(room - 1)}…`;
+  const noCenter = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: 'P'.repeat(room + 8), agent_name: '', agent_id: '' })],
+    'https://api.chit402.com',
+    {},
+  ));
+  assert.equal(noCenter.length, 255);
+  assert.equal(noCenter, `Paid ${clippedSeller}${tail}`);
+});
+
 test('weekly report shows a missing log hash in plain words and leaves the CSV ref unchanged', () => {
   const row = paid({ row_hash: '' });
   const html = weeklyReportHtml({ entries: [row] });
