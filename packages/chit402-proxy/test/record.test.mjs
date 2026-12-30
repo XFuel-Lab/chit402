@@ -52,6 +52,8 @@ test('non-stream row has two salted digests', async () => {
     const res = await postChat(port, { body: reqBody });
     assert.equal(res.status, 200);
     const rec = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.ok(rec.row);
+    assert.equal(rec.row.schema, 'chit402.sidecar_call.v1');
     assert.equal(rec.row.request_digest_salted, true);
     assert.equal(rec.row.response_digest_salted, true);
     assert.notEqual(rec.request_salt, rec.response_salt);

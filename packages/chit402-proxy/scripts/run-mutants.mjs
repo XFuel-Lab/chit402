@@ -18,7 +18,7 @@ const opt = (name, fallback) => {
   return at >= 0 ? args[at + 1] : fallback;
 };
 const only = new Set((opt('--only', '') || '').split(',').filter(Boolean));
-const timeoutMs = Number(opt('--timeout-sec', '30')) * 1000;
+const timeoutMs = Number(opt('--timeout-sec', '90')) * 1000;
 const listPath = resolve(opt('--list', join(HERE, 'mutants.json')));
 const spec = JSON.parse(readFileSync(listPath, 'utf8'));
 const mutants = spec.mutants.filter((mutant) => only.size === 0 || only.has(mutant.id));

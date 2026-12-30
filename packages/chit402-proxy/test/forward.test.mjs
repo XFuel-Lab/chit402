@@ -188,6 +188,8 @@ test('upstream redirect is returned and not followed', async () => {
         const queued = readQueue(dataDir);
         return queued.length ? queued : null;
       });
+      assert.ok(rows[0]);
+      assert.ok(rows[0].row);
       assert.equal(rows[0].row.terminal, 'upstream_error');
     });
   } finally {
@@ -214,6 +216,8 @@ test('compressed json and sse are forwarded and decoded for the digest', async (
       const queued = readQueue(dataDir);
       return queued.length ? queued : null;
     });
+    assert.ok(rows[0]);
+    assert.ok(rows[0].row);
     assert.equal(rows[0].row.response_model_reported, 'served');
     assert.equal(rows[0].row.response_bytes_len, json.length);
     assert.equal(rows[0].row.content_encoding, 'gzip');
@@ -230,6 +234,7 @@ test('compressed json and sse are forwarded and decoded for the digest', async (
     const res = await postChat(port);
     assert.deepEqual(res.body, deflated);
     const rows = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.ok(rows.row);
     assert.equal(rows.row.response_bytes_len, json.length);
   });
 
@@ -244,6 +249,7 @@ test('compressed json and sse are forwarded and decoded for the digest', async (
     const res = await postChat(port);
     assert.deepEqual(res.body, br);
     const rows = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.ok(rows.row);
     assert.equal(rows.row.response_bytes_len, json.length);
   });
 });
@@ -259,6 +265,7 @@ test('unknown encoding and corrupt body become metadata_unavailable', async () =
     const res = await postChat(port);
     assert.equal(res.body.toString('utf8'), 'abc');
     const rows = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.ok(rows.row);
     assert.equal(rows.row.terminal, 'metadata_unavailable');
     assert.equal(Object.prototype.hasOwnProperty.call(rows.row, 'response_bytes_digest'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(rows.row, 'response_bytes_len'), false);
@@ -275,6 +282,7 @@ test('unknown encoding and corrupt body become metadata_unavailable', async () =
     const res = await postChat(port);
     assert.equal(res.body.toString('utf8'), 'not-gzip');
     const rows = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.ok(rows.row);
     assert.equal(rows.row.terminal, 'metadata_unavailable');
   });
 });

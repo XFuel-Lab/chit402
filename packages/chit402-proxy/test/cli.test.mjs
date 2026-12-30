@@ -69,16 +69,25 @@ test('missing key without a terminal names the environment variable', async () =
   assert.match(`${result.stdout}${result.stderr}`, /CHIT402_SIDECAR_KEY/);
 });
 
+function npmCommand() {
+  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
+}
+
 test('pack install help version and listen', async () => {
   const packDir = tmpDir('pack-');
   const cacheDir = tmpDir('cache-');
   const installDir = tmpDir('install-');
   const packed = await new Promise((resolve, reject) => {
-    const child = spawn('npm', ['pack', '--json'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(npmCommand(), ['pack', '--json'], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: process.platform === 'win32',
+    });
     let out = '';
     let err = '';
     child.stdout.on('data', (c) => { out += c; });
     child.stderr.on('data', (c) => { err += c; });
+    child.on('error', reject);
     child.on('exit', (code) => {
       if (code !== 0) reject(new Error(err || 'pack failed'));
       else resolve(out);
@@ -100,7 +109,7 @@ test('pack install help version and listen', async () => {
   assert.equal(pkg.devDependencies, undefined);
 
   await new Promise((resolve, reject) => {
-    const child = spawn('npm', [
+    const child = spawn(npmCommand(), [
       'install',
       '--offline',
       '--no-audit',
@@ -108,9 +117,10 @@ test('pack install help version and listen', async () => {
       '--cache', cacheDir,
       '--prefix', installDir,
       path.join(packDir, filename),
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ], { stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
     let err = '';
     child.stderr.on('data', (c) => { err += c; });
+    child.on('error', reject);
     child.on('exit', (code) => {
       if (code !== 0) reject(new Error(err || 'install failed'));
       else resolve();
