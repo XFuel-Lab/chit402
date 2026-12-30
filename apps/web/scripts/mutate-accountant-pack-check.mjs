@@ -2,11 +2,12 @@
 /**
  * Accountant Pack checker mutation runner.
  * A mutant is killed only when a named test fails with ERR_ASSERTION.
+ * Source-scan tests are not run, so they cannot kill a mutant.
  *
  * From the repo root:
  *   node apps/web/scripts/mutate-accountant-pack-check.mjs
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -15,54 +16,106 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
 const repoRoot = resolve(webRoot, '../..');
-const file = resolve(webRoot, 'src/lib/accountantPackCheck.mjs');
+const checker = resolve(webRoot, 'src/lib/accountantPackCheck.mjs');
+const verifier = resolve(webRoot, 'src/lib/packReceiptVerify.mjs');
+const lockPath = resolve(tmpdir(), 'accountant-pack-check-mutate.lock');
+const MUTANT_TIMEOUT_MS = 45000;
+
+if (!process.env.ACCOUNTANT_PACK_MUTATE_LOCKED) {
+  const locked = spawnSync(
+    'flock',
+    ['-x', lockPath, process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)],
+    { stdio: 'inherit', env: { ...process.env, ACCOUNTANT_PACK_MUTATE_LOCKED: '1' } },
+  );
+  process.exit(locked.status ?? 1);
+}
+
 const pristineDir = mkdtempSync(resolve(tmpdir(), 'accountant-pack-check-pristine-'));
-const pristine = resolve(pristineDir, 'accountantPackCheck.mjs');
-copyFileSync(file, pristine);
-const original = readFileSync(pristine, 'utf8');
+const pristineChecker = resolve(pristineDir, 'accountantPackCheck.mjs');
+const pristineVerifier = resolve(pristineDir, 'packReceiptVerify.mjs');
+copyFileSync(checker, pristineChecker);
+copyFileSync(verifier, pristineVerifier);
+const originalChecker = readFileSync(pristineChecker, 'utf8');
+const originalVerifier = readFileSync(pristineVerifier, 'utf8');
 const treeBefore = gitStatus();
 
 const mutants = [
-  { id: 'C01', find: 'return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;', replace: 'return raw;', note: 'BOM stays on the first header' },
-  { id: 'C02', find: "const source = stripBom(text).replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');", replace: 'const source = stripBom(text);', note: 'CRLF stays inside CSV cells' },
-  { id: 'C03', find: "if (quoted) return { ok: false, error: 'This CSV has an unclosed quote.', rows: [] };", replace: 'if (false) return { ok: false, error: \'This CSV has an unclosed quote.\', rows: [] };', note: 'unclosed quote still parses' },
-  { id: 'C04', find: 'const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{16})$/;', replace: 'const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{15})$/;', note: 'leaf hash accepts 15 hex characters' },
-  { id: 'C05', find: 'missingHash: match[2] === \'none\',', replace: 'missingHash: false,', note: 'none leaf is treated as a public hash' },
-  { id: 'C06', find: "if (header[0] !== 'Date' || header[1] !== 'Description' || header[2] !== 'Amount') {", replace: "if (header[0] !== 'Date' || header[1] !== 'Description') {", note: 'QuickBooks amount header is ignored' },
-  { id: 'C07', find: "if (header[0] !== '*Date' || header[1] !== '*Amount' || header[4] !== 'Reference') {", replace: "if (header[0] !== '*Date' || header[1] !== '*Amount') {", note: 'Xero reference header is ignored' },
-  { id: 'C08', find: "if (time < 0 || amount < 0 || rail < 0) {", replace: 'if (time < 0 || amount < 0) {', note: 'weekly rail column is optional' },
-  { id: 'C09', find: "if (!data || typeof data !== 'object' || !Array.isArray(data.rows)) {", replace: "if (!data || typeof data !== 'object') {", note: 'manifest without rows still parses' },
-  { id: 'C10', find: "if (base === 'manifest.json') return 'manifest.json';", replace: "if (base === 'manifest.json' || base === 'book-audit.json') return 'manifest.json';", note: 'book audit is read as the manifest' },
-  { id: 'C11', find: "if (!kind) {", replace: 'if (false) {', note: 'a wrong file is accepted' },
-  { id: 'C12', find: "if (!entries.length) {", replace: 'if (false) {', note: 'an empty zip is accepted' },
-  { id: 'C13', find: 'if (frac.length > 6) return \'\';', replace: 'if (frac.length > 8) return \'\';', note: 'seven decimal places still become atomic units' },
-  { id: 'C14', find: "if (row.refund) refunds[asset] = addDecimalStrings(refunds[asset], amount);", replace: "if (row.refund) spend[asset] = addDecimalStrings(spend[asset], amount);", note: 'refunds count as spend' },
-  { id: 'C15', find: "if (asset !== 'USDC' && asset !== 'USD') continue;", replace: "if (asset !== 'USDC') continue;", note: 'USD checked spend is dropped' },
-  { id: 'C16', find: '&& Number(manifest.row_count) === manifest.rows.length;', replace: '&& Number(manifest.row_count) !== manifest.rows.length;', note: 'manifest row count match is inverted' },
-  { id: 'C17', find: 'if (finance.rows.length !== manifest.rows.length || financeSum !== included) {', replace: 'if (finance.rows.length !== manifest.rows.length) {', note: 'bank sum mismatch is ignored' },
-  { id: 'C18', find: 'if (weekly.rows.length !== manifest.rows.length + excludedCount || weeklySum !== total) {', replace: 'if (weekly.rows.length !== manifest.rows.length + excludedCount) {', note: 'weekly sum mismatch is ignored' },
-  { id: 'C19', find: 'if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {', replace: 'if (sample || row?.card || isCardRail(row?.rail) || !parsed) {', note: 'missing hash still fetches a public receipt' },
-  { id: 'C20', find: "if (!fetchResult || fetchResult.kind === 'missing') {", replace: "if (!fetchResult) {", note: 'a missing public receipt is not a calm no-receipt result' },
-  { id: 'C21', find: "if (!got || got !== row.amountAtomic) {", replace: 'if (!got) {', note: 'receipt amount mismatch still checks out' },
-  { id: 'C22', find: 'if (short && !id.toLowerCase().includes(short.toLowerCase())) {', replace: 'if (false) {', note: 'receipt id mismatch still checks out' },
-  { id: 'C23', find: "if (landing.status === 404) return { kind: 'missing', receipt: null };", replace: "if (landing.status === 404) return { kind: 'ok', receipt: {} };", note: 'a missing receipt is treated as fetched' },
-  { id: 'C24', find: "export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';", replace: "export const COMPLETENESS_NOTE = 'All rows are complete.';", note: 'completeness note claims nothing is missing' },
-  { id: 'C25', find: "if (checked) parts.push(`${checked} check out`);", replace: "if (checked) parts.push(`${checked + 1} check out`);", note: 'summary counts every row as checked' },
-  { id: 'C26', find: "if (totals.spend.USD !== '0' || totals.refunds.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USD'));", replace: "if (totals.spend.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USDC'));", note: 'USD spend is labeled USDC' },
-  { id: 'C27', find: "refund: amount !== '' && !amount.startsWith('-'),", replace: "refund: amount !== '' && amount.startsWith('-'),", note: 'spend rows are treated as refunds' },
-  { id: 'C28', find: "if (USD_RAILS.has(key)) return 'USD';", replace: "if (USD_RAILS.has(key)) return 'USDC';", note: 'card rails are labeled USDC' },
-  { id: 'C29', find: "const wrapped = text.match(/\\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\\)\\s*$/);", replace: "const wrapped = text.match(/\\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\\)/);", note: 'QuickBooks ref can sit anywhere in the description' },
-  { id: 'C30', find: "return raw.startsWith(\"'\") ? raw.slice(1) : raw;", replace: 'return raw;', note: 'formula apostrophe stays on the cell' },
-  { id: 'C31', find: "export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';", replace: "export const SAMPLE_PACK_NOTE = '0 of 5 rows check out';", note: 'sample pack still says zero rows check out' },
-  { id: 'C32', find: "if (miss.field === 'Amount') return `Amount in file ${miss.file}, receipt says ${miss.receipt}.`;", replace: "if (miss.field === 'Amount') return 'This row could not be checked against the public receipt.';", note: 'amount mismatch hides the file and receipt values' },
-  { id: 'C33', find: "return `${formatted} ${asset}`;", replace: "return `-${formatted} ${asset}`;", note: 'spend amounts keep a minus sign' },
-  { id: 'C34', find: 'if (weeklyRows.length) {', replace: 'if (false) {', note: 'weekly card and excluded rows are dropped from the list' },
-  { id: 'C35', find: "if (fetchResult.kind !== 'ok') {", replace: "if (false) {", note: 'a lookup failure is treated as a match' },
-  { id: 'C36', find: "export const STATUS_CHECKED = 'Checks out';", replace: "export const STATUS_CHECKED = 'Checked';", note: 'checked status stays the old label' },
-  { id: 'C37', find: "if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;", replace: "if (cardCount > 1) return '';", note: 'card row count is omitted from the coverage line' },
+  { id: 'C01', file: 'checker', find: 'return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;', replace: 'return raw;', note: 'BOM stays on the first header' },
+  { id: 'C02', file: 'checker', find: "const source = stripBom(text).replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');", replace: 'const source = stripBom(text);', note: 'CRLF stays inside CSV cells' },
+  { id: 'C03', file: 'checker', find: "if (quoted) return { ok: false, error: 'This CSV has an unclosed quote.', rows: [] };", replace: 'if (false) return { ok: false, error: \'This CSV has an unclosed quote.\', rows: [] };', note: 'unclosed quote still parses' },
+  { id: 'C04', file: 'checker', find: 'const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{16})$/;', replace: 'const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{15})$/;', note: 'leaf hash accepts 15 hex characters' },
+  { id: 'C05', file: 'checker', find: 'missingHash: match[2] === \'none\',', replace: 'missingHash: false,', note: 'none leaf is treated as a public hash' },
+  { id: 'C06', file: 'checker', find: "if (header[0] !== 'Date' || header[1] !== 'Description' || header[2] !== 'Amount') {", replace: "if (header[0] !== 'Date' || header[1] !== 'Description') {", note: 'QuickBooks amount header is ignored' },
+  { id: 'C07', file: 'checker', find: "if (header[0] !== '*Date' || header[1] !== '*Amount' || header[4] !== 'Reference') {", replace: "if (header[0] !== '*Date' || header[1] !== '*Amount') {", note: 'Xero reference header is ignored' },
+  { id: 'C08', file: 'checker', find: "if (time < 0 || amount < 0 || rail < 0) {", replace: 'if (time < 0 || amount < 0) {', note: 'weekly rail column is optional' },
+  { id: 'C09', file: 'checker', find: "if (!data || typeof data !== 'object' || !Array.isArray(data.rows)) {", replace: "if (!data || typeof data !== 'object') {", note: 'manifest without rows still parses' },
+  { id: 'C10', file: 'checker', find: "if (base === 'manifest.json') return 'manifest.json';", replace: "if (base === 'manifest.json' || base === 'book-audit.json') return 'manifest.json';", note: 'book audit is read as the manifest' },
+  { id: 'C11', file: 'checker', find: "if (!kind) {", replace: 'if (false) {', note: 'a wrong file is accepted' },
+  { id: 'C12', file: 'checker', find: "if (!entries.length) {", replace: 'if (false) {', note: 'an empty zip is accepted' },
+  { id: 'C13', file: 'checker', find: 'if (frac.length > 6) return \'\';', replace: 'if (frac.length > 8) return \'\';', note: 'seven decimal places still become atomic units' },
+  { id: 'C14', file: 'checker', find: "if (row.refund) refunds[asset] = addDecimalStrings(refunds[asset], amount);", replace: "if (row.refund) spend[asset] = addDecimalStrings(spend[asset], amount);", note: 'refunds count as spend' },
+  { id: 'C15', file: 'checker', find: "if (asset !== 'USDC' && asset !== 'USD') continue;", replace: "if (asset !== 'USDC') continue;", note: 'USD checked spend is dropped' },
+  { id: 'C16', file: 'checker', find: '&& Number(manifest.row_count) === manifest.rows.length;', replace: '&& Number(manifest.row_count) !== manifest.rows.length;', note: 'manifest row count match is inverted' },
+  { id: 'C17', file: 'checker', find: 'if (finance.rows.length !== manifest.rows.length || financeSum !== included) {', replace: 'if (finance.rows.length !== manifest.rows.length) {', note: 'bank sum mismatch is ignored' },
+  { id: 'C18', file: 'checker', find: 'if (weekly.rows.length !== manifest.rows.length + excludedCount || weeklySum !== total) {', replace: 'if (weekly.rows.length !== manifest.rows.length + excludedCount) {', note: 'weekly sum mismatch is ignored' },
+  { id: 'C19', file: 'checker', find: 'if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {', replace: 'if (sample || row?.card || isCardRail(row?.rail) || !parsed) {', note: 'missing hash still fetches a public receipt' },
+  { id: 'C20', file: 'checker', find: "if (!fetchResult || fetchResult.kind === 'missing') {", replace: "if (!fetchResult) {", note: 'a missing public receipt is not a calm no-receipt result' },
+  { id: 'C21', file: 'checker', find: "if (!got || got !== row.amountAtomic) {", replace: 'if (!got) {', note: 'receipt amount mismatch still checks out' },
+  { id: 'C22', file: 'checker', find: 'if (short && !id.toLowerCase().includes(short.toLowerCase())) {', replace: 'if (false) {', note: 'receipt id mismatch still checks out' },
+  { id: 'C23', file: 'checker', find: "if (landing.status === 404) return { kind: 'missing', receipt: null };", replace: "if (landing.status === 404) return { kind: 'ok', receipt: {} };", note: 'a missing receipt is treated as fetched' },
+  { id: 'C24', file: 'checker', find: "export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';", replace: "export const COMPLETENESS_NOTE = 'All rows are complete.';", note: 'completeness note claims nothing is missing' },
+  { id: 'C25', file: 'checker', find: "if (checked) parts.push(`${checked} check out`);", replace: "if (checked) parts.push(`${checked + 1} check out`);", note: 'summary counts every row as checked' },
+  { id: 'C26', file: 'checker', find: "if (totals.spend.USD !== '0' || totals.refunds.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USD'));", replace: "if (totals.spend.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USDC'));", note: 'USD spend is labeled USDC' },
+  { id: 'C27', file: 'checker', find: "refund: amount !== '' && !amount.startsWith('-'),", replace: "refund: amount !== '' && amount.startsWith('-'),", note: 'spend rows are treated as refunds' },
+  { id: 'C28', file: 'checker', find: "if (USD_RAILS.has(key)) return 'USD';", replace: "if (USD_RAILS.has(key)) return 'USDC';", note: 'card rails are labeled USDC' },
+  { id: 'C29', file: 'checker', find: "const wrapped = text.match(/\\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\\)\\s*$/);", replace: "const wrapped = text.match(/\\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\\)/);", note: 'QuickBooks ref can sit anywhere in the description' },
+  { id: 'C30', file: 'checker', find: "return raw.startsWith(\"'\") ? raw.slice(1) : raw;", replace: 'return raw;', note: 'formula apostrophe stays on the cell' },
+  { id: 'C31', file: 'checker', find: "export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';", replace: "export const SAMPLE_PACK_NOTE = '0 of 5 rows check out';", note: 'sample pack still says zero rows check out' },
+  { id: 'C32', file: 'checker', find: "if (miss.field === 'Amount') return `Amount in file ${miss.file}, receipt says ${miss.receipt}.`;", replace: "if (miss.field === 'Amount') return 'This row could not be checked against the public receipt.';", note: 'amount mismatch hides the file and receipt values' },
+  { id: 'C33', file: 'checker', find: "return `${formatted} ${asset}`;", replace: "return `-${formatted} ${asset}`;", note: 'spend amounts keep a minus sign' },
+  { id: 'C34', file: 'checker', find: 'if (weeklyRows.length) {', replace: 'if (false) {', note: 'weekly card and excluded rows are dropped from the list' },
+  { id: 'C35', file: 'checker', find: "if (fetchResult.kind !== 'ok') {", replace: "if (false) {", note: 'a lookup failure is treated as a match' },
+  { id: 'C36', file: 'checker', find: "export const STATUS_CHECKED = 'Checks out';", replace: "export const STATUS_CHECKED = 'Checked';", note: 'checked status stays the old label' },
+  { id: 'C37', file: 'checker', find: "if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;", replace: "if (cardCount > 1) return '';", note: 'card row count is omitted from the coverage line' },
+
+  { id: 'V03', file: 'checker', find: 'if (fetchResult.verified !== true) {', replace: 'if (false) {', note: 'an unverified receipt can still check out' },
+  { id: 'V05', file: 'checker', find: 'if (!receiptBodyReadable(fetchResult.receipt)) {', replace: 'if (false) {', note: 'an unreadable receipt body is not rejected' },
+  { id: 'V07', file: 'checker', find: 'return { status: STATUS_UNVERIFIED, note: \'\' };', replace: 'return { status: STATUS_CHECKED, note: \'\' };', note: 'a failed verification is labeled Checks out' },
+  { id: 'V08', file: 'checker', find: "fetched = { kind: 'ok', receipt: fetched.receipt, verified: checked?.ok === true && (checked?.verdict === 'VERIFIED' || checked?.verdict === 'VERIFIED_PUBLIC') };", replace: "fetched = { kind: 'ok', receipt: fetched.receipt, verified: true };", note: 'every fetched receipt is treated as verified' },
+  { id: 'V09', file: 'verifier', find: 'if (leaf !== claims.log.leaf_hash) return fail(\'leaf_not_bound\');', replace: 'if (false) return fail(\'leaf_not_bound\');', note: 'a tampered leaf hash still verifies' },
+  { id: 'V13', file: 'verifier', find: "if (!plain(attestation) || typeof attestation.jws !== 'string' || attestation.jws === '') {", replace: "if (!plain(attestation) || typeof attestation.jws !== 'string' || attestation.jws === '') return { ok: true, verdict: 'VERIFIED_PUBLIC', reason: null }; if (false) {", note: 'a missing attestation still verifies' },
+  { id: 'V15', file: 'verifier', find: 'if (!plain(inclusion) || inclusion.proof == null || inclusion.signed_head == null) return fail(\'missing_proof\');', replace: "if (!plain(inclusion) || inclusion.proof == null || inclusion.signed_head == null) return { ok: true, verdict: 'VERIFIED_PUBLIC', reason: null };", note: 'a missing inclusion proof still verifies' },
+  { id: 'V16', file: 'verifier', find: 'if (!signed) return fail(\'bad_jws\');', replace: 'if (false) return fail(\'bad_jws\');', note: 'a bad attestation signature still verifies' },
+  { id: 'V19', file: 'checker', find: 'if (misses.length) {', replace: 'if (false) {', note: 'an amount or id mismatch still checks out' },
+  { id: 'V20', file: 'checker', find: "checked?.ok === true && (checked?.verdict === 'VERIFIED' || checked?.verdict === 'VERIFIED_PUBLIC')", replace: 'checked?.ok !== true', note: 'a failed verifier result is treated as verified' },
+
+  { id: 'R05', file: 'checker', find: 'finance.rows.filter((row) => row.refund)', replace: 'finance.rows.filter((row) => !row.refund)', note: 'spend rows are netted as refunds' },
+  { id: 'R06', file: 'checker', find: 'return addDecimalStrings(sum, negateDecimal(decimal));', replace: 'return addDecimalStrings(sum, decimal);', note: 'a paired refund stays a positive weekly amount' },
+  { id: 'R07', file: 'checker', find: '&& item.amountAtomic === row.amountAtomic', replace: '&& item.amountAtomic !== row.amountAtomic', note: 'refund pairing ignores the amount' },
+  { id: 'R10', file: 'checker', find: 'if (hit) {', replace: 'if (false) {', note: 'a paired refund is not subtracted from the weekly sum' },
+
+  { id: 'N01', file: 'checker', find: 'return String(value || \'\').trim().replace(/\\s+/g, \' \').toLowerCase();', replace: 'return String(value || \'\');', note: 'seller pairing keeps case and extra spaces' },
+  { id: 'N02', file: 'checker', find: 'const parsedRef = weeklyOnlyRef(row);', replace: 'const parsedRef = null;', note: 'a lone weekly file never builds a receipt ref' },
+  { id: 'N03', file: 'checker', find: 'return Promise.race([pending, timeout]).finally(() => {', replace: 'return pending.finally(() => {', note: 'a hung receipt fetch is not timed out' },
+  { id: 'N04', file: 'checker', find: 'return { status: STATUS_UNREADABLE, note: "Couldn\'t read the receipt." };', replace: 'return { status: STATUS_MISMATCH, note: "Couldn\'t read the receipt." };', note: 'an unreadable body is labeled as a mismatch' },
+  { id: 'N05', file: 'checker', find: 'row.note = [row.note, \'This reference appears more than once.\'].filter(Boolean).join(\' \');', replace: 'row.note = row.note;', note: 'duplicate refs are not flagged' },
+  { id: 'N06', file: 'checker', find: 'return (a === -1 ? STATUS_ORDER.length : a) - (b === -1 ? STATUS_ORDER.length : b);', replace: 'return 0;', note: 'exception rows are not listed first' },
+  { id: 'N07', file: 'verifier', find: 'if (folded !== root) return fail(\'inclusion_failed\');', replace: 'if (false) return fail(\'inclusion_failed\');', note: 'a broken inclusion proof still verifies' },
+  { id: 'N08', file: 'verifier', find: 'if (!headOk) return fail(\'head_signature_invalid\');', replace: 'if (false) return fail(\'head_signature_invalid\');', note: 'a bad signed head still verifies' },
+  { id: 'N09', file: 'checker', find: 'const refundRows = finance?.ok', replace: 'const refundRows = false && finance?.ok', note: 'refund rows are not collected for weekly netting' },
+  { id: 'N10', file: 'checker', find: 'const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RECEIPT_FETCH_TIMEOUT_MS;', replace: 'const limit = 60000;', note: 'the per-fetch timeout is ignored' },
 ];
 
+function sourceFor(mut) {
+  return mut.file === 'verifier' ? originalVerifier : originalChecker;
+}
+
+function targetFor(mut) {
+  return mut.file === 'verifier' ? verifier : checker;
+}
+
 function applyMutant(mut) {
+  const original = sourceFor(mut);
   if (!original.includes(mut.find)) return null;
   return original.replace(mut.find, mut.replace);
 }
@@ -73,6 +126,7 @@ function assertionKillers(out) {
   let hit;
   while ((hit = re.exec(out))) {
     const name = hit[1].trim();
+    if (name.startsWith('/check drops Google Fonts')) continue;
     const rest = out.slice(hit.index + hit[0].length);
     const end = rest.search(/\n(?:ok |not ok |1\.\.)/);
     const block = end === -1 ? rest : rest.slice(0, end);
@@ -92,24 +146,41 @@ function gitStatus() {
 }
 
 function restorePristine() {
-  copyFileSync(pristine, file);
+  copyFileSync(pristineChecker, checker);
+  copyFileSync(pristineVerifier, verifier);
 }
 
-function syntaxCheck() {
+function syntaxCheck(file) {
   const ran = spawnSync('node', ['--check', file], { encoding: 'utf8' });
   return { status: ran.status, out: `${ran.stdout || ''}\n${ran.stderr || ''}` };
 }
 
 function runTests() {
-  const ran = spawnSync(
-    'node',
-    ['--test', '--test-reporter=tap', 'test/accountantPackCheck.test.mjs'],
-    { cwd: webRoot, encoding: 'utf8', timeout: 60000 },
-  );
-  return { status: ran.status, out: `${ran.stdout || ''}\n${ran.stderr || ''}` };
+  return new Promise((resolvePromise) => {
+    const child = spawn(
+      'node',
+      [
+        '--test',
+        '--test-reporter=tap',
+        '--test-skip-pattern=/check drops Google Fonts',
+        'test/accountantPackCheck.test.mjs',
+      ],
+      { cwd: webRoot, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.stderr.on('data', (chunk) => { out += chunk; });
+    const timer = setTimeout(() => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    }, MUTANT_TIMEOUT_MS);
+    child.on('close', (status, signal) => {
+      clearTimeout(timer);
+      resolvePromise({ status: status ?? (signal ? 1 : 0), out, timedOut: signal === 'SIGKILL' });
+    });
+  });
 }
 
-const baseline = runTests();
+const baseline = await runTests();
 if (baseline.status !== 0) {
   console.error('BASELINE FAIL');
   console.error(baseline.out.slice(-4000));
@@ -122,13 +193,13 @@ const results = [];
 try {
   for (const mut of mutants) {
     const mutated = applyMutant(mut);
-    if (mutated == null || mutated === original) {
+    if (mutated == null || mutated === sourceFor(mut)) {
       results.push({ ...mut, result: 'NOT_APPLIED', killers: [] });
       console.log(`MUT ${mut.id} NOT_APPLIED ${mut.note}`);
       continue;
     }
-    writeFileSync(file, mutated);
-    const checked = syntaxCheck();
+    writeFileSync(targetFor(mut), mutated);
+    const checked = syntaxCheck(targetFor(mut));
     if (checked.status !== 0) {
       restorePristine();
       results.push({ ...mut, result: 'ERROR', killers: [] });
@@ -136,9 +207,12 @@ try {
       console.log(checked.out.slice(-800));
       continue;
     }
-    const ran = runTests();
+    const ran = await runTests();
     restorePristine();
-    if (ran.status === 0) {
+    if (ran.timedOut) {
+      results.push({ ...mut, result: 'ERROR', killers: [] });
+      console.log(`MUT ${mut.id} ERROR ${mut.note} :: timed out`);
+    } else if (ran.status === 0) {
       results.push({ ...mut, result: 'SURVIVED', killers: [] });
       console.log(`MUT ${mut.id} SURVIVED ${mut.note}`);
     } else {
@@ -158,11 +232,13 @@ try {
   rmSync(pristineDir, { recursive: true, force: true });
 }
 
-const restored = readFileSync(file, 'utf8');
+const restoredChecker = readFileSync(checker, 'utf8');
+const restoredVerifier = readFileSync(verifier, 'utf8');
 const treeAfter = gitStatus();
-if (restored !== original || treeAfter !== treeBefore) {
+if (restoredChecker !== originalChecker || restoredVerifier !== originalVerifier || treeAfter !== treeBefore) {
   console.error('DIRTY TREE');
-  if (restored !== original) console.error('accountantPackCheck.mjs does not match the pristine copy');
+  if (restoredChecker !== originalChecker) console.error('accountantPackCheck.mjs does not match the pristine copy');
+  if (restoredVerifier !== originalVerifier) console.error('packReceiptVerify.mjs does not match the pristine copy');
   if (treeAfter !== treeBefore) {
     console.error('git status changed during the mutation run');
     console.error(treeAfter);

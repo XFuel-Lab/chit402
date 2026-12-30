@@ -4,8 +4,15 @@ export const SAMPLE_PACK_NOTE: string;
 export const STATUS_CHECKED: string;
 export const STATUS_MISMATCH: string;
 export const STATUS_COULD_NOT: string;
+export const STATUS_UNVERIFIED: string;
+export const STATUS_UNREADABLE: string;
 export const STATUS_UNREACHABLE: string;
 export const STATUS_NO_RECEIPT: string;
+export const EXCLUDED_ROW_NOTE: string;
+export function copyPackFileList(list: ArrayLike<unknown> | Iterable<unknown> | null | undefined): File[];
+export function normalizeSeller(value: unknown): string;
+export function orderPackRows(rows: unknown): unknown[];
+export function flagDuplicateRefs(rows: unknown): unknown[];
 
 export function stripBom(text: unknown): string;
 export function parseCsv(text: unknown): { ok: boolean; error: string; rows: string[][] };
@@ -88,6 +95,7 @@ export function packCheckView(result: unknown): {
   refunds: string;
   completeness: string;
   coverage: string;
+  excluded: string;
   reconciliation: string[];
   rows: Array<{
     ref: string;

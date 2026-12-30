@@ -13,6 +13,7 @@ import {
 import { checkContent } from '../content/checkContent.mjs';
 import {
   checkPackFiles,
+  copyPackFileList,
   packCheckView,
 } from '../lib/accountantPackCheck.mjs';
 
@@ -448,7 +449,7 @@ export default function ReceiptCheck() {
             onDrop={(event) => {
               event.preventDefault();
               setPackDrag(false);
-              if (event.dataTransfer.files?.length) void runPackCheck(event.dataTransfer.files);
+              if (event.dataTransfer.files?.length) void runPackCheck(copyPackFileList(event.dataTransfer.files));
             }}
           >
             <p>Drop the pack here</p>
@@ -464,11 +465,13 @@ export default function ReceiptCheck() {
               ref={fileInput}
               className="pack-check-file"
               type="file"
+              tabIndex={-1}
               multiple
               accept=".zip,.csv,.json,application/zip,text/csv,application/json"
               onChange={(event) => {
-                if (event.target.files?.length) void runPackCheck(event.target.files);
+                const chosen = copyPackFileList(event.target.files);
                 event.target.value = '';
+                if (chosen.length) void runPackCheck(chosen);
               }}
             />
           </div>
@@ -479,15 +482,16 @@ export default function ReceiptCheck() {
               {packView.spend && <p className="pack-check-total">Checked spend {packView.spend}</p>}
               {packView.refunds && <p className="pack-check-total">{packView.refunds}</p>}
               {packView.coverage && <p className="pack-check-note">{packView.coverage}</p>}
+              {packView.excluded && <p className="pack-check-note">{packView.excluded}</p>}
               {packView.reconciliation.map((note) => (
                 <p key={note} className="pack-check-note">{note}</p>
               ))}
-              {packView.summary && <p className="pack-check-note">{packView.completeness}</p>}
+              <p className="pack-check-note">{packView.completeness}</p>
               {packView.rows.length > 0 && (
                 <ul className="pack-check-rows">
                   {packView.rows.map((row) => (
                     <li key={`${row.ref}:${row.amount}:${row.payee}:${row.status}`} className="pack-check-row">
-                      <span className={`pack-check-status pack-check-status-${row.status === 'Checks out' ? 'ok' : row.status === "Doesn't match the receipt" ? 'mismatch' : 'muted'}`}>
+                      <span className={`pack-check-status pack-check-status-${row.status === 'Checks out' ? 'ok' : row.status === "Doesn't match the receipt" || row.status === "Doesn't verify" ? 'mismatch' : 'muted'}`}>
                         {row.status === 'Checks out' ? '✓ Checks out' : row.status}
                       </span>
                       <PackRef value={row.ref} />

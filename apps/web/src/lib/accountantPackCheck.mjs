@@ -8,6 +8,7 @@ import {
   formatReportUsd,
   readZipEntries,
 } from './accountantPack.mjs';
+import { receiptSeller, verifyPublicPackReceipt } from './packReceiptVerify.mjs';
 
 export const PACK_CHECK_FILES = ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json'];
 export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';
@@ -15,8 +16,20 @@ export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no pu
 export const STATUS_CHECKED = 'Checks out';
 export const STATUS_MISMATCH = "Doesn't match the receipt";
 export const STATUS_COULD_NOT = STATUS_MISMATCH;
+export const STATUS_UNVERIFIED = "Doesn't verify";
+export const STATUS_UNREADABLE = "Couldn't read the receipt";
 export const STATUS_UNREACHABLE = "Couldn't reach the receipt";
 export const STATUS_NO_RECEIPT = 'No public receipt';
+export const EXCLUDED_ROW_NOTE = 'An excluded row is on weekly-spend.csv and left out of the bank files.';
+export const RECEIPT_FETCH_TIMEOUT_MS = 10000;
+const STATUS_ORDER = [
+  STATUS_MISMATCH,
+  STATUS_UNVERIFIED,
+  STATUS_UNREADABLE,
+  STATUS_UNREACHABLE,
+  STATUS_NO_RECEIPT,
+  STATUS_CHECKED,
+];
 
 const USDC_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453']);
 const USD_RAILS = new Set(['stripe', 'card', 'cards']);
@@ -321,6 +334,17 @@ function isCardRail(rail) {
   return USD_RAILS.has(String(rail || '').toLowerCase());
 }
 
+export function normalizeSeller(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function sellersMatch(left, right) {
+  const a = normalizeSeller(left);
+  const b = normalizeSeller(right);
+  if (!a || !b) return true;
+  return a === b;
+}
+
 export function checkedTotals(rows) {
   const spend = { USDC: '0', USD: '0' };
   const refunds = { USDC: '0', USD: '0' };
@@ -376,8 +400,22 @@ export function reconcilePack(files) {
       if (finance.rows.some((row) => !refs.has(row.ref))) notes.push('A bank row reference is missing from the manifest.');
     }
     if (weekly) {
+      const refundRows = finance?.ok
+        ? finance.rows.filter((row) => row.refund).map((row) => ({ amountAtomic: row.amountAtomic, payee: row.payee, used: false }))
+        : [];
       const weeklySum = weekly.rows.reduce((sum, row) => {
         const decimal = row.amountDecimal || '0';
+        const hit = refundRows.find((item) => (
+          !item.used
+          && item.amountAtomic
+          && item.amountAtomic === row.amountAtomic
+          && sellersMatch(item.payee, row.payee)
+        ));
+        if (hit) {
+          hit.used = true;
+          return addDecimalStrings(sum, negateDecimal(decimal));
+        }
+        if (String(decimal).startsWith('-')) return addDecimalStrings(sum, decimal);
         return addDecimalStrings(sum, decimal);
       }, '0');
       if (weekly.rows.length !== manifest.rows.length + excludedCount || weeklySum !== total) {
@@ -407,14 +445,14 @@ export function collectCheckRows(files) {
   const finance = xero?.ok ? xero.rows : (qb?.ok ? qb.rows : []);
   const weeklyRows = weekly?.ok ? weekly.rows : [];
 
-  if (weeklyRows.length) {
+  if (weeklyRows.length && finance.length) {
     const unused = finance.map((row, index) => ({ row, index, used: false }));
     for (const weekly of weeklyRows) {
       const hit = unused.find((item) => (
         !item.used
         && item.row.amountAtomic
         && item.row.amountAtomic === weekly.amountAtomic
-        && (!item.row.payee || !weekly.payee || item.row.payee === weekly.payee)
+        && sellersMatch(item.row.payee, weekly.payee)
       ));
       if (hit) hit.used = true;
       const financeRow = hit?.row;
@@ -435,6 +473,21 @@ export function collectCheckRows(files) {
         parsedRef: financeRow?.parsedRef || null,
         refund: !!financeRow?.refund,
         card: isCardRail(rail),
+      });
+    }
+    return rows;
+  }
+
+  if (weeklyRows.length) {
+    for (const row of weeklyRows) {
+      const parsedRef = weeklyOnlyRef(row);
+      rows.push({
+        ...row,
+        asset: assetForRail(row.rail) || 'USDC',
+        ref: parsedRef ? parsedRef.ref : '',
+        parsedRef,
+        refund: false,
+        card: isCardRail(row.rail),
       });
     }
     return rows;
@@ -476,20 +529,14 @@ export function collectCheckRows(files) {
     return rows;
   }
 
-  for (const row of weeklyRows) {
-    const short = row.receiptId ? row.receiptId.replace(/^(?:chit|xfuel)-/i, '').slice(0, 8) : '';
-    rows.push({
-      ...row,
-      asset: assetForRail(row.rail),
-      ref: row.receiptId || '',
-      parsedRef: short && row.receiptId
-        ? { ref: row.receiptId, shortId: short, leaf: 'weekly', missingHash: false }
-        : null,
-      refund: false,
-      card: isCardRail(row.rail),
-    });
-  }
   return rows;
+}
+
+function weeklyOnlyRef(row) {
+  const receiptId = String(row?.receiptId || '');
+  const short = receiptId ? receiptId.replace(/^(?:chit|xfuel)-/i, '').slice(0, 8) : '';
+  if (!short || !receiptId) return null;
+  return { ref: receiptId, shortId: short, leaf: 'weekly', missingHash: false };
 }
 
 export function receiptAmountAtomic(receipt) {
@@ -499,15 +546,25 @@ export function receiptAmountAtomic(receipt) {
 }
 
 export function receiptMatchesRow(receipt, row) {
-  return receiptMismatches(receipt, row).length === 0;
+  return receiptBodyReadable(receipt) && receiptMismatches(receipt, row).length === 0;
+}
+
+export function copyPackFileList(list) {
+  return Array.from(list || []);
+}
+
+export function receiptBodyReadable(receipt) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return false;
+  return receipt.task_id != null
+    || receipt.receipt_id != null
+    || receipt.public_attestation != null
+    || receipt.inclusion != null
+    || receipt.amount_settled != null;
 }
 
 export function receiptMismatches(receipt, row) {
   const misses = [];
-  if (!receipt || typeof receipt !== 'object') {
-    misses.push({ field: 'receipt', file: 'a public receipt', receipt: 'no receipt body' });
-    return misses;
-  }
+  if (!receiptBodyReadable(receipt)) return misses;
   const id = String(receipt.task_id || receipt.receipt_id || '');
   const short = row?.parsedRef?.shortId || '';
   if (short && !id.toLowerCase().includes(short.toLowerCase())) {
@@ -529,6 +586,10 @@ export function receiptMismatches(receipt, row) {
       });
     }
   }
+  const seller = receiptSeller(receipt);
+  if (seller && row?.payee && !sellersMatch(seller, row.payee)) {
+    misses.push({ field: 'Seller', file: row.payee, receipt: seller });
+  }
   return misses;
 }
 
@@ -546,29 +607,51 @@ export function publicReceiptUrl(shortId, apiHost) {
   return `${base}/receipt/${encodeURIComponent(`chit-${id}`)}`;
 }
 
-export async function fetchPublicReceipt(row, { fetchImpl = fetch, apiHost = 'https://api.chit402.com' } = {}) {
+function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller?.abort();
+      reject(new Error('timeout'));
+    }, timeoutMs);
+  });
+  timeout.catch(() => {});
+  const pending = Promise.resolve().then(() => fetchImpl(url, { ...init, signal: controller?.signal }));
+  pending.catch(() => {});
+  return Promise.race([pending, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export async function fetchPublicReceipt(row, {
+  fetchImpl = fetch,
+  apiHost = 'https://api.chit402.com',
+  timeoutMs = RECEIPT_FETCH_TIMEOUT_MS,
+} = {}) {
   const direct = row?.receiptId && FULL_ID_RE.test(row.receiptId) ? row.receiptId : '';
   const short = row?.parsedRef?.shortId || '';
   const startId = direct || (short ? `chit-${short}` : '');
   if (!startId) return { kind: 'missing', receipt: null };
   const base = String(apiHost || 'https://api.chit402.com').replace(/\/$/, '');
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RECEIPT_FETCH_TIMEOUT_MS;
   try {
-    const landing = await fetchImpl(`${base}/receipt/${encodeURIComponent(startId)}`, {
+    const landing = await fetchWithTimeout(fetchImpl, `${base}/receipt/${encodeURIComponent(startId)}`, {
       method: 'GET',
       headers: { Accept: 'text/html' },
       redirect: 'follow',
       referrerPolicy: 'no-referrer',
-    });
+    }, limit);
     if (landing.status === 404) return { kind: 'missing', receipt: null };
     if (!landing.ok && landing.status !== 200) return { kind: 'unavailable', receipt: null };
     const finalUrl = landing.url || `${base}/receipt/${encodeURIComponent(startId)}`;
     const jsonUrl = finalUrl.includes('?') ? `${finalUrl}&format=json` : `${finalUrl}?format=json`;
-    const res = await fetchImpl(jsonUrl, {
+    const res = await fetchWithTimeout(fetchImpl, jsonUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       redirect: 'follow',
       referrerPolicy: 'no-referrer',
-    });
+    }, limit);
     if (res.status === 404) return { kind: 'missing', receipt: null };
     if (!res.ok) return { kind: 'unavailable', receipt: null };
     const receipt = await res.json();
@@ -589,6 +672,12 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
   if (fetchResult.kind !== 'ok') {
     return { status: STATUS_UNREACHABLE, note: '', retry: true };
   }
+  if (!receiptBodyReadable(fetchResult.receipt)) {
+    return { status: STATUS_UNREADABLE, note: "Couldn't read the receipt." };
+  }
+  if (fetchResult.verified !== true) {
+    return { status: STATUS_UNVERIFIED, note: '' };
+  }
   const misses = receiptMismatches(fetchResult.receipt, { ...row, parsedRef: parsed });
   if (misses.length) {
     return { status: STATUS_MISMATCH, note: mismatchNote(misses) };
@@ -605,13 +694,44 @@ export function statusSummary(rows, { sample = false } = {}) {
   const parts = [];
   const checked = count(STATUS_CHECKED);
   const mismatch = count(STATUS_MISMATCH);
+  const unverified = count(STATUS_UNVERIFIED);
+  const unreadable = count(STATUS_UNREADABLE);
   const missing = count(STATUS_NO_RECEIPT);
   const unreachable = count(STATUS_UNREACHABLE);
-  if (checked) parts.push(`${checked} check out`);
   if (mismatch) parts.push(`${mismatch} doesn't match`);
-  if (missing) parts.push(`${missing} no public receipt`);
+  if (unverified) parts.push(`${unverified} doesn't verify`);
+  if (unreadable) parts.push(`${unreadable} couldn't read the receipt`);
   if (unreachable) parts.push(`${unreachable} couldn't reach the receipt`);
+  if (missing) parts.push(`${missing} no public receipt`);
+  if (checked) parts.push(`${checked} check out`);
   return parts.join(' · ') || SAMPLE_PACK_NOTE;
+}
+
+export function orderPackRows(rows) {
+  const list = Array.isArray(rows) ? rows.slice() : [];
+  return list.sort((left, right) => {
+    const a = STATUS_ORDER.indexOf(left?.status);
+    const b = STATUS_ORDER.indexOf(right?.status);
+    return (a === -1 ? STATUS_ORDER.length : a) - (b === -1 ? STATUS_ORDER.length : b);
+  });
+}
+
+export function flagDuplicateRefs(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const counts = new Map();
+  for (const row of list) {
+    const ref = String(row?.ref || '');
+    if (!ref) continue;
+    counts.set(ref, (counts.get(ref) || 0) + 1);
+  }
+  for (const row of list) {
+    const ref = String(row?.ref || '');
+    if (ref && counts.get(ref) > 1) {
+      row.duplicate = true;
+      row.note = [row.note, 'This reference appears more than once.'].filter(Boolean).join(' ');
+    }
+  }
+  return list;
 }
 
 export function packCoverageNote(files, rows) {
@@ -683,6 +803,20 @@ export async function checkPackFiles(files, opts = {}) {
     let fetched = null;
     if (!sample && !card && parsed && !parsed.missingHash) {
       fetched = await fetchPublicReceipt({ ...row, parsedRef: parsed }, opts);
+      if (fetched?.kind === 'ok') {
+        if (!receiptBodyReadable(fetched.receipt)) {
+          fetched = { kind: 'ok', receipt: fetched.receipt, verified: false };
+        } else {
+          const verify = opts.verifyImpl || verifyPublicPackReceipt;
+          let checked = null;
+          try {
+            checked = await verify(fetched.receipt);
+          } catch {
+            checked = { ok: false, verdict: 'INVALID' };
+          }
+          fetched = { kind: 'ok', receipt: fetched.receipt, verified: checked?.ok === true && (checked?.verdict === 'VERIFIED' || checked?.verdict === 'VERIFIED_PUBLIC') };
+        }
+      }
     }
     const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample });
     const asset = row.asset || assetForRail(row.rail) || 'USDC';
@@ -700,13 +834,16 @@ export async function checkPackFiles(files, opts = {}) {
       retry: !!verdict.retry,
     });
   }
-  const totals = checkedTotals(rows);
+  flagDuplicateRefs(rows);
+  const ordered = orderPackRows(rows);
+  const totals = checkedTotals(ordered);
   return {
     ok: true,
     error: loaded.error || '',
-    summary: statusSummary(rows, { sample }),
-    coverage: packCoverageNote(loaded.files, rows),
-    rows,
+    summary: statusSummary(ordered, { sample }),
+    coverage: packCoverageNote(loaded.files, ordered),
+    excluded: EXCLUDED_ROW_NOTE,
+    rows: ordered,
     reconciliation,
     completeness: COMPLETENESS_NOTE,
     totals,
@@ -750,6 +887,7 @@ export function packCheckView(result) {
     refunds: refundParts.length ? `Refunds ${refundParts.join(' · ')}` : '',
     completeness: result?.completeness || COMPLETENESS_NOTE,
     coverage: result?.coverage || '',
+    excluded: result?.excluded || EXCLUDED_ROW_NOTE,
     reconciliation: result?.reconciliation?.notes || [],
     rows: Array.isArray(result?.rows) ? result.rows : [],
     error: result?.error || '',
