@@ -344,12 +344,13 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
     receiptUrlFor: (taskId) => sampleReceiptUrl(taskId, 'https://api.chit402.com'),
   });
   const names = listZipNames(zip);
-  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'book-audit.json', 'weekly-report.html', 'README.txt']);
+  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json', 'book-audit.json', 'weekly-report.html', 'README.txt']);
   const files = Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text]));
   for (const name of names) {
-    if (name !== 'quickbooks.csv' && name !== 'xero.csv') assert.match(files[name], /Sample/);
+    if (name !== 'quickbooks.csv' && name !== 'xero.csv' && name !== 'manifest.json') assert.match(files[name], /Sample/);
     assert.equal(files[name].includes(EM), false);
   }
+  assert.match(files['manifest.json'], /"sample": true/);
   assert.match(files['quickbooks.csv'], /^Date,Description,Amount\n/);
   assert.match(files['xero.csv'], /^\*Date,\*Amount,Payee,Description,Reference\n/);
   assert.match(files['README.txt'], /quickbooks\.csv/);

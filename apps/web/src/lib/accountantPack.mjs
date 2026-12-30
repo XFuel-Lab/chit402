@@ -10,6 +10,7 @@ export const ACCOUNTANT_PACK_FILES = [
   'weekly-spend.csv',
   'quickbooks.csv',
   'xero.csv',
+  'manifest.json',
   'book-audit.json',
   'weekly-report.html',
   'README.txt',
@@ -77,7 +78,7 @@ export function humanTrustLabel(evidence) {
   }
 }
 
-function stripSecrets(value) {
+export function stripSecrets(value) {
   if (Array.isArray(value)) return value.map(stripSecrets);
   if (!value || typeof value !== 'object') return value;
   const out = {};
@@ -110,7 +111,6 @@ const TOP_PAYEE_KEYS = ['payee', 'spend_atomic', 'payments', 'nano_payments'];
 const COVERAGE_KEYS = [
   'schema',
   'payload_version',
-  'book_id',
   'order',
   'row_commitment',
   'enumerated_count',
@@ -128,7 +128,7 @@ const COVERAGE_KEYS = [
   'proves',
   'does_not_prove',
 ];
-const COVERAGE_SCOPE_KEYS = ['book_id', 'from', 'to', 'limit'];
+const COVERAGE_SCOPE_KEYS = ['from', 'to', 'limit'];
 const COVERAGE_FILTER_KEYS = ['evidence', 'intent_id'];
 const ISSUER_SIGNATURE_KEYS = ['alg', 'jws', 'kid', 'payload_version'];
 
@@ -245,16 +245,305 @@ function packReceiptUrl(row, apiHost, receiptUrlFor) {
   return receiptShareUrl(row.task_id, apiHost);
 }
 
+const LEAF_HEX_RE = /^(?:0x)?([0-9a-f]{16,})$/i;
+const DECIMAL_RE = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
+const XERO_REFERENCE_MAX = 255;
+const PACK_TIMEZONE = 'UTC';
+const PACK_TIMESTAMP = 'collected_at';
+const GAS_OUTSIDE_BOOK_NOTE = 'Gas is outside the book.';
+const MISSING_ROW_HASH_NOTE = 'Rows with no row_hash use chit:<short_id>:none.';
+
+function collectedAtMs(row) {
+  const ts = Date.parse(row?.collected_at || '');
+  return Number.isFinite(ts) ? ts : null;
+}
+
+export function utcCollectedAt(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString();
+}
+
+export function packPeriodBounds(book) {
+  const from = book?.summary?.from ?? book?.coverage?.scope?.from ?? null;
+  const to = book?.summary?.to ?? book?.coverage?.scope?.to ?? null;
+  return {
+    from: from == null || from === '' ? null : String(from),
+    to: to == null || to === '' ? null : String(to),
+    timezone: PACK_TIMEZONE,
+    timestamp: PACK_TIMESTAMP,
+  };
+}
+
+export function rowInPackPeriod(row, book, { keepUndated = false } = {}) {
+  const { from, to } = packPeriodBounds(book);
+  if (!from && !to) return true;
+  const ts = collectedAtMs(row);
+  if (ts == null) return keepUndated;
+  const fromMs = from ? Date.parse(from) : null;
+  const toMs = to ? Date.parse(to) : null;
+  if (fromMs != null && Number.isFinite(fromMs) && ts < fromMs) return false;
+  if (toMs != null && Number.isFinite(toMs) && ts > toMs) return false;
+  return true;
+}
+
+function packPeriodRows(entries, book, opts = {}) {
+  const rows = Array.isArray(entries) ? entries : [];
+  return rows.filter((row) => rowInPackPeriod(row, book, opts));
+}
+
+function splitDecimal(value) {
+  let raw = String(value ?? '0').trim();
+  if (raw === '' || raw === '-' || raw === '+') raw = '0';
+  let neg = false;
+  if (raw.startsWith('-')) {
+    neg = true;
+    raw = raw.slice(1);
+  } else if (raw.startsWith('+')) {
+    raw = raw.slice(1);
+  }
+  if (!DECIMAL_RE.test(raw) && !DECIMAL_RE.test(`-${raw}`)) {
+    return { units: 0n, scale: 0 };
+  }
+  const [whole, frac = ''] = raw.split('.');
+  const digits = BigInt(`${whole}${frac}` || '0');
+  return { units: neg ? -digits : digits, scale: frac.length };
+}
+
+function formatDecimalUnits(units, scale) {
+  const neg = units < 0n;
+  let abs = neg ? -units : units;
+  let fracScale = scale;
+  while (fracScale > 0 && abs % 10n === 0n) {
+    abs /= 10n;
+    fracScale -= 1;
+  }
+  const digits = abs.toString();
+  if (fracScale === 0) return neg ? `-${digits}` : digits;
+  const padded = digits.padStart(fracScale + 1, '0');
+  const whole = padded.slice(0, padded.length - fracScale);
+  const frac = padded.slice(padded.length - fracScale);
+  const body = `${whole}.${frac}`;
+  return neg ? `-${body}` : body;
+}
+
+/** Add two decimal strings with integer math. Never uses floating point. */
+export function addDecimalStrings(left, right) {
+  const a = splitDecimal(left);
+  const b = splitDecimal(right);
+  const scale = a.scale > b.scale ? a.scale : b.scale;
+  const au = a.units * (10n ** BigInt(scale - a.scale));
+  const bu = b.units * (10n ** BigInt(scale - b.scale));
+  return formatDecimalUnits(au + bu, scale);
+}
+
+function sumDecimalStrings(values) {
+  let total = '0';
+  for (const value of values) total = addDecimalStrings(total, value || '0');
+  return total;
+}
+
+export function packRowHash(row) {
+  const candidates = [
+    row?.row_hash,
+    row?.book_chain?.row_hash,
+  ];
+  for (const value of candidates) {
+    const match = String(value || '').trim().match(LEAF_HEX_RE);
+    if (match) return match[1].toLowerCase();
+  }
+  return '';
+}
+
+export function passRowHashThrough(row) {
+  if (!row || typeof row !== 'object') return row;
+  const hash = packRowHash(row);
+  if (!hash) return row;
+  if (row.row_hash === hash) return row;
+  return { ...row, row_hash: hash };
+}
+
+function packBookForExport(book) {
+  const clean = stripSecrets(book && typeof book === 'object' ? book : {});
+  const entries = Array.isArray(clean.entries) ? clean.entries.map(passRowHashThrough) : [];
+  return { ...clean, entries };
+}
+
+export function financeShortId(row) {
+  const explicit = row?.short_id != null ? String(row.short_id).trim() : '';
+  if (explicit) {
+    const cleaned = explicit.replace(/^chit[:-]/i, '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 240);
+    if (cleaned) return cleaned;
+  }
+  const canonical = canonicalShortReceiptId(row?.task_id);
+  if (canonical) return canonical.replace(/^chit-/i, '');
+  const task = String(row?.task_id || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 240);
+  return task || 'unknown';
+}
+
+export function financeRowRef(row) {
+  const hash = packRowHash(row);
+  const tail = hash ? hash.slice(0, 16) : 'none';
+  const ref = `chit:${financeShortId(row)}:${tail}`;
+  return ref.length > XERO_REFERENCE_MAX ? ref.slice(0, XERO_REFERENCE_MAX) : ref;
+}
+
+function rowDecimalAmount(row) {
+  const atomic = integerAtomicAmount(row);
+  if (atomic == null) return '0';
+  return atomicToUsdcDecimal(atomic) || '0';
+}
+
+function rowOutflowDecimal(row) {
+  const amount = rowDecimalAmount(row);
+  if (amount === '0') return '0';
+  return isReturnedRefundRow(row) ? addDecimalStrings('0', `-${amount}`) : amount;
+}
+
+function isFinanceIncludedRow(row, book) {
+  if (!isFinanceExportRow(row)) return false;
+  if (!rowInPackPeriod(row, book)) return false;
+  if (!bankStatementDate(row?.collected_at)) return false;
+  if (!financeAmountDecimal(row)) return false;
+  return true;
+}
+
+export function financeSkipClass(row, book = null) {
+  if (isFinanceIncludedRow(row, book)) return null;
+  if (!rowInPackPeriod(row, book, { keepUndated: true }) && collectedAtMs(row) != null) {
+    return 'out_of_period';
+  }
+  const evidence = evidenceOf(row);
+  if (evidence === 'refund_owed' || row?.refund_status === 'owed') return 'refund_owed';
+  if (evidence === 'policy_blocked' || row?.event === 'policy_blocked') return 'blocked';
+  if (
+    evidence === 'openrouter_reported'
+    || evidence === 'reported'
+    || rowRail(row).toLowerCase() === 'reported'
+  ) return 'reported';
+  if (evidence === 'UNVERIFIED' || evidence === 'ARRIVAL_UNVERIFIED') return 'unverified';
+  if (!isUsdcRail(row)) return 'other_rail';
+  if (evidence === 'inflow_claimed' || row?.inflow_claim) return 'inflow';
+  if (evidence === 'RECORDED_BY_SETTLE') return 'recorded';
+  if (!bankStatementDate(row?.collected_at)) return 'invalid_date';
+  if (row?.collected === false) return 'unverified';
+  if (!integerAtomicAmount(row) || integerAtomicAmount(row) === '0') return 'invalid_amount';
+  return evidence ? String(evidence) : 'other';
+}
+
+function emptyExcludedBucket() {
+  return { count: 0, sum: '0' };
+}
+
+export function financeExportManifest(book) {
+  const clean = packBookForExport(book);
+  const entries = packPeriodRows(clean.entries, clean, { keepUndated: true });
+  const bounds = packPeriodBounds(clean);
+  const included = [];
+  const excluded = {};
+  const includedOutflows = [];
+  const excludedOutflows = [];
+  let missingRowHashCount = 0;
+  let start = bounds.from;
+  let end = bounds.to;
+  for (const row of entries) {
+    const utc = utcCollectedAt(row?.collected_at);
+    if (utc) {
+      if (!start || utc < start) start = utc;
+      if (!end || utc > end) end = utc;
+    }
+    if (isFinanceIncludedRow(row, clean)) {
+      const ref = financeRowRef(row);
+      const missing = ref.endsWith(':none');
+      if (missing) missingRowHashCount += 1;
+      included.push({
+        ref,
+        ...(missing ? { missing_row_hash: true } : {}),
+      });
+      includedOutflows.push(rowOutflowDecimal(row));
+      continue;
+    }
+    const skip = financeSkipClass(row, clean) || 'other';
+    if (skip === 'out_of_period') continue;
+    if (!excluded[skip]) excluded[skip] = emptyExcludedBucket();
+    excluded[skip].count += 1;
+    const outflow = rowOutflowDecimal(row);
+    excluded[skip].sum = addDecimalStrings(excluded[skip].sum, outflow);
+    excludedOutflows.push(outflow);
+  }
+  for (const required of ['reported', 'unverified', 'blocked', 'other_rail', 'refund_owed']) {
+    if (!excluded[required]) excluded[required] = emptyExcludedBucket();
+  }
+  const includedSum = sumDecimalStrings(includedOutflows);
+  const excludedSum = sumDecimalStrings(excludedOutflows);
+  const total = addDecimalStrings(includedSum, excludedSum);
+  const manifest = {
+    schema: 'chit402.finance_export.v1',
+    signed: false,
+    ...(clean.sample === true ? { sample: true } : {}),
+    period: {
+      start: start || null,
+      end: end || null,
+      timezone: PACK_TIMEZONE,
+      timestamp: PACK_TIMESTAMP,
+    },
+    row_count: included.length,
+    sum: includedSum,
+    rows: included,
+    excluded,
+    reconciliation: {
+      included_sum: includedSum,
+      excluded_sum: excludedSum,
+      total_book_outflow: total,
+      note: GAS_OUTSIDE_BOOK_NOTE,
+    },
+  };
+  manifest.missing_row_hash_count = missingRowHashCount;
+  if (missingRowHashCount > 0) {
+    manifest.missing_row_hash_note = MISSING_ROW_HASH_NOTE;
+  }
+  return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+function fullBookIds(book) {
+  const ids = [];
+  for (const value of [book?.book_id, book?.coverage?.book_id, book?.coverage?.scope?.book_id]) {
+    if (value == null || value === '') continue;
+    const text = String(value);
+    if (FULL_UUID_RE.test(text)) ids.push(text);
+  }
+  return ids;
+}
+
+export function assertPackPublicSafe(files, book, forbiddenSecrets = []) {
+  const blob = (Array.isArray(files) ? files : []).map((file) => String(file?.data ?? '')).join('\n');
+  for (const secret of forbiddenSecrets) {
+    if (secret && blob.includes(String(secret))) {
+      throw new Error('accountant pack refused: a secret would leak');
+    }
+  }
+  if (secretString(blob)) {
+    throw new Error('accountant pack refused: a secret would leak');
+  }
+  for (const bookId of fullBookIds(book)) {
+    if (blob.includes(bookId)) {
+      throw new Error('accountant pack refused: a full book id would leak');
+    }
+  }
+}
+
 export function weeklySpendCsv(entries, apiHost, book = null, receiptUrlFor = null) {
   const header = ['time', 'trust', 'payee', 'call', 'amount', 'rail', 'receipt_url'];
   const lines = [];
   if (book?.sample) lines.push('# Sample treasury. Not live money.');
   if (book && bookWeekIsPartial(book)) lines.push(`# ${packCoverageNote(book)}`);
   lines.push(header.join(','));
-  for (const row of Array.isArray(entries) ? entries : []) {
+  for (const row of packPeriodRows(entries, book, { keepUndated: true })) {
     const evidence = evidenceOf(row);
     const cells = [
-      row?.collected_at || '',
+      utcCollectedAt(row?.collected_at) || row?.collected_at || '',
       humanTrustLabel(evidence),
       rowPayee(row),
       row?.route?.model || '',
@@ -347,7 +636,7 @@ function financeAmountDecimal(row) {
   return atomicToUsdcDecimal(signed);
 }
 
-function financeMemo(row, book, apiHost, receiptUrlFor) {
+function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } = {}) {
   const seller = financeSellerName(row);
   const costCenter = financeCostCenter(row, book);
   const url = packReceiptUrl(row, apiHost, receiptUrlFor);
@@ -355,23 +644,25 @@ function financeMemo(row, book, apiHost, receiptUrlFor) {
   const parts = [kind, seller];
   if (costCenter) parts.push(`cost center ${costCenter}`);
   if (url) parts.push(url);
-  return parts.join(' ');
+  const memo = parts.join(' ');
+  if (!includeRef) return memo;
+  return `${memo} (Chit receipt ${financeRowRef(row)})`;
 }
 
 function financeExportRows(entries, book, apiHost, receiptUrlFor) {
   const rows = [];
-  for (const row of Array.isArray(entries) ? entries : []) {
-    if (!isFinanceExportRow(row)) continue;
+  for (const raw of packPeriodRows(entries, book)) {
+    const row = passRowHashThrough(raw);
+    if (!isFinanceIncludedRow(row, book)) continue;
     const date = bankStatementDate(row?.collected_at);
-    if (!date) continue;
     const amount = financeAmountDecimal(row);
-    if (!amount) continue;
     rows.push({
       date,
       amount,
       payee: financeSellerName(row),
-      description: financeMemo(row, book, apiHost, receiptUrlFor),
-      reference: financeCostCenter(row, book),
+      qbDescription: financeMemo(row, book, apiHost, receiptUrlFor, { includeRef: true }),
+      xeroDescription: financeMemo(row, book, apiHost, receiptUrlFor, { includeRef: false }),
+      reference: financeRowRef(row),
     });
   }
   return rows;
@@ -386,7 +677,7 @@ export function quickbooksCsv(entries, apiHost, book = null, receiptUrlFor = nul
   for (const row of financeExportRows(entries, book, apiHost, receiptUrlFor)) {
     lines.push([
       csvSafeCell(row.date),
-      csvSafeCell(row.description),
+      csvSafeCell(row.qbDescription),
       csvAmountCell(row.amount),
     ].join(','));
   }
@@ -404,7 +695,7 @@ export function xeroCsv(entries, apiHost, book = null, receiptUrlFor = null) {
       csvSafeCell(row.date),
       csvAmountCell(row.amount),
       csvSafeCell(row.payee),
-      csvSafeCell(row.description),
+      csvSafeCell(row.xeroDescription),
       csvSafeCell(row.reference),
     ].join(','));
   }
@@ -443,15 +734,26 @@ function esc(value) {
     .replace(/"/g, '&quot;');
 }
 
+function verifiedCheckHtml(row, url) {
+  const ref = financeRowRef(row);
+  const mark = `<span class="verified-check" aria-hidden="true">&#10003;</span><small class="short-code">${esc(ref)}</small>`;
+  if (url) {
+    return `<a class="verified-link" href="${esc(url)}" title="${esc(ref)}">${mark}</a>`;
+  }
+  return `<span class="verified-link" title="${esc(ref)}">${mark}</span>`;
+}
+
 export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } = {}) {
-  const entries = Array.isArray(book?.entries) ? book.entries : [];
-  const rows = entries.map((row) => {
+  const entries = packPeriodRows(book?.entries, book, { keepUndated: true });
+  const rows = entries.map((raw) => {
+    const row = passRowHashThrough(raw);
     const evidence = evidenceOf(row);
     const url = packReceiptUrl(row, apiHost, receiptUrlFor);
+    const check = verifiedCheckHtml(row, url);
     const receiptCell = url
-      ? `<a href="${esc(url)}">${esc(url)}</a>`
-      : (book?.sample ? 'Sample row. No public receipt.' : '');
-    return `<tr><td>${esc(row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${receiptCell}</td></tr>`;
+      ? `${check}<a href="${esc(url)}">${esc(url)}</a>`
+      : `${check}${book?.sample ? 'Sample row. No public receipt.' : ''}`;
+    return `<tr><td>${esc(utcCollectedAt(row?.collected_at) || row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${receiptCell}</td></tr>`;
   }).join('');
   const coverageNote = packCoverageNote(book);
   const sampleBanner = book?.sample ? '<p>Sample treasury. Not live money.</p>' : '';
@@ -465,6 +767,9 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
   th, td { border-bottom: 1px solid #ddd; padding: 0.4rem 0.35rem; text-align: left; }
   th { font-size: 0.75rem; text-transform: uppercase; color: #555; }
+  .verified-check { color: #0a7a32; font-weight: 700; margin-right: 0.25rem; }
+  .short-code { color: #555; font-size: 0.7rem; margin-right: 0.35rem; }
+  .verified-link { text-decoration: none; margin-right: 0.35rem; }
 </style>
 </head>
 <body>
@@ -482,25 +787,41 @@ ${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 `;
 }
 
+function financeReadmeCounts(book) {
+  const clean = stripSecrets(book && typeof book === 'object' ? book : {});
+  const entries = packPeriodRows(clean.entries, clean, { keepUndated: true });
+  let verified = 0;
+  let leftOut = 0;
+  for (const row of entries) {
+    if (isFinanceIncludedRow(row, clean)) verified += 1;
+    else if (financeSkipClass(row, clean) !== 'out_of_period') leftOut += 1;
+  }
+  return { verified, leftOut };
+}
+
 export function accountantReadme(book) {
   const coverageNote = packCoverageNote(book);
   const sampleNote = book?.sample
     ? 'Sample Accountant Pack. Not live money. Sample-only rows have no public receipt URL. quickbooks.csv and xero.csv contain sample data.\n\n'
     : '';
+  const { verified, leftOut } = financeReadmeCounts(book);
+  const humanLine = `${verified} rows verified. ${leftOut} left out (reported, unverified, blocked, other rail, refund owed). To check every row, upload this file at chit402.com/check.`;
   return `Chit402 Accountant Pack
 
 ${sampleNote}This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.
 ${coverageNote ? `\n${coverageNote}\n` : ''}
+${humanLine}
 
 Files
 - weekly-spend.csv: one row per call. Amounts stay in the original units. Trust is Checked, Self-reported, or Could not check.
 - quickbooks.csv: QuickBooks Online 3-column bank statement. Columns are Date, Description, Amount. Amounts are USDC. Spend is negative. A returned refund is positive. Only checked paid USDC rows are included.
 - xero.csv: Xero bank statement. Columns are *Date, *Amount, Payee, Description, Reference. Amounts are USDC. Spend is negative. A returned refund is positive. Only checked paid USDC rows are included.
+- manifest.json: unsigned export counts, sums, and row references. This file is not signed yet.
 - book-audit.json: the same period as structured JSON.
 - weekly-report.html: a printable summary. Open it in a browser.
 - README.txt: this note.
 
-Amounts are USDC. Dates in quickbooks.csv and xero.csv are UTC in YYYY/MM/DD form. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, other rails, and rows with no valid date, are still in weekly-spend.csv. Owed refunds are not in these files and remain in weekly-spend.csv.
+Amounts are USDC. Dates in quickbooks.csv and xero.csv are UTC in YYYY/MM/DD form. The period uses collected_at in UTC. weekly-spend.csv, quickbooks.csv, and xero.csv use that same timestamp and timezone, so a row near the week boundary lands in the same period in each file. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description. The receipt share URL is in the description. QuickBooks ends the description with the Chit receipt reference in parentheses. Xero keeps that reference in the Reference column. The CSV files do not prove that no rows were removed. A completeness check comes later. Rows left out of those two files, including reported, unverified, blocked, inflow, other rails, and rows with no valid date, are still in weekly-spend.csv. Owed refunds are not in these files and remain in weekly-spend.csv.
 
 Check a receipt
   npx chit402-verify@latest <receipt-url>
@@ -654,14 +975,17 @@ export function readZipEntries(zipBytes) {
 }
 
 export function buildAccountantPack(book, { apiHost, summaryLine, forbiddenSecrets = [], receiptUrlFor = null } = {}) {
+  const clean = packBookForExport(book);
   const files = [
-    { name: 'weekly-spend.csv', data: weeklySpendCsv(book?.entries, apiHost, book, receiptUrlFor) },
-    { name: 'quickbooks.csv', data: quickbooksCsv(book?.entries, apiHost, book, receiptUrlFor) },
-    { name: 'xero.csv', data: xeroCsv(book?.entries, apiHost, book, receiptUrlFor) },
-    { name: 'book-audit.json', data: bookAuditJson(book, { apiHost, receiptUrlFor }) },
-    { name: 'weekly-report.html', data: weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor }) },
-    { name: 'README.txt', data: accountantReadme(book) },
+    { name: 'weekly-spend.csv', data: weeklySpendCsv(clean?.entries, apiHost, clean, receiptUrlFor) },
+    { name: 'quickbooks.csv', data: quickbooksCsv(clean?.entries, apiHost, clean, receiptUrlFor) },
+    { name: 'xero.csv', data: xeroCsv(clean?.entries, apiHost, clean, receiptUrlFor) },
+    { name: 'manifest.json', data: financeExportManifest(clean) },
+    { name: 'book-audit.json', data: bookAuditJson(clean, { apiHost, receiptUrlFor }) },
+    { name: 'weekly-report.html', data: weeklyReportHtml(clean, { summaryLine, apiHost, receiptUrlFor }) },
+    { name: 'README.txt', data: accountantReadme(clean) },
   ];
+  assertPackPublicSafe(files, book, forbiddenSecrets);
   const zip = buildZipStore(files);
   const blobText = new TextDecoder().decode(zip);
   for (const secret of forbiddenSecrets) {

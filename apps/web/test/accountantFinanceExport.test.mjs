@@ -50,6 +50,7 @@ test('ACCOUNTANT_PACK_FILES lists QuickBooks and Xero beside the original files'
     'weekly-spend.csv',
     'quickbooks.csv',
     'xero.csv',
+    'manifest.json',
     'book-audit.json',
     'weekly-report.html',
     'README.txt',
@@ -123,6 +124,12 @@ test('QuickBooks CSV uses Date Description Amount, negative spend, and a numeric
   assert.equal(lines[1].includes("'-1.5"), false);
   assert.match(lines[1], /Chit402/);
   assert.match(lines[1], /cost center Research specialist/);
+  assert.match(lines[1], / \(Chit receipt chit:aaaaaaaa:none\)/);
+  assert.equal(lines[1].includes('Verified'), false);
+  assert.equal(lines[1].includes('✓'), false);
+  assert.equal(lines[1].startsWith('2026/12/17,Paid '), true);
+  assert.equal(lines[1].includes(' (Chit receipt chit:aaaaaaaa:none),-1.5'), true);
+  assert.equal(csv.charCodeAt(0) === 0xfeff, false);
   assert.match(lines[1], new RegExp(SHARE.replace(/\//g, '\\/')));
   assert.equal(csv.includes('skip-reported'), false);
   assert.equal(csv.includes(EM), false);
@@ -139,8 +146,12 @@ test('Xero CSV uses the bank-statement headers and puts seller, memo, and cost c
   assert.equal(cells[1], '-1.5');
   assert.equal(cells[2], 'Chit402');
   assert.match(lines[1], /cost center Research specialist/);
+  assert.equal(lines[1].includes('Verified'), false);
+  assert.equal(lines[1].includes('✓'), false);
   assert.match(lines[1], new RegExp(SHARE.replace(/\//g, '\\/')));
-  assert.equal(cells[cells.length - 1], 'Research specialist');
+  assert.equal(cells[cells.length - 1], 'chit:aaaaaaaa:none');
+  assert.equal(cells[cells.length - 1].length <= 255, true);
+  assert.equal(csv.charCodeAt(0) === 0xfeff, false);
   assert.equal(csv.includes(EM), false);
 });
 
@@ -267,7 +278,7 @@ test('cost center falls back from agent name to agent id to the book agent id', 
   assert.equal(financeCostCenter({}, {}), '');
   const csv = xeroCsv([paid({ agent_name: '', agent_id: 9 })], 'https://api.chit402.com', { agent_id: 7 });
   assert.match(csv, /cost center 9/);
-  assert.match(csv, /,9\n/);
+  assert.match(csv, /chit:aaaaaaaa:none/);
 });
 
 test('receiptUrlFor overrides the share URL in the memo', () => {
@@ -291,21 +302,25 @@ test('formula text in seller or cost center is escaped and the pack README expla
   });
   const csv = xeroCsv([formulaRow]);
   assert.match(csv, /"'=1\+1"/);
-  assert.match(csv, /"'\+cmd"/);
+  assert.match(csv, /cost center \+cmd/);
   assert.equal(csv.includes(',=1+1,'), false);
-  assert.equal(csv.includes(',+cmd'), false);
-  const zip = buildAccountantPack({
-    agent_id: 7,
-    entries: [
-      paid(),
-      paid({
-        task_id: 'reported-1',
-        evidence: 'openrouter_reported',
-        collected: false,
-        payment: { rail: 'reported', amount: '9000', ref: 'or:1' },
-      }),
-    ],
-  }, { apiHost: 'https://api.chit402.com' });
+  assert.equal(csv.includes(',+cmd\n'), false);
+  assert.equal(csv.includes(',+cmd,'), false);
+  let zip;
+  assert.doesNotThrow(() => {
+    zip = buildAccountantPack({
+      agent_id: 7,
+      entries: [
+        paid(),
+        paid({
+          task_id: 'reported-1',
+          evidence: 'openrouter_reported',
+          collected: false,
+          payment: { rail: 'reported', amount: '9000', ref: 'or:1' },
+        }),
+      ],
+    }, { apiHost: 'https://api.chit402.com' });
+  });
   const files = Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text]));
   assert.equal(files['weekly-spend.csv'].includes('reported-1'), true);
   assert.equal(files['quickbooks.csv'].includes('reported-1'), false);
@@ -317,7 +332,13 @@ test('formula text in seller or cost center is escaped and the pack README expla
   assert.match(files['README.txt'], /rows with no valid date/);
   assert.match(files['README.txt'], /Owed refunds are not in these files and remain in weekly-spend\.csv/);
   assert.match(files['README.txt'], /weekly-spend\.csv/);
-  assert.match(files['README.txt'], /agent name or agent id is used as the cost center/);
+  assert.match(files['README.txt'], /agent name or agent id is used as the cost center in the description/);
+  assert.match(files['README.txt'], /1 rows verified\. 1 left out \(reported, unverified, blocked, other rail, refund owed\)\. To check every row, upload this file at chit402\.com\/check\./);
+  assert.match(files['README.txt'], /The CSV files do not prove that no rows were removed\. A completeness check comes later\./);
+  assert.match(files['README.txt'], /manifest\.json is not signed yet|This file is not signed yet/);
+  assert.match(files['README.txt'], /collected_at in UTC/);
+  assert.equal(files['manifest.json'].includes('"schema": "chit402.finance_export.v1"'), true);
+  assert.equal(files['manifest.json'].includes('"signed": false'), true);
   assert.equal(files['README.txt'].includes('quickbooks.csv and xero.csv contain sample data'), false);
   assert.equal(files['README.txt'].includes(EM), false);
   assert.equal(files['README.txt'].includes('XFuel'), false);
