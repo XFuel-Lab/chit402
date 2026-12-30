@@ -39,8 +39,10 @@ import { sampleAccountantBook, sampleReceiptUrl, sampleTreasuryEntries } from '.
 import { readFileSync } from 'node:fs';
 
 const LIVE_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
-const HASH = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const PUBLIC_RECEIPT = JSON.parse(readFileSync(new URL('./fixtures/public-receipt.json', import.meta.url), 'utf8'));
+const HASH = PUBLIC_RECEIPT.inclusion.leaf_hash;
+const PAY_TO = PUBLIC_RECEIPT.pay_to;
+const ISSUER_KID = 'IvFpmC-vPhkY_v0vidsrWVT9uzlE5XWKZgAEOeJTq1Q';
 
 function liveRow(extra = {}) {
   return {
@@ -197,7 +199,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
   assert.equal(sample.summary, 'This is the sample pack. Sample rows have no public receipts.');
   assert.equal(sample.rows.length, weeklyCount);
   assert.equal(sample.rows.every((row) => row.status === STATUS_NO_RECEIPT), true);
-  assert.equal(sample.rows.every((row) => row.note === ''), true);
+  assert.equal(sample.rows.every((row) => row.note === 'No public receipt'), true);
   assert.equal(sample.rows.some((row) => String(row.amount).startsWith('-')), false);
   assert.equal(sample.rows.some((row) => row.amount === '$4.20 USDC'), true);
   assert.equal(sample.rows.some((row) => row.amount === '$0.002 USDC'), true);
@@ -213,27 +215,27 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     [{ name: 'quickbooks.csv', text: packFiles({ entries: [liveRow()] })['quickbooks.csv'] }, { name: 'manifest.json', text: packFiles({ entries: [liveRow()] })['manifest.json'] }],
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
-  assert.equal(good.rows[0].status, STATUS_CHECKED);
-  assert.equal(good.rows[0].status, 'Checks out');
+  assert.equal(good.rows[0].status, 'Receipt verified, amount matches');
+  assert.equal(good.rows[0].note, "Seller name isn't on the receipt, not checked");
   assert.equal(good.rows[0].amount, '$0.002 USDC');
-  assert.equal(good.summary, '1 check out');
+  assert.equal(good.summary, '1 verified');
 
   const bad = await checkPackFiles(
     [{ name: 'xero.csv', text: packFiles({ entries: [liveRow({ payment: { rail: 'base', amount: '9999', ref: 'base:1' } })] })['xero.csv'] }],
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
   assert.equal(bad.rows[0].status, STATUS_MISMATCH);
-  assert.equal(bad.rows[0].status, "Doesn't match the receipt");
+  assert.equal(bad.rows[0].status, 'Mismatch');
   assert.equal(bad.rows[0].note, 'Amount in file $0.009999 USDC, receipt says $0.002 USDC.');
   assert.equal(bad.rows[0].amount, '$0.009999 USDC');
-  assert.equal(bad.summary, "1 doesn't match");
+  assert.equal(bad.summary, '1 mismatch');
 
   const missing = classifyRow(
     { ref: 'chit:3155b7d8:0123456789abcdef', parsedRef: parsePackRef('chit:3155b7d8:0123456789abcdef'), amountAtomic: '2000' },
     { kind: 'missing', receipt: null },
   );
   assert.equal(missing.status, STATUS_NO_RECEIPT);
-  assert.equal(missing.note, '');
+  assert.equal(missing.note, 'No public receipt');
 
   const noneFiles = packFiles({ entries: [liveRow({ row_hash: '' })] });
   let fetched = 0;
@@ -247,7 +249,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     },
   );
   assert.equal(none.rows[0].status, STATUS_NO_RECEIPT);
-  assert.equal(none.rows[0].note, '');
+  assert.equal(none.rows[0].note, 'No public receipt');
   assert.equal(fetched, 0);
   assert.equal(classifyRow(
     { parsedRef: parsePackRef('chit:3155b7d8:none'), amountAtomic: '2000' },
@@ -266,6 +268,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     { fetchImpl: receiptFetch({}, { status: 404 }) },
   );
   assert.equal(absent.rows[0].status, STATUS_NO_RECEIPT);
+  assert.equal(absent.rows[0].note, 'No public receipt');
 
   const unreachable = await checkPackFiles(
     [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }],
@@ -273,7 +276,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
   );
   assert.equal(unreachable.rows[0].status, STATUS_UNREACHABLE);
   assert.equal(unreachable.rows[0].retry, true);
-  assert.equal(unreachable.summary, "1 couldn't reach the receipt");
+  assert.equal(unreachable.summary, '1 unknown');
 });
 
 test('checked totals keep USDC and USD apart and leave refunds out of spend', async () => {
@@ -387,12 +390,12 @@ test('a mixed pack counts each status and lists every weekly row', async () => {
     },
   );
   assert.equal(result.rows.length, parseWeeklySpendCsv(files['weekly-spend.csv']).rows.length);
-  assert.equal(result.rows.filter((row) => row.status === STATUS_CHECKED).length, 1);
+  assert.equal(result.rows.filter((row) => row.status === 'Receipt verified, amount matches').length, 1);
   assert.equal(result.rows.filter((row) => row.status === STATUS_MISMATCH).length, 1);
   assert.equal(result.rows.filter((row) => row.status === STATUS_NO_RECEIPT).length, 1);
-  assert.equal(result.summary, "1 doesn't match · 1 no public receipt · 1 check out");
+  assert.equal(result.summary, '1 mismatch · 1 unknown · 1 verified');
   assert.equal(result.rows[0].status, STATUS_MISMATCH);
-  assert.equal(result.rows.at(-1).status, STATUS_CHECKED);
+  assert.equal(result.rows.at(-1).status, 'Receipt verified, amount matches');
   assert.match(result.rows.find((row) => row.status === STATUS_MISMATCH)?.note || '', /Amount in file \$0\.009999 USDC, receipt says \$0\.002 USDC\./);
 });
 
@@ -412,12 +415,14 @@ test('a tampered leaf, a missing attestation, a missing proof, and a bad signatu
   badHead.inclusion.signed_head.signature = `${badHead.inclusion.signed_head.signature.slice(0, -4)}AAAA`;
   for (const receipt of [tampered, missingAttestation, missingProof, badJws, badProof, badHead]) {
     const result = await checkPackFiles(files, { fetchImpl: receiptFetch(receipt) });
-    assert.equal(result.rows[0].status, STATUS_UNVERIFIED);
-    assert.equal(result.rows[0].status, "Doesn't verify");
+    assert.equal(result.rows[0].status, STATUS_MISMATCH);
+    assert.equal(result.rows[0].status, 'Mismatch');
+    assert.equal(result.rows[0].note, "The signature or proof doesn't verify.");
     assert.notEqual(result.rows[0].status, STATUS_CHECKED);
   }
   const unsigned = await checkPackFiles(files, { fetchImpl: receiptFetch({ task_id: LIVE_ID, amount_settled: '2000' }) });
-  assert.equal(unsigned.rows[0].status, STATUS_UNVERIFIED);
+  assert.equal(unsigned.rows[0].status, STATUS_MISMATCH);
+  assert.equal(unsigned.rows[0].note, "The signature or proof doesn't verify.");
 });
 
 test('refund packs net returned refunds the same way the manifest does', () => {
@@ -461,16 +466,18 @@ test('refund packs net returned refunds the same way the manifest does', () => {
 
 test('seller pairing ignores case and extra spaces, and a lone weekly file fetches', async () => {
   const files = packFiles({ entries: [liveRow()] });
-  const weekly = files['weekly-spend.csv'].replace(',Chit402,', ',  chit402  ,');
+  const weekly = `${files['weekly-spend.csv'].trim()}\n2026-12-18T12:00:00.000Z,Checked,Other shop,receipt,2000,base,https://www.chit402.com/r/chit-aaaaaaaa\n`.replace(',Chit402,', ',  chit402  ,');
+  const xeroLines = files['xero.csv'].trim().split('\n');
+  const xero = `${xeroLines[0]}\n${xeroLines[1]}\n2026/12/18,-0.002,Other shop,Paid Other shop,chit:aaaaaaaa:bbbbbbbbbbbbbbbb\n`;
   const paired = await checkPackFiles(
     [
       { name: 'weekly-spend.csv', text: weekly },
-      { name: 'xero.csv', text: files['xero.csv'] },
+      { name: 'xero.csv', text: xero },
     ],
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
-  assert.equal(paired.rows[0].status, STATUS_CHECKED);
-  assert.match(paired.rows[0].ref, /^chit:3155b7d8:/);
+  assert.equal(paired.rows.find((row) => row.ref.startsWith('chit:3155b7d8:'))?.payee.replace(/\s+/g, ' ').trim().toLowerCase(), 'chit402');
+  assert.match(paired.rows.find((row) => /chit402/i.test(row.payee))?.ref || '', /^chit:3155b7d8:/);
 
   let fetched = 0;
   const lone = await checkPackFiles(
@@ -483,8 +490,82 @@ test('seller pairing ignores case and extra spaces, and a lone weekly file fetch
     },
   );
   assert.equal(fetched > 0, true);
-  assert.equal(lone.rows[0].status, STATUS_CHECKED);
+  assert.equal(lone.rows[0].status, 'Receipt verified, amount matches');
   assert.equal(lone.rows[0].amount, '$0.002 USDC');
+  assert.match(lone.rows[0].note, /only the receipt id was matched/);
+});
+
+test('a tampered pack ref leaf does not verify the row, and a wrong kid is a mismatch', async () => {
+  const files = packFiles({ entries: [liveRow()] });
+  const honest = files['xero.csv'];
+  const leaf = HASH.slice(0, 16);
+  const flipped = `${leaf.slice(0, 15)}${leaf.endsWith('0') ? '1' : '0'}`;
+  for (const badLeaf of ['ffffffffffffffff', flipped]) {
+    const tampered = honest.replace(leaf, badLeaf);
+    assert.notEqual(tampered, honest);
+    const result = await checkPackFiles(
+      [{ name: 'xero.csv', text: tampered }],
+      { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+    );
+    assert.equal(result.rows[0].status, 'Mismatch');
+    assert.notEqual(result.rows[0].status, STATUS_CHECKED);
+    assert.notEqual(result.rows[0].status, 'Receipt verified, amount matches');
+  }
+  const wrongKid = structuredClone(PUBLIC_RECEIPT);
+  const [header, payload, signature] = wrongKid.public_attestation.jws.split('.');
+  const parsed = JSON.parse(Buffer.from(header, 'base64url').toString());
+  assert.equal(parsed.kid, ISSUER_KID);
+  parsed.kid = 'wrong-kid-not-the-issuer';
+  wrongKid.public_attestation.jws = `${Buffer.from(JSON.stringify(parsed)).toString('base64url')}.${payload}.${signature}`;
+  const kidResult = await checkPackFiles(
+    [{ name: 'xero.csv', text: honest }],
+    { fetchImpl: receiptFetch(wrongKid) },
+  );
+  assert.equal(kidResult.rows[0].status, 'Mismatch');
+  assert.equal(kidResult.rows[0].note, "The signature or proof doesn't verify.");
+});
+
+test('seller checks use the wallet when both sides have one, and say when the name was not checked', async () => {
+  const named = packFiles({ entries: [liveRow({ payee: 'CANARYSELLER-ALPHA' })] });
+  const unchecked = await checkPackFiles(
+    [{ name: 'xero.csv', text: named['xero.csv'] }],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(unchecked.rows[0].status, 'Receipt verified, amount matches');
+  assert.equal(unchecked.rows[0].note, "Seller name isn't on the receipt, not checked");
+  assert.notEqual(unchecked.rows[0].status, 'Verified');
+
+  const matchedWallet = packFiles({ entries: [liveRow({ payee: PAY_TO })] });
+  const walletOk = await checkPackFiles(
+    [
+      { name: 'weekly-spend.csv', text: matchedWallet['weekly-spend.csv'] },
+      { name: 'xero.csv', text: matchedWallet['xero.csv'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(walletOk.rows[0].status, 'Verified');
+  assert.equal(walletOk.rows[0].note, '');
+
+  const otherWallet = packFiles({ entries: [liveRow({ payee: '0x0000000000000000000000000000000000000001' })] });
+  const walletMiss = await checkPackFiles(
+    [
+      { name: 'weekly-spend.csv', text: otherWallet['weekly-spend.csv'] },
+      { name: 'xero.csv', text: otherWallet['xero.csv'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(walletMiss.rows[0].status, 'Mismatch');
+  assert.match(walletMiss.rows[0].note, /Seller in file/);
+
+  const thrown = await checkPackFiles(
+    [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }],
+    {
+      fetchImpl: receiptFetch(PUBLIC_RECEIPT),
+      verifyImpl: async () => { throw new Error('verify failed'); },
+    },
+  );
+  assert.equal(thrown.rows[0].status, 'Mismatch');
+  assert.equal(thrown.rows[0].note, "The signature or proof doesn't verify.");
 });
 
 test('a hung receipt fetch times out as Could not reach, and a non-receipt body is unreadable', async () => {
@@ -505,7 +586,7 @@ test('a hung receipt fetch times out as Could not reach, and a non-receipt body 
   for (const body of [[], {}, null]) {
     const result = await checkPackFiles(files, { fetchImpl: receiptFetch(body) });
     assert.equal(result.rows[0].status, STATUS_UNREADABLE);
-    assert.equal(result.rows[0].status, "Couldn't read the receipt");
+    assert.equal(result.rows[0].status, 'Unknown');
     assert.equal(result.rows[0].note.includes('no receipt body'), false);
   }
   const failed = packCheckView({
@@ -552,7 +633,7 @@ test('duplicate refs are flagged and Retry keeps the files chosen with Choose fi
       },
     },
   );
-  assert.equal(again.rows[0].status, STATUS_CHECKED);
+  assert.equal(again.rows[0].status, 'Receipt verified, amount matches');
   assert.equal(reads > 0, true);
 });
 

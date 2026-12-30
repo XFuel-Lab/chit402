@@ -491,14 +491,14 @@ export default function ReceiptCheck() {
                 <ul className="pack-check-rows">
                   {packView.rows.map((row) => (
                     <li key={`${row.ref}:${row.amount}:${row.payee}:${row.status}`} className="pack-check-row">
-                      <span className={`pack-check-status pack-check-status-${row.status === 'Checks out' ? 'ok' : row.status === "Doesn't match the receipt" || row.status === "Doesn't verify" ? 'mismatch' : 'muted'}`}>
-                        {row.status === 'Checks out' ? '✓ Checks out' : row.status}
+                      <span className={`pack-check-status pack-check-status-${row.status === 'Verified' || row.status === 'Receipt verified, amount matches' ? 'ok' : row.status === 'Mismatch' ? 'mismatch' : 'muted'}`}>
+                        {row.status}
                       </span>
                       <PackRef value={row.ref} />
                       <span className="pack-check-payee" title={row.payee || undefined}>{row.payee}</span>
                       <span className="pack-check-amount">{row.refund ? `Refund ${row.amount}` : row.amount}</span>
                       {row.note && (
-                        <span className={row.status === "Doesn't match the receipt" ? 'pack-check-note pack-check-note-mismatch' : 'pack-check-note'}>
+                        <span className={row.status === 'Mismatch' ? 'pack-check-note pack-check-note-mismatch' : 'pack-check-note'}>
                           {row.note}
                         </span>
                       )}

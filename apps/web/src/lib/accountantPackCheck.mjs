@@ -13,21 +13,24 @@ import { receiptSeller, verifyPublicPackReceipt } from './packReceiptVerify.mjs'
 export const PACK_CHECK_FILES = ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json'];
 export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';
 export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';
-export const STATUS_CHECKED = 'Checks out';
-export const STATUS_MISMATCH = "Doesn't match the receipt";
+export const STATUS_CHECKED = 'Verified';
+export const STATUS_VERIFIED_AMOUNT = 'Receipt verified, amount matches';
+export const STATUS_MISMATCH = 'Mismatch';
 export const STATUS_COULD_NOT = STATUS_MISMATCH;
-export const STATUS_UNVERIFIED = "Doesn't verify";
-export const STATUS_UNREADABLE = "Couldn't read the receipt";
-export const STATUS_UNREACHABLE = "Couldn't reach the receipt";
-export const STATUS_NO_RECEIPT = 'No public receipt';
+export const STATUS_UNVERIFIED = STATUS_MISMATCH;
+export const STATUS_UNKNOWN = 'Unknown';
+export const STATUS_UNREADABLE = STATUS_UNKNOWN;
+export const STATUS_UNREACHABLE = STATUS_UNKNOWN;
+export const STATUS_NO_RECEIPT = STATUS_UNKNOWN;
+export const VERIFY_FAIL_NOTE = "The signature or proof doesn't verify.";
+export const SELLER_UNCHECKED_NOTE = "Seller name isn't on the receipt, not checked";
+export const WEEKLY_ID_ONLY_NOTE = 'This reference has no leaf, so only the receipt id was matched.';
 export const EXCLUDED_ROW_NOTE = 'An excluded row is on weekly-spend.csv and left out of the bank files.';
 export const RECEIPT_FETCH_TIMEOUT_MS = 10000;
 const STATUS_ORDER = [
   STATUS_MISMATCH,
-  STATUS_UNVERIFIED,
-  STATUS_UNREADABLE,
-  STATUS_UNREACHABLE,
-  STATUS_NO_RECEIPT,
+  STATUS_UNKNOWN,
+  STATUS_VERIFIED_AMOUNT,
   STATUS_CHECKED,
 ];
 
@@ -345,11 +348,43 @@ function sellersMatch(left, right) {
   return a === b;
 }
 
+function walletId(value) {
+  const raw = String(value || '').trim();
+  if (/^0x[0-9a-fA-F]{40}$/.test(raw)) return raw.toLowerCase();
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw)) return raw;
+  return '';
+}
+
+export function receiptWallet(receipt) {
+  return walletId(receipt?.pay_to || receipt?.payee || '');
+}
+
+export function sellerCheck(receipt, row) {
+  const packWallet = walletId(row?.payee);
+  const receiptPayee = receiptWallet(receipt);
+  if (packWallet && receiptPayee) {
+    return { checked: true, match: packWallet === receiptPayee, file: row.payee, receipt: receipt.pay_to || receipt.payee };
+  }
+  const receiptName = receiptSeller(receipt);
+  if (receiptName && row?.payee && !packWallet) {
+    return { checked: true, match: sellersMatch(receiptName, row.payee), file: row.payee, receipt: receiptName };
+  }
+  return { checked: false, match: true, file: row?.payee || '', receipt: '' };
+}
+
+export function receiptLeafHash(receipt) {
+  return String(receipt?.inclusion?.leaf_hash || receipt?.inclusion?.leaf || '').toLowerCase();
+}
+
+function rowWasChecked(status) {
+  return status === STATUS_CHECKED || status === STATUS_VERIFIED_AMOUNT;
+}
+
 export function checkedTotals(rows) {
   const spend = { USDC: '0', USD: '0' };
   const refunds = { USDC: '0', USD: '0' };
   for (const row of Array.isArray(rows) ? rows : []) {
-    if (row.status !== STATUS_CHECKED) continue;
+    if (!rowWasChecked(row.status)) continue;
     const asset = row.asset || assetForRail(row.rail);
     if (asset !== 'USDC' && asset !== 'USD') continue;
     const amount = String(row.amountDecimal || '').replace(/^-/, '');
@@ -453,6 +488,11 @@ export function collectCheckRows(files) {
         && item.row.amountAtomic
         && item.row.amountAtomic === weekly.amountAtomic
         && sellersMatch(item.row.payee, weekly.payee)
+      )) || unused.find((item, _index, list) => (
+        !item.used
+        && item.row.amountAtomic
+        && item.row.amountAtomic === weekly.amountAtomic
+        && list.filter((other) => !other.used && other.row.amountAtomic === weekly.amountAtomic).length === 1
       ));
       if (hit) hit.used = true;
       const financeRow = hit?.row;
@@ -462,7 +502,7 @@ export function collectCheckRows(files) {
         source: weekly.source,
         time: weekly.time,
         trust: weekly.trust,
-        payee: weekly.payee || financeRow?.payee || '',
+        payee: walletId(weekly.payee) ? weekly.payee : (weekly.payee || financeRow?.payee || ''),
         amountAtomic: weekly.amountAtomic || financeRow?.amountAtomic || '',
         amountDecimal: weekly.amountDecimal || financeRow?.amountDecimal || '',
         rail,
@@ -586,9 +626,16 @@ export function receiptMismatches(receipt, row) {
       });
     }
   }
-  const seller = receiptSeller(receipt);
-  if (seller && row?.payee && !sellersMatch(seller, row.payee)) {
-    misses.push({ field: 'Seller', file: row.payee, receipt: seller });
+  const leaf = String(row?.parsedRef?.leaf || '').toLowerCase();
+  if (leaf && leaf !== 'none' && leaf !== 'weekly') {
+    const got = receiptLeafHash(receipt);
+    if (!got.startsWith(leaf)) {
+      misses.push({ field: 'Leaf', file: leaf, receipt: got.slice(0, 16) || 'no leaf' });
+    }
+  }
+  const seller = sellerCheck(receipt, row);
+  if (seller.checked && !seller.match) {
+    misses.push({ field: 'Seller', file: seller.file, receipt: seller.receipt });
   }
   return misses;
 }
@@ -664,25 +711,32 @@ export async function fetchPublicReceipt(row, {
 export function classifyRow(row, fetchResult, { sample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
   if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
-    return { status: STATUS_NO_RECEIPT, note: '' };
+    return { status: STATUS_NO_RECEIPT, note: 'No public receipt' };
   }
   if (!fetchResult || fetchResult.kind === 'missing') {
-    return { status: STATUS_NO_RECEIPT, note: '' };
+    return { status: STATUS_NO_RECEIPT, note: 'No public receipt' };
   }
   if (fetchResult.kind !== 'ok') {
-    return { status: STATUS_UNREACHABLE, note: '', retry: true };
+    return { status: STATUS_UNREACHABLE, note: "Couldn't reach the receipt", retry: true };
   }
   if (!receiptBodyReadable(fetchResult.receipt)) {
     return { status: STATUS_UNREADABLE, note: "Couldn't read the receipt." };
   }
   if (fetchResult.verified !== true) {
-    return { status: STATUS_UNVERIFIED, note: '' };
+    return { status: STATUS_MISMATCH, note: VERIFY_FAIL_NOTE };
   }
   const misses = receiptMismatches(fetchResult.receipt, { ...row, parsedRef: parsed });
   if (misses.length) {
     return { status: STATUS_MISMATCH, note: mismatchNote(misses) };
   }
-  return { status: STATUS_CHECKED, note: '' };
+  const notes = [];
+  if (parsed?.leaf === 'weekly') notes.push(WEEKLY_ID_ONLY_NOTE);
+  const seller = sellerCheck(fetchResult.receipt, row);
+  if (!seller.checked) {
+    notes.push(SELLER_UNCHECKED_NOTE);
+    return { status: STATUS_VERIFIED_AMOUNT, note: notes.join(' ') };
+  }
+  return { status: STATUS_CHECKED, note: notes.join(' ') };
 }
 
 export function statusSummary(rows, { sample = false } = {}) {
@@ -692,18 +746,12 @@ export function statusSummary(rows, { sample = false } = {}) {
   }
   const count = (status) => list.filter((row) => row.status === status).length;
   const parts = [];
-  const checked = count(STATUS_CHECKED);
+  const checked = count(STATUS_CHECKED) + count(STATUS_VERIFIED_AMOUNT);
   const mismatch = count(STATUS_MISMATCH);
-  const unverified = count(STATUS_UNVERIFIED);
-  const unreadable = count(STATUS_UNREADABLE);
-  const missing = count(STATUS_NO_RECEIPT);
-  const unreachable = count(STATUS_UNREACHABLE);
-  if (mismatch) parts.push(`${mismatch} doesn't match`);
-  if (unverified) parts.push(`${unverified} doesn't verify`);
-  if (unreadable) parts.push(`${unreadable} couldn't read the receipt`);
-  if (unreachable) parts.push(`${unreachable} couldn't reach the receipt`);
-  if (missing) parts.push(`${missing} no public receipt`);
-  if (checked) parts.push(`${checked} check out`);
+  const unknown = count(STATUS_UNKNOWN);
+  if (mismatch) parts.push(`${mismatch} mismatch`);
+  if (unknown) parts.push(`${unknown} unknown`);
+  if (checked) parts.push(`${checked} verified`);
   return parts.join(' · ') || SAMPLE_PACK_NOTE;
 }
 
@@ -814,6 +862,7 @@ export async function checkPackFiles(files, opts = {}) {
           } catch {
             checked = { ok: false, verdict: 'INVALID' };
           }
+          if (checked == null) checked = { ok: false, verdict: 'INVALID' };
           fetched = { kind: 'ok', receipt: fetched.receipt, verified: checked?.ok === true && (checked?.verdict === 'VERIFIED' || checked?.verdict === 'VERIFIED_PUBLIC') };
         }
       }

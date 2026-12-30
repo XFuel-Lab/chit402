@@ -18,8 +18,8 @@ const webRoot = resolve(here, '..');
 const repoRoot = resolve(webRoot, '../..');
 const checker = resolve(webRoot, 'src/lib/accountantPackCheck.mjs');
 const verifier = resolve(webRoot, 'src/lib/packReceiptVerify.mjs');
-const lockPath = resolve(tmpdir(), 'accountant-pack-check-mutate.lock');
-const MUTANT_TIMEOUT_MS = 45000;
+const lockPath = '/workspace/tmp/mutant.lock';
+const MUTANT_TIMEOUT_MS = 180000;
 
 if (!process.env.ACCOUNTANT_PACK_MUTATE_LOCKED) {
   const locked = spawnSync(
@@ -64,7 +64,7 @@ const mutants = [
   { id: 'C22', file: 'checker', find: 'if (short && !id.toLowerCase().includes(short.toLowerCase())) {', replace: 'if (false) {', note: 'receipt id mismatch still checks out' },
   { id: 'C23', file: 'checker', find: "if (landing.status === 404) return { kind: 'missing', receipt: null };", replace: "if (landing.status === 404) return { kind: 'ok', receipt: {} };", note: 'a missing receipt is treated as fetched' },
   { id: 'C24', file: 'checker', find: "export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';", replace: "export const COMPLETENESS_NOTE = 'All rows are complete.';", note: 'completeness note claims nothing is missing' },
-  { id: 'C25', file: 'checker', find: "if (checked) parts.push(`${checked} check out`);", replace: "if (checked) parts.push(`${checked + 1} check out`);", note: 'summary counts every row as checked' },
+  { id: 'C25', file: 'checker', find: "if (checked) parts.push(`${checked} verified`);", replace: "if (checked) parts.push(`${checked + 1} verified`);", note: 'summary counts every row as checked' },
   { id: 'C26', file: 'checker', find: "if (totals.spend.USD !== '0' || totals.refunds.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USD'));", replace: "if (totals.spend.USD !== '0') spendParts.push(moneyLabel(totals.spend.USD, 'USDC'));", note: 'USD spend is labeled USDC' },
   { id: 'C27', file: 'checker', find: "refund: amount !== '' && !amount.startsWith('-'),", replace: "refund: amount !== '' && amount.startsWith('-'),", note: 'spend rows are treated as refunds' },
   { id: 'C28', file: 'checker', find: "if (USD_RAILS.has(key)) return 'USD';", replace: "if (USD_RAILS.has(key)) return 'USDC';", note: 'card rails are labeled USDC' },
@@ -75,12 +75,12 @@ const mutants = [
   { id: 'C33', file: 'checker', find: "return `${formatted} ${asset}`;", replace: "return `-${formatted} ${asset}`;", note: 'spend amounts keep a minus sign' },
   { id: 'C34', file: 'checker', find: 'if (weeklyRows.length) {', replace: 'if (false) {', note: 'weekly card and excluded rows are dropped from the list' },
   { id: 'C35', file: 'checker', find: "if (fetchResult.kind !== 'ok') {", replace: "if (false) {", note: 'a lookup failure is treated as a match' },
-  { id: 'C36', file: 'checker', find: "export const STATUS_CHECKED = 'Checks out';", replace: "export const STATUS_CHECKED = 'Checked';", note: 'checked status stays the old label' },
+  { id: 'C36', file: 'checker', find: "export const STATUS_CHECKED = 'Verified';", replace: "export const STATUS_CHECKED = 'Checked';", note: 'checked status stays the old label' },
   { id: 'C37', file: 'checker', find: "if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;", replace: "if (cardCount > 1) return '';", note: 'card row count is omitted from the coverage line' },
 
   { id: 'V03', file: 'checker', find: 'if (fetchResult.verified !== true) {', replace: 'if (false) {', note: 'an unverified receipt can still check out' },
   { id: 'V05', file: 'checker', find: 'if (!receiptBodyReadable(fetchResult.receipt)) {', replace: 'if (false) {', note: 'an unreadable receipt body is not rejected' },
-  { id: 'V07', file: 'checker', find: 'return { status: STATUS_UNVERIFIED, note: \'\' };', replace: 'return { status: STATUS_CHECKED, note: \'\' };', note: 'a failed verification is labeled Checks out' },
+  { id: 'V07', file: 'checker', find: 'return { status: STATUS_MISMATCH, note: VERIFY_FAIL_NOTE };', replace: 'return { status: STATUS_CHECKED, note: \'\' };', note: 'a failed verification is labeled verified' },
   { id: 'V08', file: 'checker', find: "fetched = { kind: 'ok', receipt: fetched.receipt, verified: checked?.ok === true && (checked?.verdict === 'VERIFIED' || checked?.verdict === 'VERIFIED_PUBLIC') };", replace: "fetched = { kind: 'ok', receipt: fetched.receipt, verified: true };", note: 'every fetched receipt is treated as verified' },
   { id: 'V09', file: 'verifier', find: 'if (leaf !== claims.log.leaf_hash) return fail(\'leaf_not_bound\');', replace: 'if (false) return fail(\'leaf_not_bound\');', note: 'a tampered leaf hash still verifies' },
   { id: 'V13', file: 'verifier', find: "if (!plain(attestation) || typeof attestation.jws !== 'string' || attestation.jws === '') {", replace: "if (!plain(attestation) || typeof attestation.jws !== 'string' || attestation.jws === '') return { ok: true, verdict: 'VERIFIED_PUBLIC', reason: null }; if (false) {", note: 'a missing attestation still verifies' },
@@ -97,7 +97,11 @@ const mutants = [
   { id: 'N01', file: 'checker', find: 'return String(value || \'\').trim().replace(/\\s+/g, \' \').toLowerCase();', replace: 'return String(value || \'\');', note: 'seller pairing keeps case and extra spaces' },
   { id: 'N02', file: 'checker', find: 'const parsedRef = weeklyOnlyRef(row);', replace: 'const parsedRef = null;', note: 'a lone weekly file never builds a receipt ref' },
   { id: 'N03', file: 'checker', find: 'return Promise.race([pending, timeout]).finally(() => {', replace: 'return pending.finally(() => {', note: 'a hung receipt fetch is not timed out' },
-  { id: 'N04', file: 'checker', find: 'return { status: STATUS_UNREADABLE, note: "Couldn\'t read the receipt." };', replace: 'return { status: STATUS_MISMATCH, note: "Couldn\'t read the receipt." };', note: 'an unreadable body is labeled as a mismatch' },
+  { id: 'N04', file: 'checker', find: 'return { status: STATUS_UNREADABLE, note: "Couldn\'t read the receipt." };', replace: 'return { status: STATUS_CHECKED, note: "Couldn\'t read the receipt." };', note: 'an unreadable body is labeled as verified' },
+  { id: 'G02', file: 'checker', find: 'if (seller.checked && !seller.match) {', replace: 'if (false) {', note: 'a seller or wallet mismatch still verifies' },
+  { id: 'G04', file: 'checker', find: 'checked = { ok: false, verdict: \'INVALID\' };', replace: 'checked = { ok: true, verdict: \'VERIFIED_PUBLIC\' };', note: 'a verify throw is treated as verified' },
+  { id: 'L01', file: 'checker', find: 'if (!got.startsWith(leaf)) {', replace: 'if (false) {', note: 'a pack ref leaf is not compared with the receipt leaf' },
+  { id: 'K01', file: 'verifier', find: 'parsed.header.kid !== ISSUER_KID', replace: 'false', note: 'a wrong attestation kid still verifies' },
   { id: 'N05', file: 'checker', find: 'row.note = [row.note, \'This reference appears more than once.\'].filter(Boolean).join(\' \');', replace: 'row.note = row.note;', note: 'duplicate refs are not flagged' },
   { id: 'N06', file: 'checker', find: 'return (a === -1 ? STATUS_ORDER.length : a) - (b === -1 ? STATUS_ORDER.length : b);', replace: 'return 0;', note: 'exception rows are not listed first' },
   { id: 'N07', file: 'verifier', find: 'if (folded !== root) return fail(\'inclusion_failed\');', replace: 'if (false) return fail(\'inclusion_failed\');', note: 'a broken inclusion proof still verifies' },
