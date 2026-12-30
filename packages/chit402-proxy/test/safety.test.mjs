@@ -642,6 +642,108 @@ test('shutdown timeout counts unfinished rows once', async () => {
   }
 });
 
+test('early shutdown timer still counts unfinished rows once', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let sawUpstream;
+  const upstreamSawRequest = new Promise((resolve) => { sawUpstream = resolve; });
+  const upstream = await startUpstream(async (req, res) => {
+    sawUpstream();
+    await held;
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        timers: {
+          setTimeout(fn, ms) {
+            return setTimeout(fn, ms === 2000 ? 50 : ms);
+          },
+          clearTimeout,
+          setInterval,
+          clearInterval,
+        },
+      },
+    });
+    const order = [];
+    const origCloseAll = boot.proxy.server.closeAllConnections.bind(boot.proxy.server);
+    boot.proxy.server.closeAllConnections = () => {
+      order.push('closeAll');
+      return origCloseAll();
+    };
+    const origUnrecorded = boot.proxy.store.incrementUnrecorded.bind(boot.proxy.store);
+    boot.proxy.store.incrementUnrecorded = () => {
+      order.push('unrecorded');
+      return origUnrecorded();
+    };
+    const pending = postChat(boot.port).catch(() => null);
+    await upstreamSawRequest;
+    await boot.rawClose();
+    release();
+    await pending;
+    assert.equal(readQueue(dataDir).length, 0);
+    assert.equal(readCounters(dataDir).unrecorded, 1);
+    assert.equal(boot.logs.text().split('shutdown_unrecorded').length - 1, 1);
+    assert.equal(order.indexOf('unrecorded') >= 0, true);
+    assert.equal(order.indexOf('closeAll') >= 0, true);
+    assert.equal(order.indexOf('unrecorded') < order.indexOf('closeAll'), true);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('concurrent close counts unfinished rows once', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let sawUpstream;
+  const upstreamSawRequest = new Promise((resolve) => { sawUpstream = resolve; });
+  const upstream = await startUpstream(async (req, res) => {
+    sawUpstream();
+    await held;
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
+    const pending = postChat(boot.port).catch(() => null);
+    await upstreamSawRequest;
+    const first = boot.rawClose();
+    const second = boot.rawClose();
+    await first;
+    await second;
+    release();
+    await pending;
+    assert.equal(readQueue(dataDir).length, 0);
+    assert.equal(readCounters(dataDir).unrecorded, 1);
+    assert.equal(boot.logs.text().split('shutdown_unrecorded').length - 1, 1);
+    assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
 test('SIGTERM persists a row whose decode is still running', async () => {
   const payload = zlib.gzipSync(Buffer.from(JSON.stringify(jsonCompletion({
     choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'x'.repeat(400000) } }],

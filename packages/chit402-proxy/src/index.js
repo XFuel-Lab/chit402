@@ -592,6 +592,7 @@ export async function start(options = {}) {
 
   async function drain() {
     if (closing) {
+      abandonPendingRecords();
       try { server.close(); } catch { /* ignore */ }
       try { server.closeAllConnections?.(); } catch { /* ignore */ }
       store.close();
