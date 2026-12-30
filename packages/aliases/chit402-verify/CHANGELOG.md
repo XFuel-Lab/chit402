@@ -1,9 +1,13 @@
-# Changelog — chit402-verify
+# Changelog: chit402-verify
 
 All notable changes to the Chit402 verifier alias are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
 The package re-exports `chit402-verify` and forwards CLI arguments to that verifier.
+
+## 0.5.8: Pin chit402-verify 0.5.8
+
+- Depends on exactly `chit402-verify` `0.5.8`. Nested signed-key deletion is `claim_mismatch`. A sidecar-reported receipt is exit 2 `sidecar_reported`, never verified. Not published.
 
 ## 0.5.0: Pin chit402-verify 0.5.0
 

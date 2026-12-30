@@ -5,6 +5,7 @@
 
 import { decodeJwsPayload } from './payer.js';
 import { parsePublicAttestation } from './public-attestation.js';
+import { sidecarDigestLines } from './sidecar-receipt.js';
 import { humanVerdictLines, overallLine, type VerifyVerdict } from './verdict.js';
 
 const EM_DASH = '\u2014';
@@ -246,7 +247,8 @@ export function humanCliLines(verdict: VerifyVerdict, receipt?: unknown): string
   const lines = [headline];
   for (const line of humanSummaryLines(verdict, receipt)) lines.push(printedLine(line));
   for (const line of base.slice(1)) lines.push(printedLine(line));
-  if (verdict.result === 'could_not_check' && !lines.some((line) => /try again|re-run|pass the signed/i.test(line))) {
+  for (const line of sidecarDigestLines(verdict.sidecar_digests)) lines.push(printedLine(line));
+  if (verdict.result === 'could_not_check' && verdict.reason !== 'sidecar_reported' && !lines.some((line) => /try again|re-run|pass the signed/i.test(line))) {
     lines.push('Try the check again after the missing piece is available.');
   }
   return lines.map((line) => sanitizePrinted(line));

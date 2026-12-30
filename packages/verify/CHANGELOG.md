@@ -3,6 +3,18 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.8 - 2026-12-30
+
+### Fixed: a deleted nested signed key is a claim mismatch
+- When the outer receipt carries a copy of a signed object, every signed key on that copy must be present. Deleting a nested key, including a sidecar usage token, is exit 1 `claim_mismatch`. A top-level key the outer receipt omits is still not a copy. Published receipts that omit a signed null, and older copies that published `output.kind` without `output.hash`, keep their previous result.
+
+### Added: sidecar-reported receipts
+- A receipt whose signed claims are a sidecar report is exit 2 with reason `sidecar_reported`. The verdict says it is a sidecar-reported call, not a payment: the issuer signed it, usage and model are as the upstream provider reported, and nothing was collected. It is never `VERIFIED` or `VERIFIED_PUBLIC`. The locked result stays `could_not_check`, so existing consumers that switch on the four verdict results keep working. Tamper stays exit 1. `--offline` checks a sidecar receipt locally.
+- `--request-file` with `--request-salt`, and `--response-file` with `--response-salt`, recompute the local SHA-256 digest: domain string, one `0x00` byte, the 32-byte salt, then the file bytes. A match is reported. A mismatch is exit 1. Nothing is fetched.
+
+### Compatibility
+- Existing `0.5.7` receipts stay backward-compatible. `@xfuel/verify` 0.5.8 depends on exactly `chit402-verify` 0.5.8. Not published.
+
 ## 0.5.7 - 2026-12-29
 
 ### Added: acceptance evidence packet verifier

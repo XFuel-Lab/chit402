@@ -912,6 +912,8 @@ async function buildPinnedJwsReceipt() {
       payee: '0x2222222222222222222222222222222222222222',
       gross_amount: '1000',
       net_amount: '900',
+      fee_amount: '100',
+      protocol_fee_bps: 50,
     },
     caller_binding: { payer_wallet: '0x1111111111111111111111111111111111111111' },
     issuer_signature: { alg: 'ES256', jws, kid, issuer_jwk, payload_version: 6 },

@@ -123,6 +123,14 @@ export interface VerifyVerdict {
    * Absent on a receipt checked the same way as chit402-verify 0.5.1.
    */
   lineage?: LineageReport;
+  /**
+   * Present when a local sidecar digest check ran. `match` or `mismatch`.
+   * Absent when the caller did not supply request or response bytes.
+   */
+  sidecar_digests?: {
+    request: 'match' | 'mismatch' | null;
+    response: 'match' | 'mismatch' | null;
+  };
   verifier: {
     name: 'chit402-verify';
     version: string;
@@ -320,6 +328,18 @@ export function verdictCopy(reason: string | null, result: VerdictResult): { mes
   if (reason === 'claim_mismatch') {
     return {
       message: 'A field on the receipt does not match the signature.',
+      next_step: null,
+    };
+  }
+  if (reason === 'sidecar_reported') {
+    return {
+      message: 'This is a sidecar-reported call, not a payment. The issuer signed the receipt. Usage and model are as reported by the upstream provider. Nothing was collected.',
+      next_step: null,
+    };
+  }
+  if (reason === 'sidecar_digest_mismatch') {
+    return {
+      message: 'A local sidecar digest does not match the signed digest.',
       next_step: null,
     };
   }
@@ -973,6 +993,8 @@ export const VERDICT_DOC_ANCHORS = [
   'intent_on_legacy_version',
   'payment_mismatch',
   'claim_mismatch',
+  'sidecar_reported',
+  'sidecar_digest_mismatch',
   'payer_unchecked',
   'log_inclusion',
   'anchor',
