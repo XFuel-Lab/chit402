@@ -31,6 +31,61 @@ import { openStore } from '../src/store.js';
 import { createLogger } from '../src/log.js';
 import { start } from '../src/index.js';
 
+test('flush settles after an upload timeout', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(() => {});
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 120,
+        timers: {
+          setTimeout,
+          clearTimeout,
+          setInterval(fn) {
+            intervalFns.push(fn);
+            return { unref() {} };
+          },
+          clearInterval() {},
+        },
+      },
+    });
+    await postChat(boot.port);
+    const queuedAt = Date.now();
+    while (!readQueue(dataDir)[0]) {
+      if (Date.now() - queuedAt > 1500) assert.fail('queue row missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    intervalFns[0]();
+    const seenAt = Date.now();
+    while (!gateway.seen[0]) {
+      if (Date.now() - seenAt > 1500) assert.fail('upload missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const started = Date.now();
+    const outcome = await Promise.race([
+      boot.proxy.flush().then(() => 'settled'),
+      delay(1000).then(() => 'hung'),
+    ]);
+    assert.equal(outcome, 'settled');
+    assert.equal(Date.now() - started < 1000, true);
+    assert.equal(boot.proxy.sync._state().inFlight, false);
+  } finally {
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
 function validRow(extra = {}) {
   return buildUploadRow({
     sidecar_id: 'sc_abc',
