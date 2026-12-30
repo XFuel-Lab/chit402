@@ -615,6 +615,10 @@ function parseUsage(value) {
   const out = { source: 'upstream_reported' };
   for (const key of ['prompt_tokens', 'completion_tokens', 'total_tokens']) {
     const n = value[key];
+    if (n === null) {
+      out[key] = null;
+      continue;
+    }
     if (!Number.isInteger(n) || n < 0 || n > 10_000_000) {
       return fail(400, 'invalid_row', 'usage_reported tokens must be whole numbers in range.');
     }

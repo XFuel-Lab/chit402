@@ -2712,10 +2712,37 @@ function isSymbolicLabel(value) {
   return blocklist.some(label => lower === label || lower.includes(label + '-') || lower.startsWith(label));
 }
 
+function sidecarUsageTask(task) {
+  return task?.meta?.sidecarReceipt === true
+    || task?.kind === 'sidecar'
+    || task?.meta?.job_kind === 'sidecar'
+    || task?.meta?.sidecarSource === 'sidecar';
+}
+
+function sidecarTokenCount(value) {
+  if (value === null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** Token counts from the served call — never prompts or raw output. */
 export function usageOf(task) {
   const u = task?.usage || task?.result?.usage || null;
   if (!u || typeof u !== 'object') return null;
+  if (sidecarUsageTask(task)) {
+    return {
+      prompt_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'prompt_tokens') ? u.prompt_tokens : null,
+      ),
+      completion_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'completion_tokens') ? u.completion_tokens : null,
+      ),
+      total_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'total_tokens') ? u.total_tokens : null,
+      ),
+      source: u.source || u.xfuel_source || null,
+    };
+  }
   const prompt = Number(u.prompt_tokens);
   const completion = Number(u.completion_tokens);
   const total = Number(u.total_tokens);
