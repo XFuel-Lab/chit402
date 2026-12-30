@@ -1,0 +1,222 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  tmpDir,
+  startUpstream,
+  startGateway,
+  defaultGatewayHandler,
+  closeServer,
+  jsonCompletion,
+  FAKE_SIDECAR,
+  AGENT_ID,
+  bootProxy,
+  postChat,
+  waitFor,
+  readQueue,
+} from './helpers.mjs';
+
+const root = joinRoot();
+function joinRoot() {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+}
+
+function run(args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(root, 'bin', 'chit402-proxy.mjs'), ...args], {
+      cwd: root,
+      env: { ...process.env, ...opts.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    if (opts.input) child.stdin.end(opts.input);
+    else child.stdin.end();
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+    }, opts.timeout ?? 4000);
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test('help and version exit without a key', async () => {
+  const help = await run(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--upstream/);
+  const version = await run(['--version']);
+  assert.equal(version.code, 0);
+  assert.match(version.stdout, /0\.1\.0/);
+});
+
+test('missing key without a terminal names the environment variable', async () => {
+  const dataDir = tmpDir();
+  const result = await run([
+    '--upstream', 'http://127.0.0.1:9',
+    '--agent-id', AGENT_ID,
+    '--data-dir', dataDir,
+    '--port', '0',
+  ], { env: { CHIT402_SIDECAR_KEY: '' } });
+  assert.notEqual(result.code, 0);
+  assert.match(`${result.stdout}${result.stderr}`, /CHIT402_SIDECAR_KEY/);
+});
+
+test('pack install help version and listen', async () => {
+  const packDir = tmpDir('pack-');
+  const cacheDir = tmpDir('cache-');
+  const installDir = tmpDir('install-');
+  const packed = await new Promise((resolve, reject) => {
+    const child = spawn('npm', ['pack', '--json'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('exit', (code) => {
+      if (code !== 0) reject(new Error(err || 'pack failed'));
+      else resolve(out);
+    });
+  });
+  const info = JSON.parse(packed);
+  const filename = Array.isArray(info) ? info[0].filename : info.filename;
+  assert.ok(filename);
+  const tarball = path.join(root, filename);
+  fs.copyFileSync(tarball, path.join(packDir, filename));
+  fs.unlinkSync(tarball);
+  const listing = Array.isArray(info) ? info[0].files.map((f) => f.path) : [];
+  if (listing.length) {
+    assert.equal(listing.some((name) => name.includes('test/')), false);
+    assert.equal(listing.some((name) => name.includes('scripts/')), false);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.devDependencies, undefined);
+
+  await new Promise((resolve, reject) => {
+    const child = spawn('npm', [
+      'install',
+      '--offline',
+      '--no-audit',
+      '--no-fund',
+      '--cache', cacheDir,
+      '--prefix', installDir,
+      path.join(packDir, filename),
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('exit', (code) => {
+      if (code !== 0) reject(new Error(err || 'install failed'));
+      else resolve();
+    });
+  });
+
+  const bin = path.join(installDir, 'node_modules', '.bin', process.platform === 'win32' ? 'chit402-proxy.cmd' : 'chit402-proxy');
+  const help = await new Promise((resolve) => {
+    const child = spawn(bin, ['--help'], { stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+    let stdout = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.on('exit', (code) => resolve({ code, stdout }));
+  });
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /chit402-proxy/);
+
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  const child = spawn(bin, [
+    '--upstream', `${upstream.origin}/v1`,
+    '--agent-id', AGENT_ID,
+    '--port', '0',
+    '--data-dir', dataDir,
+    '--gateway', gateway.origin,
+  ], {
+    env: { ...process.env, CHIT402_SIDECAR_KEY: FAKE_SIDECAR },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: process.platform === 'win32',
+  });
+  let stdout = '';
+  child.stdout.on('data', (c) => { stdout += c; });
+  try {
+    await waitFor(() => /Sidecar listening on http:\/\/127\.0\.0\.1:\d+\/v1/.test(stdout));
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 1000);
+      child.on('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('config persistence, sidecar id, modes, mapping, non-chat path', async () => {
+  const upstream = await startUpstream((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"data":[]}');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  const first = await bootProxy({
+    upstream: `${upstream.origin}/v1`,
+    gateway: gateway.origin,
+    dataDir,
+  });
+  try {
+    const cfgPath = path.join(dataDir, 'config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(typeof cfg.sidecar_id, 'string');
+    assert.match(cfg.sidecar_id, /^sc_[0-9a-f]+$/);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(dataDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+    }
+    const models = await postChat(first.port, { path: '/v1/models', body: '' });
+    assert.equal(models.status, 200);
+    await postChat(first.port);
+    const rows = await waitFor(() => {
+      const queued = readQueue(dataDir);
+      return queued.length ? queued : null;
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(upstream.seen.some((item) => item.url === '/v1/models'), true);
+    const sidecar = cfg.sidecar_id;
+    await first.proxy.close();
+
+    const second = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
+    try {
+      const cfg2 = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      assert.equal(cfg2.sidecar_id, sidecar);
+    } finally {
+      await second.proxy.close();
+    }
+  } finally {
+    try { await first.proxy.close(); } catch { /* already closed */ }
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});

@@ -1,0 +1,501 @@
+import http from 'node:http';
+import { resolveConfig } from './config.js';
+import { createLogger } from './log.js';
+import { openStore, encodeSalt, randomId } from './store.js';
+import { createSync } from './sync.js';
+import {
+  createDigest,
+  REQUEST_DOMAIN,
+  RESPONSE_DOMAIN,
+  newSalt,
+  requestDigest,
+  responseDigest,
+  parseContentEncoding,
+  readRequestMeta,
+  buildUploadRow,
+  validateRow,
+  rowContainsSecret,
+  emptyUsage,
+  usageFrom,
+  ResponseObserver,
+  reserveObserve,
+  MAX_REQUEST_CAPTURE,
+} from './observe.js';
+import {
+  headerPairs,
+  countHeader,
+  headerValues,
+  stripHeaders,
+  pairsToOutgoing,
+  pathUnsafe,
+  requestTargetUnsafe,
+  splitTarget,
+  hostAllowed,
+  acceptedHosts,
+  mapUpstreamUrl,
+  isRecordedPath,
+  framingUnsafe,
+  sendLocal,
+  writeResponseHeaders,
+  upstreamRequest,
+  collectSecrets,
+  FOLLOW_UPSTREAM_REDIRECTS,
+} from './forward.js';
+
+const GROUP_MAX = 10_000;
+const SHUTDOWN_MS = 2_000;
+
+function nowIso(now) {
+  return new Date(now()).toISOString();
+}
+
+function finishIso(started, now) {
+  const finished = nowIso(now);
+  if (Date.parse(finished) < Date.parse(started)) return started;
+  return finished;
+}
+
+export async function create(options = {}) {
+  return start({ ...options, listen: false });
+}
+
+export async function start(options = {}) {
+  const argv = options.argv ?? [];
+  const env = options.env ?? process.env;
+  const stdin = options.stdin ?? process.stdin;
+  const stdout = options.stdout ?? process.stdout;
+  const stderr = options.stderr ?? process.stderr;
+  const now = options.now ?? (() => Date.now());
+  const randomBytes = options.randomBytes;
+  const timers = options.timers ?? { setTimeout, clearTimeout, setInterval, clearInterval };
+
+  const config = options.config || await resolveConfig({ argv, env, stdin, stderr, randomBytes });
+  if (config.help) {
+    stdout.write(config.helpText);
+    return 0;
+  }
+  if (config.version) {
+    stdout.write(config.versionText);
+    return 0;
+  }
+
+  const log = createLogger({ stdout, stderr, secrets: [config.sidecarKey] });
+  const store = openStore({
+    dataDir: config.dataDir,
+    queueMaxBytes: config.queueMaxBytes,
+    log,
+  });
+  const gatewayHref = config.gateway.origin + (config.gateway.pathname === '/' ? '' : config.gateway.pathname.replace(/\/$/, ''));
+  const sync = createSync({
+    store,
+    gateway: gatewayHref,
+    agentId: config.agentId,
+    sidecarKey: config.sidecarKey,
+    log,
+    timers,
+    now,
+    random: options.random ?? Math.random,
+    uploadTimeoutMs: options.uploadTimeoutMs,
+    flushMs: options.flushMs,
+  });
+
+  const groups = new Map();
+  let boundPort = config.port;
+  let accepted = acceptedHosts({ host: config.host, port: boundPort || config.port, allowedHosts: config.allowedHosts });
+  const active = new Set();
+  let closing = false;
+
+  function groupKey(headerValue) {
+    return headerValue;
+  }
+
+  function assignCall(pairs) {
+    const values = headerValues(pairs, 'idempotency-key');
+    if (!values.length) {
+      return { call_id: randomId('call_', randomBytes), attempt_index: 1, idempotency_key: null };
+    }
+    const raw = String(values[0]);
+    const valid = /^[A-Za-z0-9._:-]{1,128}$/.test(raw);
+    const key = valid ? raw : `h_${randomId('', randomBytes).slice(0, 0)}${Buffer.from(raw).toString('hex').slice(0, 64)}`;
+    const mapKey = valid ? raw : `invalid:${raw}`;
+    let entry = groups.get(mapKey);
+    if (!entry || entry.attempt_index >= 10_000) {
+      entry = { call_id: randomId('call_', randomBytes), attempt_index: 0 };
+    }
+    entry.attempt_index += 1;
+    groups.delete(mapKey);
+    groups.set(mapKey, entry);
+    if (groups.size > GROUP_MAX) {
+      const first = groups.keys().next().value;
+      groups.delete(first);
+    }
+    return {
+      call_id: entry.call_id,
+      attempt_index: entry.attempt_index,
+      idempotency_key: valid ? raw : null,
+    };
+  }
+
+  function persistRow(record) {
+    if (options.failWrite) throw new Error('disk_write_failed');
+    if (options.failRecord) throw new Error('record_failed');
+    return store.saveRow(record);
+  }
+
+  async function handle(req, res) {
+    const pairs = headerPairs(req.rawHeaders);
+    if (req.method === 'CONNECT' || req.headers.upgrade) {
+      sendLocal(res, 400, 'bad_request', { close: true });
+      req.socket.destroy();
+      return;
+    }
+    const target = req.url || '';
+    if (requestTargetUnsafe(target)) {
+      sendLocal(res, 400, 'bad_request');
+      return;
+    }
+    const { path: localPath, query } = splitTarget(target);
+    if (pathUnsafe(localPath)) {
+      sendLocal(res, 400, 'bad_request');
+      return;
+    }
+    if (countHeader(pairs, 'host') !== 1) {
+      sendLocal(res, 400, 'bad_request');
+      return;
+    }
+    const hostValue = headerValues(pairs, 'host')[0];
+    if (!hostAllowed(hostValue, accepted) && !hostAllowed(String(hostValue).toLowerCase(), accepted)) {
+      sendLocal(res, 400, 'bad_request');
+      return;
+    }
+    if (framingUnsafe(pairs)) {
+      sendLocal(res, 400, 'bad_request', { close: true });
+      req.socket.destroy();
+      return;
+    }
+
+    const upstreamUrl = mapUpstreamUrl(config.upstream, localPath, query);
+    if (upstreamUrl.origin !== config.upstream.origin) {
+      sendLocal(res, 400, 'bad_request');
+      return;
+    }
+
+    const recorded = isRecordedPath(req.method, localPath) && store.recording;
+    const startedAt = nowIso(now);
+    const secrets = collectSecrets(pairs);
+    for (const secret of secrets) log.addSecret(secret);
+
+    const reqSalt = recorded ? newSalt(randomBytes) : null;
+    const resSalt = recorded ? newSalt(randomBytes) : null;
+    const reqHash = recorded ? createDigest(REQUEST_DOMAIN, reqSalt) : null;
+    const reqCapture = [];
+    let reqCaptureLen = 0;
+    let reqOverflow = false;
+    const ids = recorded ? assignCall(pairs) : null;
+    const reqEncoding = parseContentEncoding(headerValues(pairs, 'content-encoding')[0]);
+
+    const outHeaders = pairsToOutgoing(stripHeaders(pairs, { replaceHost: config.upstream.host }));
+    let upstream;
+    try {
+      upstream = upstreamRequest(upstreamUrl, {
+        method: req.method,
+        headers: outHeaders,
+        timeoutMs: options.upstreamTimeoutMs ?? 60_000,
+      });
+    } catch {
+      sendLocal(res, 502, 'upstream_unreachable');
+      return;
+    }
+
+    let headersSent = false;
+    let clientAborted = false;
+    let completed = false;
+    let timedOut = false;
+    const observer = recorded ? new ResponseObserver({
+      encoding: { kind: 'identity' },
+      streamHint: false,
+      reserve: reserveObserve,
+    }) : null;
+
+    const abortUpstream = () => {
+      if (completed) return;
+      clientAborted = true;
+      try { upstream.destroy(); } catch { /* ignore */ }
+    };
+    req.on('aborted', abortUpstream);
+    res.on('close', () => {
+      if (!res.writableFinished) abortUpstream();
+    });
+
+    req.on('data', (chunk) => {
+      if (reqHash) {
+        reqHash.update(chunk);
+        if (reqCaptureLen < MAX_REQUEST_CAPTURE) {
+          const room = MAX_REQUEST_CAPTURE - reqCaptureLen;
+          reqCapture.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+          reqCaptureLen += Math.min(chunk.length, room);
+          if (chunk.length > room) reqOverflow = true;
+        } else {
+          reqOverflow = true;
+        }
+      }
+      if (!upstream.write(chunk)) req.pause();
+    });
+    upstream.on('drain', () => req.resume());
+    req.on('end', () => {
+      try { upstream.end(); } catch { /* ignore */ }
+    });
+    req.on('error', () => {
+      try { upstream.destroy(); } catch { /* ignore */ }
+    });
+
+    let recordedOnce = false;
+    const finishRecord = async (info) => {
+      if (!recorded || recordedOnce) return;
+      recordedOnce = true;
+      try {
+        if (reqOverflow) {
+          store.incrementUnrecorded();
+          log.info('unrecorded_request');
+          return;
+        }
+        const captured = Buffer.concat(reqCapture);
+        const meta = readRequestMeta(captured, reqEncoding.kind === 'identity' ? 'identity' : reqEncoding.kind);
+        if (!meta.ok) {
+          store.incrementUnrecorded();
+          log.info('unrecorded_request');
+          return;
+        }
+        const observed = observer ? await observer.finish() : { unavailable: true };
+        let terminal = 'done';
+        let httpStatus = info.httpStatus;
+        if (clientAborted) terminal = 'client_abort';
+        else if (info.noResponse) {
+          terminal = 'upstream_error';
+          httpStatus = 0;
+        } else if (observed.unavailable) terminal = 'metadata_unavailable';
+        else if (httpStatus < 200 || httpStatus >= 300) terminal = 'upstream_error';
+        else if (info.truncated) terminal = 'truncated';
+        else if (observed.sse) {
+          if (observed.sawDone) terminal = 'done';
+          else if (observed.finishReason) terminal = 'done';
+          else terminal = 'truncated';
+        } else terminal = 'done';
+
+        const usage = observed.meta && observed.meta.usage ? usageFrom(observed.meta.usage) : emptyUsage();
+        const fields = {
+          sidecar_id: config.sidecarId,
+          call_id: ids.call_id,
+          attempt_index: ids.attempt_index,
+          idempotency_key: ids.idempotency_key,
+          upstream_origin: config.upstream.origin,
+          path: upstreamUrl.pathname,
+          request_digest: reqHash.digest('hex'),
+          requested_model: meta.model,
+          response_model_reported: observed.meta ? observed.meta.model : null,
+          stream: meta.stream,
+          terminal,
+          http_status: httpStatus,
+          finish_reason: observed.meta ? observed.meta.finish_reason : null,
+          usage_reported: usage,
+          upstream_gen_id: observed.meta ? observed.meta.id : null,
+          started_at: startedAt,
+          finished_at: finishIso(startedAt, now),
+          cost_reported: observed.meta ? observed.meta.cost : undefined,
+        };
+        if (reqEncoding.value && reqEncoding.value.length <= 64 && observed) {
+          /* request encoding is not content_encoding */
+        }
+        if (info.contentEncoding && info.contentEncoding.length >= 1 && info.contentEncoding.length <= 64) {
+          fields.content_encoding = info.contentEncoding;
+        }
+        if (terminal !== 'metadata_unavailable') {
+          if (info.noResponse || (clientAborted && !info.gotResponse)) {
+            fields.response_bytes_digest = responseDigest(resSalt, Buffer.alloc(0));
+            fields.response_bytes_len = 0;
+          } else {
+            fields.response_bytes_digest = observed.digest;
+            fields.response_bytes_len = observed.length;
+          }
+        }
+        const row = buildUploadRow(fields);
+        const checked = validateRow(row);
+        if (!checked.ok) {
+          store.incrementUnrecorded();
+          log.info('unrecorded_invalid_row');
+          return;
+        }
+        if (rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {
+          store.incrementUnrecorded();
+          log.info('unrecorded_secret');
+          return;
+        }
+        persistRow({
+          row,
+          request_salt: encodeSalt(reqSalt),
+          response_salt: terminal === 'metadata_unavailable' ? null : encodeSalt(resSalt),
+          gateway: gatewayHref,
+          agent_id: config.agentId,
+        });
+        sync.notify();
+      } catch {
+        log.error('record_failed');
+      }
+    };
+
+    upstream.on('timeout', () => {
+      timedOut = true;
+      try { upstream.destroy(); } catch { /* ignore */ }
+    });
+
+    upstream.on('response', (up) => {
+      headersSent = true;
+      const upPairs = headerPairs(up.rawHeaders);
+      const contentEncoding = headerValues(upPairs, 'content-encoding')[0] || null;
+      const encoding = parseContentEncoding(contentEncoding);
+      if (observer) {
+        observer.encoding = encoding.kind === 'unknown' || (contentEncoding && String(contentEncoding).length > 64)
+          ? { kind: 'unknown' }
+          : encoding;
+        observer.setContentType(headerValues(upPairs, 'content-type')[0] || '');
+        observer.start(resSalt);
+      }
+      if (FOLLOW_UPSTREAM_REDIRECTS && up.statusCode >= 300 && up.statusCode < 400 && up.headers.location) {
+        try { up.resume(); } catch { /* ignore */ }
+        const next = new URL(up.headers.location, upstreamUrl);
+        const redirected = upstreamRequest(next, { method: 'GET', headers: outHeaders });
+        redirected.on('response', (followed) => {
+          writeResponseHeaders(res, followed.statusCode || 502, stripHeaders(headerPairs(followed.rawHeaders)));
+          followed.pipe(res);
+        });
+        redirected.end();
+        return;
+      }
+      const clientPairs = stripHeaders(upPairs);
+      writeResponseHeaders(res, up.statusCode || 502, clientPairs);
+      let truncated = false;
+      up.on('data', (chunk) => {
+        if (observer) observer.pushCompressed(chunk);
+        if (!res.write(chunk)) up.pause();
+      });
+      res.on('drain', () => up.resume());
+      up.on('end', () => {
+        completed = true;
+        res.end();
+        finishRecord({
+          httpStatus: up.statusCode || 0,
+          truncated: false,
+          noResponse: false,
+          gotResponse: true,
+          contentEncoding,
+        }).catch(() => {});
+      });
+      const drop = () => {
+        if (completed) return;
+        truncated = true;
+        completed = true;
+        try { res.destroy(); } catch { /* ignore */ }
+        finishRecord({
+          httpStatus: up.statusCode || 0,
+          truncated: !clientAborted,
+          noResponse: false,
+          gotResponse: true,
+          contentEncoding,
+        }).catch(() => {});
+      };
+      up.on('error', drop);
+      up.on('aborted', drop);
+      up.on('close', () => {
+        if (!completed) drop();
+      });
+      void truncated;
+    });
+
+    upstream.on('error', (err) => {
+      if (headersSent) return;
+      completed = true;
+      if (clientAborted) {
+        finishRecord({ httpStatus: 0, noResponse: true, gotResponse: false }).catch(() => {});
+        return;
+      }
+      const timeout = timedOut || (err && (err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT'));
+      sendLocal(res, timeout ? 504 : 502, timeout ? 'upstream_timeout' : 'upstream_unreachable');
+      finishRecord({ httpStatus: 0, noResponse: true, gotResponse: false }).catch(() => {});
+    });
+
+    active.add(req);
+    req.on('close', () => active.delete(req));
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(() => {
+      try { sendLocal(res, 502, 'upstream_unreachable'); } catch { /* ignore */ }
+    });
+  });
+  server.on('upgrade', (req, socket) => {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  });
+  server.on('connect', (req, socket) => {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  });
+
+  const proxy = {
+    config,
+    server,
+    store,
+    sync,
+    log,
+    address() {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') return { host: config.host, port: boundPort };
+      return { host: config.host, port: addr.port };
+    },
+    async listen() {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(config.port, config.host, () => {
+          server.off('error', reject);
+          const addr = server.address();
+          boundPort = addr && typeof addr === 'object' ? addr.port : config.port;
+          accepted = acceptedHosts({ host: config.host, port: boundPort, allowedHosts: config.allowedHosts });
+          resolve();
+        });
+      });
+      const shownHost = config.host.includes(':') && !config.host.startsWith('[') ? `[${config.host}]` : config.host;
+      stdout.write(`Sidecar listening on http://${shownHost}:${boundPort}/v1\n`);
+      return proxy;
+    },
+    async close() {
+      if (closing) return;
+      closing = true;
+      sync.stop();
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        const timer = timers.setTimeout(() => {
+          try { server.closeAllConnections?.(); } catch { /* ignore */ }
+          resolve();
+        }, SHUTDOWN_MS);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      store.close();
+    },
+    flush() {
+      return sync.forceFlush();
+    },
+  };
+
+  const onSignal = () => {
+    proxy.close().then(() => process.exit(0)).catch(() => process.exit(0));
+  };
+  if (options.signals) {
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+  if (options.listen !== false) {
+    await proxy.listen();
+  }
+
+  return proxy;
+}
+
+export { requestDigest, responseDigest };
