@@ -84,6 +84,7 @@ export const RECEIPT_CANONICAL_FIELDS = Object.freeze([
   'task_id',
   'tolerance',
   'tree_head_hash',
+  'usage',
   'verification',
 ]);
 

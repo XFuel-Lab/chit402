@@ -1250,6 +1250,11 @@ test('sidecar JWS payload carries reported fields and envelope tampering is dete
   assert.equal(claims.payment.gross_amount, '0');
   assert.equal(claims.reported && typeof claims.reported, 'object');
   assert.equal(claims.verification.status, 'unverified');
+  assert.equal(Boolean(claims.usage) && typeof claims.usage === 'object', true);
+  assert.strictEqual(claims.usage.prompt_tokens, receipt.usage.prompt_tokens);
+  assert.strictEqual(claims.usage.completion_tokens, receipt.usage.completion_tokens);
+  assert.strictEqual(claims.usage.total_tokens, receipt.usage.total_tokens);
+  assert.strictEqual(claims.usage.source, receipt.usage.source);
   const tampered = {
     ...receipt,
     reported: { ...receipt.reported, terminal: 'truncated', request_digest: DIGEST_B },
@@ -1527,7 +1532,7 @@ test('issuer-root signing refuses sidecar receipts instead of omitting reported 
 });
 
 const ISSUER_CHAIN = JSON.parse(fs.readFileSync(fileURLToPath(new URL('./fixtures/issuer-root-chain.json', import.meta.url)), 'utf8'));
-const SIDECAR_CLAIM_KEYS = ['evidence', 'source', 'reported', 'verification'];
+const SIDECAR_CLAIM_KEYS = ['evidence', 'source', 'reported', 'verification', 'usage'];
 
 function paidTask(taskId) {
   return {
@@ -1975,25 +1980,30 @@ test('sidecar receipts sign null token counts and envelope tampering to 0 is det
     const record = stored[i];
     const receipt = record.receipt;
     const claims = decodeJwsPayload(receipt.issuer_signature.jws);
-    assert.equal(record.row.usage_reported.prompt_tokens, expected.prompt_tokens);
-    assert.equal(record.row.usage_reported.completion_tokens, expected.completion_tokens);
-    assert.equal(record.row.usage_reported.total_tokens, expected.total_tokens);
+    assert.strictEqual(record.row.usage_reported.prompt_tokens, expected.prompt_tokens);
+    assert.strictEqual(record.row.usage_reported.completion_tokens, expected.completion_tokens);
+    assert.strictEqual(record.row.usage_reported.total_tokens, expected.total_tokens);
     assert.equal(Boolean(receipt.usage) && typeof receipt.usage === 'object', true);
-    assert.equal(receipt.usage.prompt_tokens, expected.prompt_tokens);
-    assert.equal(receipt.usage.completion_tokens, expected.completion_tokens);
-    assert.equal(receipt.usage.total_tokens, expected.total_tokens);
+    assert.strictEqual(receipt.usage.prompt_tokens, expected.prompt_tokens);
+    assert.strictEqual(receipt.usage.completion_tokens, expected.completion_tokens);
+    assert.strictEqual(receipt.usage.total_tokens, expected.total_tokens);
     assert.equal(Object.prototype.hasOwnProperty.call(receipt.usage, 'prompt_tokens'), true);
     assert.equal(Object.prototype.hasOwnProperty.call(receipt.usage, 'completion_tokens'), true);
     assert.equal(Object.prototype.hasOwnProperty.call(receipt.usage, 'total_tokens'), true);
-    assert.equal(receipt.reported.usage_reported.prompt_tokens, expected.prompt_tokens);
-    assert.equal(receipt.reported.usage_reported.completion_tokens, expected.completion_tokens);
-    assert.equal(receipt.reported.usage_reported.total_tokens, expected.total_tokens);
-    assert.equal(claims.reported.usage_reported.prompt_tokens, expected.prompt_tokens);
-    assert.equal(claims.reported.usage_reported.completion_tokens, expected.completion_tokens);
-    assert.equal(claims.reported.usage_reported.total_tokens, expected.total_tokens);
+    assert.strictEqual(receipt.reported.usage_reported.prompt_tokens, expected.prompt_tokens);
+    assert.strictEqual(receipt.reported.usage_reported.completion_tokens, expected.completion_tokens);
+    assert.strictEqual(receipt.reported.usage_reported.total_tokens, expected.total_tokens);
+    assert.strictEqual(claims.reported.usage_reported.prompt_tokens, expected.prompt_tokens);
+    assert.strictEqual(claims.reported.usage_reported.completion_tokens, expected.completion_tokens);
+    assert.strictEqual(claims.reported.usage_reported.total_tokens, expected.total_tokens);
     assert.equal(Object.prototype.hasOwnProperty.call(claims.reported.usage_reported, 'prompt_tokens'), true);
     assert.equal(Object.prototype.hasOwnProperty.call(claims.reported.usage_reported, 'completion_tokens'), true);
     assert.equal(Object.prototype.hasOwnProperty.call(claims.reported.usage_reported, 'total_tokens'), true);
+    assert.equal(Boolean(claims.usage) && typeof claims.usage === 'object', true);
+    assert.strictEqual(claims.usage.prompt_tokens, expected.prompt_tokens);
+    assert.strictEqual(claims.usage.completion_tokens, expected.completion_tokens);
+    assert.strictEqual(claims.usage.total_tokens, expected.total_tokens);
+    assert.strictEqual(claims.usage.source, receipt.usage.source);
     const verified = await verifyReceiptEcdsaWithJwks(receipt, getJwks());
     assert.equal(verified.valid, true);
     if (expected.prompt_tokens === null) {
@@ -2004,9 +2014,16 @@ test('sidecar receipts sign null token counts and envelope tampering to 0 is det
           usage_reported: { ...receipt.reported.usage_reported, prompt_tokens: 0 },
         },
       };
-      assert.equal(tampered.reported.usage_reported.prompt_tokens, 0);
-      assert.equal(claims.reported.usage_reported.prompt_tokens, null);
+      assert.strictEqual(tampered.reported.usage_reported.prompt_tokens, 0);
+      assert.strictEqual(claims.reported.usage_reported.prompt_tokens, null);
       assert.notEqual(tampered.reported.usage_reported.prompt_tokens, claims.reported.usage_reported.prompt_tokens);
+      const usageTampered = {
+        ...receipt,
+        usage: { ...receipt.usage, prompt_tokens: 0 },
+      };
+      assert.strictEqual(usageTampered.usage.prompt_tokens, 0);
+      assert.strictEqual(claims.usage.prompt_tokens, null);
+      assert.notEqual(usageTampered.usage.prompt_tokens, claims.usage.prompt_tokens);
     }
     if (expected.completion_tokens === null) {
       const tampered = {
@@ -2017,6 +2034,11 @@ test('sidecar receipts sign null token counts and envelope tampering to 0 is det
         },
       };
       assert.notEqual(tampered.reported.usage_reported.completion_tokens, claims.reported.usage_reported.completion_tokens);
+      const usageTampered = {
+        ...receipt,
+        usage: { ...receipt.usage, completion_tokens: 0 },
+      };
+      assert.notEqual(usageTampered.usage.completion_tokens, claims.usage.completion_tokens);
     }
     if (expected.total_tokens === null) {
       const tampered = {
@@ -2027,23 +2049,29 @@ test('sidecar receipts sign null token counts and envelope tampering to 0 is det
         },
       };
       assert.notEqual(tampered.reported.usage_reported.total_tokens, claims.reported.usage_reported.total_tokens);
+      const usageTampered = {
+        ...receipt,
+        usage: { ...receipt.usage, total_tokens: 0 },
+      };
+      assert.notEqual(usageTampered.usage.total_tokens, claims.usage.total_tokens);
     }
   }
 
   const sidecarUnknown = usageOf({
     kind: 'sidecar',
-    meta: { sidecarReceipt: true, job_kind: 'sidecar', sidecarSource: 'sidecar' },
-    usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: 'sidecar_reported' },
+    meta: { sidecarReceipt: true },
+    usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: 'upstream_reported' },
   });
-  assert.equal(sidecarUnknown.prompt_tokens, null);
-  assert.equal(sidecarUnknown.completion_tokens, null);
-  assert.equal(sidecarUnknown.total_tokens, null);
+  assert.strictEqual(sidecarUnknown.prompt_tokens, null);
+  assert.strictEqual(sidecarUnknown.completion_tokens, null);
+  assert.strictEqual(sidecarUnknown.total_tokens, null);
+  assert.strictEqual(sidecarUnknown.source, 'upstream_reported');
   const paidUnknown = usageOf({
     kind: 'inference_request',
     usage: { prompt_tokens: null, completion_tokens: 1, total_tokens: 1, source: 'provider' },
   });
-  assert.equal(paidUnknown.prompt_tokens, 0);
-  assert.equal(paidUnknown.completion_tokens, 1);
+  assert.strictEqual(paidUnknown.prompt_tokens, 0);
+  assert.strictEqual(paidUnknown.completion_tokens, 1);
 
   const signed = await canonicalSignedClaims({
     task_id: 'sidecar-null-usage',
@@ -2054,11 +2082,118 @@ test('sidecar receipts sign null token counts and envelope tampering to 0 is det
       call_id: 'sidecar-null-usage',
       usage_reported: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: 'upstream_reported' },
     },
+    usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: 'upstream_reported' },
     payment: { rail: 'reported', collected: false },
   });
-  assert.equal(signed.reported.usage_reported.prompt_tokens, null);
-  assert.equal(signed.reported.usage_reported.completion_tokens, null);
-  assert.equal(signed.reported.usage_reported.total_tokens, null);
+  assert.strictEqual(signed.reported.usage_reported.prompt_tokens, null);
+  assert.strictEqual(signed.reported.usage_reported.completion_tokens, null);
+  assert.strictEqual(signed.reported.usage_reported.total_tokens, null);
+  assert.strictEqual(signed.usage.prompt_tokens, null);
+  assert.strictEqual(signed.usage.completion_tokens, null);
+  assert.strictEqual(signed.usage.total_tokens, null);
+  assert.strictEqual(signed.usage.source, 'upstream_reported');
+  const signedSplit = await canonicalSignedClaims({
+    task_id: 'sidecar-null-usage-split',
+    kind: 'sidecar',
+    source: 'sidecar',
+    evidence: 'sidecar_reported',
+    reported: {
+      call_id: 'sidecar-null-usage-split',
+      usage_reported: { prompt_tokens: 9, completion_tokens: 9, total_tokens: 9, source: 'upstream_reported' },
+    },
+    usage: { prompt_tokens: null, completion_tokens: 2, total_tokens: 2, source: 'upstream_reported' },
+    payment: { rail: 'reported', collected: false },
+  });
+  assert.strictEqual(signedSplit.usage.prompt_tokens, null);
+  assert.strictEqual(signedSplit.usage.completion_tokens, 2);
+  assert.strictEqual(signedSplit.usage.total_tokens, 2);
+  assert.strictEqual(signedSplit.reported.usage_reported.prompt_tokens, 9);
+});
+
+test('sidecar usageOf keeps unknown counts null and ignores non-integer values', () => {
+  const unknownUsage = {
+    prompt_tokens: null,
+    completion_tokens: null,
+    total_tokens: null,
+    source: 'upstream_reported',
+  };
+  const byReceipt = usageOf({
+    meta: { sidecarReceipt: true },
+    usage: unknownUsage,
+  });
+  assert.strictEqual(byReceipt.prompt_tokens, null);
+  assert.strictEqual(byReceipt.completion_tokens, null);
+  assert.strictEqual(byReceipt.total_tokens, null);
+  assert.strictEqual(byReceipt.source, 'upstream_reported');
+
+  const byKind = usageOf({
+    kind: 'sidecar',
+    usage: unknownUsage,
+  });
+  assert.strictEqual(byKind.prompt_tokens, null);
+  assert.strictEqual(byKind.completion_tokens, null);
+  assert.strictEqual(byKind.total_tokens, null);
+  assert.strictEqual(byKind.source, 'upstream_reported');
+
+  const unmarked = usageOf({
+    kind: 'inference_request',
+    usage: { prompt_tokens: null, completion_tokens: 1, total_tokens: 1, source: 'provider' },
+  });
+  assert.strictEqual(unmarked.prompt_tokens, 0);
+  assert.strictEqual(unmarked.completion_tokens, 1);
+  assert.strictEqual(unmarked.total_tokens, 1);
+
+  const sidecarTask = { kind: 'sidecar', meta: { sidecarReceipt: true } };
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, '', false, '5', -1, 1.5]) {
+    const counted = usageOf({
+      ...sidecarTask,
+      usage: {
+        prompt_tokens: value,
+        completion_tokens: value,
+        total_tokens: value,
+        source: 'upstream_reported',
+      },
+    });
+    assert.strictEqual(counted.prompt_tokens, null, String(value));
+    assert.strictEqual(counted.completion_tokens, null, String(value));
+    assert.strictEqual(counted.total_tokens, null, String(value));
+  }
+  const zero = usageOf({
+    ...sidecarTask,
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, source: 'upstream_reported' },
+  });
+  assert.strictEqual(zero.prompt_tokens, 0);
+  assert.strictEqual(zero.completion_tokens, 0);
+  assert.strictEqual(zero.total_tokens, 0);
+  const seven = usageOf({
+    ...sidecarTask,
+    usage: { prompt_tokens: 7, completion_tokens: 7, total_tokens: 7, source: 'upstream_reported' },
+  });
+  assert.strictEqual(seven.prompt_tokens, 7);
+  assert.strictEqual(seven.completion_tokens, 7);
+  assert.strictEqual(seven.total_tokens, 7);
+
+  const missingPrompt = usageOf({
+    ...sidecarTask,
+    usage: { completion_tokens: 5, total_tokens: 8, source: 'upstream_reported' },
+  });
+  assert.strictEqual(missingPrompt.prompt_tokens, null);
+  assert.strictEqual(missingPrompt.completion_tokens, 5);
+  assert.strictEqual(missingPrompt.total_tokens, 8);
+  const missingCompletion = usageOf({
+    ...sidecarTask,
+    usage: { prompt_tokens: 3, total_tokens: 8, source: 'upstream_reported' },
+  });
+  assert.strictEqual(missingCompletion.prompt_tokens, 3);
+  assert.strictEqual(missingCompletion.completion_tokens, null);
+  assert.strictEqual(missingCompletion.total_tokens, 8);
+  const missingTotal = usageOf({
+    ...sidecarTask,
+    usage: { prompt_tokens: 3, completion_tokens: 5, source: 'upstream_reported' },
+  });
+  assert.strictEqual(missingTotal.prompt_tokens, 3);
+  assert.strictEqual(missingTotal.completion_tokens, 5);
+  assert.strictEqual(missingTotal.total_tokens, null);
 });
 
 test('sidecar rows with unknown token counts stay out of book totals, caps, and stats', async () => {
