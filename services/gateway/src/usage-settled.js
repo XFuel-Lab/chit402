@@ -111,6 +111,8 @@ export const BOOK_EVIDENCE = {
   INGEST_STAMP: 'ingest_stamp',
   /** OpenRouter Broadcast report. Visible on the book; Chit did not settle it. */
   OPENROUTER_REPORTED: 'openrouter_reported',
+  /** Sidecar report. Side-store only; never a signed x402 total for Chit402. */
+  SIDECAR_REPORTED: 'sidecar_reported',
   /** Off-chain voucher claim. Side-store only; never a signed x402 total. */
   VOUCHER_CHANNEL_UNSETTLED: 'voucher_channel_unsettled',
   /** On-chain voucher-channel sweep. Side-store only until settled_delta is reconciled. */
@@ -206,6 +208,10 @@ export function deriveEvidence(entry) {
   if (entry.evidence === BOOK_EVIDENCE.UNVERIFIED) {
     return BOOK_EVIDENCE.UNVERIFIED;
   }
+  if (entry.evidence === BOOK_EVIDENCE.SIDECAR_REPORTED
+    || entry.source === 'sidecar') {
+    return BOOK_EVIDENCE.SIDECAR_REPORTED;
+  }
   if (entry.evidence === BOOK_EVIDENCE.OPENROUTER_REPORTED
     || entry.source === 'openrouter_broadcast'
     || String(entry.rail || '').toLowerCase() === 'reported') {
@@ -272,6 +278,7 @@ export function entryQualifiesForCap(entry) {
   if (evidence === BOOK_EVIDENCE.POLICY_BLOCKED || evidence === BOOK_EVIDENCE.UNVERIFIED
     || evidence === BOOK_EVIDENCE.A2A_ESCROW || evidence === BOOK_EVIDENCE.REFUND_OWED
     || evidence === BOOK_EVIDENCE.OPENROUTER_REPORTED
+    || evidence === BOOK_EVIDENCE.SIDECAR_REPORTED
     || evidence === BOOK_EVIDENCE.INGEST_STAMP
     || evidence === BOOK_EVIDENCE.BOARD_STAMP
     || evidence === BOOK_EVIDENCE.BOARD_POST
@@ -340,7 +347,8 @@ export function entryVisibleOnBook(entry) {
     || deriveEvidence(entry) === BOOK_EVIDENCE.ARRIVAL_UNVERIFIED
     || deriveEvidence(entry) === BOOK_EVIDENCE.INFLOW_CLAIMED
     || deriveEvidence(entry) === BOOK_EVIDENCE.REFUND_OWED
-    || deriveEvidence(entry) === BOOK_EVIDENCE.OPENROUTER_REPORTED) return true;
+    || deriveEvidence(entry) === BOOK_EVIDENCE.OPENROUTER_REPORTED
+    || deriveEvidence(entry) === BOOK_EVIDENCE.SIDECAR_REPORTED) return true;
   if (entry.collected !== true) return false;
   const rail = String(entry.rail || '').toLowerCase();
   if (UNMETERED_RAILS.has(rail)) return false;
