@@ -29,6 +29,7 @@ import {
 } from '../src/lib/bookSpendCards.mjs';
 import { formatSpendUsd, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
 import { verifyUrlFor } from '../src/lib/agentBookCore.mjs';
+import { sidecarCostLabel } from '../src/lib/bookSidecar.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EM = '\u2014';
@@ -989,4 +990,169 @@ test('phone agent controls stay on one row', async () => {
       assert.equal(row.rowScroll <= row.rowClient + 1, true);
     }
   }
+});
+
+const SIDECAR_CARD_ID = 'sidecar-card-5';
+const sidecarCardRow = {
+  task_id: SIDECAR_CARD_ID,
+  agent_id: 'agent-c',
+  agent_name: 'Sidecar agent',
+  what_bought: 'example/model',
+  evidence: 'sidecar_reported',
+  source: 'sidecar',
+  collected: false,
+  collected_at: '2026-12-30T03:00:01.000Z',
+  cost_reported: { amount: '0.012', currency: 'USD' },
+  payment: { rail: 'base', amount: '9990000', ref: 'base:sidecar-decoy' },
+  payee: 'api.example.com',
+  upstream_origin: 'https://api.example.com',
+  trust_tier: 'reported_unverified',
+  label: 'Recorded by your sidecar (reported)',
+};
+
+function sidecarFeedRows() {
+  return [...feedRows, sidecarCardRow];
+}
+
+function cardAmount(card) {
+  const match = card.match(/<span class="book-spend-card-amount[^"]*">([^<]*)<\/span>/);
+  assert.equal(Boolean(match), true);
+  return match[1];
+}
+
+function cardChip(card) {
+  const match = card.match(/<span class="book-spend-card-line3">\s*<span class="([^"]*)">([^<]*)<\/span>/);
+  assert.equal(Boolean(match), true);
+  return { className: match[1], label: match[2] };
+}
+
+test('phone card sidecar Reported row shows reported cost, Reported chip, and No receipt', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed(sidecarFeedRows());
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'feed html');
+  const cards = cardsSection(html);
+  const sidecar = cardBy(cards, (card) => card.includes('example/model'));
+  const normal = cardBy(cards, (card) => card.includes('Paid Chit402 receipt'));
+  assert.equal(sidecarCostLabel(sidecarCardRow.cost_reported), '$0.012');
+  assert.equal(cardAmount(sidecar), '$0.012');
+  assert.equal(cardAmount(sidecar) === '$9.99', false);
+  assert.equal(sidecar.includes('Not reported'), false);
+  const chip = cardChip(sidecar);
+  assert.equal(chip.label, 'Reported');
+  assert.equal(chip.label === 'Verified', false);
+  assert.equal(chip.className.includes('book-reported-chip'), true);
+  assert.equal(sidecar.includes('book-rail-chip'), false);
+  assert.equal(normal.includes('book-rail-chip'), true);
+  assert.equal(sidecar.includes('>No receipt</p>'), true);
+  assert.equal(sidecar.includes('Sample row'), false);
+  assert.deepEqual(actionLabels(actionMarkup(sidecar)), ['Details']);
+  assert.equal(actionMarkup(sidecar).includes('Verify'), false);
+  assert.equal(actionMarkup(sidecar).includes('Copy link'), false);
+  assert.equal(sidecar.includes(`/receipt/${SIDECAR_CARD_ID}`), false);
+  assert.equal(sidecar.includes('href='), false);
+});
+
+test('phone card list stays hidden at desktop widths', async () => {
+  const css = read('src/index.css');
+  let rendered = '';
+  try {
+    rendered = await renderSpendFeed(sidecarFeedRows());
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  rendered = guardedHtml(rendered, 'feed html');
+  const page = `<!doctype html><html><head><meta charset="utf-8"><style>
+    ${css}
+    html, body { margin: 0; background: #000; }
+  </style></head><body>${rendered}</body></html>`;
+  async function measure(width) {
+    return withChromePage(page, { width, height: 900 }, async (send) => {
+      const evaluated = await send('Runtime.evaluate', {
+        expression: `(() => {
+          const cards = document.querySelector('.book-spend-cards');
+          const table = document.querySelector('.book-spend-feed');
+          const sidecar = [...document.querySelectorAll('.book-spend-card')].find((card) => (card.textContent || '').includes('example/model'));
+          return {
+            cardsDisplay: getComputedStyle(cards).display,
+            tableDisplay: getComputedStyle(table).display,
+            sidecarShown: Boolean(sidecar && sidecar.getClientRects().length),
+            inner: window.innerWidth,
+          };
+        })()`,
+        returnByValue: true,
+      });
+      return evaluated.result.result.value;
+    });
+  }
+  const desktop = await measure(1440);
+  assert.equal(desktop.inner, 1440);
+  assert.equal(desktop.cardsDisplay, 'none');
+  assert.notEqual(desktop.tableDisplay, 'none');
+  assert.equal(desktop.sidecarShown, false);
+  const phone = await measure(390);
+  assert.equal(phone.inner, 390);
+  assert.equal(phone.cardsDisplay, 'flex');
+  assert.equal(phone.tableDisplay, 'none');
+  assert.equal(phone.sidecarShown, true);
+});
+
+test('phone pricing completions code keeps the page within the viewport', async () => {
+  const css = read('src/index.css');
+  const code = 'POST https://api.chit402.com/v1/chat/completions';
+  const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+    ${css}
+    html, body { margin: 0; }
+  </style></head><body>
+    <div class="page docs-page">
+      <div class="container" style="max-width:720px">
+        <section>
+          <p>Without payment or a partner key, <code>${code}</code> returns HTTP 402.</p>
+        </section>
+      </div>
+    </div>
+  </body></html>`;
+  for (const width of [360, 390, 430]) {
+    const measured = await withChromePage(page, { width, height: 844 }, async (send) => {
+      const evaluated = await send('Runtime.evaluate', {
+        expression: `(() => {
+          const el = document.querySelector('.docs-page code');
+          return {
+            inner: window.innerWidth,
+            scroll: document.documentElement.scrollWidth,
+            text: el ? el.textContent : '',
+            wrap: el ? getComputedStyle(el).overflowWrap : '',
+          };
+        })()`,
+        returnByValue: true,
+      });
+      return evaluated.result.result.value;
+    });
+    assert.equal(measured.text, code);
+    assert.equal(measured.inner, width);
+    assert.equal(measured.scroll, measured.inner);
+    assert.equal(measured.wrap, 'anywhere');
+  }
+  const desktop = await withChromePage(page, { width: 1440, height: 900 }, async (send) => {
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const el = document.querySelector('.docs-page code');
+        return {
+          inner: window.innerWidth,
+          scroll: document.documentElement.scrollWidth,
+          wrap: getComputedStyle(el).overflowWrap,
+          word: getComputedStyle(el).wordBreak,
+        };
+      })()`,
+      returnByValue: true,
+    });
+    return evaluated.result.result.value;
+  });
+  assert.equal(desktop.inner, 1440);
+  assert.equal(desktop.scroll, desktop.inner);
+  assert.equal(desktop.wrap, 'normal');
+  assert.equal(desktop.word, 'normal');
 });

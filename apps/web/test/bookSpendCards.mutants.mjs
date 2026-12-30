@@ -108,6 +108,25 @@ const mutants = [
     min-height: 44px;
     min-width: 44px;
     padding: 0 0.65rem;` },
+  { id: 'R1_sidecar_receipt', file: 'feed', find: `          const hideReceipt = sidecar || rowHidesReceipt(row);
+          const refund = sidecar ? { kind: 'none' as const, label: '' } : linkedRefundInfo(row, rows);
+          const expanded = spendCardIsExpanded(expandedCardId, row.task_id);`, replace: `          const hideReceipt = rowHidesReceipt(row);
+          const refund = sidecar ? { kind: 'none' as const, label: '' } : linkedRefundInfo(row, rows);
+          const expanded = spendCardIsExpanded(expandedCardId, row.task_id);` },
+  { id: 'R2_sidecar_chip_drop', file: 'feed', find: `                <span className="book-spend-card-line3">
+                  <span className={sidecarStatus ? sidecarStatus.className : \`badge \${verified ? 'badge-green' : 'badge-orange'}\`}>{status}</span>`, replace: `                <span className="book-spend-card-line3">
+                  {sidecar ? null : <span className={\`badge \${verified ? 'badge-green' : 'badge-orange'}\`}>{status}</span>}` },
+  { id: 'R3_cards_on_desktop', file: 'css', find: '.book-spend-cards { display: none; }', replace: '.book-spend-cards { display: flex; }' },
+  { id: 'R4_sidecar_no_receipt', file: 'feed', find: '                    <p className="book-muted book-spend-card-note">No receipt</p>', replace: '                    <p className="book-muted book-spend-card-note"></p>' },
+  { id: 'R5_sidecar_cost_field', file: 'feed', find: `          const amountText = sidecar
+            ? sidecarCostLabel(row.cost_reported)
+            : spendCardAmountText(row, hideAmount, formatSpendCardUsd);`, replace: `          const amountText = sidecar
+            ? sidecarCostLabel(row.payment)
+            : spendCardAmountText(row, hideAmount, formatSpendCardUsd);` },
+  { id: 'R6_sidecar_verified', file: 'feed', find: `                <span className="book-spend-card-line3">
+                  <span className={sidecarStatus ? sidecarStatus.className : \`badge \${verified ? 'badge-green' : 'badge-orange'}\`}>{status}</span>`, replace: `                <span className="book-spend-card-line3">
+                  <span className={sidecarStatus ? sidecarStatus.className : \`badge \${verified ? 'badge-green' : 'badge-orange'}\`}>{sidecar ? 'Verified' : status}</span>` },
+  { id: 'R7_sidecar_rail', file: 'feed', find: '                  {sidecar ? null : <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>}', replace: '                  <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>' },
 ];
 
 const behaviorTests = [
