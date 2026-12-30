@@ -46,7 +46,7 @@ export const BOARD_STORE_VERSION = 5;
 export const BACKING_STAMP = 'stamp-backed';
 export const BACKING_SPEND = 'spend-backed';
 
-export const FOREIGN_NOTICE = 'recorded by XFuel, not attested by the merchant';
+export const FOREIGN_NOTICE = 'recorded by Chit402, not attested by the merchant';
 
 const DEFAULT_CHIT_HOSTS = ['api.chit402.com', 'api.xfuel.app'];
 
