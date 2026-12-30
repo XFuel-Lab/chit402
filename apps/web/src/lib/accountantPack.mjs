@@ -194,7 +194,7 @@ const REPORT_USD_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453'
 const REPORT_CARD_RAILS = new Set(['stripe', 'card', 'cards']);
 const REPORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-function formatReportUsd(atomic) {
+export function formatReportUsd(atomic) {
   const raw = String(atomic ?? '').trim();
   if (!/^(0|[1-9][0-9]*)$/.test(raw)) return '';
   const n = BigInt(raw);

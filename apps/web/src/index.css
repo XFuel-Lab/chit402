@@ -1384,11 +1384,26 @@ select.input {
   background: #000;
   overflow-wrap: anywhere;
 }
-.pack-check-status { color: #00d4ff; font-weight: 600; }
+.pack-check-status { font-weight: 600; }
+.pack-check-status-ok { color: #3dd68c; }
+.pack-check-status-mismatch { color: #e0b15a; }
+.pack-check-note-mismatch { color: #e0b15a; }
+.pack-check-status-muted { color: #8a8a9a; font-weight: 500; }
 .pack-check-ref, .pack-check-amount { font-family: var(--font-mono); font-size: 0.82rem; }
 .pack-check-payee { color: #f0f0f5; }
+.pack-check-retry {
+  justify-self: start;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 0.8rem;
+  border: 0;
+  background: none;
+  color: #c8c8d4;
+  text-decoration: underline;
+  cursor: pointer;
+}
 @media (min-width: 720px) {
-  .pack-check-row { grid-template-columns: 9.5rem minmax(0, 1.4fr) minmax(0, 1fr) 7rem; }
+  .pack-check-row { grid-template-columns: 12.5rem minmax(0, 1.4fr) minmax(0, 1fr) 8.5rem; }
   .pack-check-note { grid-column: 1 / -1; }
 }
 @media (max-width: 420px) {

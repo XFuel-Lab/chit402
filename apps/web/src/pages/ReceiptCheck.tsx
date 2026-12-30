@@ -20,15 +20,17 @@ function feedbackUrl() {
   return import.meta.env.DEV ? '/v1/receipts/feedback' : `${getApiHost()}/v1/receipts/feedback`;
 }
 
-function packReceiptFetch(input: RequestInfo | URL, init?: RequestInit) {
-  const url = String(input);
+function rewritePackReceiptUrl(url: string) {
+  return url
+    .replace('https://api.chit402.com/receipt/', '/pack-receipt/')
+    .replace(/^https?:\/\/[^/]+\/receipt\//, '/pack-receipt/')
+    .replace(/^\/receipt\//, '/pack-receipt/');
+}
+
+async function packReceiptFetch(input: RequestInfo | URL, init?: RequestInit) {
   const local = typeof window !== 'undefined' && window.location.protocol !== 'https:';
-  const next = local
-    ? url
-      .replace('https://api.chit402.com/receipt/', '/pack-receipt/')
-      .replace(/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/receipt\//, '/pack-receipt/')
-    : url;
-  return fetch(next, init);
+  const url = local ? rewritePackReceiptUrl(String(input)) : String(input);
+  return fetch(url, init);
 }
 
 async function filesFromList(list: FileList | File[]) {
@@ -159,6 +161,7 @@ export default function ReceiptCheck() {
   const [packPending, setPackPending] = useState(false);
   const [packDrag, setPackDrag] = useState(false);
   const [packView, setPackView] = useState<ReturnType<typeof packCheckView> | null>(null);
+  const lastPackFiles = useRef<FileList | File[] | null>(null);
 
   useEffect(() => {
     const meta = document.createElement('meta');
@@ -181,6 +184,7 @@ export default function ReceiptCheck() {
   }, []);
 
   async function runPackCheck(list: FileList | File[]) {
+    lastPackFiles.current = list;
     const seq = ++packSeq.current;
     setPackPending(true);
     setPackView(null);
@@ -443,6 +447,7 @@ export default function ReceiptCheck() {
               {packView.summary && <p className="pack-check-summary">{packView.summary}</p>}
               {packView.spend && <p className="pack-check-total">Checked spend {packView.spend}</p>}
               {packView.refunds && <p className="pack-check-total">{packView.refunds}</p>}
+              {packView.coverage && <p className="pack-check-note">{packView.coverage}</p>}
               {packView.reconciliation.map((note) => (
                 <p key={note} className="pack-check-note">{note}</p>
               ))}
@@ -450,12 +455,29 @@ export default function ReceiptCheck() {
               {packView.rows.length > 0 && (
                 <ul className="pack-check-rows">
                   {packView.rows.map((row) => (
-                    <li key={`${row.ref}:${row.amount}:${row.payee}`} className="pack-check-row">
-                      <span className="pack-check-status">{row.status}</span>
+                    <li key={`${row.ref}:${row.amount}:${row.payee}:${row.status}`} className="pack-check-row">
+                      <span className={`pack-check-status pack-check-status-${row.status === 'Checks out' ? 'ok' : row.status === "Doesn't match the receipt" ? 'mismatch' : 'muted'}`}>
+                        {row.status === 'Checks out' ? '✓ Checks out' : row.status}
+                      </span>
                       <span className="pack-check-ref">{row.ref || 'No reference'}</span>
                       <span className="pack-check-payee">{row.payee}</span>
-                      <span className="pack-check-amount">{row.amount} {row.asset}</span>
-                      <span className="pack-check-note">{row.note}</span>
+                      <span className="pack-check-amount">{row.refund ? `Refund ${row.amount}` : row.amount}</span>
+                      {row.note && (
+                        <span className={row.status === "Doesn't match the receipt" ? 'pack-check-note pack-check-note-mismatch' : 'pack-check-note'}>
+                          {row.note}
+                        </span>
+                      )}
+                      {row.retry && (
+                        <button
+                          type="button"
+                          className="pack-check-retry"
+                          onClick={() => {
+                            if (lastPackFiles.current) void runPackCheck(lastPackFiles.current);
+                          }}
+                        >
+                          Retry
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>

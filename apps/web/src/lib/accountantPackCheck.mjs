@@ -5,13 +5,17 @@
 import {
   addDecimalStrings,
   atomicToUsdcDecimal,
+  formatReportUsd,
   readZipEntries,
 } from './accountantPack.mjs';
 
 export const PACK_CHECK_FILES = ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json'];
 export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';
-export const STATUS_CHECKED = 'Checked';
-export const STATUS_COULD_NOT = 'Could not check';
+export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';
+export const STATUS_CHECKED = 'Checks out';
+export const STATUS_MISMATCH = "Doesn't match the receipt";
+export const STATUS_COULD_NOT = STATUS_MISMATCH;
+export const STATUS_UNREACHABLE = "Couldn't reach the receipt";
 export const STATUS_NO_RECEIPT = 'No public receipt';
 
 const USDC_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453']);
@@ -302,14 +306,19 @@ function assetForRail(rail) {
   return '';
 }
 
+export function formatPackAmount(atomic, asset) {
+  const formatted = formatReportUsd(String(atomic ?? '').trim().replace(/^-/, ''));
+  if (!formatted || !asset) return '';
+  return `${formatted} ${asset}`;
+}
+
 function moneyLabel(decimal, asset) {
-  const raw = String(decimal || '0');
-  const neg = raw.startsWith('-');
-  const body = neg ? raw.slice(1) : raw;
-  const [whole, frac = ''] = body.split('.');
-  const cents = `${frac}00`.slice(0, Math.max(2, frac.length));
-  const shown = frac.length > 2 ? `${whole}.${frac}` : `${whole}.${cents.slice(0, 2)}`;
-  return `${neg ? '-' : ''}$${shown} ${asset}`;
+  const atomic = decimalToAtomic(String(decimal || '0').replace(/^-/, '') || '0');
+  return formatPackAmount(atomic || '0', asset) || `$0.00 ${asset}`;
+}
+
+function isCardRail(rail) {
+  return USD_RAILS.has(String(rail || '').toLowerCase());
 }
 
 export function checkedTotals(rows) {
@@ -398,15 +407,48 @@ export function collectCheckRows(files) {
   const finance = xero?.ok ? xero.rows : (qb?.ok ? qb.rows : []);
   const weeklyRows = weekly?.ok ? weekly.rows : [];
 
+  if (weeklyRows.length) {
+    const unused = finance.map((row, index) => ({ row, index, used: false }));
+    for (const weekly of weeklyRows) {
+      const hit = unused.find((item) => (
+        !item.used
+        && item.row.amountAtomic
+        && item.row.amountAtomic === weekly.amountAtomic
+        && (!item.row.payee || !weekly.payee || item.row.payee === weekly.payee)
+      ));
+      if (hit) hit.used = true;
+      const financeRow = hit?.row;
+      const rail = weekly.rail || financeRow?.rail || '';
+      rows.push({
+        ...(financeRow || weekly),
+        source: weekly.source,
+        time: weekly.time,
+        trust: weekly.trust,
+        payee: weekly.payee || financeRow?.payee || '',
+        amountAtomic: weekly.amountAtomic || financeRow?.amountAtomic || '',
+        amountDecimal: weekly.amountDecimal || financeRow?.amountDecimal || '',
+        rail,
+        asset: assetForRail(rail) || 'USDC',
+        receiptUrl: weekly.receiptUrl || '',
+        receiptId: weekly.receiptId || '',
+        ref: financeRow?.ref || '',
+        parsedRef: financeRow?.parsedRef || null,
+        refund: !!financeRow?.refund,
+        card: isCardRail(rail),
+      });
+    }
+    return rows;
+  }
+
   if (finance.length) {
     for (const row of finance) {
-      const weeklyHit = weeklyRows.find((item) => item.amountAtomic && item.amountAtomic === row.amountAtomic && (!row.payee || item.payee === row.payee));
       rows.push({
         ...row,
-        receiptUrl: weeklyHit?.receiptUrl || '',
-        receiptId: weeklyHit?.receiptId || '',
-        rail: weeklyHit?.rail || row.rail,
-        asset: assetForRail(weeklyHit?.rail || row.rail) || 'USDC',
+        receiptUrl: '',
+        receiptId: '',
+        rail: row.rail,
+        asset: assetForRail(row.rail) || 'USDC',
+        card: isCardRail(row.rail),
       });
     }
     return rows;
@@ -444,6 +486,7 @@ export function collectCheckRows(files) {
         ? { ref: row.receiptId, shortId: short, leaf: 'weekly', missingHash: false }
         : null,
       refund: false,
+      card: isCardRail(row.rail),
     });
   }
   return rows;
@@ -456,15 +499,45 @@ export function receiptAmountAtomic(receipt) {
 }
 
 export function receiptMatchesRow(receipt, row) {
-  if (!receipt || typeof receipt !== 'object') return false;
+  return receiptMismatches(receipt, row).length === 0;
+}
+
+export function receiptMismatches(receipt, row) {
+  const misses = [];
+  if (!receipt || typeof receipt !== 'object') {
+    misses.push({ field: 'receipt', file: 'a public receipt', receipt: 'no receipt body' });
+    return misses;
+  }
   const id = String(receipt.task_id || receipt.receipt_id || '');
   const short = row?.parsedRef?.shortId || '';
-  if (short && !id.toLowerCase().includes(short.toLowerCase())) return false;
+  if (short && !id.toLowerCase().includes(short.toLowerCase())) {
+    misses.push({
+      field: 'Receipt id',
+      file: short,
+      receipt: id || 'no receipt id',
+    });
+  }
   if (row?.amountAtomic) {
     const got = receiptAmountAtomic(receipt);
-    if (!got || got !== row.amountAtomic) return false;
+    if (!got || got !== row.amountAtomic) {
+      misses.push({
+        field: 'Amount',
+        file: formatPackAmount(row.amountAtomic, row.asset || assetForRail(row.rail) || 'USDC') || row.amountAtomic,
+        receipt: got
+          ? (formatPackAmount(got, row.asset || assetForRail(row.rail) || 'USDC') || got)
+          : 'no amount',
+      });
+    }
   }
-  return true;
+  return misses;
+}
+
+export function mismatchNote(misses) {
+  return (Array.isArray(misses) ? misses : []).map((miss) => {
+    if (miss.field === 'Amount') return `Amount in file ${miss.file}, receipt says ${miss.receipt}.`;
+    if (miss.field === 'Receipt id') return `Receipt id in file ${miss.file}, receipt says ${miss.receipt}.`;
+    return `${miss.field} in file ${miss.file}, receipt says ${miss.receipt}.`;
+  }).join(' ');
 }
 
 export function publicReceiptUrl(shortId, apiHost) {
@@ -507,21 +580,51 @@ export async function fetchPublicReceipt(row, { fetchImpl = fetch, apiHost = 'ht
 
 export function classifyRow(row, fetchResult, { sample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
-  if (sample || parsed?.missingHash || !parsed) {
-    return {
-      status: STATUS_NO_RECEIPT,
-      note: sample || parsed?.missingHash
-        ? 'No public receipt for this row.'
-        : 'This row has no public receipt reference.',
-    };
+  if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
+    return { status: STATUS_NO_RECEIPT, note: '' };
   }
   if (!fetchResult || fetchResult.kind === 'missing') {
-    return { status: STATUS_NO_RECEIPT, note: 'No public receipt for this row.' };
+    return { status: STATUS_NO_RECEIPT, note: '' };
   }
-  if (fetchResult.kind !== 'ok' || !receiptMatchesRow(fetchResult.receipt, { ...row, parsedRef: parsed })) {
-    return { status: STATUS_COULD_NOT, note: 'This row could not be checked against the public receipt.' };
+  if (fetchResult.kind !== 'ok') {
+    return { status: STATUS_UNREACHABLE, note: '', retry: true };
   }
-  return { status: STATUS_CHECKED, note: 'This row checks out against the public receipt.' };
+  const misses = receiptMismatches(fetchResult.receipt, { ...row, parsedRef: parsed });
+  if (misses.length) {
+    return { status: STATUS_MISMATCH, note: mismatchNote(misses) };
+  }
+  return { status: STATUS_CHECKED, note: '' };
+}
+
+export function statusSummary(rows, { sample = false } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (sample && list.length && list.every((row) => row.status === STATUS_NO_RECEIPT)) {
+    return SAMPLE_PACK_NOTE;
+  }
+  const count = (status) => list.filter((row) => row.status === status).length;
+  const parts = [];
+  const checked = count(STATUS_CHECKED);
+  const mismatch = count(STATUS_MISMATCH);
+  const missing = count(STATUS_NO_RECEIPT);
+  const unreachable = count(STATUS_UNREACHABLE);
+  if (checked) parts.push(`${checked} check out`);
+  if (mismatch) parts.push(`${mismatch} doesn't match`);
+  if (missing) parts.push(`${missing} no public receipt`);
+  if (unreachable) parts.push(`${unreachable} couldn't reach the receipt`);
+  return parts.join(' · ') || SAMPLE_PACK_NOTE;
+}
+
+export function packCoverageNote(files, rows) {
+  const weekly = files?.['weekly-spend.csv'] != null ? parseWeeklySpendCsv(files['weekly-spend.csv']) : null;
+  if (!weekly?.ok) return '';
+  const cardCount = weekly.rows.filter((row) => isCardRail(row.rail)).length;
+  const shown = Array.isArray(rows) ? rows.length : 0;
+  if (shown !== weekly.rows.length) {
+    return `${shown} of ${weekly.rows.length} weekly-spend.csv rows are listed.`;
+  }
+  if (cardCount === 1) return '1 card row has no onchain receipt.';
+  if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;
+  return '';
 }
 
 export async function checkPackFiles(files, opts = {}) {
@@ -534,6 +637,7 @@ export async function checkPackFiles(files, opts = {}) {
       rows: [],
       reconciliation: { match: false, notes: [] },
       completeness: COMPLETENESS_NOTE,
+      coverage: '',
       totals: checkedTotals([]),
     };
   }
@@ -565,6 +669,7 @@ export async function checkPackFiles(files, opts = {}) {
       rows: [],
       reconciliation: { match: false, notes: [] },
       completeness: COMPLETENESS_NOTE,
+      coverage: '',
       totals: checkedTotals([]),
     };
   }
@@ -574,29 +679,33 @@ export async function checkPackFiles(files, opts = {}) {
   const rows = [];
   for (const row of sourceRows) {
     const parsed = row.parsedRef || parsePackRef(row.ref);
+    const card = !!row.card || isCardRail(row.rail);
     let fetched = null;
-    if (!sample && parsed && !parsed.missingHash) {
+    if (!sample && !card && parsed && !parsed.missingHash) {
       fetched = await fetchPublicReceipt({ ...row, parsedRef: parsed }, opts);
     }
-    const verdict = classifyRow({ ...row, parsedRef: parsed }, fetched, { sample });
+    const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample });
+    const asset = row.asset || assetForRail(row.rail) || 'USDC';
     rows.push({
       ref: parsed?.ref || row.ref || '',
       payee: row.payee || '',
-      amount: row.amountDecimal || '',
-      asset: row.asset || assetForRail(row.rail) || 'USDC',
+      amount: formatPackAmount(row.amountAtomic, asset),
+      amountAtomic: row.amountAtomic || '',
+      asset,
       rail: row.rail || '',
       refund: !!row.refund,
-      amountDecimal: row.amountDecimal || '',
+      amountDecimal: String(row.amountDecimal || '').replace(/^-/, ''),
       status: verdict.status,
       note: verdict.note,
+      retry: !!verdict.retry,
     });
   }
-  const checked = rows.filter((row) => row.status === STATUS_CHECKED).length;
   const totals = checkedTotals(rows);
   return {
     ok: true,
     error: loaded.error || '',
-    summary: `${checked} of ${rows.length} rows check out`,
+    summary: statusSummary(rows, { sample }),
+    coverage: packCoverageNote(loaded.files, rows),
     rows,
     reconciliation,
     completeness: COMPLETENESS_NOTE,
@@ -640,6 +749,7 @@ export function packCheckView(result) {
     spend: spendParts.join(' · '),
     refunds: refundParts.length ? `Refunds ${refundParts.join(' · ')}` : '',
     completeness: result?.completeness || COMPLETENESS_NOTE,
+    coverage: result?.coverage || '',
     reconciliation: result?.reconciliation?.notes || [],
     rows: Array.isArray(result?.rows) ? result.rows : [],
     error: result?.error || '',
