@@ -645,7 +645,7 @@ test('T20 pinned-files', () => {
     'src/v13-anchor-scheduler.js': '44424748ec98d21a60a7356dbe4f556c4178e0c7d2a3da8a872c5ea13c57d3cc',
     'src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'test/v13-wiring.test.mjs': '6befe7a4d6d48adb448fb1f50661b67995571b0b4fafcfee8ad6fbdb7d05da72',
-    'src/receipt.js': '28ce1aabd3454f2c289d8a006788ace94670bf430af6400e849a82b5847a9aaa',
+    'src/receipt.js': 'efcffcc9a8b71c6afc37658821fb01943551f01c7e089988f462724e5c211391',
     'src/book-seq.js': 'ef8f814d11f3394919104c5d61a6d60206e11497a7835b4f15970fdf99ca2e4c',
     'src/v11-seal.js': 'bd73d4d217cdf6e5d7d51e1c6507faf2b7f9da4b3642ea8aaaeae3da6b768d62',
     'src/task-store.js': 'f367c3a2e3e92e068e8fa2213713fb49cbe7ec0263cb056d79ff886512ecdd48',
