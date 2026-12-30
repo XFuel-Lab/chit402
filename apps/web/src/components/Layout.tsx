@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Outlet, NavLink, useLocation } from 'react-router-dom';
 import { HOME_TITLE } from '../content/homeContent.mjs';
 import { getHostConfig, isChitHost } from '../hostConfig';
@@ -34,6 +34,19 @@ export default function Layout() {
     ? [...chitNavLinks, { to: config.githubUrl, label: 'GitHub', external: true }]
     : xfuelNavLinks;
 
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
+
   return (
     <>
       <SeoHead title={homeSeoTitle} />
@@ -50,7 +63,10 @@ export default function Layout() {
             <span>{config.name}</span>
           </NavLink>
 
-          <nav style={{ ...styles.nav, ...(menuOpen ? styles.navOpen : {}) }}>
+          <nav
+            id="header-nav"
+            className={menuOpen ? 'header-nav header-nav-open' : 'header-nav'}
+          >
             {navLinks.map(({ to, label, external }) => (
               external ? (
                 <a
@@ -81,10 +97,13 @@ export default function Layout() {
           </nav>
 
           <button
+            type="button"
             className="header-burger"
             style={styles.hamburger}
             onClick={() => setMenuOpen(!menuOpen)}
             aria-label="Toggle menu"
+            aria-expanded={menuOpen}
+            aria-controls="header-nav"
           >
             <span style={{ ...styles.hamburgerLine, ...(menuOpen ? { transform: 'rotate(45deg) translate(4px, 4px)' } : {}) }} />
             <span style={{ ...styles.hamburgerLine, ...(menuOpen ? { opacity: 0 } : {}) }} />
@@ -172,18 +191,6 @@ const styles: Record<string, React.CSSProperties> = {
     display: 'flex', alignItems: 'center', gap: '0.5rem',
     fontSize: '1.25rem', fontWeight: 800, color: '#f0f0f5',
     textDecoration: 'none',
-  },
-  nav: {
-    display: 'flex', alignItems: 'center', gap: '0.25rem',
-  },
-  navOpen: {
-    display: 'flex',
-    position: 'fixed' as const, top: '64px', left: 0, right: 0, bottom: 0,
-    flexDirection: 'column' as const,
-    background: 'rgba(10, 10, 15, 0.98)',
-    padding: '1.5rem',
-    gap: '0.5rem',
-    zIndex: 99,
   },
   navLink: {
     padding: '0.5rem 0.75rem',
