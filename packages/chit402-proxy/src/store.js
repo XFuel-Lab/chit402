@@ -289,6 +289,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
       return dropped;
     },
     close() {
+      state.recording = false;
       if (state.lockFd != null) {
         try { fs.closeSync(state.lockFd); } catch { /* ignore */ }
         state.lockFd = null;

@@ -104,7 +104,9 @@ export async function start(options = {}) {
   let boundPort = config.port;
   let accepted = acceptedHosts({ host: config.host, port: boundPort || config.port, allowedHosts: config.allowedHosts });
   const active = new Set();
+  const pendingRecords = new Set();
   let closing = false;
+  let persistAbandoned = false;
 
   function groupKey(headerValue) {
     return headerValue;
@@ -196,6 +198,18 @@ export async function start(options = {}) {
     const reqEncoding = parseContentEncodingHeaders(headerValues(pairs, 'content-encoding'));
     let reqEnded = false;
     let reqHashClosed = false;
+    let uploadClosed = false;
+    const recordTicket = recorded ? { done: false } : null;
+    if (recordTicket) pendingRecords.add(recordTicket);
+    const settleRecord = () => {
+      if (!recordTicket || recordTicket.done) return;
+      recordTicket.done = true;
+      pendingRecords.delete(recordTicket);
+    };
+    const releaseUpload = () => {
+      uploadClosed = true;
+      try { req.resume(); } catch { /* ignore */ }
+    };
 
     const outHeaders = pairsToOutgoing(stripHeaders(pairs, { replaceHost: config.upstream.host }));
     let upstream;
@@ -207,6 +221,7 @@ export async function start(options = {}) {
       });
     } catch {
       sendLocal(res, 502, 'upstream_unreachable');
+      settleRecord();
       return;
     }
 
@@ -244,18 +259,22 @@ export async function start(options = {}) {
             reqOverflow = true;
           }
         }
-        if (!upstream.destroyed && !upstream.write(chunk)) req.pause();
+        if (uploadClosed || upstream.destroyed) return;
+        if (!upstream.write(chunk)) req.pause();
       } catch {
         log.error('request_stream_failed');
       }
     });
-    upstream.on('drain', () => req.resume());
+    upstream.on('drain', () => {
+      if (!uploadClosed) req.resume();
+    });
     req.on('end', () => {
       reqEnded = true;
       try { upstream.end(); } catch { /* ignore */ }
       if (pendingInfo) finishRecord(pendingInfo).catch(() => {});
     });
     req.on('error', () => {
+      releaseUpload();
       try { upstream.destroy(); } catch { /* ignore */ }
     });
 
@@ -269,17 +288,23 @@ export async function start(options = {}) {
       recordedOnce = true;
       const done = pendingInfo;
       try {
+        if (persistAbandoned) return;
         const observed = observer ? await observer.finish() : { unavailable: true };
+        if (persistAbandoned) return;
         if (!reqEnded || reqOverflow) {
-          store.incrementUnrecorded();
-          log.info('unrecorded_request');
+          if (!persistAbandoned) {
+            store.incrementUnrecorded();
+            log.info('unrecorded_request');
+          }
           return;
         }
         const captured = Buffer.concat(reqCapture);
         const meta = readRequestMeta(captured, reqEncoding.kind === 'identity' ? 'identity' : reqEncoding.kind);
         if (!meta.ok) {
-          store.incrementUnrecorded();
-          log.info('unrecorded_request');
+          if (!persistAbandoned) {
+            store.incrementUnrecorded();
+            log.info('unrecorded_request');
+          }
           return;
         }
         let terminal = 'done';
@@ -336,15 +361,20 @@ export async function start(options = {}) {
         const row = buildUploadRow(fields);
         const checked = validateRow(row);
         if (!checked.ok) {
-          store.incrementUnrecorded();
-          log.info('unrecorded_invalid_row');
+          if (!persistAbandoned) {
+            store.incrementUnrecorded();
+            log.info('unrecorded_invalid_row');
+          }
           return;
         }
         if (rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {
-          store.incrementUnrecorded();
-          log.info('unrecorded_secret');
+          if (!persistAbandoned) {
+            store.incrementUnrecorded();
+            log.info('unrecorded_secret');
+          }
           return;
         }
+        if (persistAbandoned) return;
         persistRow({
           row,
           request_salt: encodeSalt(reqSalt),
@@ -358,11 +388,14 @@ export async function start(options = {}) {
         if (observer) {
           try { observer.release(); } catch { /* ignore */ }
         }
+      } finally {
+        settleRecord();
       }
     };
 
     upstream.on('timeout', () => {
       timedOut = true;
+      releaseUpload();
       try { upstream.destroy(); } catch { /* ignore */ }
     });
 
@@ -430,6 +463,7 @@ export async function start(options = {}) {
     });
 
     upstream.on('error', (err) => {
+      releaseUpload();
       if (headersSent) return;
       completed = true;
       if (clientAborted) {
@@ -488,9 +522,15 @@ export async function start(options = {}) {
       return proxy;
     },
     async close() {
-      if (!fatalStarted) detachSafety();
+      if (!fatalStarted) {
+        detachSafety();
+        detachSignals();
+      }
       await drain();
-      if (fatalStarted) detachSafety();
+      if (fatalStarted) {
+        detachSafety();
+        detachSignals();
+      }
     },
     flush() {
       return sync.forceFlush();
@@ -499,6 +539,26 @@ export async function start(options = {}) {
 
   let fatalStarted = false;
   let safetyHandlers = null;
+  let signalsInstalled = false;
+
+  function sleep(ms) {
+    return new Promise((resolve) => {
+      timers.setTimeout(resolve, ms);
+    });
+  }
+
+  async function waitForRecords(deadline) {
+    while (pendingRecords.size && Date.now() < deadline) await sleep(10);
+  }
+
+  function abandonPendingRecords() {
+    if (!pendingRecords.size) return;
+    persistAbandoned = true;
+    const leftover = pendingRecords.size;
+    pendingRecords.clear();
+    for (let i = 0; i < leftover; i += 1) store.incrementUnrecorded();
+    log.info('shutdown_unrecorded');
+  }
 
   async function drain() {
     if (closing) {
@@ -509,14 +569,25 @@ export async function start(options = {}) {
     }
     closing = true;
     sync.stop();
+    const deadline = Date.now() + SHUTDOWN_MS;
     await new Promise((resolve) => {
-      server.close(() => resolve());
-      const timer = timers.setTimeout(() => {
-        try { server.closeAllConnections?.(); } catch { /* ignore */ }
+      let settled = false;
+      let timer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer != null) timers.clearTimeout(timer);
         resolve();
+      };
+      server.close(() => finish());
+      timer = timers.setTimeout(() => {
+        try { server.closeAllConnections?.(); } catch { /* ignore */ }
+        finish();
       }, SHUTDOWN_MS);
       if (timer && typeof timer.unref === 'function') timer.unref();
     });
+    await waitForRecords(deadline);
+    if (pendingRecords.size) abandonPendingRecords();
     store.close();
   }
 
@@ -525,6 +596,13 @@ export async function start(options = {}) {
     process.off('uncaughtException', safetyHandlers.onUncaught);
     process.off('unhandledRejection', safetyHandlers.onUnhandled);
     safetyHandlers = null;
+  }
+
+  function detachSignals() {
+    if (!signalsInstalled) return;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    signalsInstalled = false;
   }
 
   async function fatalExit(code) {
@@ -536,6 +614,7 @@ export async function start(options = {}) {
     try { log.error(code); } catch { /* ignore */ }
     try { await drain(); } catch { /* ignore */ }
     detachSafety();
+    detachSignals();
     exitProcess(1);
   }
 
@@ -543,6 +622,7 @@ export async function start(options = {}) {
     proxy.close().then(() => exitProcess(0)).catch(() => exitProcess(0));
   };
   if (options.signals) {
+    signalsInstalled = true;
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
     safetyHandlers = {

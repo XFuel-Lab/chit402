@@ -1,7 +1,8 @@
 {
   "about": "Mutation list for chit402-proxy. A mutant is killed only by ERR_ASSERTION.",
-  "equivalents": [
-    { "id": "origin_check", "reason": "mapUpstreamUrl always builds the upstream URL from the configured origin, so the origin equality check cannot observe a different origin on the current mapping path." }
+    "equivalents": [
+    { "id": "origin_check", "reason": "mapUpstreamUrl always builds the upstream URL from the configured origin, so the origin equality check cannot observe a different origin on the current mapping path." },
+    { "id": "persist_late_save", "reason": "store.close sets recording false before the lock is released, so a late persistRow cannot write even if the abandon check is removed." }
   ],
   "mutants": [
     { "id": "req_domain", "file": "src/observe.js", "find": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v1';", "replace": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v0';", "note": "request digest domain" },
@@ -84,11 +85,24 @@
     { "id": "safety_log", "file": "src/index.js", "find": "try { log.error(code); } catch { /* ignore */ }", "replace": "try { log.error('other'); } catch { /* ignore */ }", "note": "fatal log code" },
     { "id": "safety_exit", "file": "src/index.js", "find": "exitProcess(1);\n  }", "replace": "exitProcess(0);\n  }", "note": "fatal exit code" },
     { "id": "safety_second", "file": "src/index.js", "find": "if (fatalStarted) {\n      exitProcess(1);\n      return;\n    }", "replace": "if (false && fatalStarted) {\n      exitProcess(1);\n      return;\n    }", "note": "second throw exits immediately" },
-    { "id": "safety_signals", "file": "src/index.js", "find": "if (options.signals) {\n    process.on('SIGINT', onSignal);", "replace": "if (true) {\n    process.on('SIGINT', onSignal);", "note": "safety handlers only with signals" },
+    { "id": "safety_signals", "file": "src/index.js", "find": "if (options.signals) {\n    signalsInstalled = true;\n    process.on('SIGINT', onSignal);", "replace": "if (true) {\n    signalsInstalled = true;\n    process.on('SIGINT', onSignal);", "note": "safety handlers only with signals" },
     { "id": "safety_detach", "file": "src/index.js", "find": "process.off('uncaughtException', safetyHandlers.onUncaught);", "replace": "process.on('uncaughtException', safetyHandlers.onUncaught);", "note": "close detaches uncaught handler" },
-    { "id": "safety_drain_close", "file": "src/index.js", "find": "closing = true;\n    sync.stop();\n    await new Promise((resolve) => {\n      server.close(() => resolve());", "replace": "closing = true;\n    sync.stop();\n    await new Promise((resolve) => {\n      resolve();", "note": "drain stops new connections" },
-    { "id": "safety_lock", "file": "src/index.js", "find": "        resolve();\n      }, SHUTDOWN_MS);\n      if (timer && typeof timer.unref === 'function') timer.unref();\n    });\n    store.close();", "replace": "        resolve();\n      }, SHUTDOWN_MS);\n      if (timer && typeof timer.unref === 'function') timer.unref();\n    });\n    void store;", "note": "drain releases store lock" },
+    { "id": "safety_drain_close", "file": "src/index.js", "find": "server.close(() => finish());", "replace": "finish();", "note": "drain stops new connections" },
+    { "id": "safety_lock", "file": "src/index.js", "find": "if (pendingRecords.size) abandonPendingRecords();\n    store.close();", "replace": "if (pendingRecords.size) abandonPendingRecords();\n    void store;", "note": "drain releases store lock" },
     { "id": "sni_ip_omit", "file": "src/forward.js", "find": "if (net.isIP(bare)) return undefined;", "replace": "if (net.isIP(bare)) return host;", "note": "omit SNI for IP literals" },
-    { "id": "null_proto_headers", "file": "src/forward.js", "find": "const headers = Object.create(null);", "replace": "const headers = {};", "note": "null prototype outgoing headers" }
+    { "id": "null_proto_headers", "file": "src/forward.js", "find": "const headers = Object.create(null);", "replace": "const headers = {};", "note": "null prototype outgoing headers" },
+    { "id": "upload_resume", "file": "src/index.js", "find": "try { req.resume(); } catch { /* ignore */ }", "replace": "try { req.pause(); } catch { /* ignore */ }", "note": "resume paused upload when upstream closes" },
+    { "id": "upload_error_release", "file": "src/index.js", "find": "upstream.on('error', (err) => {\n      releaseUpload();", "replace": "upstream.on('error', (err) => {\n      void releaseUpload;", "note": "upstream error releases a paused upload" },
+    { "id": "upload_discard", "file": "src/index.js", "find": "if (uploadClosed || upstream.destroyed) return;", "replace": "if (false && (uploadClosed || upstream.destroyed)) return;", "note": "discard body after upstream closes" },
+    { "id": "drain_resume_guard", "file": "src/index.js", "find": "if (!uploadClosed) req.resume();", "replace": "if (uploadClosed) req.resume();", "note": "drain resumes only while upload is open" },
+    { "id": "persist_wait", "file": "src/index.js", "find": "await waitForRecords(deadline);", "replace": "await Promise.resolve();", "note": "drain waits for in-flight persist" },
+    { "id": "persist_abandon", "file": "src/index.js", "find": "if (pendingRecords.size) abandonPendingRecords();", "replace": "if (false && pendingRecords.size) abandonPendingRecords();", "note": "drain timeout abandons unfinished rows" },
+    { "id": "persist_unrecorded", "file": "src/index.js", "find": "for (let i = 0; i < leftover; i += 1) store.incrementUnrecorded();", "replace": "for (let i = 0; i < leftover; i += 1) void store;", "note": "timeout increments unrecorded" },
+    { "id": "persist_log", "file": "src/index.js", "find": "log.info('shutdown_unrecorded');", "replace": "log.info('shutdown_other');", "note": "timeout log once" },
+    { "id": "persist_late_save", "file": "src/index.js", "find": "if (persistAbandoned) return;\n        persistRow({", "replace": "if (false && persistAbandoned) return;\n        persistRow({", "note": "late persist skipped after timeout" },
+    { "id": "signal_detach_term", "file": "src/index.js", "find": "process.off('SIGTERM', onSignal);", "replace": "process.on('SIGTERM', onSignal);", "note": "close detaches SIGTERM" },
+    { "id": "signal_detach_int", "file": "src/index.js", "find": "process.off('SIGINT', onSignal);", "replace": "process.on('SIGINT', onSignal);", "note": "close detaches SIGINT" },
+    { "id": "drain_timer_clear", "file": "src/index.js", "find": "if (timer != null) timers.clearTimeout(timer);", "replace": "if (timer != null) void timer;", "note": "close clears the drain timer" },
+    { "id": "store_stop_recording", "file": "src/store.js", "find": "state.recording = false;\n      if (state.lockFd != null) {", "replace": "state.recording = true;\n      if (state.lockFd != null) {", "note": "close stops recording before unlock" }
   ]
 }
