@@ -211,8 +211,8 @@ export function createSync({
   }
 
   function serializedFlush(fn) {
-    const run = flushChain.then(fn, fn);
-    flushChain = run.then(() => undefined, () => undefined);
+    const run = flushChain.then(() => fn());
+    flushChain = run.catch(() => undefined);
     return run;
   }
 
@@ -323,17 +323,16 @@ export function createSync({
   }
 
   async function tick({ force = false, wait = false } = {}) {
-    if (inFlight) {
-      if (!wait) return;
-      await inFlightDone;
-    }
     if (force) {
       waitUntil = 0;
       clearWait();
     }
-    if (stopped || paused || inFlight) return;
-    if (!force && waiting()) return;
-    if (force && waiting()) return;
+    while (inFlight) {
+      if (!wait) return;
+      await inFlightDone;
+    }
+    if (stopped || paused) return;
+    if (waiting()) return;
     const others = store.otherDestinationCount(gatewayHref, agentId);
     if (others && !loggedDest) {
       loggedDest = true;
@@ -375,8 +374,6 @@ export function createSync({
       return serializedFlush(() => tick({ force: false, wait: true }));
     },
     forceFlush() {
-      waitUntil = 0;
-      clearWait();
       return serializedFlush(() => tick({ force: true, wait: true }));
     },
     pause() { paused = true; },

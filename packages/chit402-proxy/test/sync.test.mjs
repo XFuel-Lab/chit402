@@ -525,3 +525,447 @@ test('flush waits for an interval upload already in flight', async () => {
     await closeServer(gateway.server);
   }
 });
+
+function sidecarCount(gateway) {
+  return gateway.seen.filter((entry) => String(entry.url || '').includes('/book/sidecar')).length;
+}
+
+async function waitForQueue(dataDir, count = 1) {
+  const started = Date.now();
+  while (readQueue(dataDir).length < count) {
+    if (Date.now() - started > 1500) assert.fail('queue row missing');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function heldIntervalTimers(intervalFns) {
+  return {
+    setTimeout,
+    clearTimeout,
+    setInterval(fn) {
+      intervalFns.push(fn);
+      return { unref() {} };
+    },
+    clearInterval() {},
+  };
+}
+
+function reply429(res) {
+  res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
+  res.end(JSON.stringify({ error: 'rate_limited' }));
+}
+
+test('429 Retry-After window request counts for flush and forceFlush', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+
+  async function with429Proxy(handler, fn) {
+    const gateway = await startGateway(handler);
+    const dataDir = tmpDir();
+    const intervalFns = [];
+    let boot;
+    try {
+      boot = await bootProxy({
+        upstream: `${upstream.origin}/v1`,
+        gateway: gateway.origin,
+        dataDir,
+        options: {
+          flushMs: 40,
+          uploadTimeoutMs: 2000,
+          timers: heldIntervalTimers(intervalFns),
+        },
+      });
+      await fn({ boot, gateway, dataDir, intervalFns });
+    } finally {
+      if (boot) await boot.proxy.close();
+      await closeServer(gateway.server);
+    }
+  }
+
+  try {
+    await with429Proxy((req, res) => reply429(res), async ({ boot, gateway, dataDir }) => {
+      await postChat(boot.port);
+      await waitForQueue(dataDir);
+      await boot.proxy.sync.forceFlush();
+      assert.equal(sidecarCount(gateway), 1);
+      await boot.proxy.sync.flush();
+      assert.equal(sidecarCount(gateway), 1);
+    });
+
+    await with429Proxy((req, res) => reply429(res), async ({ boot, gateway, dataDir }) => {
+      await postChat(boot.port);
+      await waitForQueue(dataDir);
+      await boot.proxy.sync.forceFlush();
+      assert.equal(sidecarCount(gateway), 1);
+      await boot.proxy.sync.forceFlush();
+      assert.equal(sidecarCount(gateway), 2);
+    });
+
+    {
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      await with429Proxy(async (req, res) => {
+        await held;
+        reply429(res);
+      }, async ({ boot, gateway, dataDir, intervalFns }) => {
+        await postChat(boot.port);
+        await waitForQueue(dataDir);
+        intervalFns[0]();
+        await waitFor(() => sidecarCount(gateway) === 1 || null);
+        const flushing = boot.proxy.sync.flush();
+        release();
+        await flushing;
+        assert.equal(sidecarCount(gateway), 1);
+        assert.equal(boot.proxy.sync._state().inFlight, false);
+      });
+    }
+
+    {
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      await with429Proxy(async (req, res) => {
+        await held;
+        reply429(res);
+      }, async ({ boot, gateway, dataDir, intervalFns }) => {
+        await postChat(boot.port);
+        await waitForQueue(dataDir);
+        intervalFns[0]();
+        await waitFor(() => sidecarCount(gateway) === 1 || null);
+        const flushing = boot.proxy.sync.forceFlush();
+        release();
+        await flushing;
+        assert.equal(sidecarCount(gateway), 1);
+        assert.equal(boot.proxy.sync._state().inFlight, false);
+      });
+    }
+
+    await with429Proxy((req, res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+    }, async ({ boot, gateway, dataDir }) => {
+      await postChat(boot.port);
+      await waitForQueue(dataDir);
+      await boot.proxy.sync.forceFlush();
+      assert.equal(boot.proxy.sync.paused, true);
+      assert.equal(sidecarCount(gateway), 1);
+      await boot.proxy.sync.flush();
+      await boot.proxy.sync.forceFlush();
+      assert.equal(sidecarCount(gateway), 1);
+    });
+
+    await with429Proxy((req, res, entry) => defaultGatewayHandler(req, res, entry), async ({ boot, gateway, dataDir }) => {
+      await postChat(boot.port);
+      await waitForQueue(dataDir);
+      boot.proxy.sync.pause();
+      await boot.proxy.sync.flush();
+      await boot.proxy.sync.forceFlush();
+      assert.equal(sidecarCount(gateway), 0);
+      assert.equal(readQueue(dataDir).length, 1);
+    });
+  } finally {
+    await closeServer(upstream.server);
+  }
+});
+
+test('interval tick returns while an upload is in flight', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let sawUpload;
+  const uploadStarted = new Promise((resolve) => { sawUpload = resolve; });
+  const gateway = await startGateway(async (req, res, entry) => {
+    sawUpload();
+    await held;
+    defaultGatewayHandler(req, res, entry);
+  });
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    await postChat(boot.port);
+    await waitForQueue(dataDir);
+    intervalFns[0]();
+    await uploadStarted;
+    await postChat(boot.port);
+    await waitForQueue(dataDir, 2);
+    intervalFns[0]();
+    assert.equal(sidecarCount(gateway), 1);
+    release();
+    await waitFor(() => readArchive(dataDir)[0] || null);
+    assert.equal(sidecarCount(gateway), 1);
+    assert.equal(readQueue(dataDir).length, 1);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('concurrent flushes upload one batch in order', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let sawUpload;
+  const uploadStarted = new Promise((resolve) => { sawUpload = resolve; });
+  const gateway = await startGateway(async (req, res, entry) => {
+    sawUpload();
+    await held;
+    defaultGatewayHandler(req, res, entry);
+  });
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    await postChat(boot.port);
+    await waitForQueue(dataDir);
+    let firstSettled = false;
+    let secondSettled = false;
+    const first = boot.proxy.flush().then(() => { firstSettled = true; });
+    await uploadStarted;
+    const second = boot.proxy.flush().then(() => { secondSettled = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sidecarCount(gateway), 1);
+    assert.equal(firstSettled, false);
+    assert.equal(secondSettled, false);
+    release();
+    await first;
+    await second;
+    assert.equal(firstSettled, true);
+    assert.equal(secondSettled, true);
+    assert.equal(sidecarCount(gateway), 1);
+    assert.equal(readQueue(dataDir).length, 0);
+    assert.equal(boot.proxy.sync._state().inFlight, false);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('flush keeps waiting when the finished upload starts the next batch', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  let releaseFirst;
+  const heldFirst = new Promise((resolve) => { releaseFirst = resolve; });
+  let releaseSecond;
+  const heldSecond = new Promise((resolve) => { releaseSecond = resolve; });
+  let uploads = 0;
+  const gateway = await startGateway(async (req, res, entry) => {
+    uploads += 1;
+    if (uploads === 1) await heldFirst;
+    else await heldSecond;
+    defaultGatewayHandler(req, res, entry);
+  });
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    for (let i = 0; i < 200; i += 1) await postChat(boot.port);
+    const queuedAt = Date.now();
+    while (readQueue(dataDir).length < 200) {
+      if (Date.now() - queuedAt > 8000) assert.fail('queue row missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    let settled = false;
+    const flushing = boot.proxy.flush().then(() => { settled = true; });
+    const firstAt = Date.now();
+    while (uploads < 1) {
+      if (Date.now() - firstAt > 1500) assert.fail('first batch missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    releaseFirst();
+    const secondAt = Date.now();
+    while (uploads < 2) {
+      if (Date.now() - secondAt > 1500) assert.fail('second batch missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const overlapAt = Date.now();
+    while (uploads === 2 && Date.now() - overlapAt < 50) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(uploads, 2);
+    assert.equal(settled, false);
+    assert.equal(boot.proxy.sync._state().inFlight, true);
+    releaseSecond();
+    await flushing;
+    assert.equal(settled, true);
+    assert.equal(boot.proxy.sync._state().inFlight, false);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('concurrent forceFlush calls stay ordered across a 429', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const gateway = await startGateway(async (req, res) => {
+    await held;
+    reply429(res);
+  });
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    await postChat(boot.port);
+    await waitForQueue(dataDir);
+    const first = boot.proxy.sync.forceFlush();
+    await waitFor(() => sidecarCount(gateway) === 1 || null);
+    const second = boot.proxy.sync.forceFlush();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sidecarCount(gateway), 1);
+    release();
+    await first;
+    await second;
+    assert.equal(sidecarCount(gateway), 2);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('flush error reaches the caller and the next flush still runs', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    await postChat(boot.port);
+    await waitForQueue(dataDir);
+    const original = boot.proxy.store.matching.bind(boot.proxy.store);
+    boot.proxy.store.matching = () => {
+      throw new Error('flush_boom');
+    };
+    await assert.rejects(() => boot.proxy.flush(), /flush_boom/);
+    boot.proxy.store.matching = original;
+    try {
+      await boot.proxy.flush();
+    } catch (err) {
+      assert.fail(err && err.message ? err.message : 'next flush failed');
+    }
+    assert.equal(sidecarCount(gateway), 1);
+    assert.equal(readQueue(dataDir).length, 0);
+  } finally {
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+test('flush settles after an upload timeout', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(() => {});
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 120,
+        timers: heldIntervalTimers(intervalFns),
+      },
+    });
+    await postChat(boot.port);
+    await waitForQueue(dataDir);
+    intervalFns[0]();
+    await waitFor(() => sidecarCount(gateway) === 1 || null);
+    const started = Date.now();
+    const outcome = await Promise.race([
+      boot.proxy.flush().then(() => 'settled'),
+      delay(1000).then(() => 'hung'),
+    ]);
+    const elapsed = Date.now() - started;
+    assert.equal(outcome, 'settled');
+    assert.equal(elapsed < 1000, true);
+    assert.equal(boot.proxy.sync._state().inFlight, false);
+    assert.equal(readQueue(dataDir).length, 1);
+  } finally {
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
