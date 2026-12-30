@@ -1284,6 +1284,7 @@ select.input {
 .book-verified-badge { margin-right: 0.25rem; }
 .book-feed-card { margin-bottom: 1.25rem; }
 .book-spend-row { cursor: pointer; }
+.book-spend-cards { display: none; }
 .book-row-actions { display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; }
 .book-ghost-action {
   appearance: none;
@@ -1332,4 +1333,223 @@ select.input {
 .book-classic-specimen { margin-bottom: 1rem; }
 @media (max-width: 900px) {
   .book-agent-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 639px) {
+  .book-spend-feed-wrap {
+    overflow-x: hidden;
+    max-width: 100%;
+  }
+  .book-spend-feed {
+    display: none;
+  }
+  .book-spend-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    width: 100%;
+    max-width: 100%;
+  }
+  .book-spend-card {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .book-spend-card.is-refund {
+    border-color: rgba(245, 208, 138, 0.28);
+    background: rgba(245, 158, 11, 0.05);
+  }
+  .book-spend-card-toggle {
+    appearance: none;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.28rem;
+    width: 100%;
+    min-height: 44px;
+    margin: 0;
+    padding: 0.7rem 0.8rem 0.65rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .book-spend-card-toggle:focus {
+    outline: none;
+  }
+  .book-spend-card-toggle:focus-visible {
+    outline: 2px solid var(--accent-cyan);
+    outline-offset: -2px;
+  }
+  .book-spend-card-line1 {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+  .book-spend-card-agent {
+    min-width: 0;
+    flex: 1 1 auto;
+    font-weight: 600;
+    font-size: 0.95rem;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .book-spend-card-amount {
+    flex: 0 1 auto;
+    max-width: 46%;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.92rem;
+    font-weight: 600;
+    line-height: 1.25;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .book-spend-card-what {
+    display: block;
+    min-width: 0;
+    color: var(--text-secondary);
+    font-size: 0.84rem;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .book-spend-card-line3 {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+    min-height: 22px;
+    overflow: hidden;
+  }
+  .book-spend-card-line3 .badge {
+    flex-shrink: 0;
+    padding: 0.18rem 0.55rem;
+    font-size: 0.7rem;
+  }
+  .book-spend-card-when {
+    min-width: 0;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .book-spend-card-line3 .book-rail-chip {
+    flex-shrink: 0;
+  }
+  .book-spend-card-sample {
+    flex-shrink: 0;
+    color: var(--text-muted);
+    font-size: 0.68rem;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .book-spend-card-chevron {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 0.85rem;
+    height: 0.85rem;
+    margin-left: auto;
+  }
+  .book-spend-card-chevron::before {
+    content: '';
+    width: 0.42rem;
+    height: 0.42rem;
+    border-right: 1.5px solid var(--text-secondary);
+    border-bottom: 1.5px solid var(--text-secondary);
+    transform: rotate(45deg);
+    transition: transform 0.2s ease;
+  }
+  .book-spend-card.is-open .book-spend-card-chevron::before {
+    transform: rotate(225deg);
+  }
+  .book-spend-card-panel {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 0.22s ease;
+  }
+  .book-spend-card.is-open .book-spend-card-panel {
+    grid-template-rows: 1fr;
+  }
+  .book-spend-card-panel-inner {
+    overflow: hidden;
+    min-width: 0;
+    padding: 0 0.8rem;
+  }
+  .book-spend-card.is-open .book-spend-card-panel-inner {
+    padding-bottom: 0.8rem;
+  }
+  .book-spend-card-full-what {
+    margin: 0.15rem 0 0;
+    color: var(--text-primary);
+    font-size: 0.88rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .book-spend-card .book-seller-line,
+  .book-spend-card .book-seller-main,
+  .book-spend-card .book-refund-chip {
+    max-width: 100%;
+    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.15rem;
+  }
+  .book-spend-card .book-seller-value,
+  .book-spend-card .book-seller-refund,
+  .book-spend-card .book-seller-cap,
+  .book-spend-card .book-seller-double {
+    overflow-wrap: anywhere;
+  }
+  .book-spend-card-actions {
+    margin-top: 0.35rem;
+    gap: 0.15rem;
+  }
+  .book-spend-card-actions .book-ghost-action,
+  .book-spend-card .book-refund-chip .book-ghost-action,
+  .book-spend-card .book-seller-line .book-ghost-action {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0.45rem 0.55rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .book-spend-card .book-refund-chip .book-ghost-action {
+    justify-content: flex-start;
+    padding-left: 0;
+    min-width: 0;
+  }
+  .book-spend-card-actions .book-ghost-action {
+    min-width: 4.75rem;
+  }
+  .book-spend-card-actions .book-ghost-action:focus-visible,
+  .book-spend-card .book-refund-chip .book-ghost-action:focus-visible,
+  .book-spend-card .book-seller-line .book-ghost-action:focus-visible {
+    outline: 2px solid var(--accent-cyan);
+    outline-offset: 2px;
+  }
+}
+
+@media (max-width: 639px) and (prefers-reduced-motion: reduce) {
+  .book-spend-card-chevron::before,
+  .book-spend-card-panel {
+    transition: none;
+  }
 }

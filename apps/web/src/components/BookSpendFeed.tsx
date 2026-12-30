@@ -13,6 +13,17 @@ import { linkedRefundInfo, PACK_UNAVAILABLE } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
+import {
+  nextSpendCardExpandedId,
+  spendCardAgentName,
+  spendCardAmountText,
+  spendCardIsExpanded,
+  spendCardIsSample,
+  spendCardPanelId,
+  spendCardToggleLabel,
+  spendCardWhatBought,
+  spendCardWhen,
+} from '../lib/bookSpendCards.mjs';
 import BookSellerLine from './BookSellerLine';
 
 function CompactCopy({ url }: { url: string }) {
@@ -63,6 +74,7 @@ export default function BookSpendFeed({
 }) {
   const [packBusyId, setPackBusyId] = useState<string | null>(null);
   const [packMessage, setPackMessage] = useState<string | null>(null);
+  const [expandedCardId, setExpandedCardId] = useState<string | null>(null);
   const actionGen = useRef(0);
   const flaggedIds = useMemo(() => doubleChargeIds(rows), [rows]);
 
@@ -70,6 +82,7 @@ export default function BookSpendFeed({
     actionGen.current += 1;
     setPackBusyId(null);
     setPackMessage(null);
+    setExpandedCardId(null);
   }, [rows]);
 
   async function handleDownloadPack(row: TreasuryRow) {
@@ -104,7 +117,7 @@ export default function BookSpendFeed({
     return <p className="book-empty-teach">No spend in this period. Widen the window to see earlier calls.</p>;
   }
   return (
-    <div className="book-table-wrap">
+    <div className="book-table-wrap book-spend-feed-wrap">
       {packMessage ? <p className="book-empty-teach" role="status">{packMessage}</p> : null}
       <table className="book-table book-spend-feed">
         <thead>
@@ -232,6 +245,140 @@ export default function BookSpendFeed({
           })}
         </tbody>
       </table>
+      <div className="book-spend-cards" role="list">
+        {rows.map((row) => {
+          const status = spendStatusLabel(row);
+          const verified = status === 'Verified';
+          const hideAmount = rowHidesAmount(row);
+          const hideReceipt = rowHidesReceipt(row);
+          const refund = linkedRefundInfo(row, rows);
+          const expanded = spendCardIsExpanded(expandedCardId, row.task_id);
+          const panelId = spendCardPanelId(row.task_id);
+          const sample = spendCardIsSample(row, canVerify);
+          const amountText = spendCardAmountText(row, hideAmount, formatSpendUsd);
+          return (
+            <article
+              key={`card-${row.task_id}`}
+              className={`book-spend-card${expanded ? ' is-open' : ''}${refund.kind === 'refund' ? ' is-refund' : ''}`}
+              role="listitem"
+            >
+              <button
+                type="button"
+                className="book-spend-card-toggle"
+                aria-expanded={expanded}
+                aria-controls={panelId}
+                aria-label={spendCardToggleLabel(row, expanded)}
+                onClick={() => setExpandedCardId((current) => nextSpendCardExpandedId(current, row.task_id))}
+              >
+                <span className="book-spend-card-line1">
+                  <span className="book-spend-card-agent">{spendCardAgentName(row)}</span>
+                  <span className="book-spend-card-amount">{amountText}</span>
+                </span>
+                <span className="book-spend-card-what">{spendCardWhatBought(row)}</span>
+                <span className="book-spend-card-line3">
+                  <span className={`badge ${verified ? 'badge-green' : 'badge-orange'}`}>{status}</span>
+                  <span className="book-spend-card-when">{spendCardWhen(row.collected_at)}</span>
+                  <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>
+                  {sample ? <span className="book-spend-card-sample">Sample</span> : null}
+                  <span className="book-spend-card-chevron" aria-hidden="true" />
+                </span>
+              </button>
+              <div
+                id={panelId}
+                className="book-spend-card-panel"
+                aria-hidden={!expanded}
+                inert={!expanded}
+              >
+                <div className="book-spend-card-panel-inner">
+                  <p className="book-spend-card-full-what">{row.what_bought || 'Paid call'}</p>
+                  <BookSellerLine
+                    row={row}
+                    caps={caps}
+                    showCap
+                    compact
+                    doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
+                  />
+                  {refund.kind !== 'none' ? (
+                    <div className="book-refund-chip">
+                      <span>{refund.label}</span>
+                      {refund.kind === 'charge' && refund.refundId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.refundId as string);
+                          }}
+                        >
+                          Open refund
+                        </button>
+                      ) : null}
+                      {refund.kind === 'refund' && refund.originalId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.originalId as string);
+                          }}
+                        >
+                          Open original charge
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div className="book-row-actions book-spend-card-actions">
+                    {hideReceipt ? (
+                      <span className="book-muted">No receipt</span>
+                    ) : (!canVerify || canVerify(row.task_id)) ? (
+                      <a
+                        className="book-ghost-action"
+                        href={verifyHref(row.task_id)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        Verify
+                      </a>
+                    ) : (
+                      <span className="book-muted">Sample row</span>
+                    )}
+                    {!hideReceipt ? <CompactCopy url={shareHref(row.task_id)} /> : null}
+                    <button
+                      type="button"
+                      className="book-ghost-action"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onOpen(row);
+                      }}
+                    >
+                      Details
+                    </button>
+                    {bookReviewSurface({
+                      enabled: bookReviewControlsEnabled(),
+                      sampleOnly,
+                      live,
+                      hideReceipt,
+                    }).showDisputePack && agentId > 0 && session ? (
+                      <button
+                        type="button"
+                        className="book-ghost-action"
+                        disabled={Boolean(packBusyId)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleDownloadPack(row);
+                        }}
+                      >
+                        {packBusyId === row.task_id ? 'Preparing' : 'Download Dispute Pack'}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
     </div>
   );
 }

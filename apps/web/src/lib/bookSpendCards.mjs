@@ -1,0 +1,79 @@
+/**
+ * Compact /book spend cards below 640px. Desktop table markup stays separate.
+ * Expand state is one open row at a time. No data or copy changes.
+ */
+
+export const SPEND_CARD_MOBILE_MAX_PX = 639;
+export const SPEND_CARD_DESKTOP_MIN_PX = 640;
+export const SPEND_CARD_TAP_MIN_PX = 44;
+
+export function isSpendCardMobileWidth(width) {
+  const n = Number(width);
+  return Number.isFinite(n) && n > 0 && n < SPEND_CARD_DESKTOP_MIN_PX;
+}
+
+export function nextSpendCardExpandedId(currentId, taskId) {
+  const next = taskId == null ? '' : String(taskId);
+  if (!next) return currentId == null || currentId === '' ? null : String(currentId);
+  const current = currentId == null || currentId === '' ? null : String(currentId);
+  return current === next ? null : next;
+}
+
+export function spendCardIsExpanded(expandedId, taskId) {
+  if (expandedId == null || expandedId === '' || taskId == null || taskId === '') return false;
+  return String(expandedId) === String(taskId);
+}
+
+export function spendCardAgentName(row) {
+  const name = row && (row.agent_name || row.agent_id);
+  const text = name == null ? '' : String(name).trim();
+  return text || 'Agent';
+}
+
+export function spendCardWhatBought(row) {
+  const text = row && row.what_bought != null ? String(row.what_bought).trim() : '';
+  return text || 'Paid call';
+}
+
+export function spendCardAmountText(row, hideAmount, formatAmount) {
+  if (hideAmount) return 'Hidden';
+  const amount = row && row.payment ? row.payment.amount : null;
+  if (amount) {
+    return typeof formatAmount === 'function' ? formatAmount(String(amount)) : String(amount);
+  }
+  return 'Amount unavailable';
+}
+
+export function spendCardIsSample(row, canVerify) {
+  if (!row || !row.task_id) return false;
+  if (typeof canVerify !== 'function') return false;
+  return canVerify(row.task_id) !== true;
+}
+
+export function spendCardPanelId(taskId) {
+  const raw = taskId == null ? 'row' : String(taskId);
+  const safe = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'row';
+  return `book-spend-card-panel-${safe}`;
+}
+
+export function spendCardToggleLabel(row, expanded) {
+  const agent = spendCardAgentName(row);
+  const what = spendCardWhatBought(row);
+  const action = expanded ? 'Collapse' : 'Expand';
+  return `${action} spend details for ${agent}: ${what}`;
+}
+
+export function spendCardWhen(iso, now = Date.now()) {
+  if (!iso) return 'Unknown time';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return String(iso);
+  const delta = Math.max(0, now - ts);
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (delta < minute) return 'Just now';
+  if (delta < hour) return `${Math.floor(delta / minute)}m ago`;
+  if (delta < day) return `${Math.floor(delta / hour)}h ago`;
+  if (delta < 7 * day) return `${Math.floor(delta / day)}d ago`;
+  return new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric' });
+}
