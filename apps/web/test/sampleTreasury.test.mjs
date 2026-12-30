@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import {
   LIVE_RECEIPT_LEAF_HASH,
   LIVE_RECEIPT_TASK_ID,
+  SHIPPED_SAMPLE_LIVE_ROW,
+  SHIPPED_SAMPLE_ROWS,
   SAMPLE_AGENTS,
   SAMPLE_PACK_NOTE,
   SAMPLE_ROOT_CAP_ATOMIC,
@@ -108,6 +110,16 @@ test('the live receipt sample row matches the public receipt facts', () => {
   assert.equal(rows.filter((row) => row.task_id !== LIVE_RECEIPT_TASK_ID).every((row) => String(row.task_id).startsWith('chit-sample-')), true);
   assert.equal(sampleReceiptUrl(LIVE_RECEIPT_TASK_ID, 'https://api.chit402.com'), `https://api.chit402.com/receipt/${LIVE_RECEIPT_TASK_ID}`);
   assert.equal(sampleReceiptUrl('chit-sample-solana-rpc-quote', 'https://api.chit402.com'), '');
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.taskId, LIVE_RECEIPT_TASK_ID);
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.seller, live.payee);
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.amountAtomic, live.payment.amount);
+  const shipped = rows.filter((row) => row.task_id !== LIVE_RECEIPT_TASK_ID);
+  assert.equal(SHIPPED_SAMPLE_ROWS.length, shipped.length);
+  for (const item of SHIPPED_SAMPLE_ROWS) {
+    const row = shipped.find((entry) => entry.task_id === item.taskId);
+    assert.equal(row?.payee, item.seller);
+    assert.equal(String(row?.payment.amount), item.amountAtomic);
+  }
 });
 
 test('sample treasury period filters change the visible rows', () => {

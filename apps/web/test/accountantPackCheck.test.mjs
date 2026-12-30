@@ -7,6 +7,7 @@ import {
   COMPLETENESS_NOTE,
   SAMPLE_PACK_NOTE,
   SAMPLE_ROWS_NOTE,
+  SAMPLE_CLAIM_NOTE,
   EXCLUDED_ROW_NOTE,
   STATUS_CHECKED,
   STATUS_MISMATCH,
@@ -40,7 +41,7 @@ import {
   buildZipStore,
   readZipEntries,
 } from '../src/lib/accountantPack.mjs';
-import { sampleAccountantBook, sampleReceiptUrl, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
+import { sampleAccountantBook, sampleReceiptUrl, sampleTreasuryEntries, filterEntriesByPeriod, SHIPPED_SAMPLE_ROWS, SHIPPED_SAMPLE_LIVE_ROW } from '../src/lib/sampleTreasury.mjs';
 import { readFileSync } from 'node:fs';
 
 const LIVE_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
@@ -226,7 +227,9 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
   assert.equal(sample.rows.some((row) => row.amount === '$4.20 USDC'), true);
   assert.equal(sample.rows.some((row) => row.amount === '$0.002 USDC'), true);
   assert.equal(sample.rows.some((row) => row.amount === '$12.50 USD'), true);
-  assert.match(sample.coverage, /card rows have no onchain receipt/);
+  assert.equal(sample.coverage, '');
+  assert.equal(sample.sampleClaim, '');
+  assert.equal(sample.rows.filter((row) => row.status === STATUS_SAMPLE).length, 9);
   assert.equal(sample.completeness, COMPLETENESS_NOTE);
   assert.equal(sample.completeness.includes('\u2014'), false);
   assert.equal(formatPackAmount('4200000', 'USDC'), '$4.20 USDC');
@@ -355,6 +358,7 @@ test('a USD weekly row stays in the USD total when that row checks out', async (
   assert.equal(result.rows[0].status, STATUS_NO_RECEIPT);
   assert.equal(result.rows[0].amount, '$2.50 USD');
   assert.equal(result.rows[0].asset, 'USD');
+  assert.equal(result.coverage, '1 card row has no onchain receipt.');
   assert.equal(result.totals.spend.USD, '0');
   assert.equal(result.totals.spend.USDC, '0');
   const view = packCheckView({
@@ -774,9 +778,11 @@ test('sample rows never fetch, the full receipt id is used, and the chit- prefix
     },
   );
   assert.equal(bareFetches, 0);
-  assert.equal(bareSample.rows[0].status, STATUS_SAMPLE);
-  assert.equal(bareSample.rows[0].note, '');
-  assert.equal(bareSample.summary, '1 sample row not checked');
+  assert.equal(bareSample.rows[0].status, STATUS_NO_RECEIPT);
+  assert.equal(bareSample.rows[0].status, 'Unknown');
+  assert.equal(bareSample.rows[0].note, 'No public receipt.');
+  assert.equal(bareSample.summary, '1 unknown');
+  assert.equal(bareSample.sampleClaim, '');
   assert.equal(bareSample.totals.spend.USDC, '0');
 
   const weeklyUrls = [];
@@ -956,4 +962,149 @@ test('/check drops Google Fonts, sets no-referrer, and keeps pack copy free of e
       );
     }
   }
+});
+
+function sampleManifest(files, sample) {
+  const manifest = JSON.parse(files['manifest.json']);
+  manifest.sample = sample;
+  return JSON.stringify(manifest);
+}
+
+test('a sample flag alone does not hide unchecked rows, and only exact shipped sample rows stay unchecked', async () => {
+  const now = Date.parse('2026-12-27T12:00:00.000Z');
+  const week = filterEntriesByPeriod(sampleTreasuryEntries(now), '7d', now);
+  const weekBook = sampleAccountantBook(week, now);
+  const weekZip = buildAccountantPack(weekBook, {
+    apiHost: 'https://api.chit402.com',
+    receiptUrlFor: (id) => sampleReceiptUrl(id, 'https://api.chit402.com'),
+  });
+  const weekCheck = await checkPackFiles(
+    [{ name: 'sample.zip', bytes: weekZip }],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(weekCheck.rows.length, 8);
+  assert.equal(weekCheck.rows.filter((row) => row.status === STATUS_SAMPLE).length, 7);
+  assert.equal(weekCheck.summary, '1 amount only · 7 sample rows not checked');
+  assert.equal(weekCheck.sampleClaim, '');
+  assert.equal(weekCheck.coverage, '');
+  assert.equal(packCheckView(weekCheck).spend, '$0.002 USDC');
+
+  const shipped = sampleTreasuryEntries(now).filter((row) => row.task_id !== SHIPPED_SAMPLE_LIVE_ROW.taskId);
+  assert.equal(SHIPPED_SAMPLE_ROWS.length, shipped.length);
+  for (const item of SHIPPED_SAMPLE_ROWS) {
+    const row = shipped.find((entry) => entry.task_id === item.taskId);
+    assert.equal(row?.payee, item.seller);
+    assert.equal(row?.payment.amount, item.amountAtomic);
+  }
+
+  const real = packFiles({
+    entries: [
+      liveRow(),
+      liveRow({
+        task_id: 'chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        payee: 'Other shop',
+        payment: { rail: 'base', amount: '5000', ref: 'base:2' },
+        row_hash: '',
+      }),
+    ],
+  });
+  for (const flag of [true, 1, 'true']) {
+    const spoof = await checkPackFiles(
+      [
+        { name: 'xero.csv', text: real['xero.csv'] },
+        { name: 'weekly-spend.csv', text: real['weekly-spend.csv'] },
+        { name: 'manifest.json', text: sampleManifest(real, flag) },
+      ],
+      { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+    );
+    const bare = spoof.rows.find((row) => row.payee === 'Other shop');
+    assert.equal(spoof.sample, flag === true);
+    assert.equal(bare?.status, STATUS_NO_RECEIPT);
+    assert.equal(bare?.status, 'Unknown');
+    assert.equal(bare?.note, 'No public receipt.');
+    assert.equal(spoof.rows.some((row) => row.status === STATUS_SAMPLE), false);
+    if (flag === true) assert.equal(spoof.sampleClaim, SAMPLE_CLAIM_NOTE);
+    else assert.equal(spoof.sampleClaim, '');
+  }
+
+  const noRef = await checkPackFiles(
+    [
+      {
+        name: 'weekly-spend.csv',
+        text: 'time,trust,payee,call,amount,rail,receipt_url\n2026-12-17T12:00:00.000Z,Checked,Other shop,seat,5000,base,\n',
+      },
+      { name: 'manifest.json', text: sampleManifest(real, true) },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(noRef.rows[0].status, 'Unknown');
+  assert.equal(noRef.rows[0].status === STATUS_SAMPLE, false);
+  assert.equal(noRef.sampleClaim, SAMPLE_CLAIM_NOTE);
+
+  const { files } = sampleFiles();
+  const wrongSeller = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'].replace('Research API', 'Other API') },
+      { name: 'weekly-spend.csv', text: files['weekly-spend.csv'].replace('Research API', 'Other API') },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const renamed = wrongSeller.rows.find((row) => row.payee === 'Other API');
+  assert.equal(renamed?.status, STATUS_NO_RECEIPT);
+  assert.equal(renamed?.status === STATUS_SAMPLE, false);
+  assert.equal(wrongSeller.sampleClaim, SAMPLE_CLAIM_NOTE);
+
+  const wrongAmount = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'].replace('-4.2,Research API', '-4.3,Research API') },
+      { name: 'weekly-spend.csv', text: files['weekly-spend.csv'].replace(',Research API,llama,4200000,', ',Research API,llama,4300000,') },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const resized = wrongAmount.rows.find((row) => row.payee === 'Research API');
+  assert.equal(resized?.amount, '$4.30 USDC');
+  assert.equal(resized?.status, STATUS_NO_RECEIPT);
+  assert.equal(resized?.status === STATUS_SAMPLE, false);
+
+  const failed = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: real['xero.csv'] },
+      { name: 'manifest.json', text: sampleManifest(real, true) },
+    ],
+    {
+      fetchImpl: receiptFetch(PUBLIC_RECEIPT),
+      verifyImpl: async () => ({ ok: false, verdict: 'INVALID' }),
+    },
+  );
+  const live = failed.rows.find((row) => row.amount === '$0.002 USDC');
+  assert.equal(live?.status, STATUS_MISMATCH);
+  assert.equal(live?.note, "The signature or proof doesn't verify.");
+  assert.equal(live?.status === STATUS_SAMPLE, false);
+
+  const unread = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: real['xero.csv'].replace(/chit:3155b7d8:[0-9a-f]{16}/, 'chit:3155b7d8:notaleaf') },
+      { name: 'manifest.json', text: sampleManifest(real, true) },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(unread.rows[0].status, 'Unknown');
+  assert.equal(unread.rows[0].note, 'Reference not readable.');
+  assert.equal(unread.rows[0].status === STATUS_SAMPLE, false);
+
+  const twoCards = await checkPackFiles(
+    [{
+      name: 'weekly-spend.csv',
+      text: [
+        'time,trust,payee,call,amount,rail,receipt_url',
+        '2026-12-17T12:00:00.000Z,Checked,Card shop,seat,2500000,stripe,',
+        '2026-12-17T13:00:00.000Z,Checked,Icon shop,seat,6400000,stripe,',
+        '',
+      ].join('\n'),
+    }],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(twoCards.coverage, '2 card rows have no onchain receipt.');
 });

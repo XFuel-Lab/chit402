@@ -9,11 +9,13 @@ import {
   readZipEntries,
 } from './accountantPack.mjs';
 import { receiptSeller, verifyPublicPackReceipt } from './packReceiptVerify.mjs';
+import { SHIPPED_SAMPLE_LIVE_ROW, SHIPPED_SAMPLE_ROWS } from './sampleTreasury.mjs';
 
 export const PACK_CHECK_FILES = ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json'];
 export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';
 export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';
 export const SAMPLE_ROWS_NOTE = "Sample rows aren't checked.";
+export const SAMPLE_CLAIM_NOTE = "This file says it's a sample pack.";
 export const STATUS_CHECKED = 'Verified';
 export const STATUS_VERIFIED_AMOUNT = 'Receipt verified, amount matches';
 export const STATUS_MISMATCH = 'Mismatch';
@@ -405,8 +407,38 @@ function rowWasChecked(status) {
   return status === STATUS_CHECKED || status === STATUS_VERIFIED_AMOUNT;
 }
 
+function rowSampleId(row, parsed) {
+  if (parsed?.shortId) return String(parsed.shortId);
+  const receiptId = String(row?.receiptId || '').trim();
+  if (!receiptId) return '';
+  const uuid = receiptId.match(/(?:chit|xfuel)-([0-9a-f]{8})/i);
+  if (uuid) return uuid[1].toLowerCase();
+  return receiptId.replace(/^chit-/i, '');
+}
+
+function shippedRowMatch(list, row, parsed) {
+  const id = rowSampleId(row, parsed);
+  const seller = String(row?.payee || '');
+  const amount = String(row?.amountAtomic || '');
+  if (id) {
+    return list.find((item) => item.id === id && item.seller === seller && item.amountAtomic === amount) || null;
+  }
+  const hits = list.filter((item) => item.seller === seller && item.amountAtomic === amount);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+export function shippedSampleRow(row) {
+  const parsed = row?.parsedRef || parsePackRef(row?.ref);
+  return shippedRowMatch(SHIPPED_SAMPLE_ROWS, row, parsed);
+}
+
+function shippedPackRow(row) {
+  const parsed = row?.parsedRef || parsePackRef(row?.ref);
+  return !!(shippedSampleRow(row) || shippedRowMatch([SHIPPED_SAMPLE_LIVE_ROW], row, parsed));
+}
+
 function sampleRowSkipped(sample, row, parsed) {
-  return sample === true && (!parsed || parsed.missingHash || row?.card || isCardRail(row?.rail));
+  return sample === true && !!shippedSampleRow({ ...row, parsedRef: parsed }) && (!parsed || parsed.missingHash || row?.card || isCardRail(row?.rail));
 }
 
 export function checkedTotals(rows) {
@@ -753,6 +785,9 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
   if (!parsed && row?.ref && !packRefReadable(row.ref)) {
     return { status: STATUS_UNKNOWN, note: 'Reference not readable.' };
   }
+  if (fetchResult?.kind === 'ok' && receiptBodyReadable(fetchResult.receipt) && fetchResult.verified === false) {
+    return { status: STATUS_MISMATCH, note: VERIFY_FAIL_NOTE };
+  }
   if (sampleRowSkipped(sample, row, parsed)) {
     return { status: STATUS_SAMPLE, note: '' };
   }
@@ -839,6 +874,8 @@ export function packCoverageNote(files, rows) {
   if (shown !== weekly.rows.length) {
     return `${shown} of ${weekly.rows.length} weekly-spend.csv rows are listed.`;
   }
+  const cardRows = (Array.isArray(rows) ? rows : []).filter((row) => row?.card || isCardRail(row?.rail));
+  if (cardRows.length && cardRows.every((row) => row.status === STATUS_SAMPLE)) return '';
   if (cardCount === 1) return '1 card row has no onchain receipt.';
   if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;
   return '';
@@ -947,6 +984,7 @@ export async function checkPackFiles(files, opts = {}) {
     totals,
     sample,
     sampleNote: ordered.some((row) => row.status === STATUS_SAMPLE) ? SAMPLE_ROWS_NOTE : '',
+    sampleClaim: sample && ordered.some((row) => !shippedPackRow(row)) ? SAMPLE_CLAIM_NOTE : '',
   };
 }
 
@@ -987,6 +1025,7 @@ export function packCheckView(result) {
     completeness: result?.completeness || COMPLETENESS_NOTE,
     coverage: result?.coverage || '',
     sampleNote: result?.sampleNote || '',
+    sampleClaim: result?.sampleClaim || '',
     excluded: result?.excluded || EXCLUDED_ROW_NOTE,
     reconciliation: result?.reconciliation?.notes || [],
     rows: Array.isArray(result?.rows) ? result.rows : [],
