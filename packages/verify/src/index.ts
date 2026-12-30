@@ -1307,28 +1307,31 @@ function claimShown(path: string, value: unknown): string | null {
 const SIDECAR_TOP_LEVEL = new Set(['usage', 'reported', 'evidence', 'source', 'verification']);
 
 /**
- * Payload version 5 published `output.kind` and left the signed `output.hash`
- * off the outer document. The exemption follows that signed version, not
- * fields missing from the outer copy. A later receipt that drops
- * `output.hash` is a mismatch, including when `payment` and `route` are
- * stripped with it.
+ * Whether a missing outer `output.hash` is allowed is decided only from the
+ * signed claims. The outer copy is not consulted.
+ *
+ * Exempt when the signed claims carry no `output.hash`, when the signed
+ * version is missing or at most 5, and when the signed version is 10.
+ * Version 10 issuance copies publish `output.kind` and leave the signed hash
+ * off the outer document. Versions 6 through 9 must carry the signed hash.
+ * Stripping `output.hash` from one of those receipts is a mismatch, including
+ * when `payment` and `route` are stripped with it.
  */
 function legacyOutputOmitsHash(
   path: string,
-  outer: Record<string, unknown>,
   signedValue: unknown,
   signedVersion: number | null,
 ): boolean {
   if (path !== 'output.hash') return false;
-  if (typeof signedValue !== 'string' || signedValue.length === 0) return false;
-  if (Object.prototype.hasOwnProperty.call(outer, 'hash')) return false;
-  if (!Object.prototype.hasOwnProperty.call(outer, 'kind')) return false;
-  return signedVersion !== null && signedVersion <= 5;
+  if (typeof signedValue !== 'string' || signedValue.length === 0) return true;
+  if (signedVersion === null || signedVersion <= 5) return true;
+  return signedVersion === 10;
 }
 
 function signedPayloadVersion(claims: Record<string, unknown>): number | null {
-  const version = Number(claims.payload_version);
-  return Number.isInteger(version) ? version : null;
+  if (claims.v === 11 && !Object.prototype.hasOwnProperty.call(claims, 'payload_version')) return 11;
+  const version = claims.payload_version;
+  return typeof version === 'number' && Number.isInteger(version) ? version : null;
 }
 
 function compareSignedNode(
@@ -1362,7 +1365,7 @@ function compareSignedNode(
       // signed nulls on the public copy.
       if (sidecar && prefix === '' && SIDECAR_TOP_LEVEL.has(key)) {
         mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
-      } else if (prefix !== '' && (sidecar || sv !== null) && !legacyOutputOmitsHash(path, outer, sv, signedVersion)) {
+      } else if (prefix !== '' && (sidecar || sv !== null) && !legacyOutputOmitsHash(path, sv, signedVersion)) {
         mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
       }
       continue;

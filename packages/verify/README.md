@@ -69,6 +69,9 @@ npx chit402-verify receipt.json --offline
 
 # Sidecar-reported receipt. could_not_check, exit 2, reason sidecar_reported. Not a payment.
 # Optional local digest check. Each file must be a regular file of at most 8 MiB.
+# A missing outer output.hash is decided from the signed claims only. Version 10
+# issuance copies may publish output.kind without that hash. Versions 6 through 9
+# must carry the signed hash.
 # A mismatch is exit 1. Nothing is fetched.
 npx chit402-verify sidecar.json --offline --request-file request.bin --request-salt <64 hex> --response-file response.bin --response-salt <64 hex>
 

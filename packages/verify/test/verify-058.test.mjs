@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, sign } from 'node:crypto';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,8 @@ import { tempDir } from './tmp-dirs.mjs';
 
 const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(pkgDir, 'dist', 'cli.js');
-const { verifyReceipt, diffOuterClaims, verdictFromVerification } = await import('../dist/index.js');
+const { verifyReceipt, diffOuterClaims, verdictFromVerification, legacyReceiptFingerprint } = await import('../dist/index.js');
+const { TEST_SNAPSHOT, parseLegacyAllowlistForTest } = await import('../dist/internal/test-seam.js');
 const { checkReceiptInput } = await import('../dist/check-input.js');
 const { sidecarDigestHex, signedClaimsAreSidecar, sidecarSaltBytes, checkSidecarDigests, SIDECAR_REQUEST_DOMAIN, SIDECAR_RESPONSE_DOMAIN } = await import('../dist/sidecar-receipt.js');
 const { verdictCopy } = await import('../dist/verdict.js');
@@ -596,6 +597,107 @@ test('stripping payment, route and output.hash from a modern receipt fails', asy
   assert.ok(result.claim_mismatches.some((row) => row.field === 'output.hash'));
 });
 
+test('a modern receipt with its outer output.hash stripped exits 1', async () => {
+  const house = JSON.parse(readFileSync(path.join(pkgDir, 'test/fixtures/public/chit-39af100b.json'), 'utf8'));
+  const tampered = clone(house);
+  delete tampered.output.hash;
+  const result = await verifyReceipt(tampered, { skipIssuerHistory: true, offline: true });
+  assert.equal(result.verdict.exit_code, 1);
+  assert.equal(result.verdict.reason, 'claim_mismatch');
+  assert.ok(result.claim_mismatches.some((row) => row.field === 'output.hash'));
+});
+
+test('a version 10 issuance copy may omit the signed output.hash', async () => {
+  const claims = {
+    task_id: 'chit-v10-redacted-output',
+    iss: 'chit402',
+    iat: 1797764820,
+    payload_version: 10,
+    output: { hash: '0x' + 'ab'.repeat(32) },
+    tree_head_hash: null,
+    tolerance: { base: 300, solana: 150 },
+    payment: {
+      rail: 'usdc',
+      ref: `base:0x${'11'.repeat(32)}`,
+      gross_amount: '2000',
+      settled_amount: '2000',
+    },
+    route: { model: 'example/model', provider: 'example-hub' },
+  };
+  const receipt = {
+    task_id: claims.task_id,
+    output: { kind: 'sha256_of_output' },
+    issuer_signature: {
+      alg: 'ES256',
+      kid: key.kid,
+      jws: signClaims(claims),
+      payload_version: 10,
+    },
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(receipt.output, 'hash'), false);
+  assert.deepEqual(diffOuterClaims(receipt, claims), []);
+  const result = await verifyReceipt(receipt, sidecarOpts);
+  assert.equal(result.issuer_signature.valid, true);
+  assert.equal(result.claim_mismatches.length, 0);
+  assert.notEqual(result.verdict.reason, 'claim_mismatch');
+  assert.notEqual(result.verdict.exit_code, 1);
+});
+
+test('an unversioned legacy receipt may omit the signed output.hash', async () => {
+  const claims = {
+    task_id: 'xfuel-unversioned-output',
+    iss: 'chit402',
+    iat: 1,
+    payment: {
+      rail: 'usdc',
+      ref: `base:0x${'11'.repeat(32)}`,
+      gross_amount: '2000',
+      net_amount: '1900',
+    },
+    output: { hash: '0x' + 'cd'.repeat(32) },
+    caller_binding: { payer_wallet: `0x${'11'.repeat(20)}` },
+  };
+  const receipt = {
+    task_id: claims.task_id,
+    payment: claims.payment,
+    output: { kind: 'committed' },
+    caller_binding: claims.caller_binding,
+    issuer_signature: {
+      alg: 'ES256',
+      kid: key.kid,
+      jws: signClaims(claims),
+      payload_version: 5,
+    },
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(claims, 'payload_version'), false);
+  assert.deepEqual(diffOuterClaims(receipt, claims), []);
+  const fp = legacyReceiptFingerprint(receipt);
+  const list = parseLegacyAllowlistForTest(JSON.stringify({
+    schema: 'chit402.legacy_allowlist.v1',
+    status: 'final',
+    note: '',
+    entries: [fp],
+  }), { unpinnedForTest: true });
+  const result = await verifyReceipt(receipt, {
+    ...sidecarOpts,
+    [TEST_SNAPSHOT]: { legacyAllowlist: list },
+  });
+  assert.equal(result.version_source, 'inferred');
+  assert.equal(result.claim_mismatches.length, 0);
+  assert.notEqual(result.verdict.reason, 'claim_mismatch');
+  assert.notEqual(result.errors?.[0], 'legacy_form_not_allowlisted');
+  assert.notEqual(result.verdict.exit_code, 1);
+});
+
+test('signed claims with no output.hash do not require one on the outer copy', () => {
+  const claims = {
+    payload_version: 9,
+    output: { hash: null },
+  };
+  const outer = { output: { kind: 'committed' } };
+  assert.deepEqual(diffOuterClaims(outer, claims), []);
+});
+
 test('sidecar salt and digest inputs fail closed', async () => {
   assert.equal(sidecarSaltBytes(REQUEST_SALT)?.length, 32);
   assert.equal(sidecarSaltBytes('11'.repeat(31)), null);
@@ -731,6 +833,20 @@ test('sidecar salt and digest inputs fail closed', async () => {
   ], { encoding: 'utf8' });
   assert.equal(oversized.status, 1);
   assert.equal(JSON.parse(oversized.stdout).reason, 'sidecar_digest_mismatch');
+
+  const sparse = path.join(dir, 'request.sparse');
+  const fd = openSync(sparse, 'w');
+  ftruncateSync(fd, 8 * 1024 * 1024 + 1);
+  closeSync(fd);
+  const sparseStat = statSync(sparse);
+  assert.equal(sparseStat.size, 8 * 1024 * 1024 + 1);
+  assert.equal(sparseStat.blocks * 512 < sparseStat.size, true);
+  const sparseRun = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', sparse, '--request-salt', REQUEST_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(sparseRun.status, 1);
+  assert.equal(JSON.parse(sparseRun.stdout).reason, 'sidecar_digest_mismatch');
 });
 
 test('a could_not_check receipt that is not a sidecar report still asks for a retry', async () => {
