@@ -61,16 +61,35 @@ function readJournal(file) {
   }
 }
 
+function corruptJournal() {
+  const err = new Error('sidecar journal is corrupt');
+  err.code = 'sidecar_corrupt';
+  return err;
+}
+
 function parseRecords(text) {
+  const raw = String(text || '');
+  if (!raw) return [];
+  const endsWithNewline = raw.endsWith('\n');
+  const lines = raw.split('\n');
   const records = [];
-  for (const line of String(text || '').split('\n')) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (!line.trim()) continue;
+    const tornTail = i === lines.length - 1 && !endsWithNewline;
+    let row;
     try {
-      const row = JSON.parse(line);
-      if (row && typeof row === 'object' && !Array.isArray(row)) records.push(row);
+      row = JSON.parse(line);
     } catch {
-      // A torn or corrupt line is skipped; the rest of the journal stays readable.
+      // Only an incomplete last line is a torn write. Any earlier bad line fails closed.
+      if (tornTail) continue;
+      throw corruptJournal();
     }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      if (tornTail) continue;
+      throw corruptJournal();
+    }
+    records.push(row);
   }
   return records;
 }
@@ -81,6 +100,26 @@ export function readSidecarRecords(agentId, opts = {}) {
   const file = sidecarRowsFile(agentId, opts);
   if (!file) return [];
   return parseRecords(readJournal(file));
+}
+
+function dropTornTail(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (!text || text.endsWith('\n')) return;
+  const cut = text.lastIndexOf('\n');
+  const kept = cut === -1 ? '' : text.slice(0, cut + 1);
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    fs.ftruncateSync(fd, Buffer.byteLength(kept, 'utf8'));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function fsyncDir(dir) {
@@ -115,12 +154,11 @@ export function appendSidecarRecords(agentId, records, opts = {}) {
   const dir = path.dirname(file);
   try {
     fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+    // Drop an incomplete last line before the append so it cannot become a corrupt middle line.
+    dropTornTail(file);
     const fd = fs.openSync(file, APPEND_FLAGS, FILE_MODE);
     try {
-      const text = readJournal(file);
-      // A torn last line has no newline. Without one here, this record would join it and be lost.
-      const lead = text && !text.endsWith('\n') ? '\n' : '';
-      const body = `${lead}${list.map((row) => JSON.stringify(row)).join('\n')}\n`;
+      const body = `${list.map((row) => JSON.stringify(row)).join('\n')}\n`;
       fs.writeSync(fd, body, null, 'utf8');
       fs.fsyncSync(fd);
     } finally {

@@ -419,7 +419,7 @@ test('A-T10 v13 issuance files are unchanged', () => {
     'services/gateway/test/v13-anchor-scheduler.test.mjs': '7f4ef85ef32832b6795c8e34520ededfc40e0a330bf8e11e61f6170f45488429',
     'services/gateway/src/v13-retire.js': '9b3e9411b15c7f391d03dee8e691ca47eec2525bfd459b1acc3a57520f5802d2',
     'services/gateway/test/v13-wiring.test.mjs': '6befe7a4d6d48adb448fb1f50661b67995571b0b4fafcfee8ad6fbdb7d05da72',
-    'services/gateway/src/receipt.js': '28ce1aabd3454f2c289d8a006788ace94670bf430af6400e849a82b5847a9aaa',
+    'services/gateway/src/receipt.js': '9e2f9b54cc51cdf1cf49cf3a0ea2b0844d41f1c5b001eae6d1b4799e7ab14f04',
   };
   const pinned = new Set(Object.keys(V13_CONTENT_PIN));
   for (const [rel, pin] of Object.entries(V13_CONTENT_PIN)) {

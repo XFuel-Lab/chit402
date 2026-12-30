@@ -79,9 +79,37 @@ export const LOG_REDACT = {
   censor: '[Redacted]',
 };
 
+const SIDECAR_KEY_HEADER = 'x-chit-sidecar-key';
+
+/** Copy a log object and redact x-chit-sidecar-key in any letter case. */
+export function redactSidecarKeyFields(value, seen = new WeakSet()) {
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => redactSidecarKeyFields(item, seen));
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = key.toLowerCase() === SIDECAR_KEY_HEADER
+      ? '[Redacted]'
+      : redactSidecarKeyFields(child, seen);
+  }
+  return out;
+}
+
+/** Direct pino calls can pass these hooks so mixed-case sidecar keys are redacted. */
+export const LOG_HOOKS = {
+  logMethod(args, method) {
+    if (args.length && args[0] && typeof args[0] === 'object') {
+      args[0] = redactSidecarKeyFields(args[0]);
+    }
+    return method.apply(this, args);
+  },
+};
+
 const logger = pino({
   level: config.service.logLevel,
   redact: LOG_REDACT,
+  hooks: LOG_HOOKS,
   transport: config.service.nodeEnv === 'development' ? {
     target: 'pino-pretty',
     options: {

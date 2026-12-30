@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
+import express from 'express';
 import pino from 'pino';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-rows-'));
@@ -28,7 +29,8 @@ delete process.env.CHIT_SIDECAR_RATE_PER_MIN;
 
 const { createApp } = await import('../src/server.js');
 const { sidecarRowsEnabled } = await import('../src/x402-flags.js');
-const { LOG_REDACT } = await import('../src/logger.js');
+const { LOG_REDACT, LOG_HOOKS, redactSidecarKeyFields } = await import('../src/logger.js');
+const { readCapUsage, resetIssuanceCapForTests } = await import('../src/issuance-cap.js');
 const {
   BOOK_EVIDENCE,
   deriveEvidence,
@@ -46,10 +48,14 @@ const {
   createSidecarWindowLimiterForTests,
   ingestSidecarBatch,
   mintSidecarKey,
+  parseSidecarAgentId,
   parseSidecarBatch,
   parseSidecarRow,
+  registerSidecarRows,
   resetSidecarRowsForTests,
+  resetSidecarSignCountsForTests,
   revokeSidecarKey,
+  setSidecarKeyPersistFailForTests,
   sidecarDailyBatchCap,
   sidecarHashesEqual,
   sidecarKeyFromRequest,
@@ -57,6 +63,7 @@ const {
   sidecarLiveKeyRecord,
   sidecarPilotFree,
   sidecarRatePerMin,
+  sidecarSignCapPerDay,
 } = await import('../src/sidecar-rows.js');
 const {
   appendSidecarRecords,
@@ -102,7 +109,10 @@ beforeEach(() => {
   process.env.CHIT_SIDECAR_PILOT_FREE = 'true';
   delete process.env.CHIT_SIDECAR_DAILY_BATCH_CAP;
   delete process.env.CHIT_SIDECAR_RATE_PER_MIN;
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY;
   setSidecarPersistFailForTests(false);
+  setSidecarKeyPersistFailForTests(false);
 });
 
 function newBook() {
@@ -342,10 +352,10 @@ test('metadata_unavailable requires omitting response byte fields', async () => 
   const forbidden = validRow({ terminal: 'metadata_unavailable' });
   const bad = await ingest(book, [forbidden], key);
   assert.equal(bad.status, 400);
-  const digestOnly = validRow({ terminal: 'metadata_unavailable' });
+  const digestOnly = validRow({ terminal: 'metadata_unavailable', response_digest_salted: false });
   delete digestOnly.response_bytes_len;
   assert.equal((await ingest(book, [digestOnly], key)).status, 400);
-  const lenOnly = validRow({ terminal: 'metadata_unavailable' });
+  const lenOnly = validRow({ terminal: 'metadata_unavailable', response_digest_salted: false });
   delete lenOnly.response_bytes_digest;
   assert.equal((await ingest(book, [lenOnly], key)).status, 400);
   const missingLen = validRow();
@@ -354,11 +364,34 @@ test('metadata_unavailable requires omitting response byte fields', async () => 
   const row = validRow({ terminal: 'metadata_unavailable', http_status: 0, finish_reason: null });
   delete row.response_bytes_digest;
   delete row.response_bytes_len;
+  delete row.response_digest_salted;
   const ok = await ingest(book, [row], key);
   assert.equal(ok.status, 200, ok.text);
   const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
   assert.equal(stored[0].row.terminal, 'metadata_unavailable');
   assert.equal(Object.prototype.hasOwnProperty.call(stored[0].row, 'response_bytes_digest'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(stored[0].row, 'response_digest_salted'), false);
+  const saltedTrue = validRow({
+    terminal: 'metadata_unavailable',
+    http_status: 0,
+    finish_reason: null,
+    call_id: 'call-meta-true',
+    response_digest_salted: true,
+  });
+  delete saltedTrue.response_bytes_digest;
+  delete saltedTrue.response_bytes_len;
+  assert.equal((await ingest(book, [saltedTrue], key)).status, 400);
+  const saltedFalse = validRow({
+    terminal: 'metadata_unavailable',
+    http_status: 0,
+    finish_reason: null,
+    call_id: 'call-meta-false',
+    response_digest_salted: false,
+  });
+  delete saltedFalse.response_bytes_digest;
+  delete saltedFalse.response_bytes_len;
+  assert.equal(parseSidecarRow(saltedFalse).ok, true);
+  assert.equal(parseSidecarRow(saltedFalse).row.response_digest_salted, false);
 });
 
 test('content-named keys and payment_ref_asserted are rejected at any depth', async () => {
@@ -374,8 +407,14 @@ test('content-named keys and payment_ref_asserted are rejected at any depth', as
   for (const body of nested) {
     const posted = await ingest(book, null, key, { body });
     assert.equal(posted.status, 400, JSON.stringify(body));
+    assert.equal(posted.body.error, 'content_rejected');
     assert.equal(storedCount(book.agent_id), 0);
   }
+  assert.equal(parseSidecarBatch({ rows: [validRow()], messages: [] }).error, 'content_rejected');
+  let deep = { leaf: true };
+  for (let i = 0; i < 33; i += 1) deep = { wrap: deep };
+  assert.equal(batchHasForbiddenKeys(deep), true);
+  assert.equal(parseSidecarBatch({ rows: [validRow()], extra: deep }).error, 'content_rejected');
 });
 
 test('idempotent retry returns the original receipt id and stores once', async () => {
@@ -444,7 +483,8 @@ test('stored receipt is issuer-signed, reported, and unpaid', async () => {
   const verified = await verifyReceiptEcdsaWithJwks(receipt, getJwks());
   assert.equal(verified.valid, true);
   assert.equal(posted.body.receipts[0].receipt_id, stored[0].receipt_id);
-  assert.match(String(receipt.verify_url || ''), /127\.0\.0\.1/);
+  assert.equal(receipt.verify_url, null);
+  assert.equal(receipt.verification.status, 'unverified');
 });
 
 test('sidecar rows stay out of book totals, caps, stats, and signed_x402_total', async () => {
@@ -562,12 +602,24 @@ test('LOG_REDACT redacts x-chit-sidecar-key in the same forms as the ingest key'
         cb();
       },
     });
-    const log = pino({ redact: LOG_REDACT }, stream);
+    const log = pino({ redact: LOG_REDACT, hooks: LOG_HOOKS }, stream);
     log.info(fields, 'sidecar');
     const text = lines.join('');
     assert.equal(text.includes(key), false, text);
     assert.match(text, /Redacted/);
   }
+  const mixed = [];
+  const mixedStream = new Writable({
+    write(chunk, _enc, cb) {
+      mixed.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  const mixedLog = pino({ redact: LOG_REDACT, hooks: LOG_HOOKS }, mixedStream);
+  mixedLog.info({ req: { headers: { 'X-Chit-SIDECAR-Key': key } } }, 'sidecar');
+  const mixedText = mixed.join('');
+  assert.equal(mixedText.includes(key), false, mixedText);
+  assert.match(mixedText, /Redacted/);
 });
 
 test('torn tail stays readable and a later append does not join it', () => {
@@ -679,6 +731,15 @@ test('key match, revoke, flag helpers, and store guards fail closed', () => {
   assert.equal(sidecarRatePerMin({ CHIT_SIDECAR_RATE_PER_MIN: '2' }), 2);
   assert.equal(sidecarRatePerMin({ CHIT_SIDECAR_RATE_PER_MIN: '0' }), 60);
   assert.equal(sidecarRatePerMin({ CHIT_SIDECAR_RATE_PER_MIN: 'nope' }), 60);
+  assert.equal(sidecarSignCapPerDay({}), 10000);
+  assert.equal(sidecarSignCapPerDay({ CHIT_SIDECAR_SIGN_CAP_PER_DAY: '' }), 10000);
+  assert.equal(sidecarSignCapPerDay({ CHIT_SIDECAR_SIGN_CAP_PER_DAY: '1.5' }), 10000);
+  assert.equal(sidecarSignCapPerDay({ CHIT_SIDECAR_SIGN_CAP_PER_DAY: '-1' }), 10000);
+  assert.equal(redactSidecarKeyFields({ 'X-Chit-SIDECAR-Key': 'secret-sidecar' })['X-Chit-SIDECAR-Key'], '[Redacted]');
+  assert.equal(redactSidecarKeyFields({ 'x-other': 'keep' })['x-other'], 'keep');
+  assert.equal(parseSidecarAgentId('01'), null);
+  assert.equal(parseSidecarAgentId('1'), 1);
+  assert.equal(parseSidecarAgentId('12345678901234567'), null);
   assert.equal(sidecarRowsEnabled({ CHIT_SIDECAR_ROWS_ENABLED: 'true' }), true);
   assert.equal(sidecarRowsEnabled({ CHIT_SIDECAR_ROWS_ENABLED: '1' }), true);
   assert.equal(sidecarRowsEnabled({ CHIT_SIDECAR_ROWS_ENABLED: 'TRUE' }), false);
@@ -795,7 +856,7 @@ test('key store reload keeps hashes and skips corrupt rows', () => {
     fs.fsyncSync = origFsync;
   }
   assert.equal(minted.ok, true);
-  assert.ok(keyFsyncs >= 1);
+  assert.ok(keyFsyncs >= 2);
   const keysPath = path.join(dir, 'sidecar-keys.json');
   assert.equal(fs.existsSync(keysPath), true);
   const saved = JSON.parse(fs.readFileSync(keysPath, 'utf8'));
@@ -893,8 +954,10 @@ test('sidecar store path, torn empty file, fsync, and persist codes', async () =
   assert.deepEqual(readSidecarRecords(book.agent_id, { env: {}, ledgerDir: process.env.AGENTS_DIR }), []);
 
   fs.appendFileSync(journal, '[]\n"nope"\n');
-  const parsed = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
-  assert.equal(parsed.length, 1);
+  assert.throws(
+    () => readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR }),
+    (err) => err && err.code === 'sidecar_corrupt',
+  );
 
   const dirAsFile = newBook();
   const blocked = storeFile(dirAsFile.agent_id);
@@ -936,6 +999,8 @@ test('ingest helpers keep receipts, idempotency, and store fallbacks', async () 
   assert.equal(stored[0].receipt.reported.cost_reported?.amount, '1.25');
   assert.equal(stored[0].receipt.reported.content_encoding, 'gzip');
   assert.equal(stored[0].receipt.reported.cost_reported?.currency, 'USD');
+  assert.equal(stored[0].row.response_digest_salted, true);
+  assert.equal(stored[0].receipt.reported.response_digest_salted, true);
 
   const journal = storeFile(book.agent_id);
   const firstId = stored[0].receipt_id;
@@ -990,5 +1055,304 @@ test('ingest helpers keep receipts, idempotency, and store fallbacks', async () 
   const sideFile = sidecarRowsFile(unit.agent_id, { ledgerDir: sideDir });
   assert.equal(fs.existsSync(sideFile), true);
   assert.equal(fs.readFileSync(sideFile, 'utf8').includes('unit-flag'), true);
+});
+
+function decodeJwsPayload(jws) {
+  const payload = String(jws || '').split('.')[1];
+  return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+}
+
+test('concurrent identical batches store one row and reuse one receipt id', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const [left, right] = await Promise.all([
+    ingest(book, [validRow()], key),
+    ingest(book, [validRow()], key),
+  ]);
+  assert.equal(left.status, 200, left.text);
+  assert.equal(right.status, 200, right.text);
+  assert.equal(left.body.receipts[0].receipt_id, right.body.receipts[0].receipt_id);
+  assert.equal(storedCount(book.agent_id), 1);
+});
+
+test('concurrent posts respect the daily batch cap exactly', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  process.env.CHIT_SIDECAR_DAILY_BATCH_CAP = '1';
+  const results = await Promise.all([
+    ingest(book, [validRow({ call_id: 'cap-a' })], key),
+    ingest(book, [validRow({ call_id: 'cap-b' })], key),
+    ingest(book, [validRow({ call_id: 'cap-c' })], key),
+  ]);
+  const ok = results.filter((row) => row.status === 200);
+  const limited = results.filter((row) => row.status === 429);
+  assert.equal(ok.length, 1);
+  assert.equal(limited.length, 2);
+  assert.equal(storedCount(book.agent_id), 1);
+});
+
+test('a corrupt middle line fails closed and a torn last line is skipped', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const first = await ingest(book, [validRow()], key);
+  assert.equal(first.status, 200, first.text);
+  const journal = storeFile(book.agent_id);
+  const original = fs.readFileSync(journal, 'utf8');
+  fs.writeFileSync(journal, `${original}{not-json\n${original}`, 'utf8');
+  const corrupt = await ingest(book, [validRow({ call_id: 'after-corrupt' })], key);
+  assert.equal(corrupt.status, 503);
+  assert.equal(corrupt.body.error, 'unavailable');
+
+  const tornBook = newBook();
+  const tornKey = (await mint(tornBook)).body.sidecar_key;
+  const stored = await ingest(tornBook, [validRow()], tornKey);
+  assert.equal(stored.status, 200, stored.text);
+  const tornFile = storeFile(tornBook.agent_id);
+  fs.appendFileSync(tornFile, '{"receipt_id":"torn"', 'utf8');
+  const again = await ingest(tornBook, [validRow({ call_id: 'after-torn' })], tornKey);
+  assert.equal(again.status, 200, again.text);
+  assert.equal(storedCount(tornBook.agent_id), 2);
+});
+
+test('sidecar JWS payload carries reported fields and envelope tampering is detectable', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const row = validRow({
+    cost_reported: { amount: '1.25', currency: 'USD' },
+    content_encoding: 'gzip',
+  });
+  const posted = await ingest(book, [row], key);
+  assert.equal(posted.status, 200, posted.text);
+  const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+  const receipt = stored[0].receipt;
+  const claims = decodeJwsPayload(receipt.issuer_signature.jws);
+  const fields = [
+    'request_digest',
+    'response_bytes_digest',
+    'terminal',
+    'http_status',
+    'usage_reported',
+    'cost_reported',
+    'requested_model',
+    'response_model_reported',
+    'sidecar_id',
+    'call_id',
+    'attempt_index',
+    'started_at',
+    'finished_at',
+    'upstream_origin',
+    'path',
+    'finish_reason',
+    'content_encoding',
+    'attested_by',
+    'request_digest_salted',
+    'response_digest_salted',
+  ];
+  assert.equal(Boolean(claims.reported) && typeof claims.reported === 'object', true);
+  for (const field of fields) {
+    assert.equal(Object.prototype.hasOwnProperty.call(claims.reported, field), true, field);
+    assert.deepEqual(claims.reported[field], receipt.reported[field], field);
+  }
+  assert.equal(claims.evidence, 'sidecar_reported');
+  assert.equal(claims.source, 'sidecar');
+  assert.equal(claims.payment.collected, false);
+  assert.equal(claims.payment.gross_amount, '0');
+  assert.equal(claims.reported && typeof claims.reported, 'object');
+  assert.equal(claims.verification.status, 'unverified');
+  const tampered = {
+    ...receipt,
+    reported: { ...receipt.reported, terminal: 'truncated', request_digest: DIGEST_B },
+  };
+  assert.notEqual(tampered.reported.terminal, claims.reported.terminal);
+  assert.notEqual(tampered.reported.request_digest, claims.reported.request_digest);
+  const verified = await verifyReceiptEcdsaWithJwks(receipt, getJwks());
+  assert.equal(verified.valid, true);
+});
+
+test('one sidecar row leaves global issuance hour_used and day_used unchanged', async () => {
+  const prevHour = process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+  const prevDay = process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+  process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = '1000';
+  process.env.ISSUER_CAP_RECEIPTS_PER_DAY = '1000';
+  resetIssuanceCapForTests();
+  try {
+    const before = readCapUsage();
+    const book = newBook();
+    const key = (await mint(book)).body.sidecar_key;
+    const posted = await ingest(book, [validRow()], key);
+    assert.equal(posted.status, 200, posted.text);
+    const after = readCapUsage();
+    assert.equal(after.hour_used, before.hour_used);
+    assert.equal(after.day_used, before.day_used);
+  } finally {
+    if (prevHour == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = prevHour;
+    if (prevDay == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_DAY = prevDay;
+    resetIssuanceCapForTests();
+  }
+});
+
+test('a failed remint keeps the previous sidecar key', async () => {
+  const book = newBook();
+  const minted = await mint(book);
+  assert.equal(minted.status, 201, minted.text);
+  const oldKey = minted.body.sidecar_key;
+  setSidecarKeyPersistFailForTests(true);
+  const remint = await mint(book);
+  assert.equal(remint.status, 503);
+  setSidecarKeyPersistFailForTests(false);
+  const posted = await ingest(book, [validRow()], oldKey);
+  assert.equal(posted.status, 200, posted.text);
+});
+
+test('store modes, symlink refusal, and parser bounds stay pinned', async () => {
+  const book = newBook();
+  const minted = await mint(book);
+  const keysPath = path.join(process.env.AGENTS_DIR, 'sidecar-keys.json');
+  assert.equal(fs.statSync(keysPath).mode & 0o777, 0o600);
+  const posted = await ingest(book, [validRow()], minted.body.sidecar_key);
+  assert.equal(posted.status, 200, posted.text);
+  const journal = storeFile(book.agent_id);
+  assert.equal(fs.statSync(journal).mode & 0o777, 0o600);
+
+  const linkBook = newBook();
+  const target = path.join(tmp, `symlink-target-${linkBook.agent_id}`);
+  fs.writeFileSync(target, 'keep-me\n', 'utf8');
+  const linkFile = storeFile(linkBook.agent_id);
+  fs.mkdirSync(path.dirname(linkFile), { recursive: true });
+  fs.symlinkSync(target, linkFile);
+  assert.throws(
+    () => appendSidecarRecords(linkBook.agent_id, [{ receipt_id: 'sidecar-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', row: validRow() }], {
+      env: process.env,
+      ledgerDir: process.env.AGENTS_DIR,
+    }),
+    (err) => err && err.code === 'persist_failed',
+  );
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep-me\n');
+
+  assert.equal(parseSidecarRow(validRow({ upstream_origin: 'https://api.example.com/' })).ok, false);
+  assert.equal(parseSidecarRow(validRow({ path: '/v1/\nchat' })).ok, false);
+  assert.equal(parseSidecarRow(validRow({
+    usage_reported: { prompt_tokens: 10_000_000, completion_tokens: 0, total_tokens: 10_000_000, source: 'upstream_reported' },
+  })).ok, true);
+  assert.equal(parseSidecarRow(validRow({
+    usage_reported: { prompt_tokens: 10_000_001, completion_tokens: 0, total_tokens: 10_000_001, source: 'upstream_reported' },
+  })).ok, false);
+  assert.equal(parseSidecarRow(validRow({ cost_reported: { amount: '01.2', currency: 'USD' } })).ok, false);
+  assert.equal(parseSidecarRow(validRow({ cost_reported: { amount: '1.1234567890123456789', currency: 'USD' } })).ok, false);
+  assert.equal(parseSidecarRow(validRow({ messages: [] })).error, 'content_rejected');
+
+  const refused = await ingestSidecarBatch('nope', { rows: [validRow()] }, {
+    env: process.env,
+    ledgerDir: process.env.AGENTS_DIR,
+    signingSecret: process.env.RECEIPT_SIGNING_SECRET,
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.status, 400);
+
+  const leadingZero = await http('POST', `/v1/agents/0${book.agent_id}/book/sidecar`, {
+    body: { rows: [validRow({ call_id: 'lead' })] },
+    headers: { 'x-chit-sidecar-key': minted.body.sidecar_key },
+  });
+  assert.equal(leadingZero.status, 400);
+  assert.equal(leadingZero.body.error, 'invalid_agent_id');
+});
+
+test('sign caps, key symlink refusal, and corrupt complete lines fail closed', async () => {
+  resetSidecarSignCountsForTests();
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY = '1';
+  const first = await ingest(book, [validRow({ call_id: 'sign-1' })], key);
+  assert.equal(first.status, 200, first.text);
+  const capped = await ingest(book, [validRow({ call_id: 'sign-2' })], key);
+  assert.equal(capped.status, 429);
+  assert.equal(storedCount(book.agent_id), 1);
+
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY = '1';
+  const agentBook = newBook();
+  const agentKey = (await mint(agentBook)).body.sidecar_key;
+  assert.equal((await ingest(agentBook, [validRow({ call_id: 'agent-sign-1' })], agentKey)).status, 200);
+  const agentCapped = await ingest(agentBook, [validRow({ call_id: 'agent-sign-2' })], agentKey);
+  assert.equal(agentCapped.status, 429);
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY;
+
+  const keysDir = fs.mkdtempSync(path.join(tmp, 'key-link-'));
+  const target = path.join(keysDir, 'target.json');
+  fs.writeFileSync(target, 'keep-key\n', 'utf8');
+  resetSidecarRowsForTests();
+  configureSidecarRows({ dir: keysDir, persist: true });
+  fs.symlinkSync(target, path.join(keysDir, 'sidecar-keys.json.tmp'));
+  const linked = mintSidecarKey(77);
+  assert.equal(linked.ok, false);
+  assert.equal(linked.status, 503);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep-key\n');
+  resetSidecarRowsForTests();
+  configureSidecarRows({ dir: process.env.AGENTS_DIR, persist: true });
+
+  const tornBook = newBook();
+  const tornTarget = path.join(tmp, `torn-target-${tornBook.agent_id}`);
+  fs.writeFileSync(tornTarget, 'torn-target', 'utf8');
+  const tornLink = storeFile(tornBook.agent_id);
+  fs.mkdirSync(path.dirname(tornLink), { recursive: true });
+  fs.symlinkSync(tornTarget, tornLink);
+  assert.throws(
+    () => appendSidecarRecords(tornBook.agent_id, [{ receipt_id: 'sidecar-ffffffffffffffffffffffffffffffff', row: validRow() }], {
+      env: process.env,
+      ledgerDir: process.env.AGENTS_DIR,
+    }),
+    (err) => err && err.code === 'persist_failed',
+  );
+  assert.equal(fs.readFileSync(tornTarget, 'utf8'), 'torn-target');
+
+  const badBook = newBook();
+  const badKey = (await mint(badBook)).body.sidecar_key;
+  assert.equal((await ingest(badBook, [validRow()], badKey)).status, 200);
+  const badFile = storeFile(badBook.agent_id);
+  fs.appendFileSync(badFile, 'null\n', 'utf8');
+  const nullLine = await ingest(badBook, [validRow({ call_id: 'after-null' })], badKey);
+  assert.equal(nullLine.status, 503);
+  fs.writeFileSync(badFile, `${fs.readFileSync(badFile, 'utf8').split('\n').filter((line) => line && line !== 'null').join('\n')}\nnot-json\n`, 'utf8');
+  const lastBad = await ingest(badBook, [validRow({ call_id: 'after-last' })], badKey);
+  assert.equal(lastBad.status, 503);
+
+  const midBook = newBook();
+  const midKey = (await mint(midBook)).body.sidecar_key;
+  assert.equal((await ingest(midBook, [validRow()], midKey)).status, 200);
+  const midFile = storeFile(midBook.agent_id);
+  const midText = fs.readFileSync(midFile, 'utf8');
+  fs.writeFileSync(midFile, `${midText}not-json\n{"receipt_id":"sidecar-11111111111111111111111111111111"}`, 'utf8');
+  const midBad = await ingest(midBook, [validRow({ call_id: 'after-mid' })], midKey);
+  assert.equal(midBad.status, 503);
+});
+
+test('flag off continues to the next matching route', async () => {
+  const prev = process.env.CHIT_SIDECAR_ROWS_ENABLED;
+  process.env.CHIT_SIDECAR_ROWS_ENABLED = 'false';
+  const bare = express();
+  bare.use(express.json());
+  registerSidecarRows(bare, {});
+  bare.post('/v1/agents/:agent_id/book/sidecar', (_req, res) => {
+    res.status(418).json({ error: 'fell_through' });
+  });
+  const srv = await new Promise((resolve) => {
+    const listening = bare.listen(0, '127.0.0.1', () => resolve(listening));
+  });
+  try {
+    const port = srv.address().port;
+    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/1/book/sidecar`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ rows: [validRow()] }),
+    });
+    assert.equal(res.status, 418);
+  } finally {
+    process.env.CHIT_SIDECAR_ROWS_ENABLED = prev;
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });
 

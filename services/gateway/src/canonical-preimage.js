@@ -55,6 +55,7 @@ export const RECEIPT_CANONICAL_FIELDS = Object.freeze([
   'claim_id',
   'delegation_hash',
   'dispute_window',
+  'evidence',
   'fulfillment',
   'iat',
   'iss',
@@ -71,16 +72,19 @@ export const RECEIPT_CANONICAL_FIELDS = Object.freeze([
   'payment',
   'policy',
   'provider_cogs',
+  'reported',
   'request_digest',
   'route',
   'session',
   'session_act',
   'session_expiry',
   'settlement',
+  'source',
   'target_agent',
   'task_id',
   'tolerance',
   'tree_head_hash',
+  'verification',
 ]);
 
 /** Keys allowed in a refusal canonical object. `payload_hash` is excluded. */

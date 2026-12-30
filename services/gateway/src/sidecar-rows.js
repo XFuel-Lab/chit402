@@ -38,6 +38,9 @@ export const ATTESTATION_NOTE =
 
 const DEFAULT_DAILY_BATCH_CAP = 1_000;
 const DEFAULT_RATE_PER_MIN = 60;
+const DEFAULT_SIGN_CAP_PER_DAY = 10_000;
+const DEFAULT_SIGN_CAP_PER_AGENT_PER_DAY = 10_000;
+const AGENT_ID = /^[1-9][0-9]{0,15}$/;
 const MAX_BATCH = 100;
 const KEY_MAX_LEN = 512;
 
@@ -95,7 +98,6 @@ const REQUIRED_ROW_KEYS = [
   'upstream_gen_id',
   'started_at',
   'finished_at',
-  'response_digest_salted',
 ];
 
 const USAGE_KEYS = new Set([
@@ -126,9 +128,14 @@ const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{
 const keysByAgent = new Map();
 /** @type {Map<string, number>} */
 const dailyBatches = new Map();
+/** @type {Map<string, number>} */
+const dailySigns = new Map();
+/** @type {Map<string, Promise<void>>} */
+const agentLocks = new Map();
 
 let persistDir = null;
 let persistKeys = false;
+let keyPersistFailForTests = false;
 
 class WindowLimiter {
   constructor(windowMs) {
@@ -211,6 +218,27 @@ export function sidecarRatePerMin(env = process.env) {
   return n;
 }
 
+function parseDailyCap(raw, fallback) {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 0) return fallback;
+  return n;
+}
+
+export function sidecarSignCapPerDay(env = process.env) {
+  return parseDailyCap(env.CHIT_SIDECAR_SIGN_CAP_PER_DAY, DEFAULT_SIGN_CAP_PER_DAY);
+}
+
+export function sidecarSignCapPerAgentPerDay(env = process.env) {
+  return parseDailyCap(env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY, DEFAULT_SIGN_CAP_PER_AGENT_PER_DAY);
+}
+
+export function parseSidecarAgentId(raw) {
+  const text = String(raw ?? '');
+  if (!AGENT_ID.test(text)) return null;
+  return Number(text);
+}
+
 export function hashSidecarKey(key) {
   return crypto.createHash('sha256').update(String(key)).digest('hex');
 }
@@ -230,13 +258,45 @@ function keysFile() {
   return persistDir ? path.join(persistDir, 'sidecar-keys.json') : null;
 }
 
+function fsyncDir(dir) {
+  let fd = null;
+  try {
+    fd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fs.fsyncSync(fd);
+  } catch {
+    /* directory fsync is best effort */
+  } finally {
+    if (fd != null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 function persistKeyStore() {
   if (!persistKeys || !persistDir) return;
+  if (keyPersistFailForTests) {
+    const err = new Error('sidecar key persist forced fail');
+    err.code = 'persist_failed';
+    throw err;
+  }
   const file = keysFile();
   fs.mkdirSync(persistDir, { recursive: true, mode: 0o700 });
   const body = JSON.stringify({ keys: [...keysByAgent.values()] });
   const tmp = `${file}.tmp`;
-  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    const st = fs.lstatSync(tmp);
+    if (st.isSymbolicLink()) {
+      const err = new Error('sidecar key tmp is a symlink');
+      err.code = 'ELOOP';
+      throw err;
+    }
+    fs.unlinkSync(tmp);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL
+    | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(tmp, flags, 0o600);
   try {
     fs.writeSync(fd, body, null, 'utf8');
     fs.fsyncSync(fd);
@@ -244,6 +304,12 @@ function persistKeyStore() {
     fs.closeSync(fd);
   }
   fs.renameSync(tmp, file);
+  fsyncDir(persistDir);
+}
+
+/** Test hook. The next key persist throws and leaves the previous record. */
+export function setSidecarKeyPersistFailForTests(value) {
+  keyPersistFailForTests = value === true;
 }
 
 function loadKeyStore() {
@@ -267,7 +333,7 @@ function loadKeyStore() {
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
     const agentId = String(row.agent_id || '');
-    if (!/^[1-9][0-9]*$/.test(agentId)) continue;
+    if (!AGENT_ID.test(agentId)) continue;
     if (typeof row.key_hash !== 'string' || !HEX64.test(row.key_hash)) continue;
     keysByAgent.set(agentId, {
       agent_id: agentId,
@@ -282,16 +348,24 @@ export function configureSidecarRows({ dir = null, persist = false } = {}) {
   persistDir = dir ? String(dir) : null;
   persistKeys = persist === true && !!persistDir;
   dailyBatches.clear();
+  dailySigns.clear();
   minuteLimiter.reset();
   loadKeyStore();
+}
+
+export function resetSidecarSignCountsForTests() {
+  dailySigns.clear();
 }
 
 export function resetSidecarRowsForTests() {
   keysByAgent.clear();
   dailyBatches.clear();
+  dailySigns.clear();
+  agentLocks.clear();
   minuteLimiter.reset();
   persistDir = null;
   persistKeys = false;
+  keyPersistFailForTests = false;
 }
 
 function utcDay(now = new Date()) {
@@ -302,13 +376,51 @@ function dailyKey(agentId, now = new Date()) {
   return `${agentId}:${utcDay(now)}`;
 }
 
+function pruneDailyMap(map, now = new Date()) {
+  const today = utcDay(now);
+  for (const key of map.keys()) {
+    if (!key.endsWith(`:${today}`)) map.delete(key);
+  }
+}
+
 function countDaily(agentId, now = new Date()) {
+  pruneDailyMap(dailyBatches, now);
   return dailyBatches.get(dailyKey(agentId, now)) || 0;
 }
 
 function bumpDaily(agentId, now = new Date()) {
+  pruneDailyMap(dailyBatches, now);
   const key = dailyKey(agentId, now);
   dailyBatches.set(key, (dailyBatches.get(key) || 0) + 1);
+}
+
+function signCountKey(scope, now = new Date()) {
+  return `${scope}:${utcDay(now)}`;
+}
+
+function countSigns(scope, now = new Date()) {
+  pruneDailyMap(dailySigns, now);
+  return dailySigns.get(signCountKey(scope, now)) || 0;
+}
+
+function bumpSigns(scope, count, now = new Date()) {
+  if (count < 1) return;
+  pruneDailyMap(dailySigns, now);
+  const key = signCountKey(scope, now);
+  dailySigns.set(key, (dailySigns.get(key) || 0) + count);
+}
+
+function withAgentLock(agentId, fn) {
+  const key = String(agentId);
+  const prev = agentLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const tail = prev.catch(() => {}).then(() => gate);
+  agentLocks.set(key, tail);
+  return prev.catch(() => {}).then(fn).finally(() => {
+    release();
+    if (agentLocks.get(key) === tail) agentLocks.delete(key);
+  });
 }
 
 export function sidecarKeyFromRequest(req) {
@@ -340,7 +452,7 @@ export function sidecarKeyMatches(agentId, raw) {
 
 export function mintSidecarKey(agentId, { now = new Date() } = {}) {
   const id = String(agentId);
-  if (!/^[1-9][0-9]*$/.test(id)) {
+  if (!AGENT_ID.test(id)) {
     return { ok: false, status: 400, error: 'invalid_agent_id' };
   }
   const key = issueKey();
@@ -350,11 +462,13 @@ export function mintSidecarKey(agentId, { now = new Date() } = {}) {
     created_at: now.toISOString(),
     revoked_at: null,
   };
+  const previous = keysByAgent.get(id) || null;
   keysByAgent.set(id, record);
   try {
     persistKeyStore();
   } catch (err) {
-    keysByAgent.delete(id);
+    if (previous) keysByAgent.set(id, previous);
+    else keysByAgent.delete(id);
     logger.error({ code: err?.code || 'persist_failed' }, 'sidecar key persist failed');
     return { ok: false, status: 503, error: 'unavailable' };
   }
@@ -383,7 +497,8 @@ function forbiddenKeyName(key) {
 }
 
 export function batchHasForbiddenKeys(value, depth = 0) {
-  if (depth > 32 || value == null) return false;
+  if (depth > 32) return true;
+  if (value == null) return false;
   if (Array.isArray(value)) {
     for (const item of value) {
       if (batchHasForbiddenKeys(item, depth + 1)) return true;
@@ -497,6 +612,9 @@ function parseCost(value) {
 
 export function parseSidecarRow(row) {
   if (!isPlainObject(row)) return fail(400, 'invalid_row', 'Each row must be an object.');
+  if (batchHasForbiddenKeys(row)) {
+    return fail(400, 'content_rejected', 'Sidecar batches cannot carry prompt, content, messages, choices, or payment_ref_asserted.');
+  }
   const extra = unknownKeys(row, ROW_KEYS);
   if (extra.length) return fail(400, 'unknown_field', 'A sidecar row has an unknown field.');
   for (const key of REQUIRED_ROW_KEYS) {
@@ -527,9 +645,6 @@ export function parseSidecarRow(row) {
   if (row.request_digest_salted !== true) {
     return fail(400, 'invalid_row', 'request_digest_salted must be true.');
   }
-  if (row.response_digest_salted !== true) {
-    return fail(400, 'invalid_row', 'response_digest_salted must be true.');
-  }
   const requestedModel = parseModel(row.requested_model);
   if (!requestedModel) return fail(400, 'invalid_row', 'requested_model is invalid.');
   const responseModel = parseModel(row.response_model_reported, { allowNull: true });
@@ -537,6 +652,14 @@ export function parseSidecarRow(row) {
   if (typeof row.stream !== 'boolean') return fail(400, 'invalid_row', 'stream must be a boolean.');
   if (!TERMINALS.has(row.terminal)) return fail(400, 'invalid_row', 'terminal is invalid.');
   const metadataUnavailable = row.terminal === 'metadata_unavailable';
+  const hasResponseSalted = Object.prototype.hasOwnProperty.call(row, 'response_digest_salted');
+  if (metadataUnavailable) {
+    if (hasResponseSalted && row.response_digest_salted !== false) {
+      return fail(400, 'invalid_row', 'response_digest_salted must be absent or false when terminal is metadata_unavailable.');
+    }
+  } else if (row.response_digest_salted !== true) {
+    return fail(400, 'invalid_row', 'response_digest_salted must be true.');
+  }
   const hasDigest = Object.prototype.hasOwnProperty.call(row, 'response_bytes_digest');
   const hasLen = Object.prototype.hasOwnProperty.call(row, 'response_bytes_len');
   if (metadataUnavailable) {
@@ -598,8 +721,12 @@ export function parseSidecarRow(row) {
     upstream_gen_id: row.upstream_gen_id == null ? null : row.upstream_gen_id,
     started_at: started.text,
     finished_at: finished.text,
-    response_digest_salted: true,
   };
+  if (metadataUnavailable) {
+    if (hasResponseSalted) parsed.response_digest_salted = false;
+  } else {
+    parsed.response_digest_salted = true;
+  }
   if (Object.prototype.hasOwnProperty.call(row, 'idempotency_key') && row.idempotency_key != null) {
     parsed.idempotency_key = row.idempotency_key;
   }
@@ -616,14 +743,14 @@ export function parseSidecarRow(row) {
 
 export function parseSidecarBatch(body) {
   if (!isPlainObject(body)) return fail(400, 'invalid_payload', 'Expected a JSON object.');
+  if (batchHasForbiddenKeys(body)) {
+    return fail(400, 'content_rejected', 'Sidecar batches cannot carry prompt, content, messages, choices, or payment_ref_asserted.');
+  }
   const extra = Object.keys(body).filter((key) => key !== 'rows');
   if (extra.length) return fail(400, 'unknown_field', 'The sidecar batch has an unknown field.');
   if (!Array.isArray(body.rows)) return fail(400, 'invalid_payload', 'rows must be an array.');
   if (body.rows.length < 1) return fail(400, 'invalid_payload', 'rows must contain at least one row.');
   if (body.rows.length > MAX_BATCH) return fail(400, 'batch_too_large', 'A sidecar batch may contain at most 100 rows.');
-  if (batchHasForbiddenKeys(body)) {
-    return fail(400, 'content_rejected', 'Sidecar batches cannot carry prompt, content, messages, choices, or payment_ref_asserted.');
-  }
   const rows = [];
   for (const row of body.rows) {
     const parsed = parseSidecarRow(row);
@@ -689,28 +816,7 @@ async function signReportedReceipt(row, agentId, deps) {
     },
     sp1Proof: { skipped: true },
   };
-  const envelope = await buildReceipt(task, {
-    baseUrl: deps.baseUrl,
-    signingSecret: deps.signingSecret,
-    coSignerSecret: deps.coSignerSecret,
-    reqHost: deps.reqHost,
-    agentId,
-  });
-  envelope.source = SOURCE;
-  envelope.kind = SOURCE;
-  envelope.evidence = EVIDENCE;
-  envelope.attestation_note = ATTESTATION_NOTE;
-  envelope.stamp = { charged: false, waived: false, pilot_free: sidecarPilotFree(deps.env) };
-  envelope.payment = {
-    rail: PAYMENT_RAIL,
-    ref: task.intent.paymentRef,
-    collected: false,
-    gross_amount: '0',
-    net_amount: '0',
-    fee_amount: '0',
-    asset: 'USD',
-  };
-  envelope.reported = {
+  const reported = {
     schema: row.schema,
     sidecar_id: row.sidecar_id,
     call_id: row.call_id,
@@ -732,13 +838,47 @@ async function signReportedReceipt(row, agentId, deps) {
     upstream_gen_id: row.upstream_gen_id,
     started_at: row.started_at,
     finished_at: row.finished_at,
-    response_digest_salted: true,
     content_encoding: row.content_encoding || null,
     attested_by: ATTESTED_BY,
-    agent_id: Number(agentId),
+    agent_id: parseSidecarAgentId(agentId) ?? String(agentId),
   };
+  if (Object.prototype.hasOwnProperty.call(row, 'response_digest_salted')) {
+    reported.response_digest_salted = row.response_digest_salted;
+  } else if (row.terminal !== 'metadata_unavailable') {
+    reported.response_digest_salted = true;
+  }
+  const verification = { status: 'unverified', reason: 'sidecar_reported' };
+  task.meta.sidecarReceipt = true;
+  task.meta.sidecarReported = reported;
+  task.meta.sidecarEvidence = EVIDENCE;
+  task.meta.sidecarSource = SOURCE;
+  task.meta.sidecarVerification = verification;
+  const envelope = await buildReceipt(task, {
+    baseUrl: deps.baseUrl,
+    signingSecret: deps.signingSecret,
+    coSignerSecret: deps.coSignerSecret,
+    reqHost: deps.reqHost,
+    agentId,
+    skipIssuanceCap: true,
+  });
+  envelope.source = SOURCE;
+  envelope.kind = SOURCE;
+  envelope.evidence = EVIDENCE;
+  envelope.attestation_note = ATTESTATION_NOTE;
+  envelope.stamp = { charged: false, waived: false, pilot_free: sidecarPilotFree(deps.env) };
+  envelope.verify_url = null;
+  envelope.payment = {
+    rail: PAYMENT_RAIL,
+    ref: task.intent.paymentRef,
+    collected: false,
+    gross_amount: '0',
+    net_amount: '0',
+    fee_amount: '0',
+    asset: 'USD',
+  };
+  envelope.reported = reported;
   envelope.verified_with = null;
-  envelope.verification = { status: 'unverified', reason: 'sidecar_reported' };
+  envelope.verification = verification;
   return { receiptId, envelope };
 }
 
@@ -754,6 +894,14 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
   if (!sidecarRowsEnabled(env)) return fail(404, 'not_found', 'Not found.');
   const parsed = parseSidecarBatch(body);
   if (!parsed.ok) return parsed;
+  return withAgentLock(agentId, () => ingestSidecarBatchLocked(agentId, parsed.rows, deps, env));
+}
+
+async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
+  const now = deps.now || new Date();
+  if (countDaily(agentId, now) >= sidecarDailyBatchCap(env)) {
+    return fail(429, 'rate_limited', 'Too many sidecar requests. Try again later.');
+  }
   const opts = storeOpts(deps);
   let existing;
   try {
@@ -764,7 +912,19 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
   }
   const receipts = [];
   const toStore = [];
-  for (const row of parsed.rows) {
+  let newSigns = 0;
+  for (const row of rows) {
+    if (!existing.get(idempotencyTuple(row))) newSigns += 1;
+  }
+  if (newSigns > 0) {
+    const globalUsed = countSigns('all', now);
+    const agentUsed = countSigns(String(agentId), now);
+    if (globalUsed + newSigns > sidecarSignCapPerDay(env)
+      || agentUsed + newSigns > sidecarSignCapPerAgentPerDay(env)) {
+      return fail(429, 'rate_limited', 'Too many sidecar requests. Try again later.');
+    }
+  }
+  for (const row of rows) {
     const prior = existing.get(idempotencyTuple(row));
     if (prior) {
       receipts.push({
@@ -779,8 +939,8 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
     const signed = await signReportedReceipt(row, agentId, { ...deps, env });
     const record = {
       receipt_id: signed.receiptId,
-      stored_at: (deps.now || new Date()).toISOString(),
-      agent_id: Number(agentId),
+      stored_at: now.toISOString(),
+      agent_id: parseSidecarAgentId(agentId) ?? String(agentId),
       row,
       receipt: signed.envelope,
     };
@@ -802,7 +962,10 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
       logger.error({ code: err?.code || 'persist_failed' }, 'sidecar rows persist failed');
       return fail(503, 'unavailable', 'Sidecar store is unavailable.');
     }
+    bumpSigns('all', toStore.length, now);
+    bumpSigns(String(agentId), toStore.length, now);
   }
+  bumpDaily(agentId, now);
   return {
     ok: true,
     status: 200,
@@ -840,7 +1003,11 @@ function gatePossession(req, res, deps) {
     res.status(401).end();
     return null;
   }
-  const id = Number(req.params.agent_id);
+  const id = parseSidecarAgentId(req.params.agent_id);
+  if (id == null) {
+    res.status(400).json({ error: 'invalid_agent_id' });
+    return null;
+  }
   const checked = deps.verifyBook({ agentId: id, window: 50, session, proof });
   if (!checked || checked.checked !== true || checked.valid !== true) {
     res.status(403).end();
@@ -901,8 +1068,8 @@ export function registerSidecarRows(app, deps = {}) {
   app.post('/v1/agents/:agent_id/book/sidecar', flagOff, async (req, res) => {
     try {
       if (!sidecarRowsEnabled(process.env)) return disabled(res);
-      const agentId = Number(req.params.agent_id);
-      if (!Number.isInteger(agentId) || agentId < 1) {
+      const agentId = parseSidecarAgentId(req.params.agent_id);
+      if (agentId == null) {
         return res.status(400).json({ error: 'invalid_agent_id' });
       }
       const presented = sidecarKeyFromRequest(req);
@@ -916,9 +1083,6 @@ export function registerSidecarRows(app, deps = {}) {
       if (!minuteLimiter.allow(rateKey, sidecarRatePerMin())) {
         return rateLimited(res, minuteLimiter.retryAfterSec(rateKey));
       }
-      if (countDaily(agentId) >= sidecarDailyBatchCap()) {
-        return rateLimited(res, 60);
-      }
       const { baseUrl, reqHost } = ctx(req);
       const written = await ingestSidecarBatch(agentId, req.body, {
         env: process.env,
@@ -929,9 +1093,9 @@ export function registerSidecarRows(app, deps = {}) {
         reqHost,
       });
       if (!written.ok) {
+        if (written.status === 429) return rateLimited(res, 60);
         return res.status(written.status).json({ error: written.error, message: written.message });
       }
-      bumpDaily(agentId);
       return res.status(200).json(written.body);
     } catch (err) {
       logger.error({ code: err?.code || err?.name || 'error', reqId: req.id }, 'POST book/sidecar error');
