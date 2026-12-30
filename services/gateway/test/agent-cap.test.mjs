@@ -13,7 +13,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { evmAuthHeader } from './helpers/evm-auth-header.mjs';
-import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 
 // The payer the mock facilitator reports, and the `from` the fixture headers sign.
 const MOCK_PAYER = `0x${'5b'.repeat(20)}`;
@@ -88,6 +87,7 @@ const { installEchoChainReader, clearChainReaderForTests } = await import('../sr
 installEchoChainReader();
 
 const { createApp } = await import('../src/server.js');
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { AgentRegistry } = await import('../src/agent-registry.js');

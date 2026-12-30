@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildX402Manifest, buildOpenApiSpec } from '../src/x402-discovery.js';
-import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 import {
   buildPaymentChallenge,
   BAZAAR_EXTENSION_KEY,
   A2A_RESOURCE_DESCRIPTION,
-  RESPONSES_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
+
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base Sepolia. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const RESPONSES_RESOURCE_DESCRIPTION = 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base Sepolia.';
 
 test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () => {
   const m = buildX402Manifest('https://api.xfuel.app');
@@ -20,7 +21,7 @@ test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () =>
   assert.ok(Array.isArray(m.tags), 'manifest tags is an array');
   assert.ok(m.tags.length <= 5, 'manifest tags ≤5 items');
   assert.ok(m.tags.includes('treasury'), 'manifest tags leads with treasury desk');
-  assert.ok(m.tags.includes('possession-book'), 'manifest tags includes possession-book');
+  assert.ok(m.tags.includes('agent-spend'), 'manifest tags includes agent-spend');
   assert.ok(m.tags.includes('x402'), 'manifest tags includes x402');
   assert.ok(!m.tags.includes('inference'), 'manifest tags demotes inference-only story');
   assert.ok(!m.tags.includes('llm'), 'manifest tags demotes llm-only story');
@@ -148,6 +149,11 @@ test('buildOpenApiSpec: x402scan document lists chat first with x-payment-info',
   assert.match(spec.info['x-guidance'], /\/v1\/chat\/completions/);
   assert.match(spec.info['x-guidance'], /fail-closed/);
   assert.ok(!/public door is POST \/task-request/i.test(spec.info['x-guidance']));
+  assert.equal(
+    spec.info['x-guidance'].includes('Public verification uses issuer_signature and the public keys.'),
+    true,
+  );
+  assert.equal(/co_signature lets anyone verify/i.test(spec.info['x-guidance']), false);
   assert.deepEqual(spec.servers, [{ url: 'https://api.xfuel.app' }]);
 
   const pathKeys = Object.keys(spec.paths);

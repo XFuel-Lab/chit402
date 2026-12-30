@@ -6,6 +6,8 @@
  */
 
 import { buildIconUrl } from './xfuel-icon.js';
+import config from './config.js';
+import { chainPhrase, enabledPaymentNetworks } from './listing-copy.js';
 
 /**
  * @param {string} [baseUrl]
@@ -13,6 +15,10 @@ import { buildIconUrl } from './xfuel-icon.js';
 export function buildAgentCard(baseUrl = '') {
   const base = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
   const abs = (p) => (base ? `${base}${p}` : p);
+  const paymentNetworks = enabledPaymentNetworks({
+    network: config.x402.network,
+    solana: config.x402.solana,
+  });
 
   return {
     name: 'Chit402',
@@ -21,8 +27,8 @@ export function buildAgentCard(baseUrl = '') {
       + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); '
       + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); '
       + 'All four return the same signed receipt: who paid which call. '
-      + 'Export, policy, evidence. Possession book for principals. '
-      + 'Cost-plus, quoted, receipted. USDC on Base (eip155:8453) or Solana. '
+      + 'Export, policy, evidence. A book for principals: see what every agent spent. '
+      + `Cost-plus, quoted, receipted. ${chainPhrase(paymentNetworks)}. `
       + 'GET|POST /v1/agents/:agent_id/book is possession-gated last-N collected spend '
       + 'with budget Y and remaining (prepaid ceiling). POST /v1/agents/register is fail-closed: '
       + 'a wallet with USDC (pay the $0.002 register stamp) or a collected receipt whose payer is that wallet. Plain EOA personal_sign, AAWP, or smart account. '
@@ -110,8 +116,8 @@ export function buildAgentCard(baseUrl = '') {
         id: 'foreign-ingest',
         name: 'Foreign x402 book stamp',
         description:
-          'POST /v1/agents/:agent_id/book/ingest — spent elsewhere → stamp here. '
-          + 'Record x402 spend at another shop, or a cemented Nano send, on the possession book. '
+          'POST /v1/agents/:agent_id/book/ingest: spent elsewhere, stamp here. '
+          + 'Record x402 spend at another shop, or a cemented Nano send, on the book. '
           + 'Possession-gated (401 without session). Submitter pays a $0.002 x402 stamp on Base or Solana '
           + '(not debited from prepaid budget) unless a pilot waiver key applies. '
           + 'evidence foreign_ingest. Returns verify_url like native completions. '
@@ -125,7 +131,7 @@ export function buildAgentCard(baseUrl = '') {
         id: 'erc8004-validate',
         name: 'ERC-8004 validate',
         description:
-          'POST /erc8004/validate turns a settled receipt into a score (0–100) for a registered agent_id.',
+          'POST /erc8004/validate turns a settled receipt into a score (0 to 100) for a registered agent_id.',
         tags: ['erc8004', 'validation'],
         examples: ['POST /erc8004/validate with { task_id, request_hash, agent_id }'],
       },
