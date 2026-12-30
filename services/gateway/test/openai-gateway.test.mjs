@@ -5,13 +5,13 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LISTING_VARIANT_A } from '../src/listing-copy.js';
 
 // Config reads these at import time — set before server.js loads (ESM hoists static imports).
 process.env.HUB_CATALOG_OFFLINE = 'true';
 process.env.X402_ENABLED = 'false';
 
 const { createApp } = await import('../src/server.js');
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base Sepolia. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const { openAiErrorShape } = await import('../src/openai-gateway.js');
 const { initAIListener, getAIListener } = await import('../src/ai-listener.js');
@@ -158,7 +158,9 @@ test('GET /llms.txt serves a public agent manifest (no auth)', async () => {
   assert.match(body, /\/v1\/chat\/completions/);
   assert.match(body, /xfuel-sdk/);
   assert.match(body, /npx xfuel-mcp/);
-  assert.match(body, /Base mainnet/);
+  assert.match(body, /USDC on Base Sepolia/);
+  assert.match(body, /Test network: no real funds/);
+  assert.doesNotMatch(body, /Base mainnet/);
   assert.match(body, /USDC/);
   assert.match(body, /verify_url/);
   assert.match(body, /chit402\.refusal\.v1/);
