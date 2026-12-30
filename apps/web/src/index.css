@@ -1657,7 +1657,7 @@ select.input {
     padding-top: 0;
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions {
-    align-items: flex-start;
+    align-items: center;
   }
   .book-spend-card-actions .book-muted {
     display: inline-flex;
@@ -1666,7 +1666,7 @@ select.input {
     padding: 0 0.45rem 0 0;
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions .book-muted {
-    align-items: flex-start;
+    align-items: center;
     padding-top: 0;
   }
   .book-spend-card-actions .book-ghost-action,
@@ -1681,12 +1681,12 @@ select.input {
   }
   .book-spend-card .book-refund-chip .book-ghost-action {
     justify-content: flex-start;
-    align-items: flex-end;
+    align-items: flex-start;
     padding: 0;
     min-width: 0;
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions .book-ghost-action {
-    align-items: flex-start;
+    align-items: center;
     padding-top: 0;
     padding-bottom: 0;
   }

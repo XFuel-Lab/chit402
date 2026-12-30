@@ -4,13 +4,16 @@
  *
  *   node test/bookSpendCards.mutants.mjs
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const repo = join(root, '../..');
 const files = {
   menu: join(root, 'src/lib/siteMenu.mjs'),
   cards: join(root, 'src/lib/bookSpendCards.mjs'),
@@ -47,11 +50,50 @@ function restore() {
   for (const [key, path] of Object.entries(files)) writeFileSync(path, original[key]);
 }
 
+function treeStatus() {
+  const status = spawnSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+  if (status.status !== 0) {
+    console.error(status.stderr || 'git status failed');
+    process.exit(4);
+  }
+  return status.stdout;
+}
+
+function checkMutant(path) {
+  if (path.endsWith('.mjs') || path.endsWith('.js')) {
+    return spawnSync('node', ['--check', path], { encoding: 'utf8' });
+  }
+  const require = createRequire(join(root, 'package.json'));
+  const { transformSync } = require('esbuild');
+  const dir = mkdtempSync(join(tmpdir(), 'mutant-check-'));
+  const outfile = join(dir, 'mutant.mjs');
+  try {
+    const built = transformSync(readFileSync(path, 'utf8'), { loader: 'tsx', format: 'esm', jsx: 'automatic' });
+    writeFileSync(outfile, built.code);
+    return spawnSync('node', ['--check', outfile], { encoding: 'utf8' });
+  } catch (err) {
+    return { status: 1, stdout: '', stderr: String(err && err.message ? err.message : err) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function killingTests(output) {
+  const names = [];
+  for (const line of output.split('\n')) {
+    const match = line.match(/^\s*not ok \d+ - (.+)$/) || line.match(/^\s*✖ (.+?)(?: \([\d.]+m?s\))?$/);
+    if (match) names.push(match[1].trim());
+  }
+  return names;
+}
+
+const treeBefore = treeStatus();
+
 function runTests() {
   return spawnSync('node', [
     '--test',
     '--test-name-pattern',
-    '^(?!Layout wires|card time and seller|desktop spend table|a pointer open|refund card tap targets)',
+    '^(?!Layout wires|card time and seller|desktop spend table|a pointer open|refund card tap targets|refund charge label|refund action text)',
     ...behaviorTests,
   ], {
     cwd: root,
@@ -83,14 +125,22 @@ for (const mutant of mutants) {
     continue;
   }
   writeFileSync(files[mutant.file], src.replace(mutant.find, mutant.replace));
+  const checked = checkMutant(files[mutant.file]);
+  if (checked.status !== 0) {
+    restore();
+    rows.push({ id: mutant.id, result: 'CHECK_FAIL', killingTest: null });
+    console.log(`MUT ${mutant.id} CHECK_FAIL ${checked.stderr || checked.stdout}`);
+    continue;
+  }
   const run = runTests();
   restore();
   const out = `${run.stdout || ''}\n${run.stderr || ''}`;
+  const killers = killingTests(out);
   let result = 'SURVIVED';
   if (run.status !== 0 && /ERR_ASSERTION/.test(out)) result = 'KILLED';
   else if (run.status !== 0) result = 'ERROR';
-  rows.push({ id: mutant.id, result });
-  console.log(`MUT ${mutant.id} ${result}`);
+  rows.push({ id: mutant.id, result, killingTest: killers[0] || null, killingTests: killers });
+  console.log(`MUT ${mutant.id} ${result}${killers[0] ? ` killed by ${killers[0]}` : ''}`);
 }
 
 restore();
@@ -100,9 +150,20 @@ for (const [key, path] of Object.entries(files)) {
     process.exit(4);
   }
 }
+const treeAfter = treeStatus();
+if (treeAfter !== treeBefore) {
+  console.error('TREE DIRTY');
+  console.error(treeAfter);
+  process.exit(4);
+}
+if (treeAfter.trim() !== '') {
+  console.error('TREE DIRTY');
+  console.error(treeAfter);
+  process.exit(4);
+}
 
 const killed = rows.filter((row) => row.result === 'KILLED').length;
-const survived = rows.filter((row) => row.result === 'SURVIVED' || row.result === 'ERROR' || row.result === 'NOT_APPLIED');
+const survived = rows.filter((row) => row.result === 'SURVIVED' || row.result === 'ERROR' || row.result === 'NOT_APPLIED' || row.result === 'CHECK_FAIL');
 const equivalent = rows.filter((row) => row.result === 'EQUIVALENT');
 const scored = rows.filter((row) => row.result === 'KILLED' || row.result === 'SURVIVED' || row.result === 'ERROR').length;
 const score = scored ? killed / scored : 0;
