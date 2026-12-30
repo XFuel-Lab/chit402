@@ -216,12 +216,64 @@ test('live rows keep missing evidence and missing timestamps', () => {
   assert.equal(live[0].agent_name, 'Agent 187');
   assert.equal(live[0].evidence, 'collected');
   assert.equal(live[0].what_bought, 'chit402 theta/qwen3_8_flash');
+  const prefixed = liveEntriesToTreasuryRows([
+    {
+      task_id: 'live-openrouter',
+      route: { hub: 'openrouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-openrouter-case',
+      route: { hub: 'OpenRouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-other-hub',
+      route: { hub: 'openrouter', model: 'anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+  ], 1);
+  assert.equal(prefixed[0].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[1].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[2].what_bought, 'openrouter anthropic/claude-x');
   assert.equal(live[0].collected_at, null);
   assert.equal(spendStatusLabel(live[0]), 'Verified');
   assert.equal(live[1].evidence, 'policy_blocked');
   assert.equal(rowHidesAmount(live[1]), true);
   assert.equal(rowHidesReceipt(live[1]), true);
   assert.deepEqual(liveEntriesToTreasuryRows(null, 187), []);
+});
+
+function liveLabel(hub, model) {
+  return liveEntriesToTreasuryRows([{
+    task_id: 'live-label',
+    route: { hub, model },
+    payment: { rail: 'reported', amount: '9000' },
+  }], 1)[0].what_bought;
+}
+
+test('live labels match a hub prefix when the model case differs', () => {
+  assert.equal(liveLabel('openrouter', 'OPENROUTER/x'), 'OPENROUTER/x');
+});
+
+test('live labels keep the hub when the model only shares a stem', () => {
+  assert.equal(liveLabel('open', 'openrouter/x'), 'open openrouter/x');
+  assert.equal(liveLabel('openrouter', 'openrouterx/y'), 'openrouter openrouterx/y');
+});
+
+test('live labels keep the hub when the model contains the hub later', () => {
+  assert.equal(liveLabel('openrouter', 'x/openrouter/y'), 'openrouter x/openrouter/y');
+});
+
+test('live labels trim the hub and the model', () => {
+  assert.equal(liveLabel('  openrouter  ', 'openrouter/x'), 'openrouter/x');
+  assert.equal(liveLabel('openrouter', '  openrouter/x  '), 'openrouter/x');
+  assert.equal(liveLabel('   ', 'openrouter/x'), 'Paid call openrouter/x');
+});
+
+test('live labels show a hub that equals the model once', () => {
+  assert.equal(liveLabel('openrouter', 'openrouter'), 'openrouter');
+  assert.equal(liveLabel('OpenRouter', 'openrouter'), 'openrouter');
 });
 
 test('visual agent tree builds a multi-hop sample lineage without double counting', () => {
