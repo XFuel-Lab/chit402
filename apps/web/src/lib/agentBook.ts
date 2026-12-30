@@ -218,6 +218,20 @@ export interface AgentBookResponse {
   cap: string | null;
   spent: string;
   remaining: string | null;
+  sidecar_rows?: Array<Record<string, unknown>>;
+  totals_by_trust?: {
+    reported_sidecar_total?: {
+      count: number;
+      tokens_reported?: {
+        prompt_tokens?: number | null;
+        completion_tokens?: number | null;
+        total_tokens?: number | null;
+        complete?: boolean;
+      };
+      cost_reported_by_currency?: Record<string, string>;
+      cost_complete?: boolean;
+    };
+  };
   allowance?: {
     agent_id: number;
     remaining: string | null;

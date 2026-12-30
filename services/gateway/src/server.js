@@ -219,6 +219,7 @@ import {
   configureSidecarRows,
   registerSidecarRows,
 } from './sidecar-rows.js';
+import { attachSidecarBookFields } from './sidecar-rows-book.js';
 import {
   unsettledClosureEnabled,
   evaluateUnsettledClosure,
@@ -5674,7 +5675,12 @@ export async function createApp(options = {}) {
         if (result.status === 401) return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
         return res.status(result.status).end();
       }
-      return res.status(result.status).json(await attachBookSideFields(req.params.agent_id, result.body));
+      const sided = await attachBookSideFields(req.params.agent_id, result.body);
+      return res.status(result.status).json(attachSidecarBookFields(
+        req.params.agent_id,
+        sided,
+        bookSideStoreOpts(),
+      ));
     } catch (err) {
       const failed = sendAcceptanceAttachFailure(res, err);
       if (failed) return failed;

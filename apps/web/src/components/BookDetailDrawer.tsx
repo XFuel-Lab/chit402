@@ -35,6 +35,15 @@ import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
+import {
+  SIDECAR_CHIP,
+  SIDECAR_DRAWER_NOTE,
+  SIDECAR_OPENROUTER_NOTE,
+  isSidecarReportedRow,
+  sidecarAlsoReportedViaOpenRouter,
+  sidecarCostLabel,
+  sidecarTokenLabel,
+} from '../lib/bookSidecar.mjs';
 import BookSellerLine from './BookSellerLine';
 
 type AcceptanceView = {
@@ -119,11 +128,13 @@ export default function BookDetailDrawer({
   const flaggedIds = useMemo(() => doubleChargeIds(rows), [rows]);
 
   if (!row || !strip) return null;
+  const sidecar = isSidecarReportedRow(row);
   const receiptId = row.task_id;
   const hops = lineageForRow(row);
-  const status = spendStatusLabel(row);
+  const status = sidecar ? SIDECAR_CHIP : spendStatusLabel(row);
   const hideAmount = rowHidesAmount(row);
-  const hideReceipt = rowHidesReceipt(row);
+  const hideReceipt = sidecar || rowHidesReceipt(row);
+  const openRouterDup = sidecar && sidecarAlsoReportedViaOpenRouter(row, rows);
   const canAct = live && !sampleOnly && !hideReceipt && agentId > 0 && Boolean(session);
   const reviewReady = !reviewBlocked && !reviewUnavailable;
   const acceptedKey = strip.accepted.key;
@@ -320,10 +331,53 @@ export default function BookDetailDrawer({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="book-drawer-head">
-          <h2 id="book-drawer-title">Receipt summary</h2>
+          <h2 id="book-drawer-title">{sidecar ? 'Reported call' : 'Receipt summary'}</h2>
           <button type="button" className="book-ghost-action" aria-label="Close" onClick={onClose}>Close</button>
         </div>
 
+        {sidecar ? (
+          <section className="book-sidecar-drawer" aria-label="Reported sidecar call">
+            <p className="book-sidecar-note">{SIDECAR_DRAWER_NOTE}</p>
+            {openRouterDup ? <p className="book-sidecar-dup">{SIDECAR_OPENROUTER_NOTE}</p> : null}
+            <dl className="book-drawer-summary">
+              <div>
+                <dt>Requested model</dt>
+                <dd>{row.requested_model || 'Unknown'}</dd>
+              </div>
+              <div>
+                <dt>Reported model</dt>
+                <dd>{row.response_model_reported || 'Unknown'}</dd>
+              </div>
+              <div>
+                <dt>Status</dt>
+                <dd>
+                  <span className="badge badge-secondary book-reported-chip">{SIDECAR_CHIP}</span>
+                  {row.http_status != null ? ` ${row.http_status}` : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>Terminal state</dt>
+                <dd>{row.terminal || 'Unknown'}</dd>
+              </div>
+              <div>
+                <dt>Prompt tokens</dt>
+                <dd>{sidecarTokenLabel(row.usage_reported?.prompt_tokens)}</dd>
+              </div>
+              <div>
+                <dt>Completion tokens</dt>
+                <dd>{sidecarTokenLabel(row.usage_reported?.completion_tokens)}</dd>
+              </div>
+              <div>
+                <dt>Total tokens</dt>
+                <dd>{sidecarTokenLabel(row.usage_reported?.total_tokens)}</dd>
+              </div>
+              <div>
+                <dt>Reported cost</dt>
+                <dd>{sidecarCostLabel(row.cost_reported)}</dd>
+              </div>
+            </dl>
+          </section>
+        ) : (
         <section className={reviewUi.twoChecks ? 'book-proof-strip book-proof-strip-two' : 'book-proof-strip'} aria-label="Receipt checks">
           <div className="book-proof-checks">
             <div className="book-proof-check">
@@ -437,6 +491,7 @@ export default function BookDetailDrawer({
           ) : null}
           {message ? <p className="book-empty-teach" role="status">{message}</p> : null}
         </section>
+        )}
 
         {refund && refund.kind !== 'none' ? (
           <p className="book-refund-link">
@@ -478,16 +533,18 @@ export default function BookDetailDrawer({
           </div>
           <div>
             <dt>Amount</dt>
-            <dd>{hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable')}</dd>
+            <dd>{sidecar ? sidecarCostLabel(row.cost_reported) : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}</dd>
           </div>
+          {sidecar ? null : (
           <div>
             <dt>Rail</dt>
             <dd>{railLabel(row.payment?.rail)}</dd>
           </div>
+          )}
           <div>
             <dt>Status</dt>
             <dd>
-              <span className={`badge ${status === 'Verified' ? 'badge-green' : 'badge-orange'}`}>{status}</span>
+              <span className={`badge ${sidecar ? 'badge-secondary book-reported-chip' : (status === 'Verified' ? 'badge-green' : 'badge-orange')}`}>{status}</span>
             </dd>
           </div>
           <div>
@@ -495,7 +552,7 @@ export default function BookDetailDrawer({
             <dd>{compactWhen(row.collected_at)}</dd>
           </div>
         </dl>
-        {hideReceipt ? (
+        {sidecar ? null : hideReceipt ? (
           <p className="book-muted">This hop was blocked by policy. No receipt was issued.</p>
         ) : sampleOnly ? (
           <p className="book-muted">Sample row. This preview receipt is not a live payment.</p>
@@ -507,6 +564,7 @@ export default function BookDetailDrawer({
           </p>
         )}
 
+        {sidecar ? null : (
         <section className="book-drawer-tree">
           <h3>Spend lineage</h3>
           {hops.length ? (
@@ -527,13 +585,16 @@ export default function BookDetailDrawer({
             <p className="book-muted">This row has no delegation hops. It sits under its agent.</p>
           )}
         </section>
+        )}
 
+        {sidecar ? null : (
         <details className="book-proof-details">
           <summary>Proof details</summary>
           <p>Receipt ID: {row.task_id}</p>
           <p>Payment ref: {row.payment?.ref || 'None'}</p>
           <pre>{JSON.stringify(proofDetailsForRow(row), null, 2)}</pre>
         </details>
+        )}
       </aside>
     </div>
   );

@@ -574,7 +574,10 @@ test('sidecar rows stay out of book totals, caps, stats, and signed_x402_total',
   assert.equal(afterBook.body.totals.usdc_sum, '1000');
   assert.equal(afterBook.body.spent, beforeBook.body.spent);
   assert.equal(afterBook.body.entries.length, beforeBook.body.entries.length);
-  assert.equal(JSON.stringify(afterBook.body).includes('sidecar_reported'), false);
+  assert.equal(afterBook.body.sidecar_rows.length, 1);
+  assert.equal(afterBook.body.sidecar_rows[0].trust_tier, 'reported_unverified');
+  assert.equal(afterBook.body.totals_by_trust.signed_x402_total.usdc_atomic, '1000');
+  assert.equal(afterBook.body.totals_by_trust.reported_sidecar_total.count, 1);
   assert.equal(ledger.sumCollectedByAgent(book.agent_id).toString(), beforeSpent);
   assert.equal(ledger.sumCollectedByAgent(book.agent_id).toString(), '1000');
 
@@ -2259,7 +2262,10 @@ test('sidecar rows with unknown token counts stay out of book totals, caps, and 
   assert.equal(afterBook.body.totals.usdc_sum, '1000');
   assert.equal(afterBook.body.spent, beforeBook.body.spent);
   assert.equal(afterBook.body.entries.length, beforeBook.body.entries.length);
-  assert.equal(JSON.stringify(afterBook.body).includes('sidecar_reported'), false);
+  assert.equal(afterBook.body.sidecar_rows.length, 1);
+  assert.equal(afterBook.body.sidecar_rows[0].usage_reported.total_tokens, null);
+  assert.equal(afterBook.body.totals_by_trust.reported_sidecar_total.tokens_reported.complete, false);
+  assert.equal(afterBook.body.totals_by_trust.reported_sidecar_total.tokens_reported.total_tokens, null);
   assert.equal(ledger.sumCollectedByAgent(book.agent_id).toString(), beforeSpent);
   const afterStats = await http('GET', '/stats?format=json');
   assert.deepEqual(afterStats.body, beforeStats.body);

@@ -90,6 +90,7 @@ import {
   type SampleAgent,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
+import { isSidecarReportedRow, mergeLiveBookRows, reportedSidecarTotalLabel } from '../lib/bookSidecar.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type TreasuryTab = 'overview' | 'rows' | 'tree';
@@ -646,23 +647,38 @@ function PrincipalBook({ active }: { active: boolean }) {
   useEffect(() => {
     if (!liveReady) setLoadedPreset(windowPreset);
   }, [liveReady, windowPreset]);
+  const liveSidecarCount = Array.isArray(book?.sidecar_rows) ? book.sidecar_rows.length : 0;
   const liveBookEmpty = liveReady
     && book.entries.length === 0
+    && liveSidecarCount === 0
     && (book.coverage?.filtered_out_count ?? 0) === 0
     && (book.totals?.count ?? 0) === 0;
-  const liveEmpty = liveReady && book.entries.length === 0;
+  const liveEmpty = liveReady && book.entries.length === 0 && liveSidecarCount === 0;
   const sampleMode = loadState !== 'error' && ((!liveReady && !liveLoading) || (liveBookEmpty && showSampleOnEmpty));
   const sampleRows = useMemo(() => sampleTreasuryEntries(sampleNow), [sampleNow]);
   const liveRows = useMemo(
-    () => (book ? liveEntriesToTreasuryRows(book.entries, book.agent_id) : []),
+    () => (book
+      ? mergeLiveBookRows(
+        liveEntriesToTreasuryRows(book.entries, book.agent_id),
+        book.sidecar_rows,
+        book.agent_id,
+      ) as unknown as TreasuryRow[]
+      : []),
     [book],
   );
+  const reportedSidecarLabel = !sampleMode && book
+    ? reportedSidecarTotalLabel(book.totals_by_trust?.reported_sidecar_total)
+    : '';
   const sourceRows = sampleMode ? sampleRows : liveRows;
   const visibleRows = useMemo(
     () => (sampleMode
       ? filterEntriesByPeriod(sourceRows, windowPreset, sampleNow)
       : sourceRows),
     [sourceRows, windowPreset, sampleMode, sampleNow],
+  );
+  const paymentRows = useMemo(
+    () => (sampleMode ? visibleRows : visibleRows.filter((row) => !isSidecarReportedRow(row))),
+    [sampleMode, visibleRows],
   );
   const sampleRollup = useMemo(
     () => sampleAgentRollup(sampleAgents, sampleRows),
@@ -702,13 +718,13 @@ function PrincipalBook({ active }: { active: boolean }) {
     pct: agent.pct,
   })) : liveAgentCards;
   const tree = useMemo(
-    () => buildAgentTree(visibleRows, {
+    () => buildAgentTree(paymentRows, {
       rootName: 'Root Budget',
       rootCap: sampleMode ? SAMPLE_ROOT_CAP_ATOMIC : book?.cap || undefined,
       agentId: sampleMode ? null : book?.agent_id,
-      forceFlat: !sampleMode && !visibleRows.some((row) => rowHasLineage(row)),
+      forceFlat: !sampleMode && !paymentRows.some((row) => rowHasLineage(row)),
     }),
-    [visibleRows, sampleMode, book],
+    [paymentRows, sampleMode, book],
   );
   const kpiSummaryShown = sampleMode ? sampleSummary : kpiSummary;
   const remainingShown = sampleMode
@@ -720,8 +736,8 @@ function PrincipalBook({ active }: { active: boolean }) {
     : book?.cap
       ? spendPct(book.remaining || '0', book.cap)
       : 0;
-  const spark = sparklineBuckets(visibleRows, windowPreset, sampleMode ? sampleNow : Date.now());
-  const rails = railsInEntries(visibleRows);
+  const spark = sparklineBuckets(paymentRows, windowPreset, sampleMode ? sampleNow : Date.now());
+  const rails = railsInEntries(paymentRows);
   const chargeAlerts = useMemo(() => doubleChargeAlerts(visibleRows), [visibleRows]);
   const rawDoubleChargeIds = useMemo(
     () => doubleChargeIds(book?.entries),
@@ -1015,6 +1031,9 @@ function PrincipalBook({ active }: { active: boolean }) {
           rails={rails.length ? rails : (sampleMode ? ['Base', 'Solana', 'Stripe / Cards'] : [])}
           sparkline={spark}
         />
+        {reportedSidecarLabel ? (
+          <p className="book-sidecar-total" role="status">{reportedSidecarLabel}</p>
+        ) : null}
         {windowError && (
           <p className="book-empty-teach" role="alert">{windowError}</p>
         )}

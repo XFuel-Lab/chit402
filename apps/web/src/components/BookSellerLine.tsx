@@ -52,8 +52,9 @@ export default function BookSellerLine({
           </button>
         ) : null}
       </div>
-      <p className="book-seller-refund">{model.refundLine}</p>
-      {capLine ? <p className="book-seller-cap">{capLine}</p> : null}
+      {model.sidecarNote ? <p className="book-seller-sidecar">{model.sidecarNote}</p> : null}
+      {model.refundLine ? <p className="book-seller-refund">{model.refundLine}</p> : null}
+      {capLine && !model.sidecarNote ? <p className="book-seller-cap">{capLine}</p> : null}
       {doubleCharge ? <p className="book-seller-double">{DOUBLE_CHARGE_FLAG}</p> : null}
     </div>
   );

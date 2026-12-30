@@ -13,6 +13,11 @@ import { linkedRefundInfo, PACK_UNAVAILABLE } from '../lib/bookPhase2.mjs';
 import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
+import {
+  SIDECAR_CHIP,
+  isSidecarReportedRow,
+  sidecarCostLabel,
+} from '../lib/bookSidecar.mjs';
 import BookSellerLine from './BookSellerLine';
 
 function CompactCopy({ url }: { url: string }) {
@@ -119,11 +124,12 @@ export default function BookSpendFeed({
         </thead>
         <tbody>
           {rows.map((row) => {
-            const status = spendStatusLabel(row);
+            const sidecar = isSidecarReportedRow(row);
+            const status = sidecar ? SIDECAR_CHIP : spendStatusLabel(row);
             const verified = status === 'Verified';
             const hideAmount = rowHidesAmount(row);
-            const hideReceipt = rowHidesReceipt(row);
-            const refund = linkedRefundInfo(row, rows);
+            const hideReceipt = sidecar || rowHidesReceipt(row);
+            const refund = sidecar ? { kind: 'none' as const, label: '' } : linkedRefundInfo(row, rows);
             return (
               <tr
                 key={row.task_id}
@@ -171,12 +177,18 @@ export default function BookSpendFeed({
                   ) : null}
                 </td>
                 <td data-label="Amount & rail">
-                  {hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable')}
-                  {' '}
-                  <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>
+                  {sidecar
+                    ? sidecarCostLabel(row.cost_reported)
+                    : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}
+                  {sidecar ? null : (
+                    <>
+                      {' '}
+                      <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>
+                    </>
+                  )}
                 </td>
                 <td data-label="Status">
-                  <span className={`badge ${verified ? 'badge-green' : 'badge-orange'}`}>{status}</span>
+                  <span className={`badge ${sidecar ? 'badge-secondary book-reported-chip' : (verified ? 'badge-green' : 'badge-orange')}`}>{status}</span>
                 </td>
                 <td data-label="When">{compactWhen(row.collected_at)}</td>
                 <td data-label="Actions">
