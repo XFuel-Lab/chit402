@@ -344,12 +344,13 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
     receiptUrlFor: (taskId) => sampleReceiptUrl(taskId, 'https://api.chit402.com'),
   });
   const names = listZipNames(zip);
-  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'book-audit.json', 'weekly-report.html', 'README.txt']);
+  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json', 'book-audit.json', 'weekly-report.html', 'README.txt']);
   const files = Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text]));
   for (const name of names) {
-    if (name !== 'quickbooks.csv' && name !== 'xero.csv') assert.match(files[name], /Sample/);
+    if (name !== 'quickbooks.csv' && name !== 'xero.csv' && name !== 'manifest.json') assert.match(files[name], /Sample/);
     assert.equal(files[name].includes(EM), false);
   }
+  assert.match(files['manifest.json'], /"sample": true/);
   assert.match(files['quickbooks.csv'], /^Date,Description,Amount\n/);
   assert.match(files['xero.csv'], /^\*Date,\*Amount,Payee,Description,Reference\n/);
   assert.match(files['README.txt'], /quickbooks\.csv/);
@@ -357,6 +358,26 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
   assert.match(files['weekly-spend.csv'], /Sample treasury/);
   assert.match(files['book-audit.json'], /"sample": true/);
   assert.match(files['weekly-report.html'], /Sample row. No public receipt./);
+  assert.match(files['weekly-report.html'], /\$4\.20 USDC/);
+  assert.match(files['weekly-report.html'], /\$12\.50 USD/);
+  assert.equal(files['weekly-report.html'].includes('$12.50 USDC'), false);
+  assert.match(files['weekly-report.html'], /chit:sample-base-router-call/);
+  assert.equal(files['weekly-report.html'].includes('chit:sample-base-router-call:none'), false);
+  assert.match(files['weekly-report.html'], /no log hash/);
+  assert.equal(files['quickbooks.csv'].includes('chit:sample-base-router-call:none'), true);
+  const routerCall = files['weekly-report.html'].split('<tr class="spend-row">').find((row) => row.includes('sample-base-router-call')) || '';
+  assert.match(routerCall, /data-label="Trust">Checked</);
+  assert.match(routerCall, /class="verified-check"/);
+  assert.match(routerCall, /\$0\.002 USDC/);
+  assert.equal(routerCall.includes('>–<') || routerCall.includes('>–</'), false);
+  assert.match(files['weekly-report.html'], /Checked spend \$15\.504 USDC · \$28\.30 USD/);
+  assert.equal(files['weekly-report.html'].includes('4200000'), false);
+  assert.equal(files['weekly-report.html'].includes('fonts.googleapis'), false);
+  assert.equal(files['weekly-report.html'].includes('chit:chit-sample-'), false);
+  assert.equal(files['quickbooks.csv'].includes('chit:chit-sample-'), false);
+  assert.equal(files['xero.csv'].includes('chit:chit-sample-'), false);
+  assert.match(files['weekly-report.html'], /chit:sample-solana-standup-brief/);
+  assert.equal(files['weekly-report.html'].includes('chit:sample-solana-standup-brief:none'), false);
   assert.equal(files['weekly-spend.csv'].includes('chit-sample-solana-rpc-quote') && files['weekly-spend.csv'].includes('/receipt/chit-sample-'), false);
   assert.match(files['weekly-spend.csv'], new RegExp(LIVE_RECEIPT_TASK_ID));
   assert.match(files['README.txt'], /Not live money/);
