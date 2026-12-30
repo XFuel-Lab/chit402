@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,29 +19,119 @@ function chromeBin() {
   return '';
 }
 
+// node --test runs files together. bookSidecar's dump-dom Chrome and these
+// CDP launches overlapped on the Node 20 no-network job: dump-dom took ~13s
+// and the helper stopped waiting at 8s, so DevToolsActivePort never showed up.
+const STARTUP_MS = 30000;
+const CHROME_LOCK = join(tmpdir(), 'chit402-chrome-test.lock');
+
+class ChromeStartupError extends Error {}
+
+function chromeLockPid() {
+  try {
+    const pid = Number(readFileSync(join(CHROME_LOCK, 'pid'), 'utf8'));
+    return Number.isInteger(pid) && pid > 0 ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function chromeLockOwnerAlive() {
+  const pid = chromeLockPid();
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearStaleChromeLock() {
+  if (!existsSync(CHROME_LOCK)) return;
+  if (chromeLockOwnerAlive()) return;
+  if (!chromeLockPid()) {
+    try {
+      if (Date.now() - statSync(CHROME_LOCK).mtimeMs < 5000) return;
+    } catch {
+      return;
+    }
+  }
+  rmSync(CHROME_LOCK, { recursive: true, force: true });
+}
+
+function tryAcquireChromeLock() {
+  clearStaleChromeLock();
+  try {
+    mkdirSync(CHROME_LOCK);
+  } catch (err) {
+    if (err && err.code === 'EEXIST') return false;
+    throw err;
+  }
+  writeFileSync(join(CHROME_LOCK, 'pid'), String(process.pid));
+  return true;
+}
+
+function releaseChromeLock() {
+  if (chromeLockPid() === process.pid) rmSync(CHROME_LOCK, { recursive: true, force: true });
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function withChromeLockSync(fn) {
+  const start = Date.now();
+  while (!tryAcquireChromeLock()) {
+    if (Date.now() - start > 120000) assert.fail('chrome test lock timed out');
+    sleepSync(50);
+  }
+  try {
+    return fn();
+  } finally {
+    releaseChromeLock();
+  }
+}
+
+async function withChromeLock(fn) {
+  const start = Date.now();
+  while (!tryAcquireChromeLock()) {
+    if (Date.now() - start > 120000) assert.fail('chrome test lock timed out');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  try {
+    return await fn();
+  } finally {
+    releaseChromeLock();
+  }
+}
+
 async function waitForJson(url) {
   const start = Date.now();
-  while (Date.now() - start < 8000) {
+  while (Date.now() - start < STARTUP_MS) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
       if (res.ok) return res.json();
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.fail(`chrome debugger did not start at ${url}`);
+  throw new ChromeStartupError(`chrome debugger did not start at ${url}`);
 }
 
-async function waitForDebuggerPort(profile) {
+async function waitForDebuggerPort(profile, chrome) {
   const portFile = join(profile, 'DevToolsActivePort');
   const start = Date.now();
-  while (Date.now() - start < 8000) {
+  while (Date.now() - start < STARTUP_MS) {
     try {
       const port = Number(readFileSync(portFile, 'utf8').split('\n')[0]);
       if (Number.isInteger(port) && port > 0) return port;
     } catch {}
+    if (chrome.exitCode != null || chrome.signalCode != null) {
+      throw new ChromeStartupError(`chrome debugger did not start in ${profile}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.fail(`chrome debugger did not start in ${profile}`);
+  throw new ChromeStartupError(`chrome debugger did not start in ${profile}`);
 }
 
 function encodeFrame(text, opcode = 0x1) {
@@ -214,9 +304,7 @@ async function stopChrome(chrome) {
   }
 }
 
-export async function withChromePage(html, viewport, run, label = 'chrome layout check') {
-  const bin = chromeBin();
-  assert.notEqual(bin, '', `chrome is required for the ${label}`);
+async function openChromePage(bin, html, viewport, run) {
   const dir = mkdtempSync(join(tmpdir(), 'chrome-page-'));
   const file = join(dir, 'page.html');
   writeFileSync(file, html);
@@ -226,6 +314,12 @@ export async function withChromePage(html, viewport, run, label = 'chrome layout
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--metrics-recording-only',
     `--user-data-dir=${profile}`,
     '--remote-debugging-port=0',
     `--window-size=${viewport.width},${viewport.height}`,
@@ -233,7 +327,7 @@ export async function withChromePage(html, viewport, run, label = 'chrome layout
   ], { stdio: 'ignore', detached: true });
   let socket;
   try {
-    const port = await waitForDebuggerPort(profile);
+    const port = await waitForDebuggerPort(profile, chrome);
     await waitForJson(`http://127.0.0.1:${port}/json/version`);
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const pageTarget = targets.find((item) => item.type === 'page') || targets[0];
@@ -275,4 +369,24 @@ export async function withChromePage(html, viewport, run, label = 'chrome layout
     await removeTree(dir);
     await removeTree(profile);
   }
+}
+
+export async function withChromePage(html, viewport, run, label = 'chrome layout check') {
+  const bin = chromeBin();
+  assert.notEqual(bin, '', `chrome is required for the ${label}`);
+  return withChromeLock(async () => {
+    let startupError = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await openChromePage(bin, html, viewport, run);
+      } catch (err) {
+        if (!(err instanceof ChromeStartupError) || attempt === 1) {
+          if (err instanceof ChromeStartupError) assert.fail(err.message);
+          throw err;
+        }
+        startupError = err.message;
+      }
+    }
+    assert.fail(startupError || 'chrome debugger did not start');
+  });
 }

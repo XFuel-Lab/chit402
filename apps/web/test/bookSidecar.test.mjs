@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromeLockSync } from './chromePage.mjs';
 import {
   SIDECAR_CHIP,
   SIDECAR_DRAWER_NOTE,
@@ -550,17 +551,27 @@ ${css}
 </script>
 </body>
 </html>`);
+  const profile = mkdtempSync(join(tmpdir(), 'chrome-profile-'));
   try {
-    const dumped = spawnSync(chrome, [
+    const dump = () => spawnSync(chrome, [
       '--headless=new',
       '--disable-gpu',
       '--no-sandbox',
       '--disable-dev-shm-usage',
+      '--disable-background-networking',
+      '--no-first-run',
+      `--user-data-dir=${profile}`,
       '--window-size=1440,1100',
       '--virtual-time-budget=3000',
       '--dump-dom',
       pathToFileURL(pagePath).href,
-    ], { encoding: 'utf8', timeout: 20000 });
+    ], { encoding: 'utf8', timeout: 30000 });
+    const dumped = withChromeLockSync(() => {
+      const first = dump();
+      if (first.status === 0) return first;
+      if (first.error && first.error.code === 'ETIMEDOUT') return dump();
+      return first;
+    });
     assert.equal(dumped.status, 0, dumped.stderr || 'chrome dump-dom failed');
     const match = dumped.stdout.match(/data-action-tops="([^"]*)"/);
     assert.equal(Boolean(match), true, 'action offsetTop report missing');
@@ -572,6 +583,7 @@ ${css}
     assert.equal(rows[1].tops.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true });
   }
 });
 
