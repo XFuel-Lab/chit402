@@ -21,6 +21,7 @@ export interface SellerLineModel {
   label: string;
   seller: SellerView;
   refundLine: string;
+  sidecarNote?: string;
 }
 
 export interface BookCapContext {
