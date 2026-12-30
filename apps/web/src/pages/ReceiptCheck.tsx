@@ -20,6 +20,37 @@ function feedbackUrl() {
   return import.meta.env.DEV ? '/v1/receipts/feedback' : `${getApiHost()}/v1/receipts/feedback`;
 }
 
+function shortPackRef(ref: string) {
+  const raw = String(ref || '').trim();
+  if (!raw) return 'No reference';
+  const match = raw.match(/^(chit:)([A-Za-z0-9._-]+):(none|[0-9a-f]{16})$/i);
+  if (!match) return raw.length > 22 ? `${raw.slice(0, 13)}…${raw.slice(-6)}` : raw;
+  const [, prefix, shortId, leaf] = match;
+  if (leaf !== 'none' && shortId.length <= 8) return `${prefix}${shortId}…${leaf.slice(-6)}`;
+  const full = `${prefix}${shortId}:${leaf}`;
+  if (full.length <= 22) return raw;
+  if (leaf === 'none') {
+    return `${prefix}${shortId.slice(0, 6)}…${shortId.slice(-5)}:none`;
+  }
+  return `${prefix}${shortId.slice(0, 8)}…${leaf.slice(-6)}`;
+}
+
+function PackRef({ value }: { value: string }) {
+  const full = String(value || '').trim();
+  return (
+    <button
+      type="button"
+      className="pack-check-ref"
+      title={full || undefined}
+      onClick={() => {
+        if (full) void navigator.clipboard?.writeText(full);
+      }}
+    >
+      {shortPackRef(full)}
+    </button>
+  );
+}
+
 function rewritePackReceiptUrl(url: string) {
   return url
     .replace('https://api.chit402.com/receipt/', '/pack-receipt/')
@@ -459,8 +490,8 @@ export default function ReceiptCheck() {
                       <span className={`pack-check-status pack-check-status-${row.status === 'Checks out' ? 'ok' : row.status === "Doesn't match the receipt" ? 'mismatch' : 'muted'}`}>
                         {row.status === 'Checks out' ? '✓ Checks out' : row.status}
                       </span>
-                      <span className="pack-check-ref">{row.ref || 'No reference'}</span>
-                      <span className="pack-check-payee">{row.payee}</span>
+                      <PackRef value={row.ref} />
+                      <span className="pack-check-payee" title={row.payee || undefined}>{row.payee}</span>
                       <span className="pack-check-amount">{row.refund ? `Refund ${row.amount}` : row.amount}</span>
                       {row.note && (
                         <span className={row.status === "Doesn't match the receipt" ? 'pack-check-note pack-check-note-mismatch' : 'pack-check-note'}>

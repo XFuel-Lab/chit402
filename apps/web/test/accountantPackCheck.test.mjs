@@ -410,6 +410,9 @@ test('/check drops Google Fonts, sets no-referrer, and keeps pack copy free of e
   assert.match(page, /no-referrer/);
   assert.match(page, /fonts\.googleapis\.com/);
   assert.match(page, /pack-check-note-mismatch/);
+  assert.match(page, /shortPackRef/);
+  assert.match(page, /title=\{full \|\| undefined\}/);
+  assert.match(page, /navigator\.clipboard/);
   const vite = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
   assert.match(vite, /\/pack-receipt/);
   assert.equal(vite.includes("'/receipt':"), false);

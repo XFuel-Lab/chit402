@@ -1336,6 +1336,9 @@ select.input {
 }
 
 .receipt-check-wrap { max-width: 42rem; }
+@media (min-width: 720px) {
+  .receipt-check-wrap { max-width: 52rem; }
+}
 .pack-check {
   margin-top: 2rem;
   padding: 1.1rem 1rem 1.2rem;
@@ -1382,7 +1385,6 @@ select.input {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
   background: #000;
-  overflow-wrap: anywhere;
 }
 .pack-check-status { font-weight: 600; }
 .pack-check-status-ok { color: #3dd68c; }
@@ -1390,7 +1392,32 @@ select.input {
 .pack-check-note-mismatch { color: #e0b15a; }
 .pack-check-status-muted { color: #8a8a9a; font-weight: 500; }
 .pack-check-ref, .pack-check-amount { font-family: var(--font-mono); font-size: 0.82rem; }
-.pack-check-payee { color: #f0f0f5; }
+.pack-check-ref {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: all;
+}
+.pack-check-payee {
+  color: #f0f0f5;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pack-check-amount {
+  white-space: nowrap;
+  text-align: right;
+}
 .pack-check-retry {
   justify-self: start;
   min-height: 44px;
@@ -1403,8 +1430,14 @@ select.input {
   cursor: pointer;
 }
 @media (min-width: 720px) {
-  .pack-check-row { grid-template-columns: 12.5rem minmax(0, 1.4fr) minmax(0, 1fr) 8.5rem; }
-  .pack-check-note { grid-column: 1 / -1; }
+  .pack-check-row {
+    grid-template-columns: 160px 11rem minmax(7rem, 1fr) 8.25rem;
+    align-items: center;
+    column-gap: 0.75rem;
+    row-gap: 0.35rem;
+  }
+  .pack-check-note,
+  .pack-check-retry { grid-column: 1 / -1; }
 }
 @media (max-width: 420px) {
   .receipt-check, .pack-check, .pack-check-row { max-width: 100%; }
