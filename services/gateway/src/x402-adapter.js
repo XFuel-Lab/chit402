@@ -30,7 +30,7 @@ export { toCaip2Network, fromCaip2Network, usdcFor, isSolanaNetwork, isEvmNetwor
 /** CDP Bazaar search tags (≤5). Desk/book first; openai-compatible retained for drop-in catalogs. */
 export const BAZAAR_DISCOVERY_TAGS = [
   'treasury',
-  'possession-book',
+  'agent-spend',
   'spend-receipt',
   'x402',
   'usdc',

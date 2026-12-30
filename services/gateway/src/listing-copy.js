@@ -60,27 +60,11 @@ export function friendlyNetworkName(network) {
 }
 
 /**
- * Join friendly names: "Base", "Base and Solana", "Base, Solana and Arc".
- * @param {string[]} names
- * @returns {string}
- */
-export function joinNetworkNames(names) {
-  const list = (names || []).filter(Boolean);
-  if (list.length === 0) return '';
-  if (list.length === 1) return list[0];
-  if (list.length === 2) return `${list[0]} and ${list[1]}`;
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
-
-/**
- * Payment-network phrase built from the enabled accepts list.
- * One network: "USDC on Base".
- * Two: "Multi-chain USDC (Base and Solana)".
- * Three or more: "Multi-chain USDC (Base, Solana and Arc Testnet)".
+ * Unique friendly names for the enabled payment networks, in accepts order.
  * @param {string[]} networks
- * @returns {string}
+ * @returns {string[]}
  */
-export function chainPhrase(networks) {
+export function enabledNetworkNames(networks) {
   const names = [];
   const seen = new Set();
   for (const network of networks || []) {
@@ -89,9 +73,44 @@ export function chainPhrase(networks) {
     seen.add(name);
     names.push(name);
   }
+  return names;
+}
+
+/**
+ * Join friendly names: "Base", "Base or Solana", "Base, Solana or Arc".
+ * @param {string[]} names
+ * @returns {string}
+ */
+export function joinNetworkNames(names) {
+  const list = (names || []).filter(Boolean);
+  if (list.length === 0) return '';
+  if (list.length === 1) return list[0];
+  if (list.length === 2) return `${list[0]} or ${list[1]}`;
+  return `${list.slice(0, -1).join(', ')} or ${list[list.length - 1]}`;
+}
+
+/**
+ * Payment-network phrase built from the enabled accepts list.
+ * One network: "USDC on Base".
+ * Two: "USDC on Base or Solana".
+ * Three or more: "USDC on Base, Solana or Arc Testnet".
+ * @param {string[]} networks
+ * @returns {string}
+ */
+export function chainPhrase(networks) {
+  const names = enabledNetworkNames(networks);
   if (names.length === 0) return 'USDC';
-  if (names.length === 1) return `USDC on ${names[0]}`;
-  return `Multi-chain USDC (${joinNetworkNames(names)})`;
+  return `USDC on ${joinNetworkNames(names)}`;
+}
+
+/**
+ * Summary rail phrase. Two or more rails lead with Multi-chain.
+ * @param {string[]} networks
+ * @returns {string}
+ */
+export function listingSummaryPhrase(networks) {
+  const phrase = chainPhrase(networks);
+  return enabledNetworkNames(networks).length >= 2 ? `Multi-chain ${phrase}` : phrase;
 }
 
 /**
@@ -114,8 +133,9 @@ export function enabledPaymentNetworks(opts = {}) {
  * @returns {string}
  */
 export function listingVariantA(networks) {
+  const multi = enabledNetworkNames(networks).length >= 2 ? ' (multi-chain)' : '';
   return 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. '
-    + `$0.002 per receipt in ${chainPhrase(networks)}. No account required. Receipts are anchored on Base. `
+    + `$0.002 per receipt in ${chainPhrase(networks)}${multi}. No account required. Receipts are anchored on Base. `
     + 'Chit402 does not rate the API or the agent.';
 }
 
@@ -134,7 +154,8 @@ export function listingVariantB(networks) {
  * @returns {string}
  */
 export function listingSharedDefault(networks) {
-  return `Pay per call in ${chainPhrase(networks)} and get a signed receipt anyone can check: `
+  const lead = enabledNetworkNames(networks).length >= 2 ? 'Multi-chain: pay' : 'Pay';
+  return `${lead} per call in ${chainPhrase(networks)} and get a signed receipt anyone can check: `
     + 'who paid, to whom, how much and when. Open your book to see what every agent spent. '
     + 'Paying this host is real mainnet USDC.';
 }
@@ -153,7 +174,7 @@ export function listingResponsesDescription(networks) {
  * @returns {string}
  */
 export function listingChatSummary(networks) {
-  return `OpenAI-compatible chat completions. ${chainPhrase(networks)}.`;
+  return `OpenAI-compatible chat completions. ${listingSummaryPhrase(networks)}.`;
 }
 
 /**
@@ -161,7 +182,7 @@ export function listingChatSummary(networks) {
  * @returns {string}
  */
 export function listingResponsesSummary(networks) {
-  return `Responses API format with a signed receipt. ${chainPhrase(networks)}.`;
+  return `Responses API format with a signed receipt. ${listingSummaryPhrase(networks)}.`;
 }
 
 /**
@@ -169,7 +190,7 @@ export function listingResponsesSummary(networks) {
  * @returns {string}
  */
 export function listingA2aSummary(networks) {
-  return `A2A agent card address with a signed receipt. ${chainPhrase(networks)}.`;
+  return `A2A agent card address with a signed receipt. ${listingSummaryPhrase(networks)}.`;
 }
 
 /**
@@ -177,7 +198,7 @@ export function listingA2aSummary(networks) {
  * @returns {string}
  */
 export function listingTaskSummary(networks) {
-  return `Task route with a signed receipt and status check. ${chainPhrase(networks)}.`;
+  return `Task route with a signed receipt and status check. ${listingSummaryPhrase(networks)}.`;
 }
 
 /** Exact chat door. /a2a-message is a different resource. */

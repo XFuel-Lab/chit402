@@ -416,7 +416,7 @@ test('buildPaymentChallenge: includes service metadata for bazaar', async () => 
   assert.ok(Array.isArray(r.tags), 'tags is an array');
   assert.ok(r.tags.length <= 5, 'tags ≤5 items');
   assert.ok(r.tags.includes('treasury'), 'tags includes treasury');
-  assert.ok(r.tags.includes('possession-book'), 'tags includes possession-book');
+  assert.ok(r.tags.includes('agent-spend'), 'tags includes agent-spend');
   assert.ok(r.tags.includes('x402'), 'tags includes x402');
   assert.ok(r.tags.includes('usdc'), 'tags includes usdc');
   assert.ok(!r.tags.includes('inference'), 'tags demotes inference-only story');

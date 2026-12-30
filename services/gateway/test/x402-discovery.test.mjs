@@ -31,7 +31,7 @@ test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () =>
   assert.ok(Array.isArray(m.tags), 'manifest tags is an array');
   assert.ok(m.tags.length <= 5, 'manifest tags ≤5 items');
   assert.ok(m.tags.includes('treasury'), 'manifest tags leads with treasury desk');
-  assert.ok(m.tags.includes('possession-book'), 'manifest tags includes possession-book');
+  assert.ok(m.tags.includes('agent-spend'), 'manifest tags includes agent-spend');
   assert.ok(m.tags.includes('x402'), 'manifest tags includes x402');
   assert.ok(!m.tags.includes('inference'), 'manifest tags demotes inference-only story');
   assert.ok(!m.tags.includes('llm'), 'manifest tags demotes llm-only story');

@@ -171,8 +171,9 @@ test('locked listing strings have the approved length and no em dash', () => {
   assert.equal(LISTING_VARIANT_B.includes('billion'), false);
   assert.equal(LISTING_VARIANT_A.includes("agent's cap"), false);
   assert.equal(LISTING_VARIANT_B.includes("agent's cap"), false);
-  assert.match(LISTING_VARIANT_A, /Multi-chain USDC \(Base and Solana\)/);
-  assert.match(LISTING_VARIANT_B, /Multi-chain USDC \(Base and Solana\)/);
+  assert.match(LISTING_VARIANT_A, /USDC on Base or Solana \(multi-chain\)/);
+  assert.match(LISTING_VARIANT_B, /USDC on Base or Solana/);
+  assert.equal(SHARED_DEFAULT.startsWith('Multi-chain: pay per call in USDC on Base or Solana'), true);
   const src = readFileSync(new URL('../src/listing-copy.js', import.meta.url), 'utf8');
   assert.equal(src.includes('\u2014'), false);
   assert.equal(src.includes('\u2013'), false);
@@ -342,16 +343,16 @@ test('register is Base-only and the board stamp keeps the default description', 
 
 test('chain phrase lists only enabled networks for 1, 2 and 3 rails', () => {
   assert.equal(chainPhrase(['base']), 'USDC on Base');
-  assert.equal(chainPhrase(['base', 'solana']), 'Multi-chain USDC (Base and Solana)');
+  assert.equal(chainPhrase(['base', 'solana']), 'USDC on Base or Solana');
   assert.equal(
     chainPhrase(['base', 'solana', 'arc-testnet']),
-    'Multi-chain USDC (Base, Solana and Arc Testnet)',
+    'USDC on Base, Solana or Arc Testnet',
   );
   assert.equal(chainPhrase(['eip155:8453']), 'USDC on Base');
   assert.equal(chainPhrase(['eip155:1']), 'USDC on eip155:1');
   assert.equal(
     chainPhrase(['base', 'solana', 'eip155:1']),
-    'Multi-chain USDC (Base, Solana and eip155:1)',
+    'USDC on Base, Solana or eip155:1',
   );
 
   const one = ['base'];
@@ -376,8 +377,12 @@ test('chain phrase lists only enabled networks for 1, 2 and 3 rails', () => {
     if (networks.length === 1) {
       assert.equal(listingVariantA(networks).includes('Solana'), false);
       assert.equal(listingVariantB(networks).includes('Multi-chain'), false);
+      assert.equal(listingSharedDefault(networks).startsWith('Pay per call'), true);
+      assert.equal(listingChatSummary(networks).includes('Multi-chain'), false);
     } else {
-      assert.equal(listingVariantA(networks).includes('Multi-chain USDC'), true);
+      assert.equal(listingVariantA(networks).includes('(multi-chain)'), true);
+      assert.equal(listingSharedDefault(networks).startsWith('Multi-chain: pay per call'), true);
+      assert.equal(listingChatSummary(networks).includes('Multi-chain USDC on'), true);
     }
   }
 });
