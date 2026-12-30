@@ -46,16 +46,16 @@ export function friendlyNetworkName(network) {
 }
 
 const MAINNET_NAMES = new Set(['Base', 'Solana', 'Arc']);
+const TESTNET_NAMES = new Set(['Base Sepolia', 'Solana Devnet', 'Arc Testnet']);
 
 /**
- * True only when every enabled rail is a mainnet.
- * @param {string[]} networks
- * @returns {boolean}
+ * @param {string} name
+ * @returns {'mainnet' | 'testnet' | 'unknown'}
  */
-export function allEnabledRailsMainnet(networks) {
-  const names = enabledNetworkNames(networks);
-  if (names.length === 0) return false;
-  return names.every((name) => MAINNET_NAMES.has(name));
+function railFundsKind(name) {
+  if (MAINNET_NAMES.has(name)) return 'mainnet';
+  if (TESTNET_NAMES.has(name)) return 'testnet';
+  return 'unknown';
 }
 
 /**
@@ -153,16 +153,20 @@ export function listingVariantB(networks) {
  */
 export function listingFundsLine(networks) {
   const names = enabledNetworkNames(networks);
-  if (names.length > 0 && names.every((name) => MAINNET_NAMES.has(name))) {
+  if (names.length === 0) return 'Test network: no real funds.';
+  const kinds = names.map(railFundsKind);
+  if (kinds.every((kind) => kind === 'mainnet')) {
     return 'Paying this host is real mainnet USDC.';
   }
-  if (names.length > 0 && names.every((name) => !MAINNET_NAMES.has(name))) {
+  if (kinds.every((kind) => kind === 'testnet')) {
     return 'Test network: no real funds.';
   }
-  if (names.length === 0) return 'Test network: no real funds.';
-  return names.map((name) => (
-    MAINNET_NAMES.has(name) ? `${name} is mainnet USDC.` : `${name} is a test network.`
-  )).join(' ');
+  return names.map((name) => {
+    const kind = railFundsKind(name);
+    if (kind === 'mainnet') return `${name} is mainnet USDC.`;
+    if (kind === 'testnet') return `${name} is a test network.`;
+    return `${name}: network not recognized.`;
+  }).join(' ');
 }
 
 /**

@@ -158,7 +158,9 @@ test('GET /llms.txt serves a public agent manifest (no auth)', async () => {
   assert.match(body, /\/v1\/chat\/completions/);
   assert.match(body, /xfuel-sdk/);
   assert.match(body, /npx xfuel-mcp/);
-  assert.match(body, /Base mainnet/);
+  assert.match(body, /USDC on Base Sepolia/);
+  assert.match(body, /Test network: no real funds/);
+  assert.doesNotMatch(body, /Base mainnet/);
   assert.match(body, /USDC/);
   assert.match(body, /verify_url/);
   assert.match(body, /chit402\.refusal\.v1/);

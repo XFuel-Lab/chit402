@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ethers } from 'ethers';
 import config from './config.js';
+import { chainPhrase, enabledPaymentNetworks, listingFundsLine } from './listing-copy.js';
 import logger from './logger.js';
 import { initAIListener, getAIListener } from './ai-listener.js';
 import {
@@ -554,14 +555,21 @@ function tier2Gate() {
 // Served at GET /llms.txt (llmstxt.org convention). Keep concise; deep detail
 // lives in the linked docs so agents can progressively disclose.
 
-const LLMS_TXT = `# Chit402, treasury desk for agent spend
+const LLMS_PAYMENT_NETWORKS = enabledPaymentNetworks({
+  network: config.x402?.network,
+  solana: config.x402?.solana,
+});
+const LLMS_RAIL_PHRASE = chainPhrase(LLMS_PAYMENT_NETWORKS);
+const LLMS_FUNDS_LINE = listingFundsLine(LLMS_PAYMENT_NETWORKS);
+
+const LLMS_TXT = `# Chit402: treasury desk for agent spend
 
 > Who paid which call. Export, policy, evidence. The book shows what every agent spent.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url.
-> Cost-plus, quoted, receipted. x402 USDC on Base (CDP) or Solana (PayAI).
+> Cost-plus, quoted, receipted. Pay x402 ${LLMS_RAIL_PHRASE}.
 > No account. No API key. A wallet that can pay the 402 is enough. Register is only
-> to hold the book after a collected receipt. Paying api.chit402.com moves
-> real mainnet USDC. Trials are live paid, no public demo key.
+> to hold the book after a collected receipt. ${LLMS_FUNDS_LINE}
+> Trials are live paid, no public demo key.
 
 ## Proof objects
 
@@ -600,8 +608,9 @@ Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completion
 ## Paid door (USDC / x402)
 
 - POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Real USDC.
-- Networks: Base mainnet (default, CDP facilitator) or Solana mainnet (PayAI).
-  The 402 challenge lists both; your wallet picks the network.
+- Networks: ${LLMS_RAIL_PHRASE}.
+  ${LLMS_FUNDS_LINE}
+  The 402 challenge lists the enabled rails; your wallet picks the network.
 - POST /task-quote        : forecast only (not an invoice).
 - GET  /task-status       : status + proof outcome (also works for /v1 task ids).
 - GET  /prove-result      : settlement proof add-on (coming soon, not active).
@@ -629,7 +638,7 @@ POST /v1/chat/completions is bait. A holder can prove: lineage, policy, assignme
 - POST /v1/agents/:agent_id/book/rotate : rotate session. Old session invalid, book stays (tied to agent_id).
 - POST /v1/agents/:agent_id/book/inflow : unaffiliated inflow (signed bucket/allocation, no payment.ref). POST .../inflow/correct for append-only corrections.
 - Supersession (unsigned, on the verify receipt and on book/gaps): supersession.status is none, linear, or forked. authoritative is a successor id only when exactly one successor matches the subject. Two successors are forked and authoritative is null. Seq and time do not pick a tip. A gapless book seq does not hide a fork. Credit: verdigris on 1F916 (https://1f916.ai/post/6396#comment-88320).
-- Receipt lane (unsigned, beside book_seq): settled_by is observed_transfer (USDC on Base or Solana was checked, or arrival/foreign-ingest observation) or receipt (issuer asserts settlement, no observation), or null if unknown. anchor_changed_since_binding is true when a later tree head differs from the head that bound the leaf. Ordering is seq + settled_by + (anchor_changed AND not settled). Boundary: complete over registry marks, blind to payments the registry never joined. freeze is true only when book_seq is set, settled_by is receipt, the anchor changed, and the row is not settled. Anchor change alone does not freeze. classification unverifiable_from_registry means the binding is past expiry and settled_by, receipt_id, observed_tx_hash, and observed_transfer_id are all null. That is not unpaid. local_check, when set, is a Base USDC payee and amount a stranger can check and does not claim payment. Not inside the payment JWS. Design by Turbo on 1F916 (post 6579, comments 88201, 88403, and 88596). Docs: docs/product/receipt-lane.md
+- Receipt lane (unsigned, beside book_seq): settled_by is observed_transfer (USDC on Base or Solana was checked, or arrival/foreign-ingest observation) or receipt (issuer asserts settlement, no observation), or null if unknown. anchor_changed_since_binding is true when a later tree head differs from the head that bound the leaf. Ordering is seq + settled_by + (anchor_changed AND not settled). Boundary: complete over registry marks, blind to payments the registry never joined. freeze is true only when book_seq is set, settled_by is receipt, the anchor changed, and the row is not settled. Anchor change alone does not freeze. classification unverifiable_from_registry means the binding is past expiry and settled_by, receipt_id, observed_tx_hash, and observed_transfer_id are all null. That is not unpaid. local_check, when set, is a Base USDC payee and amount a third party can check and does not claim payment. Not inside the payment JWS. Design by Turbo on 1F916 (post 6579, comments 88201, 88403, and 88596). Docs: docs/product/receipt-lane.md
 
 ## Foreign ingest (possession-gated)
 

@@ -44,7 +44,6 @@ const {
   listingTaskSummary,
   listingVariantA,
   listingVariantB,
-  allEnabledRailsMainnet,
 } = await import('../src/listing-copy.js');
 const {
   buildPaymentChallenge,
@@ -539,14 +538,6 @@ test('public verification copy names issuer_signature and never claims co_signat
 });
 
 test('funds line is mainnet, testnet, or per-rail for mixed configs', () => {
-  assert.equal(allEnabledRailsMainnet([]), false);
-  assert.equal(allEnabledRailsMainnet(null), false);
-  assert.equal(allEnabledRailsMainnet(['base']), true);
-  assert.equal(allEnabledRailsMainnet(['base', 'solana']), true);
-  assert.equal(allEnabledRailsMainnet(['arc']), true);
-  assert.equal(allEnabledRailsMainnet(['base-sepolia']), false);
-  assert.equal(allEnabledRailsMainnet(['base', 'solana-devnet']), false);
-
   assert.equal(listingFundsLine(['base']), 'Paying this host is real mainnet USDC.');
   assert.equal(listingFundsLine(['base', 'solana']), 'Paying this host is real mainnet USDC.');
   assert.equal(listingFundsLine(['arc']), 'Paying this host is real mainnet USDC.');
@@ -572,6 +563,47 @@ test('funds line is mainnet, testnet, or per-rail for mixed configs', () => {
   );
   assert.equal(
     listingSharedDefault(['base-sepolia', 'solana-devnet']).endsWith('Test network: no real funds.'),
+    true,
+  );
+});
+
+test('unknown networks are described as not recognized and claim neither funds nor no funds', () => {
+  assert.equal(listingFundsLine(['eip155:1']), 'eip155:1: network not recognized.');
+  assert.equal(
+    listingFundsLine(['eip155:1', 'cosmos:unknown']),
+    'eip155:1: network not recognized. cosmos:unknown: network not recognized.',
+  );
+  assert.equal(
+    listingFundsLine(['base', 'eip155:1']),
+    'Base is mainnet USDC. eip155:1: network not recognized.',
+  );
+  assert.equal(
+    listingFundsLine(['base-sepolia', 'eip155:1']),
+    'Base Sepolia is a test network. eip155:1: network not recognized.',
+  );
+  for (const line of [
+    listingFundsLine(['eip155:1']),
+    listingFundsLine(['eip155:1', 'cosmos:unknown']),
+    listingSharedDefault(['eip155:1']),
+  ]) {
+    assert.equal(line.includes('network not recognized'), true, line);
+    assert.equal(line.includes('real mainnet USDC'), false, line);
+    assert.equal(line.includes('no real funds'), false, line);
+    assert.equal(line.includes('is a test network'), false, line);
+    assert.equal(line.includes('Test network:'), false, line);
+  }
+  for (const line of [
+    listingFundsLine(['base', 'eip155:1']),
+    listingFundsLine(['base-sepolia', 'eip155:1']),
+  ]) {
+    assert.equal(line.includes('eip155:1: network not recognized.'), true, line);
+    assert.equal(line.includes('eip155:1 is a test network'), false, line);
+    assert.equal(line.includes('eip155:1 is mainnet USDC'), false, line);
+    assert.equal(line.includes('Paying this host is real mainnet USDC.'), false, line);
+    assert.equal(line.includes('Test network: no real funds.'), false, line);
+  }
+  assert.equal(
+    listingSharedDefault(['eip155:1']).endsWith('eip155:1: network not recognized.'),
     true,
   );
 });
@@ -678,4 +710,129 @@ test('agent card chain text follows enabled rails and the Solana gate', () => {
       assert.equal(got.accepts.some((network) => String(network).includes('EtWTRABZaYq6iMfeYKouRu166VU2xqa1') || String(network).includes('devnet')), true, String(got.accepts));
     }
   }
+});
+
+function fetchLlmsWithEnv(env) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    process.env.NODE_ENV = 'test';
+    process.env.HUB_CATALOG_OFFLINE = 'true';
+    process.env.X402_ENABLED = 'true';
+    process.env.X402_METER_V1 = 'true';
+    process.env.X402_PAY_TO = '0x1111111111111111111111111111111111111111';
+    process.env.X402_NETWORK = ${JSON.stringify(env.X402_NETWORK)};
+    process.env.X402_USDC_PRICE_DEFAULT = '2000';
+    process.env.X402_SOLANA_ENABLED = ${JSON.stringify(env.X402_SOLANA_ENABLED)};
+    process.env.X402_SOLANA_PAY_TO = ${JSON.stringify(env.X402_SOLANA_PAY_TO)};
+    process.env.X402_SOLANA_NETWORK = ${JSON.stringify(env.X402_SOLANA_NETWORK)};
+    process.env.X402_FACILITATOR_PROVIDER = 'zan';
+    process.env.X402_FACILITATOR_API_KEY = 'testkey';
+    process.env.ZAN_X402_GATEWAY_URL = 'http://127.0.0.1:9';
+    process.env.RECEIPT_SIGNING_SECRET = 'test-receipt-secret-listing-llms';
+    process.env.TASK_STORE_PERSIST = 'false';
+    process.env.ISSUER_TEST_KEY = '1';
+    const { createApp } = await import(${JSON.stringify(new URL('../src/server.js', import.meta.url).href)});
+    const app = await createApp();
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const res = await fetch('http://127.0.0.1:' + server.address().port + '/llms.txt');
+    const body = await res.text();
+    process.stdout.write('\\n' + JSON.stringify({ status: res.status, body }));
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  `], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    encoding: 'utf8',
+    env: { ...process.env, NODE_ENV: 'test', ISSUER_TEST_KEY: '1' },
+    timeout: 30000,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  return JSON.parse(child.stdout.trim().split('\n').at(-1));
+}
+
+test('static doc copy keeps the approved literal strings', async () => {
+  const llmsRes = await fetch(`${base}/llms.txt`);
+  assert.equal(llmsRes.status, 200);
+  const llms = await llmsRes.text();
+  assert.equal(llms.includes('# Chit402: treasury desk for agent spend'), true);
+  assert.equal(llms.includes('Trials are live paid, no public demo key.'), true);
+  assert.equal(
+    llms.includes('Foreign notice: recorded by Chit402, not attested by the merchant.'),
+    true,
+  );
+  assert.equal(
+    llms.includes('Public verification uses issuer_signature. The co_signature is an HMAC checked with a shared secret.'),
+    true,
+  );
+  assert.equal(llms.includes('- Networks: USDC on Base or Solana.'), true);
+  assert.equal(llms.includes('Paying this host is real mainnet USDC.'), true);
+  assert.equal(llms.includes('amount a third party can check'), true);
+  assert.equal(llms.includes('a stranger can check'), false);
+  assert.equal(EM.test(llms), false);
+
+  const spec = buildOpenApiSpec('https://api.chit402.com');
+  assert.equal(
+    spec.paths['/v1/agents/{agent_id}/book/ingest'].post.description.startsWith(
+      'Spent elsewhere, stamp here. Record PayBox, MoonPay, or other x402 shop spend, or a cemented Nano (XNO) send, on the book. ',
+    ),
+    true,
+  );
+  assert.equal(
+    spec.paths['/v1/board/posts/{id}/confirms'].post.description.includes(
+      'recorded-by-Chit402 notice only.',
+    ),
+    true,
+  );
+  assert.equal(
+    spec.paths['/v1/board/posts/{id}/comments'].get.description.includes(
+      'plain text from third parties.',
+    ),
+    true,
+  );
+  assert.equal(
+    spec.paths['/public/export/{slug}'].get.description.startsWith(
+      'Third-party GET signed envelope for next-wake treasury pull (hemei test3). ',
+    ),
+    true,
+  );
+
+  const cardRes = await fetch(`${base}/.well-known/agent-card.json`);
+  assert.equal(cardRes.status, 200);
+  const card = await cardRes.json();
+  const skill = (card.skills || []).find((row) => row.id === 'erc8004-validate');
+  assert.equal(
+    skill.description,
+    'POST /erc8004/validate turns a settled receipt into a score (0 to 100) for a registered agent_id.',
+  );
+});
+
+test('gateway llms.txt follows an all-testnet rail config', () => {
+  const got = fetchLlmsWithEnv({
+    X402_NETWORK: 'base-sepolia',
+    X402_SOLANA_ENABLED: 'true',
+    X402_SOLANA_PAY_TO: SOL_PAY_TO,
+    X402_SOLANA_NETWORK: 'solana-devnet',
+  });
+  assert.equal(got.status, 200);
+  assert.equal(got.body.includes('- Networks: USDC on Base Sepolia or Solana Devnet.'), true);
+  assert.equal(got.body.includes('Test network: no real funds.'), true);
+  assert.equal(got.body.includes('Paying this host is real mainnet USDC.'), false);
+  assert.equal(got.body.includes('Base mainnet'), false);
+  assert.equal(got.body.includes('Solana mainnet'), false);
+  assert.equal(got.body.includes('USDC on Base or Solana.'), false);
+});
+
+test('gateway llms.txt labels a mixed rail config per network', () => {
+  const got = fetchLlmsWithEnv({
+    X402_NETWORK: 'base',
+    X402_SOLANA_ENABLED: 'true',
+    X402_SOLANA_PAY_TO: SOL_PAY_TO,
+    X402_SOLANA_NETWORK: 'solana-devnet',
+  });
+  assert.equal(got.status, 200);
+  assert.equal(got.body.includes('- Networks: USDC on Base or Solana Devnet.'), true);
+  assert.equal(got.body.includes('Base is mainnet USDC. Solana Devnet is a test network.'), true);
+  assert.equal(got.body.includes('Paying this host is real mainnet USDC.'), false);
+  assert.equal(got.body.includes('Test network: no real funds.'), false);
+  assert.equal(got.body.includes('Base mainnet'), false);
 });
