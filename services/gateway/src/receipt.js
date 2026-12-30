@@ -1523,17 +1523,30 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
  * Sidecar receipts sign the reported call fields. Other receipts omit these
  * keys, so their canonical bytes stay unchanged.
  */
+function sidecarReceiptView(view) {
+  return view?.kind === 'sidecar' || view?.source === 'sidecar';
+}
+
+function sidecarVerificationClaim(view) {
+  const value = view?.verification;
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  return { status: 'unverified', reason: 'sidecar_reported' };
+}
+
 function sidecarSignedClaims(view) {
-  if (view?.kind !== 'sidecar' && view?.source !== 'sidecar') return {};
+  if (!sidecarReceiptView(view)) return {};
   const payment = paymentClaimsOf(view);
   return {
     evidence: view.evidence ?? 'sidecar_reported',
     source: view.source ?? 'sidecar',
     reported: view.reported ?? null,
-    verification: view.verification ?? { status: 'unverified', reason: 'sidecar_reported' },
+    verification: sidecarVerificationClaim(view),
     payment: {
       ...payment,
       collected: view.payment?.collected === true,
+      gross_amount: '0',
+      net_amount: '0',
+      fee_amount: '0',
     },
   };
 }
@@ -2170,6 +2183,11 @@ async function signReceiptEcdsa(receipt, { baseUrl = '', iat = null, skipIssuanc
 }
 
 async function signReceiptEcdsaUnlocked(receipt, { baseUrl = '', iat = null, skipIssuanceCap = false } = {}) {
+  if (sidecarReceiptView(receipt) && issuerRootActive()) {
+    const err = new Error('sidecar receipts cannot be signed while the issuer root is active');
+    err.code = 'sidecar_v11_unsupported';
+    throw err;
+  }
   assertIssuanceOpen();
   if (issuerRootActive()) return await signV11Receipt(receipt, { baseUrl, iat, skipIssuanceCap });
   const draft = await canonicalSignedClaims(receipt, { iat });
@@ -3042,15 +3060,24 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
   if (task?.meta?.sidecarReceipt === true) {
     draft.reported = task.meta.sidecarReported || null;
     draft.evidence = task.meta.sidecarEvidence || 'sidecar_reported';
-    draft.verification = task.meta.sidecarVerification || { status: 'unverified', reason: 'sidecar_reported' };
+    draft.source = task.meta.sidecarSource || 'sidecar';
+    draft.verification = Object.prototype.hasOwnProperty.call(task.meta, 'sidecarVerification')
+      ? task.meta.sidecarVerification
+      : null;
     draft.verify_url = null;
-    if (draft.payment && typeof draft.payment === 'object') draft.payment.collected = false;
+    if (draft.payment && typeof draft.payment === 'object') {
+      draft.payment.collected = false;
+      draft.payment.gross_amount = '0';
+      draft.payment.net_amount = '0';
+      draft.payment.fee_amount = '0';
+    }
   }
   if (!keepStoredSignature && !issuer_signature?.jws) {
     try {
       issuer_signature = await signReceiptEcdsa(draft, { baseUrl: base, iat: createdAt, skipIssuanceCap });
       rememberIssuerSignature(issuer_signature);
     } catch (err) {
+      if (err?.code === 'sidecar_v11_unsupported') throw err;
       if (err?.code !== 'payment_unbound') throw err;
       return {
         schema: draft.schema,

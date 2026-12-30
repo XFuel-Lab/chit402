@@ -27,6 +27,13 @@ process.env.CHIT_SIDECAR_PILOT_FREE = 'true';
 delete process.env.CHIT_SIDECAR_DAILY_BATCH_CAP;
 delete process.env.CHIT_SIDECAR_RATE_PER_MIN;
 
+const { testIssuerKey } = await import('./helpers/test-issuer-keys.mjs');
+const BOOT_ISSUER = testIssuerKey(0);
+process.env.ISSUER_TEST_KEY = '1';
+process.env.ISSUER_PRIVATE_KEY = BOOT_ISSUER.env;
+process.env.ISSUER_KID = BOOT_ISSUER.kid;
+process.env.ISSUER_KEY_NOT_BEFORE = '2026-09-04T08:52:05Z';
+
 const { createApp } = await import('../src/server.js');
 const { sidecarRowsEnabled } = await import('../src/x402-flags.js');
 const { LOG_REDACT, LOG_HOOKS, redactSidecarKeyFields } = await import('../src/logger.js');
@@ -40,8 +47,16 @@ const {
 } = await import('../src/usage-settled.js');
 const { totalsOf } = await import('../src/agent-book.js');
 const { totalsByTrust } = await import('../../../packages/mcp/shared/book-read.mjs');
-const { mergeReceiptView, verifyReceiptEcdsaWithJwks } = await import('../src/receipt.js');
-const { getJwks } = await import('../src/issuer-key.js');
+const {
+  buildReceipt,
+  decodeReceiptClaims,
+  mergeReceiptView,
+  verifyReceiptEcdsaWithJwks,
+} = await import('../src/receipt.js');
+const { getJwks, _resetIssuerKey } = await import('../src/issuer-key.js');
+const { assertIssuerRootStartup, _resetIssuerRootStartupState } = await import('../src/issuer-root.js');
+const { buildLegacyReceiptSet } = await import('../src/legacy-receipt-merkle.js');
+const { fileURLToPath } = await import('node:url');
 const {
   batchHasForbiddenKeys,
   configureSidecarRows,
@@ -56,6 +71,8 @@ const {
   resetSidecarSignCountsForTests,
   revokeSidecarKey,
   setSidecarKeyPersistFailForTests,
+  setSidecarBuildReceiptDelayForTests,
+  setSidecarSignFailForTests,
   sidecarDailyBatchCap,
   sidecarHashesEqual,
   sidecarKeyFromRequest,
@@ -113,6 +130,8 @@ beforeEach(() => {
   delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY;
   setSidecarPersistFailForTests(false);
   setSidecarKeyPersistFailForTests(false);
+  setSidecarBuildReceiptDelayForTests(null);
+  setSidecarSignFailForTests(false);
 });
 
 function newBook() {
@@ -500,6 +519,9 @@ test('stored receipt is issuer-signed, reported, and unpaid', async () => {
   assert.equal(receipt.source, 'sidecar');
   assert.equal(view.payment?.rail || receipt.payment.rail, 'reported');
   assert.equal(receipt.payment.collected, false);
+  assert.equal(receipt.payment.gross_amount, '0');
+  assert.equal(receipt.payment.net_amount, '0');
+  assert.equal(receipt.payment.fee_amount, '0');
   assert.equal(receipt.stamp.charged, false);
   assert.ok(receipt.issuer_signature?.jws);
   const verified = await verifyReceiptEcdsaWithJwks(receipt, getJwks());
@@ -1482,6 +1504,344 @@ test('issuer-root signing refuses sidecar receipts instead of omitting reported 
       if (value == null) delete process.env[name];
       else process.env[name] = value;
     }
+  }
+});
+
+const ISSUER_CHAIN = JSON.parse(fs.readFileSync(fileURLToPath(new URL('./fixtures/issuer-root-chain.json', import.meta.url)), 'utf8'));
+const SIDECAR_CLAIM_KEYS = ['evidence', 'source', 'reported', 'verification'];
+
+function paidTask(taskId) {
+  return {
+    taskId,
+    status: 'completed',
+    createdAt: '2026-09-26T17:27:32.000Z',
+    updatedAt: '2026-09-26T17:27:32.000Z',
+    intent: {
+      type: 'inference_request',
+      paymentRail: 'usdc',
+      paymentRef: `base:0x${'ab'.repeat(32)}`,
+      amount: '2000',
+      modelId: 'theta/qwen3',
+    },
+    meta: {
+      payerWallet: '0x1111111111111111111111111111111111111111',
+      payTo: '0x2222222222222222222222222222222222222222',
+      provider: 'theta-edgecloud',
+      agentId: 4,
+      quotedAmount: '2000',
+      boundSettledAmount: '2000',
+    },
+    result: { provider: 'theta-edgecloud', model: 'theta/qwen3', content: 'ok' },
+    request: {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      body: '{"model":"xfuel/auto"}',
+      idempotency_key: `idem-${taskId}`,
+      nonce: null,
+      payer: '0x1111111111111111111111111111111111111111',
+    },
+  };
+}
+
+function sidecarTask(taskId, meta = {}) {
+  return {
+    taskId,
+    status: 'completed',
+    createdAt: 1_798_000_000,
+    updatedAt: 1_798_000_001,
+    kind: 'sidecar',
+    intent: {
+      type: 'sidecar',
+      paymentRail: 'reported',
+      paymentRef: `sidecar:1:${taskId}:0`,
+      amount: '0',
+      model: 'example/model',
+      proveAllowed: false,
+    },
+    feeBps: 0,
+    feeAmount: '0',
+    netAmount: '0',
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, source: 'sidecar_reported' },
+    meta: {
+      job_kind: 'sidecar',
+      provider: 'https://api.example.com',
+      paymentAsset: 'USD',
+      agentId: 1,
+      sidecarReceipt: true,
+      sidecarReported: { schema: 'chit402.sidecar_call.v1', call_id: taskId },
+      sidecarEvidence: 'sidecar_reported',
+      sidecarSource: 'sidecar',
+      sidecarVerification: { status: 'unverified', reason: 'sidecar_reported' },
+      ...meta,
+    },
+    sp1Proof: { skipped: true },
+  };
+}
+
+function issuerChainFetch() {
+  return async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.method === 'eth_chainId') return { ok: true, json: async () => ({ result: '0x14a34' }) };
+    if (body.method === 'eth_getBlockByNumber') {
+      const tag = body.params[0];
+      if (tag === 'finalized') {
+        return { ok: true, json: async () => ({ result: { number: `0x${ISSUER_CHAIN.finalizedNumber.toString(16)}`, hash: ISSUER_CHAIN.finalizedHash } }) };
+      }
+      if (Number(tag) === ISSUER_CHAIN.frozenBlock) {
+        return { ok: true, json: async () => ({ result: { number: ISSUER_CHAIN.frozen.blockNumber, hash: ISSUER_CHAIN.frozenBlockHash } }) };
+      }
+      throw new Error(`unexpected block ${tag}`);
+    }
+    if (body.method === 'eth_getLogs') {
+      const topic0 = body.params[0].topics[0];
+      if (topic0 === ISSUER_CHAIN.frozen.topics[0]) return { ok: true, json: async () => ({ result: [ISSUER_CHAIN.frozen] }) };
+      if (topic0 === ISSUER_CHAIN.rootCommitted.topics[0]) return { ok: true, json: async () => ({ result: [ISSUER_CHAIN.rootCommitted] }) };
+      return { ok: true, json: async () => ({ result: [] }) };
+    }
+    throw new Error(body.method);
+  };
+}
+
+async function armIssuerRoot() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v11-'));
+  const file = path.join(dir, 'set.json');
+  fs.writeFileSync(file, JSON.stringify(ISSUER_CHAIN.legacy || buildLegacyReceiptSet([])));
+  process.env.ISSUER_PRIVATE_KEY = BOOT_ISSUER.env;
+  process.env.ISSUER_KID = BOOT_ISSUER.kid;
+  process.env.ISSUER_KEY_NOT_BEFORE = '2026-09-04T08:52:05Z';
+  process.env.ISSUER_ROOT_ENABLED = 'true';
+  process.env.ISSUER_ROOT_CHAIN_ID = 'eip155:84532';
+  process.env.ISSUER_ROOT_REGISTRY = ISSUER_CHAIN.registry;
+  process.env.ISSUER_ROOT_SEQ = String(ISSUER_CHAIN.rootSeq);
+  process.env.ISSUER_ROOT_HASH = ISSUER_CHAIN.rootHash;
+  process.env.ISSUER_ROOT_STARTUP_CHECK = 'strict';
+  process.env.ISSUER_ROOT_RPC_URL = 'http://rpc.provider-a.example:9';
+  process.env.ISSUER_ROOT_RPC_URL_2 = 'http://rpc.provider-b.test:10';
+  process.env.ISSUER_ROOT_LEGACY_SET = file;
+  delete process.env.ISSUER_ROOT_CUTOVER;
+  _resetIssuerKey();
+  _resetIssuerRootStartupState();
+  await assertIssuerRootStartup({ fetchImpl: issuerChainFetch(), log() {} });
+}
+
+function snapshotIssuerEnv() {
+  const names = [
+    'ISSUER_ROOT_ENABLED', 'ISSUER_ROOT_CHAIN_ID', 'ISSUER_ROOT_REGISTRY', 'ISSUER_ROOT_SEQ',
+    'ISSUER_ROOT_HASH', 'ISSUER_ROOT_STARTUP_CHECK', 'ISSUER_ROOT_RPC_URL', 'ISSUER_ROOT_RPC_URL_2',
+    'ISSUER_ROOT_LEGACY_SET', 'ISSUER_PRIVATE_KEY', 'ISSUER_KEY_NOT_BEFORE', 'ISSUER_ROOT_CUTOVER',
+    'ISSUER_KID',
+  ];
+  return Object.fromEntries(names.map((name) => [name, process.env[name]]));
+}
+
+function restoreIssuerEnv(saved, { resetKey = false } = {}) {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value == null) delete process.env[name];
+    else process.env[name] = value;
+  }
+  if (resetKey) _resetIssuerKey();
+  _resetIssuerRootStartupState();
+}
+
+function assertNoSidecarClaims(claims) {
+  assert.equal(Boolean(claims) && typeof claims === 'object', true);
+  for (const key of SIDECAR_CLAIM_KEYS) {
+    assert.equal(Object.prototype.hasOwnProperty.call(claims, key), false, key);
+  }
+}
+
+test('buildReceipt rejects a sidecar task when the issuer root is active', async () => {
+  const saved = snapshotIssuerEnv();
+  process.env.ISSUER_ROOT_ENABLED = 'true';
+  process.env.ISSUER_ROOT_REGISTRY = '0x9373499645292715a2275A78eD65B14215C41c06';
+  process.env.ISSUER_ROOT_SEQ = '1';
+  process.env.ISSUER_ROOT_HASH = `0x${'11'.repeat(32)}`;
+  process.env.ISSUER_PRIVATE_KEY = 'sidecar-test-issuer-key';
+  try {
+    let shell = null;
+    await assert.rejects(
+      async () => {
+        shell = await buildReceipt(sidecarTask('sidecar-v11-reject'), { signingSecret: 's', skipIssuanceCap: true });
+      },
+      (err) => err?.code === 'sidecar_v11_unsupported',
+    );
+    assert.equal(shell, null);
+  } finally {
+    restoreIssuerEnv(saved);
+  }
+});
+
+test('a normal receipt omits sidecar claim keys on the legacy path', async () => {
+  const receipt = await buildReceipt(paidTask(`paid-legacy-${crypto.randomUUID()}`), { signingSecret: 's', agentId: 4 });
+  assert.equal(Boolean(receipt?.issuer_signature?.jws), true);
+  assertNoSidecarClaims(decodeReceiptClaims(receipt));
+});
+
+test('a normal receipt consumes a global issuance slot on the legacy path', async () => {
+  const prevHour = process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+  const prevDay = process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+  process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = '1000';
+  process.env.ISSUER_CAP_RECEIPTS_PER_DAY = '1000';
+  resetIssuanceCapForTests();
+  try {
+    const before = readCapUsage();
+    const receipt = await buildReceipt(paidTask(`paid-cap-legacy-${crypto.randomUUID()}`), { signingSecret: 's', agentId: 4 });
+    assert.equal(Boolean(receipt?.issuer_signature?.jws), true);
+    const after = readCapUsage();
+    assert.equal(after.hour_used, before.hour_used + 1);
+    assert.equal(after.day_used, before.day_used + 1);
+  } finally {
+    if (prevHour == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = prevHour;
+    if (prevDay == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_DAY = prevDay;
+    resetIssuanceCapForTests();
+  }
+});
+
+test('a sidecar view with source and no kind still signs sidecar claims', async () => {
+  const task = sidecarTask('sidecar-source-only');
+  delete task.kind;
+  delete task.meta.sidecarSource;
+  const receipt = await buildReceipt(task, { signingSecret: 's', skipIssuanceCap: true });
+  const claims = decodeReceiptClaims(receipt);
+  assert.equal(claims && claims.source, 'sidecar');
+  assert.equal(claims && claims.evidence, 'sidecar_reported');
+  assert.equal(Boolean(claims && claims.reported) && typeof claims.reported === 'object', true);
+  assert.equal(claims && claims.verification && claims.verification.status, 'unverified');
+});
+
+test('a sidecar receipt has a null verify_url', async () => {
+  const receipt = await buildReceipt(sidecarTask('sidecar-verify-url'), { signingSecret: 's', skipIssuanceCap: true });
+  assert.equal(receipt.verify_url, null);
+  assert.equal(Boolean(receipt.issuer_signature?.jws), true);
+});
+
+test('a sidecar receipt with null or missing verification signs the default', async () => {
+  for (const mode of ['null', 'missing']) {
+    const task = sidecarTask(`sidecar-verification-${mode}`);
+    if (mode === 'null') task.meta.sidecarVerification = null;
+    else delete task.meta.sidecarVerification;
+    const receipt = await buildReceipt(task, { signingSecret: 's', skipIssuanceCap: true });
+    const claims = decodeReceiptClaims(receipt);
+    const verification = claims && claims.verification;
+    assert.equal(Boolean(verification) && typeof verification === 'object', true, mode);
+    assert.equal(verification && verification.status, 'unverified', mode);
+    assert.equal(verification && verification.reason, 'sidecar_reported', mode);
+  }
+  const custom = sidecarTask('sidecar-verification-custom');
+  custom.meta.sidecarVerification = { status: 'reported', reason: 'caller_supplied' };
+  const kept = decodeReceiptClaims(await buildReceipt(custom, { signingSecret: 's', skipIssuanceCap: true }));
+  assert.equal(kept && kept.verification && kept.verification.status, 'reported');
+  assert.equal(kept && kept.verification && kept.verification.reason, 'caller_supplied');
+});
+
+test('a sidecar receipt signs zero payment amounts', async () => {
+  const receipt = await buildReceipt(sidecarTask('sidecar-amounts'), { signingSecret: 's', skipIssuanceCap: true });
+  const claims = decodeReceiptClaims(receipt);
+  assert.equal(claims && claims.payment && claims.payment.gross_amount, '0');
+  assert.equal(claims && claims.payment && claims.payment.net_amount, '0');
+  assert.equal(claims && claims.payment && claims.payment.fee_amount, '0');
+});
+
+test('a delayed sidecar sign still returns one receipt for a concurrent identical batch', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const row = validRow({ call_id: 'delayed-same' });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let entered;
+  let sawDelay = false;
+  const started = new Promise((resolve) => { entered = resolve; });
+  setSidecarBuildReceiptDelayForTests(async () => {
+    sawDelay = true;
+    entered();
+    await held;
+  });
+  try {
+    const first = ingest(book, [row], key);
+    await Promise.race([started, new Promise((resolve) => setTimeout(resolve, 500))]);
+    assert.equal(sawDelay, true);
+    const second = ingest(book, [row], key);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    release();
+    const [one, two] = await Promise.all([first, second]);
+    assert.equal(one.status, 200, one.text);
+    assert.equal(two.status, 200, two.text);
+    assert.equal(one.body.receipts[0].receipt_id, two.body.receipts[0].receipt_id);
+    const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].receipt_id, one.body.receipts[0].receipt_id);
+  } finally {
+    setSidecarBuildReceiptDelayForTests(null);
+    release();
+  }
+});
+
+test('cutover pause refuses a new sidecar ingest and still replays a stored row', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const row = validRow({ call_id: 'pause-row' });
+  const accepted = await ingest(book, [row], key);
+  assert.equal(accepted.status, 200, accepted.text);
+  const prev = process.env.ISSUER_ROOT_CUTOVER;
+  process.env.ISSUER_ROOT_CUTOVER = 'pause';
+  try {
+    const replay = await ingest(book, [row], key);
+    assert.equal(replay.status, 200, replay.text);
+    assert.equal(replay.body.receipts[0].idempotent, true);
+    assert.equal(replay.body.receipts[0].receipt_id, accepted.body.receipts[0].receipt_id);
+    const refused = await ingest(book, [validRow({ call_id: 'pause-new' })], key);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.error, 'unavailable');
+    const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+    assert.equal(stored.length, 1);
+  } finally {
+    if (prev == null) delete process.env.ISSUER_ROOT_CUTOVER;
+    else process.env.ISSUER_ROOT_CUTOVER = prev;
+  }
+});
+
+test('a sidecar signing failure returns unavailable without config details', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  setSidecarSignFailForTests(true);
+  try {
+    const posted = await ingest(book, [validRow({ call_id: 'sign-fail' })], key);
+    assert.equal(posted.status, 503);
+    assert.equal(posted.body.error, 'unavailable');
+    assert.equal(posted.text.includes('issuer root'), false);
+    assert.equal(posted.text.includes('ISSUER_'), false);
+    const stored = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+    assert.equal(stored.length, 0);
+  } finally {
+    setSidecarSignFailForTests(false);
+  }
+});
+
+test('a normal receipt omits sidecar claim keys and consumes a slot on the v11 path', async () => {
+  const saved = snapshotIssuerEnv();
+  const prevHour = process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+  const prevDay = process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+  process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = '1000';
+  process.env.ISSUER_CAP_RECEIPTS_PER_DAY = '1000';
+  resetIssuanceCapForTests();
+  try {
+    await armIssuerRoot();
+    const before = readCapUsage();
+    const receipt = await buildReceipt(paidTask(`paid-v11-${crypto.randomUUID()}`), { signingSecret: 's', agentId: 4 });
+    assert.equal(receipt?.issuer_signature?.payload_version, 11);
+    assertNoSidecarClaims(decodeReceiptClaims(receipt));
+    const after = readCapUsage();
+    assert.equal(after.hour_used, before.hour_used + 1);
+    assert.equal(after.day_used, before.day_used + 1);
+  } finally {
+    if (prevHour == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_HOUR;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_HOUR = prevHour;
+    if (prevDay == null) delete process.env.ISSUER_CAP_RECEIPTS_PER_DAY;
+    else process.env.ISSUER_CAP_RECEIPTS_PER_DAY = prevDay;
+    resetIssuanceCapForTests();
+    restoreIssuerEnv(saved, { resetKey: true });
   }
 });
 

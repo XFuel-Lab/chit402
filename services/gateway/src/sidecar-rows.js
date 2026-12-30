@@ -138,6 +138,8 @@ let signChain = Promise.resolve();
 let persistDir = null;
 let persistKeys = false;
 let keyPersistFailForTests = false;
+let buildReceiptDelayForTests = null;
+let signFailForTests = false;
 
 class WindowLimiter {
   constructor(windowMs) {
@@ -314,6 +316,16 @@ export function setSidecarKeyPersistFailForTests(value) {
   keyPersistFailForTests = value === true;
 }
 
+/** Test hook. ingest waits here before buildReceipt. */
+export function setSidecarBuildReceiptDelayForTests(fn) {
+  buildReceiptDelayForTests = typeof fn === 'function' ? fn : null;
+}
+
+/** Test hook. The next sidecar sign throws before buildReceipt. */
+export function setSidecarSignFailForTests(value) {
+  signFailForTests = value === true;
+}
+
 function loadKeyStore() {
   keysByAgent.clear();
   const file = keysFile();
@@ -369,6 +381,8 @@ export function resetSidecarRowsForTests() {
   persistDir = null;
   persistKeys = false;
   keyPersistFailForTests = false;
+  buildReceiptDelayForTests = null;
+  signFailForTests = false;
 }
 
 function utcDay(now = new Date()) {
@@ -866,14 +880,29 @@ async function signReportedReceipt(row, agentId, deps) {
   task.meta.sidecarEvidence = EVIDENCE;
   task.meta.sidecarSource = SOURCE;
   task.meta.sidecarVerification = verification;
-  const envelope = await buildReceipt(task, {
-    baseUrl: deps.baseUrl,
-    signingSecret: deps.signingSecret,
-    coSignerSecret: deps.coSignerSecret,
-    reqHost: deps.reqHost,
-    agentId,
-    skipIssuanceCap: true,
-  });
+  if (buildReceiptDelayForTests) await buildReceiptDelayForTests();
+  let envelope;
+  try {
+    if (signFailForTests) {
+      const err = new Error('issuer root config is incomplete');
+      err.code = 'sign_failed';
+      throw err;
+    }
+    envelope = await buildReceipt(task, {
+      baseUrl: deps.baseUrl,
+      signingSecret: deps.signingSecret,
+      coSignerSecret: deps.coSignerSecret,
+      reqHost: deps.reqHost,
+      agentId,
+      skipIssuanceCap: true,
+    });
+  } catch {
+    logger.error({ code: 'sidecar_sign_failed' }, 'sidecar signing failed');
+    const unavailable = new Error('unavailable');
+    unavailable.code = 'unavailable';
+    unavailable.status = 503;
+    throw unavailable;
+  }
   envelope.source = SOURCE;
   envelope.kind = SOURCE;
   envelope.evidence = EVIDENCE;
@@ -964,7 +993,15 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
       });
       continue;
     }
-    const signed = await signReportedReceipt(row, agentId, { ...deps, env });
+    let signed;
+    try {
+      signed = await signReportedReceipt(row, agentId, { ...deps, env });
+    } catch (err) {
+      if (err?.code === 'unavailable' || err?.status === 503) {
+        return fail(503, 'unavailable', 'Sidecar signing is unavailable.');
+      }
+      throw err;
+    }
     const record = {
       receipt_id: signed.receiptId,
       stored_at: now.toISOString(),
