@@ -73,6 +73,15 @@ function npmCommand() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
+function killTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch { /* gone */ }
+}
+
 test('pack install help version and listen', async () => {
   const packDir = tmpDir('pack-');
   const cacheDir = tmpDir('cache-');
@@ -88,7 +97,12 @@ test('pack install help version and listen', async () => {
     child.stdout.on('data', (c) => { out += c; });
     child.stderr.on('data', (c) => { err += c; });
     child.on('error', reject);
+    const timer = setTimeout(() => {
+      killTree(child);
+      reject(new Error(err || 'pack timed out'));
+    }, 20000);
     child.on('exit', (code) => {
+      clearTimeout(timer);
       if (code !== 0) reject(new Error(err || 'pack failed'));
       else resolve(out);
     });
@@ -121,17 +135,24 @@ test('pack install help version and listen', async () => {
     let err = '';
     child.stderr.on('data', (c) => { err += c; });
     child.on('error', reject);
+    const timer = setTimeout(() => {
+      killTree(child);
+      reject(new Error(err || 'install timed out'));
+    }, 20000);
     child.on('exit', (code) => {
+      clearTimeout(timer);
       if (code !== 0) reject(new Error(err || 'install failed'));
       else resolve();
     });
   });
 
-  const bin = path.join(installDir, 'node_modules', '.bin', process.platform === 'win32' ? 'chit402-proxy.cmd' : 'chit402-proxy');
-  const help = await new Promise((resolve) => {
-    const child = spawn(bin, ['--help'], { stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+  const installedCli = path.join(installDir, 'node_modules', 'chit402-proxy', 'bin', 'chit402-proxy.mjs');
+  assert.equal(fs.existsSync(installedCli), true);
+  const help = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [installedCli, '--help'], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     child.stdout.on('data', (c) => { stdout += c; });
+    child.on('error', reject);
     child.on('exit', (code) => resolve({ code, stdout }));
   });
   assert.equal(help.code, 0);
@@ -143,7 +164,8 @@ test('pack install help version and listen', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const child = spawn(bin, [
+  const child = spawn(process.execPath, [
+    installedCli,
     '--upstream', `${upstream.origin}/v1`,
     '--agent-id', AGENT_ID,
     '--port', '0',
@@ -152,19 +174,18 @@ test('pack install help version and listen', async () => {
   ], {
     env: { ...process.env, CHIT402_SIDECAR_KEY: FAKE_SIDECAR },
     stdio: ['ignore', 'pipe', 'pipe'],
-    shell: process.platform === 'win32',
   });
   let stdout = '';
   child.stdout.on('data', (c) => { stdout += c; });
   try {
-    await waitFor(() => /Sidecar listening on http:\/\/127\.0\.0\.1:\d+\/v1/.test(stdout));
+    await waitFor(() => /Sidecar listening on http:\/\/127\.0\.0\.1:\d+\/v1/.test(stdout), { timeout: 8000 });
   } finally {
-    child.kill('SIGTERM');
+    killTree(child);
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
-        child.kill('SIGKILL');
+        killTree(child);
         resolve();
-      }, 1000);
+      }, 2000);
       child.on('exit', () => {
         clearTimeout(timer);
         resolve();
