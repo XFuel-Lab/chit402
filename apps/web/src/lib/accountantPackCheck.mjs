@@ -416,29 +416,38 @@ function rowSampleId(row, parsed) {
   return receiptId.replace(/^chit-/i, '');
 }
 
-function shippedRowMatch(list, row, parsed) {
+function shippedRowMatch(list, row, parsed, used) {
   const id = rowSampleId(row, parsed);
   const seller = String(row?.payee || '');
   const amount = String(row?.amountAtomic || '');
-  if (id) {
-    return list.find((item) => item.id === id && item.seller === seller && item.amountAtomic === amount) || null;
-  }
-  const hits = list.filter((item) => item.seller === seller && item.amountAtomic === amount);
-  return hits.length === 1 ? hits[0] : null;
+  const index = list.findIndex((item, itemIndex) => {
+    if (used?.has(itemIndex)) return false;
+    if (item.seller !== seller || item.amountAtomic !== amount) return false;
+    if (item.packId) return id === item.packId;
+    return !id;
+  });
+  if (index < 0) return null;
+  used?.add(index);
+  return list[index];
 }
 
-export function shippedSampleRow(row) {
+export function shippedSampleRow(row, used) {
   const parsed = row?.parsedRef || parsePackRef(row?.ref);
-  return shippedRowMatch(SHIPPED_SAMPLE_ROWS, row, parsed);
+  return shippedRowMatch(SHIPPED_SAMPLE_ROWS, row, parsed, used);
 }
 
-function shippedPackRow(row) {
-  const parsed = row?.parsedRef || parsePackRef(row?.ref);
-  return !!(shippedSampleRow(row) || shippedRowMatch([SHIPPED_SAMPLE_LIVE_ROW], row, parsed));
+function shippedLiveRow(row, parsed) {
+  const id = rowSampleId(row, parsed);
+  return id === SHIPPED_SAMPLE_LIVE_ROW.packId
+    && String(row?.payee || '') === SHIPPED_SAMPLE_LIVE_ROW.seller
+    && String(row?.amountAtomic || '') === SHIPPED_SAMPLE_LIVE_ROW.amountAtomic
+    && !!parsed
+    && !parsed.missingHash
+    && String(parsed.leaf || '').toLowerCase() === SHIPPED_SAMPLE_LIVE_ROW.leaf;
 }
 
-function sampleRowSkipped(sample, row, parsed) {
-  return sample === true && !!shippedSampleRow({ ...row, parsedRef: parsed }) && (!parsed || parsed.missingHash || row?.card || isCardRail(row?.rail));
+function sampleRowSkipped(sample, row, parsed, shippedSample) {
+  return sample === true && shippedSample === true && (!parsed || parsed.missingHash || row?.card || isCardRail(row?.rail));
 }
 
 export function checkedTotals(rows) {
@@ -780,7 +789,7 @@ export async function fetchPublicReceipt(row, {
   }
 }
 
-export function classifyRow(row, fetchResult, { sample = false } = {}) {
+export function classifyRow(row, fetchResult, { sample = false, shippedSample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
   if (!parsed && row?.ref && !packRefReadable(row.ref)) {
     return { status: STATUS_UNKNOWN, note: 'Reference not readable.' };
@@ -788,7 +797,7 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
   if (fetchResult?.kind === 'ok' && receiptBodyReadable(fetchResult.receipt) && fetchResult.verified === false) {
     return { status: STATUS_MISMATCH, note: VERIFY_FAIL_NOTE };
   }
-  if (sampleRowSkipped(sample, row, parsed)) {
+  if (sampleRowSkipped(sample, row, parsed, shippedSample)) {
     return { status: STATUS_SAMPLE, note: '' };
   }
   if (row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
@@ -931,9 +940,13 @@ export async function checkPackFiles(files, opts = {}) {
   const sample = reconciliation.manifest?.sample === true;
   const sourceRows = collectCheckRows(loaded.files);
   const rows = [];
+  const usedSamples = new Set();
+  let unmatchedSampleClaim = false;
   for (const row of sourceRows) {
     const parsed = row.parsedRef || parsePackRef(row.ref);
     const card = !!row.card || isCardRail(row.rail);
+    const shippedSample = !!shippedSampleRow({ ...row, parsedRef: parsed }, usedSamples);
+    if (!shippedSample && !shippedLiveRow({ ...row, parsedRef: parsed }, parsed)) unmatchedSampleClaim = true;
     let fetched = null;
     if (!card && parsed && !parsed.missingHash) {
       fetched = await fetchPublicReceipt({ ...row, parsedRef: parsed }, opts);
@@ -953,7 +966,7 @@ export async function checkPackFiles(files, opts = {}) {
         }
       }
     }
-    const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample });
+    const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample, shippedSample });
     const asset = row.asset || assetForRail(row.rail) || 'USDC';
     rows.push({
       ref: parsed?.ref || row.ref || '',
@@ -984,7 +997,7 @@ export async function checkPackFiles(files, opts = {}) {
     totals,
     sample,
     sampleNote: ordered.some((row) => row.status === STATUS_SAMPLE) ? SAMPLE_ROWS_NOTE : '',
-    sampleClaim: sample && ordered.some((row) => !shippedPackRow(row)) ? SAMPLE_CLAIM_NOTE : '',
+    sampleClaim: sample && unmatchedSampleClaim ? SAMPLE_CLAIM_NOTE : '',
   };
 }
 

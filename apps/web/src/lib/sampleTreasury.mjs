@@ -19,22 +19,24 @@ export const SAMPLE_ROOT_CAP_ATOMIC = '250000000';
 
 /** Sample-only rows the /book pack generator ships. The checker matches these exactly. */
 export const SHIPPED_SAMPLE_ROWS = [
-  { id: 'sample-solana-standup-brief', taskId: 'chit-sample-solana-standup-brief', seller: 'Research API', amountAtomic: '4200000' },
-  { id: 'sample-solana-rpc-quote', taskId: 'chit-sample-solana-rpc-quote', seller: 'Solana RPC', amountAtomic: '1800000' },
-  { id: 'sample-base-router-call', taskId: 'chit-sample-base-router-call', seller: 'Chit402', amountAtomic: '2000' },
-  { id: 'sample-base-weekly-refund', taskId: 'chit-sample-base-weekly-refund', seller: 'Chit402', amountAtomic: '0' },
-  { id: 'sample-card-design-pack', taskId: 'chit-sample-card-design-pack', seller: 'Design shop', amountAtomic: '12500000' },
-  { id: 'sample-card-stock-icons', taskId: 'chit-sample-card-stock-icons', seller: 'Icon shop', amountAtomic: '6400000' },
-  { id: 'sample-base-eval-run', taskId: 'chit-sample-base-eval-run', seller: 'Design shop', amountAtomic: '8600000' },
-  { id: 'sample-solana-archive', taskId: 'chit-sample-solana-archive', seller: 'Archive search', amountAtomic: '9500000' },
-  { id: 'sample-card-print-proof', taskId: 'chit-sample-card-print-proof', seller: 'Print shop', amountAtomic: '7200000' },
+  { id: 'sample-solana-standup-brief', packId: 'sample-solana-standup-brief', taskId: 'chit-sample-solana-standup-brief', seller: 'Research API', amountAtomic: '4200000' },
+  { id: 'sample-solana-rpc-quote', packId: 'sample-solana-rpc-quote', taskId: 'chit-sample-solana-rpc-quote', seller: 'Solana RPC', amountAtomic: '1800000' },
+  { id: 'sample-base-router-call', packId: 'sample-base-router-call', taskId: 'chit-sample-base-router-call', seller: 'Chit402', amountAtomic: '2000' },
+  { id: 'sample-base-weekly-refund', packId: '', taskId: 'chit-sample-base-weekly-refund', seller: 'Chit402', amountAtomic: '0' },
+  { id: 'sample-card-design-pack', packId: '', taskId: 'chit-sample-card-design-pack', seller: 'Design shop', amountAtomic: '12500000' },
+  { id: 'sample-card-stock-icons', packId: '', taskId: 'chit-sample-card-stock-icons', seller: 'Icon shop', amountAtomic: '6400000' },
+  { id: 'sample-base-eval-run', packId: '', taskId: 'chit-sample-base-eval-run', seller: 'Design shop', amountAtomic: '8600000' },
+  { id: 'sample-solana-archive', packId: 'sample-solana-archive', taskId: 'chit-sample-solana-archive', seller: 'Archive search', amountAtomic: '9500000' },
+  { id: 'sample-card-print-proof', packId: '', taskId: 'chit-sample-card-print-proof', seller: 'Print shop', amountAtomic: '7200000' },
 ];
 
 export const SHIPPED_SAMPLE_LIVE_ROW = {
   id: '3155b7d8',
+  packId: '3155b7d8',
   taskId: LIVE_RECEIPT_TASK_ID,
   seller: 'Chit402',
   amountAtomic: LIVE_RECEIPT_AMOUNT_ATOMIC,
+  leaf: LIVE_RECEIPT_LEAF_HASH.slice(0, 16),
 };
 
 function shippedSample(id) {

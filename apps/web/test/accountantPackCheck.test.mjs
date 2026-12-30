@@ -782,7 +782,8 @@ test('sample rows never fetch, the full receipt id is used, and the chit- prefix
   assert.equal(bareSample.rows[0].status, 'Unknown');
   assert.equal(bareSample.rows[0].note, 'No public receipt.');
   assert.equal(bareSample.summary, '1 unknown');
-  assert.equal(bareSample.sampleClaim, '');
+  assert.equal(bareSample.sampleClaim, SAMPLE_CLAIM_NOTE);
+  assert.equal(bareSample.sampleClaim, "This file says it's a sample pack.");
   assert.equal(bareSample.totals.spend.USDC, '0');
 
   const weeklyUrls = [];
@@ -1107,4 +1108,118 @@ test('a sample flag alone does not hide unchecked rows, and only exact shipped s
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
   assert.equal(twoCards.coverage, '2 card rows have no onchain receipt.');
+});
+
+test('sample matching needs the exact id, exact seller, the sample flag, and one use of each shipped row', async () => {
+  const { files } = sampleFiles();
+
+  const cased = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'].replaceAll('Research API', 'research api') },
+      { name: 'weekly-spend.csv', text: files['weekly-spend.csv'].replaceAll('Research API', 'research api') },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const lowered = cased.rows.find((row) => row.payee === 'research api');
+  assert.equal(lowered?.status, STATUS_NO_RECEIPT);
+  assert.equal(lowered?.status, 'Unknown');
+  assert.equal(lowered?.status === STATUS_SAMPLE, false);
+  assert.equal(cased.sampleClaim, SAMPLE_CLAIM_NOTE);
+
+  let leafFetches = 0;
+  const leafed = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'].replace('chit:sample-solana-standup-brief:none', 'chit:sample-solana-standup-brief:dbb7229f29b2fafc') },
+      { name: 'weekly-spend.csv', text: files['weekly-spend.csv'] },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    {
+      fetchImpl: async (url, init) => {
+        leafFetches += 1;
+        return receiptFetch(PUBLIC_RECEIPT)(url, init);
+      },
+    },
+  );
+  const fetchedSample = leafed.rows.find((row) => row.payee === 'Research API');
+  assert.equal(leafFetches > 1, true);
+  assert.equal(fetchedSample?.status === STATUS_SAMPLE, false);
+  assert.equal(fetchedSample?.status, STATUS_MISMATCH);
+
+  const unflaggedManifest = JSON.parse(files['manifest.json']);
+  delete unflaggedManifest.sample;
+  const unflagged = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'] },
+      { name: 'weekly-spend.csv', text: files['weekly-spend.csv'] },
+      { name: 'manifest.json', text: JSON.stringify(unflaggedManifest) },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(unflagged.sample, false);
+  assert.equal(unflagged.rows.some((row) => row.status === STATUS_SAMPLE), false);
+  assert.equal(unflagged.rows.filter((row) => row.status === 'Unknown').length, 9);
+  assert.equal(unflagged.sampleClaim, '');
+
+  const noIdBank = await checkPackFiles(
+    [
+      {
+        name: 'weekly-spend.csv',
+        text: 'time,trust,payee,call,amount,rail,receipt_url\n2026-12-21T12:00:00.000Z,Checked,Research API,llama,4200000,solana,\n',
+      },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(noIdBank.rows.length, 1);
+  assert.equal(noIdBank.rows[0].ref, '');
+  assert.equal(noIdBank.rows[0].status, 'Unknown');
+  assert.equal(noIdBank.rows[0].status === STATUS_SAMPLE, false);
+  assert.equal(noIdBank.sampleClaim, SAMPLE_CLAIM_NOTE);
+
+  const extraWeekly = `${files['weekly-spend.csv'].trimEnd()}\n2026-12-21T12:00:00.000Z,Checked,Design shop,card-checkout,12500000,stripe,\n`;
+  const extra = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: files['xero.csv'] },
+      { name: 'weekly-spend.csv', text: extraWeekly },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const designRows = extra.rows.filter((row) => row.payee === 'Design shop' && row.amount === '$12.50 USD');
+  assert.equal(designRows.length, 2);
+  assert.equal(designRows.filter((row) => row.status === STATUS_SAMPLE).length, 1);
+  assert.equal(designRows.filter((row) => row.status === 'Unknown').length, 1);
+  assert.equal(extra.rows.filter((row) => row.status === STATUS_SAMPLE).length, 9);
+  assert.equal(extra.sampleClaim, SAMPLE_CLAIM_NOTE);
+  assert.equal(extra.summary.includes('8 sample rows not checked'), false);
+
+  const researchWeekly = files['weekly-spend.csv'].split('\n').find((line) => line.includes(',Research API,'));
+  const researchXero = files['xero.csv'].split('\n').find((line) => line.includes('Research API'));
+  const duplicated = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: `${files['xero.csv'].trimEnd()}\n${researchXero}\n` },
+      { name: 'weekly-spend.csv', text: `${files['weekly-spend.csv'].trimEnd()}\n${researchWeekly}\n` },
+      { name: 'manifest.json', text: files['manifest.json'] },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const researchRows = duplicated.rows.filter((row) => row.payee === 'Research API');
+  assert.equal(researchRows.length, 2);
+  assert.equal(researchRows.filter((row) => row.status === STATUS_SAMPLE).length, 1);
+  assert.equal(researchRows.filter((row) => row.status === 'Unknown').length, 1);
+  assert.equal(duplicated.sampleClaim, SAMPLE_CLAIM_NOTE);
+
+  const liveOnly = packFiles({ entries: [liveRow()] });
+  const liveOnlyManifest = JSON.parse(liveOnly['manifest.json']);
+  liveOnlyManifest.sample = true;
+  const liveOnlyCheck = await checkPackFiles(
+    [
+      { name: 'xero.csv', text: liveOnly['xero.csv'] },
+      { name: 'manifest.json', text: JSON.stringify(liveOnlyManifest) },
+    ],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  assert.equal(liveOnlyCheck.rows[0].status, STATUS_VERIFIED_AMOUNT);
+  assert.equal(liveOnlyCheck.sampleClaim, '');
 });
