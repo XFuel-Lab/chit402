@@ -358,6 +358,9 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
   assert.match(files['weekly-spend.csv'], /Sample treasury/);
   assert.match(files['book-audit.json'], /"sample": true/);
   assert.match(files['weekly-report.html'], /Sample row. No public receipt./);
+  assert.match(files['weekly-report.html'], /\$4\.20 USDC/);
+  assert.equal(files['weekly-report.html'].includes('4200000'), false);
+  assert.equal(files['weekly-report.html'].includes('fonts.googleapis'), false);
   assert.equal(files['weekly-report.html'].includes('chit:chit-sample-'), false);
   assert.equal(files['quickbooks.csv'].includes('chit:chit-sample-'), false);
   assert.equal(files['xero.csv'].includes('chit:chit-sample-'), false);

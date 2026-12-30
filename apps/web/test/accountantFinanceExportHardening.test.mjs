@@ -615,12 +615,12 @@ test('weekly report shows a green check only on rows that were checked and paid'
   assert.equal((html.match(/class="verified-check"/g) || []).length, 1);
   assert.equal(rowByTrust(html, 'Could not check').includes('class="verified-check"'), false);
   assert.match(rowByTrust(html, 'Could not check'), /class="unchecked-mark"/);
-  const reported = spendRows(html).find((row) => row.includes('reported-1') || row.includes('9000 reported')) || '';
+  const reported = spendRows(html).find((row) => row.includes('reported-1') || row.includes('$0.009 USDC')) || '';
   assert.equal(reported.includes('class="verified-check"'), false);
   assert.match(reported, /class="unchecked-mark"/);
   const unverified = spendRows(html).find((row) => row.includes('uv-1') || row.includes('Could not check')) || '';
   assert.equal(unverified.includes('class="verified-check"'), false);
-  const owed = spendRows(html).find((row) => row.includes('owed-1') || row.includes('4000')) || '';
+  const owed = spendRows(html).find((row) => row.includes('owed-1') || row.includes('$0.004 USDC')) || '';
   assert.equal(owed.includes('class="verified-check"'), false);
   assert.match(owed, /class="unchecked-mark"/);
   const selfReported = rowByTrust(html, 'Self-reported');
@@ -694,7 +694,9 @@ test('mutation pins cover hash length, skip classes, escaping, and pack guards',
   const manifest = JSON.parse(files['manifest.json']);
   assert.equal(manifest.excluded.reported.count, 1);
   const html = weeklyReportHtml(undatedBook, { apiHost: 'https://api.chit402.com' });
-  assert.match(html, /2000 reported/);
+  assert.match(html, /\$0\.002 USDC/);
+  assert.match(html, />Reported</);
+  assert.equal(html.includes('2000 reported'), false);
   assert.match(html, /undated-1/);
   assert.match(files['README.txt'], /Each bank row carries a reference anyone can look up\./);
   assert.match(files['README.txt'], /Rows left out of those two files/);
@@ -966,4 +968,87 @@ test('skip-class fallbacks, invalid dates, and README completeness stay pinned',
   });
   assert.equal(zeroHtml.includes('class="verified-check"'), false);
   assert.doesNotThrow(() => buildAccountantPack({ book_id: '', agent_id: 7, entries: [paid()] }));
+});
+
+test('weekly report HTML uses human amounts, rails, times, and a self-contained layout', () => {
+  const html = weeklyReportHtml({
+    agent_id: 7,
+    summary: { from: '2026-12-24T00:00:00.000Z', to: '2026-12-31T00:00:00.000Z' },
+    entries: [
+      paid({ collected_at: '2026-12-29T15:04:00.000Z' }),
+      paid({
+        task_id: TASK_B,
+        row_hash: ROW_HASH_B,
+        collected_at: '2026-12-29T16:10:00.000Z',
+        payment: { rail: 'base', amount: '4200000', ref: 'base:2' },
+        payee: 'OpenRouter',
+      }),
+      paid({
+        task_id: 'reported-1',
+        evidence: 'openrouter_reported',
+        collected: false,
+        collected_at: '2026-12-28T11:00:00.000Z',
+        payment: { rail: 'reported', amount: '9000', ref: 'or:1' },
+      }),
+      paid({
+        task_id: 'card-1',
+        evidence: 'UNVERIFIED',
+        collected: false,
+        collected_at: '2026-12-28T12:00:00.000Z',
+        payment: { rail: 'stripe', amount: '6400000', ref: 'stripe:1' },
+      }),
+      paid({
+        task_id: 'sol-1',
+        collected_at: '2026-12-27T09:00:00.000Z',
+        payment: { rail: 'solana', amount: '1800000', ref: 'sol:1' },
+      }),
+      paid({
+        task_id: 'nano-1',
+        collected_at: '2026-12-27T10:00:00.000Z',
+        payment: { rail: 'nano', amount: '5000', ref: 'nano:1' },
+      }),
+    ],
+  }, { apiHost: 'https://api.chit402.com' });
+  assert.match(html, /name="referrer" content="no-referrer"/);
+  assert.equal(html.includes('fonts.googleapis'), false);
+  assert.equal(html.includes('fonts.gstatic'), false);
+  assert.equal(/https?:\/\/[^"']+\.(?:css|woff2?|png|svg)/.test(html), false);
+  assert.match(html, /box-sizing: border-box/);
+  assert.match(html, /max-width: 100%/);
+  assert.match(html, /Outfit, ui-sans-serif, system-ui, sans-serif/);
+  assert.match(html, /"IBM Plex Mono"/);
+  assert.match(html, /#0095b8/);
+  assert.match(html, /a:hover \{ text-decoration: underline; \}/);
+  assert.match(html, /<svg class="brand-mark"/);
+  assert.match(html, /aria-label="Chit402"/);
+  assert.match(html, /\$1\.50 USDC/);
+  assert.match(html, /\$4\.20 USDC/);
+  assert.match(html, /\$0\.009 USDC/);
+  assert.match(html, /\$6\.40 USDC/);
+  assert.match(html, /\$1\.80 USDC/);
+  assert.match(html, /Amount not checked/);
+  assert.equal(html.includes('$1.5 '), false);
+  assert.equal(html.includes('4200000'), false);
+  assert.equal(html.includes('9000 reported'), false);
+  assert.equal(html.includes('6400000 stripe'), false);
+  assert.equal(html.includes('5000 nano'), false);
+  assert.match(html, />Base</);
+  assert.match(html, />Solana</);
+  assert.match(html, />Card</);
+  assert.match(html, />Reported</);
+  assert.equal(html.includes('>base<'), false);
+  assert.equal(html.includes('>solana<'), false);
+  assert.equal(html.includes('>stripe<'), false);
+  assert.equal(html.includes('>reported<'), false);
+  assert.match(html, /Dec 29, 3:04 PM UTC/);
+  assert.match(html, /title="2026-12-29T15:04:00.000Z"/);
+  assert.match(html, /href="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa"/);
+  assert.match(html, /title="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa"/);
+  assert.match(html, />\/r\/chit-aaaaaaaa</);
+  assert.equal(html.includes('>https://www.chit402.com/r/chit-aaaaaaaa<'), false);
+  assert.match(html, /class="mark-col"/);
+  assert.match(html, /class="legend"/);
+  assert.match(html, /Checked total \$7\.50/);
+  assert.match(html, /grid-template-areas: "time amount"/);
+  assert.match(html, /@media print/);
 });

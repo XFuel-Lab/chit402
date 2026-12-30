@@ -210,7 +210,8 @@ test('Accountant Pack ZIP has the pack files, CSV formula safety, and no session
   const nanoHtml = weeklyReportHtml({
     entries: [row({ payment: { rail: 'nano', amount: '5000', ref: 'nano:1' } })],
   });
-  assert.match(nanoHtml, /5000 nano/);
+  assert.match(nanoHtml, /Amount not checked/);
+  assert.equal(nanoHtml.includes('5000 nano'), false);
   assert.equal(nanoHtml.includes('$0.005'), false);
   const truncatedPack = buildAccountantPack({
     ...book,
@@ -404,8 +405,9 @@ test('pack rows keep rails, partial coverage, share URLs, and escaped HTML', () 
   const other = weeklyReportHtml({
     entries: [row({ payment: { rail: 'sol', amount: '5000', ref: 'sol:1' } })],
   });
-  assert.match(other, /5000 sol/);
-  assert.equal(other.includes('$'), false);
+  assert.match(other, /\$0\.005 USDC/);
+  assert.match(other, />Solana</);
+  assert.equal(other.includes('5000 sol'), false);
 
   for (const coverage of [
     { truncated: true, universe_count: 250, complete: false },
