@@ -51,7 +51,7 @@ function assertPaidDoorCopy(label, text) {
   assert.doesNotMatch(text, /\$0\.01/, `${label} must not lead with $0.01 price`);
   assert.doesNotMatch(text, /wallet moves/i, `${label} must not lead with wallet-move`);
   assert.doesNotMatch(text, /receipt you still hold/i, `${label} must not lead with receipt-you-still-hold`);
-  assert.match(text, /treasury desk|possession book/i, `${label} leads with treasury desk or possession book`);
+  assert.match(text, /treasury desk|possession book|the book shows what every agent spent/i, `${label} leads with treasury desk or the book`);
   assert.match(text, /who paid which call/i, `${label} names who paid which call`);
   assert.match(text, /export.*policy.*evidence/i, `${label} names export, policy, evidence`);
 }

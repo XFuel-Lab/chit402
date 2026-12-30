@@ -556,11 +556,11 @@ function tier2Gate() {
 
 const LLMS_TXT = `# Chit402 — treasury desk for agent spend
 
-> Who paid which call — export, policy, evidence. Possession book for agent spend.
+> Who paid which call. Export, policy, evidence. The book shows what every agent spent.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url.
-> Cost-plus, quoted, receipted — x402 USDC on Base (CDP) or Solana (PayAI).
+> Cost-plus, quoted, receipted. x402 USDC on Base (CDP) or Solana (PayAI).
 > No account. No API key. A wallet that can pay the 402 is enough. Register is only
-> to hold the possession book after a collected receipt. Paying api.chit402.com moves
+> to hold the book after a collected receipt. Paying api.chit402.com moves
 > real mainnet USDC. Trials are live paid — no public demo key.
 
 ## Proof objects
@@ -633,7 +633,7 @@ POST /v1/chat/completions is bait. A holder can prove: lineage, policy, assignme
 
 ## Foreign ingest (possession-gated)
 
-Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the possession book.
+Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the book.
 
 - POST /v1/agents/:agent_id/book/ingest : foreign ingest. Requires register session (401 without possession). After possession, the submitter pays a $0.002 stamp (2000 atomic USDC, 6 decimals) via x402 on Base or Solana — HTTP 402 unless a pilot waiver key applies. The stamp does not debit prepaid budget. USDC verify and cemented Nano sends fail closed. evidence foreign_ingest. Returns verify_url. Naked tx rejected.
 - MCP: ingest_foreign_x402 (= same path). OpenAPI: GET /openapi.json (Book · Discovery). Docs: docs/doors/foreign-paybox-ingest.md

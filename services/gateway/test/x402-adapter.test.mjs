@@ -18,11 +18,6 @@ import {
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
 import {
-  listingResponsesDescription,
-  listingSharedDefault,
-  listingVariantB,
-} from '../src/listing-copy.js';
-import {
   SOLANA_NETWORKS,
   PAYAI_FACILITATOR_URL,
 } from '../src/x402-facilitator.js';
@@ -149,7 +144,7 @@ test('buildPaymentChallenge: /v1/chat/completions resource catalogs OpenAI bazaa
   );
 });
 
-const RESPONSES_DESCRIPTION = listingResponsesDescription(['base']);
+const RESPONSES_DESCRIPTION = 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base.';
 
 const RESPONSES_INPUT_EXAMPLE = {
   model: 'xfuel/auto',
@@ -203,8 +198,8 @@ const TASK_OUTPUT_EXAMPLE = {
   net_amount: '49750',
 };
 
-const DEFAULT_BASE_DESCRIPTION = listingSharedDefault(['base']);
-const DEFAULT_SOLANA_DESCRIPTION = listingSharedDefault(['base', 'solana']);
+const DEFAULT_BASE_DESCRIPTION = 'Pay per call in USDC on Base and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
+const DEFAULT_SOLANA_DESCRIPTION = 'Multi-chain: pay per call in USDC on Base or Solana and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
 
 function decodePaymentRequired(headers) {
   return JSON.parse(Buffer.from(headers['PAYMENT-REQUIRED'], 'base64').toString('utf8'));
@@ -761,7 +756,7 @@ test('buildPaymentChallenge: dual-network 402 lists both Base and Solana', async
 });
 
 test('buildPaymentChallenge: chat Variant B names enabled rails while accepts lists them', async () => {
-  const description = listingVariantB(['base', 'solana']);
+  const description = 'OpenAI-compatible chat completions. Pay $0.002 per call in USDC on Base or Solana and get the answer plus a signed receipt with a public verify_url: who paid, to whom, how much and when. Chit402 does not rate the API or the agent.';
   const { body } = await buildPaymentChallenge({
     taskId: 'task-chat-variant-b',
     maxAmountRequired: '2000',

@@ -5,18 +5,13 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { enabledPaymentNetworks, listingVariantA } from '../src/listing-copy.js';
 
 // Config reads these at import time — set before server.js loads (ESM hoists static imports).
 process.env.HUB_CATALOG_OFFLINE = 'true';
 process.env.X402_ENABLED = 'false';
 
 const { createApp } = await import('../src/server.js');
-const { default: config } = await import('../src/config.js');
-const LISTING_VARIANT_A = listingVariantA(enabledPaymentNetworks({
-  network: config.x402.network,
-  solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
-}));
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base Sepolia. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const { openAiErrorShape } = await import('../src/openai-gateway.js');
 const { initAIListener, getAIListener } = await import('../src/ai-listener.js');

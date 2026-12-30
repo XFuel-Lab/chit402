@@ -3,33 +3,27 @@
 // still lead with the signed receipt. Chain names follow enabled networks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import config from '../src/config.js';
-import {
-  chainPhrase,
-  enabledPaymentNetworks,
-  listingResponsesDescription,
-  listingVariantA,
-  listingVariantB,
-} from '../src/listing-copy.js';
-import {
+
+process.env.HUB_CATALOG_OFFLINE = 'true';
+process.env.X402_NETWORK = 'base';
+process.env.X402_SOLANA_ENABLED = 'true';
+process.env.X402_SOLANA_PAY_TO = 'SolanaATAaddress123456789012345678901234';
+process.env.X402_SOLANA_NETWORK = 'solana';
+
+const {
   A2A_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
-} from '../src/x402-adapter.js';
-
+} = await import('../src/x402-adapter.js');
 const { buildX402Manifest, buildOpenApiSpec } = await import('../src/x402-discovery.js');
 
-const LEAD = 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party.';
+const LEAD = 'Signed receipts for agent x402 payments. Anyone can check who paid which call.';
 const PAID_LEAD = /^Signed receipt for who paid which call/;
 const EM = /[\u2014\u2013]/;
-const PAYMENT_NETWORKS = enabledPaymentNetworks({
-  network: config.x402.network,
-  solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
-});
-const LISTING_VARIANT_A = listingVariantA(PAYMENT_NETWORKS);
-const LISTING_VARIANT_B = listingVariantB(PAYMENT_NETWORKS);
-const PHRASE = chainPhrase(PAYMENT_NETWORKS);
+const PHRASE = 'USDC on Base or Solana';
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana (multi-chain). No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const LISTING_VARIANT_B = 'OpenAI-compatible chat completions. Pay $0.002 per call in USDC on Base or Solana and get the answer plus a signed receipt with a public verify_url: who paid, to whom, how much and when. Chit402 does not rate the API or the agent.';
 const ROUTE_COPY = {
-  '/v1/responses': listingResponsesDescription(PAYMENT_NETWORKS),
+  '/v1/responses': 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base or Solana.',
   '/a2a-message': A2A_RESOURCE_DESCRIPTION,
   '/task-request': TASK_REQUEST_RESOURCE_DESCRIPTION,
 };

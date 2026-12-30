@@ -4,7 +4,7 @@ const HOME_TITLE = 'Chit402: receipts for what your agents spend';
 
 const CHIT_LLMS = `# ${HOME_TITLE}
 
-> Who paid which call — export, policy, evidence. Possession book for agent spend.
+> Who paid which call. Export, policy, evidence. The book shows what every agent spent.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url.
 > Cost-plus, quoted, receipted — pay x402 USDC on Base or Solana.
 > The wire is api.chit402.com/v1.

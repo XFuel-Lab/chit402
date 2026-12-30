@@ -364,7 +364,7 @@ test('a registered agent book and export stay 200', async () => {
   assert.equal(getExport.text.includes('possession_required'), false);
 });
 
-const OPENAPI_STRIPPED_SHA = 'a00f59a9ad8c11756c4d7f76d4890e9785f65a0fe9417f4e6d3e5210609717ab';
+const OPENAPI_STRIPPED_SHA = 'c39fafb6d30c7f40de5cba772cc7648c37d1dc2ed51438207ae94fb6dc4beda5';
 
 function stripOpenApi(spec) {
   delete spec.servers;
@@ -435,7 +435,7 @@ test('401 hint is referenced at the book, export, and lineage link sites; llms f
   const llms = src.slice(start, end + 2);
   assert.equal(
     createHash('sha256').update(llms).digest('hex'),
-    'e3757e2bd61d08380d4102aa3df084ea782c8ddc6bcac10aca433df147aedaf0',
+    '7fb25303eebd2a231fe3d8e4b097fa6eda4d938f2c30d9d81d2efa20cc1950bb',
   );
   const apiLlms = readFileSync(new URL('../../../api/llms.txt.ts', import.meta.url));
   const apiSha = createHash('sha256').update(apiLlms).digest('hex');
@@ -446,6 +446,7 @@ test('401 hint is referenced at the book, export, and lineage link sites; llms f
     '19ab8e85698d62a809c388abb5ab51cb5e2c0b4231d9f4bac0bbc1be98d8f416',
     'bf1eb5f5c572bec866cc410bff15ded0a022a5da180f7ba4272f34d5a953c7c9',
     '8ac5826e947c87acd7a4e6ec1e9b481d40c0fe4b84d5c143b9a71d45cb98b899',
+    '86c10b6343dedc990ac1a5337895b56b39dee5bd09e117f07eccc10a7dd2f8d8',
   ]);
   assert.ok(untouchedApiLlms.has(apiSha), apiSha);
 });

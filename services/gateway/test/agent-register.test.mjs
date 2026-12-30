@@ -638,7 +638,8 @@ test('GET /llms.txt and /openapi.json mention register honestly', async () => {
   assert.match(llms, /# Chit402/);
   assert.match(llms, /treasury desk for agent spend/i);
   assert.match(llms, /Who paid which call/i);
-  assert.match(llms, /possession book/i);
+  assert.match(llms, /the book/i);
+  assert.doesNotMatch(llms, /possession book/i);
   assert.match(llms, /hub, model/);
   assert.match(llms, /\/v1\/agents\/register/);
   assert.match(llms, /fail-closed/);

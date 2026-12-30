@@ -2,24 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildX402Manifest, buildOpenApiSpec } from '../src/x402-discovery.js';
 import {
-  enabledPaymentNetworks,
-  listingResponsesDescription,
-  listingVariantA,
-} from '../src/listing-copy.js';
-import config from '../src/config.js';
-import {
   buildPaymentChallenge,
   BAZAAR_EXTENSION_KEY,
   A2A_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
 
-const PAYMENT_NETWORKS = enabledPaymentNetworks({
-  network: config.x402.network,
-  solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
-});
-const LISTING_VARIANT_A = listingVariantA(PAYMENT_NETWORKS);
-const RESPONSES_RESOURCE_DESCRIPTION = listingResponsesDescription(PAYMENT_NETWORKS);
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base Sepolia. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const RESPONSES_RESOURCE_DESCRIPTION = 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base Sepolia.';
 
 test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () => {
   const m = buildX402Manifest('https://api.xfuel.app');

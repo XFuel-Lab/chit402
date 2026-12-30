@@ -6,6 +6,8 @@
  */
 
 import { buildIconUrl } from './xfuel-icon.js';
+import config from './config.js';
+import { chainPhrase, enabledPaymentNetworks } from './listing-copy.js';
 
 /**
  * @param {string} [baseUrl]
@@ -13,6 +15,10 @@ import { buildIconUrl } from './xfuel-icon.js';
 export function buildAgentCard(baseUrl = '') {
   const base = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
   const abs = (p) => (base ? `${base}${p}` : p);
+  const paymentNetworks = enabledPaymentNetworks({
+    network: config.x402.network,
+    solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
+  });
 
   return {
     name: 'Chit402',
@@ -21,8 +27,8 @@ export function buildAgentCard(baseUrl = '') {
       + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); '
       + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); '
       + 'All four return the same signed receipt: who paid which call. '
-      + 'Export, policy, evidence. Possession book for principals. '
-      + 'Cost-plus, quoted, receipted. USDC on Base (eip155:8453) or Solana. '
+      + 'Export, policy, evidence. A book for principals: see what every agent spent. '
+      + `Cost-plus, quoted, receipted. ${chainPhrase(paymentNetworks)}. `
       + 'GET|POST /v1/agents/:agent_id/book is possession-gated last-N collected spend '
       + 'with budget Y and remaining (prepaid ceiling). POST /v1/agents/register is fail-closed: '
       + 'a wallet with USDC (pay the $0.002 register stamp) or a collected receipt whose payer is that wallet. Plain EOA personal_sign, AAWP, or smart account. '

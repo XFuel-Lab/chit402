@@ -30,18 +30,6 @@ export const NETWORK_FRIENDLY_NAMES = Object.freeze({
   'eip155:5042': 'Arc',
 });
 
-const SHORT_TO_CAIP2 = Object.freeze({
-  base: 'eip155:8453',
-  'base-sepolia': 'eip155:84532',
-  solana: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-  'solana-mainnet': 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-  'mainnet-beta': 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-  'solana-devnet': 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
-  devnet: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
-  'arc-testnet': 'eip155:5042002',
-  arc: 'eip155:5042',
-});
-
 /**
  * Friendly network name, or the CAIP-2 id when the network is unknown.
  * @param {string} network
@@ -55,8 +43,20 @@ export function friendlyNetworkName(network) {
   if (Object.hasOwn(NETWORK_FRIENDLY_NAMES, raw)) return NETWORK_FRIENDLY_NAMES[raw];
   if (Object.hasOwn(NETWORK_FRIENDLY_NAMES, lower)) return NETWORK_FRIENDLY_NAMES[lower];
   if (raw.includes(':')) return raw;
-  if (Object.hasOwn(SHORT_TO_CAIP2, lower)) return SHORT_TO_CAIP2[lower];
   return raw;
+}
+
+const MAINNET_NAMES = new Set(['Base', 'Solana', 'Arc']);
+
+/**
+ * True only when every enabled rail is a mainnet.
+ * @param {string[]} networks
+ * @returns {boolean}
+ */
+export function allEnabledRailsMainnet(networks) {
+  const names = enabledNetworkNames(networks);
+  if (names.length === 0) return false;
+  return names.every((name) => MAINNET_NAMES.has(name));
 }
 
 /**
@@ -155,9 +155,12 @@ export function listingVariantB(networks) {
  */
 export function listingSharedDefault(networks) {
   const lead = enabledNetworkNames(networks).length >= 2 ? 'Multi-chain: pay' : 'Pay';
+  const funds = allEnabledRailsMainnet(networks)
+    ? 'Paying this host is real mainnet USDC.'
+    : 'Test network: no real funds.';
   return `${lead} per call in ${chainPhrase(networks)} and get a signed receipt anyone can check: `
     + 'who paid, to whom, how much and when. Open your book to see what every agent spent. '
-    + 'Paying this host is real mainnet USDC.';
+    + funds;
 }
 
 /**

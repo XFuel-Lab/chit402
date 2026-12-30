@@ -1299,12 +1299,12 @@ export function buildOpenApiSpec(baseUrl = '') {
       version: '1.0.0',
       description: listingVariantA(paymentNetworks),
       'x-guidance':
-        'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-        + 'Treasury desk for agent spend — export, policy, evidence. '
-        + 'Possession book for principals. No account. No API key. A wallet that can pay the 402 is enough. '
-        + 'Register is only to hold the possession book after a collected receipt. '
-        + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses); '
-        + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request); '
+        'Signed receipts for agent x402 payments. Anyone can check who paid which call. '
+        + 'Treasury desk for agent spend: export, policy, evidence. '
+        + 'A book for principals: see what every agent spent. No account. No API key. A wallet that can pay the 402 is enough. '
+        + 'Register is only to hold the book after a collected receipt. '
+        + 'Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completions), Responses (POST /v1/responses). '
+        + 'Other ways in: A2A agent card address (POST /a2a-message), Task with status check (POST /task-request). '
         + 'All four return the same signed receipt: who paid which call. '
         + 'Use POST /v1/chat/completions with a standard chat-completions JSON body '
         + '({ model, messages }). POST /v1/responses takes model and input. '
@@ -1315,11 +1315,11 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'omit task_id and pay the $0.002 stamp on that route (the paying wallet is the agent), '
         + 'or bind agentWallet to a collected receipt whose on-chain payer is that wallet. '
         + 'GET|POST /v1/agents/{agent_id}/book is a possession-gated last-N collected '
-        + 'spend pack with budget Y / remaining for that agent_id — not a public index. '
+        + 'spend pack with budget Y / remaining for that agent_id. It is not a public index. '
         + 'Private Spend is default for registered sessions (X-XFuel-Session header). '
-      + 'Receipts carry dual signatures; co_signature enables verify if Chit disappears. '
-      + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust '
-      + 'POST /task-request is a lower-level M2M alternative that returns task_id for '
+        + 'Receipts carry dual signatures. The co_signature lets anyone verify a receipt from the public keys. '
+        + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust '
+        + 'POST /task-request is a lower-level M2M alternative that returns task_id for '
         + 'polling. Do not treat it as the public door.',
       contact: {
         name: 'Chit402',
