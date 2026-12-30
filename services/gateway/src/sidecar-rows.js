@@ -19,7 +19,7 @@ import {
   baseUrlFromReq,
   REPORTED_ATTESTED_BY,
 } from './receipt.js';
-import { issuerRootActive } from './issuer-root.js';
+import { readIssuerRootConfig } from './issuer-root.js';
 import { sidecarRowsEnabled } from './x402-flags.js';
 import {
   appendSidecarRecords,
@@ -910,11 +910,13 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
   return withAgentLock(agentId, () => withSignLock(() => ingestSidecarBatchLocked(agentId, parsed.rows, deps, env)));
 }
 
+function sidecarSigningUnavailable() {
+  const cfg = readIssuerRootConfig();
+  return cfg.enabled === true || cfg.cutover === 'pause';
+}
+
 async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
   const now = deps.now || new Date();
-  if (issuerRootActive()) {
-    return fail(503, 'unavailable', 'Sidecar signing is unavailable.');
-  }
   if (countDaily(agentId, now) >= sidecarDailyBatchCap(env)) {
     return fail(429, 'rate_limited', 'Too many sidecar requests. Try again later.');
   }
@@ -928,9 +930,17 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
   }
   const receipts = [];
   const toStore = [];
+  const pending = new Set();
   let newSigns = 0;
   for (const row of rows) {
-    if (!existing.get(idempotencyTuple(row))) newSigns += 1;
+    const tuple = idempotencyTuple(row);
+    if (!existing.get(tuple) && !pending.has(tuple)) {
+      pending.add(tuple);
+      newSigns += 1;
+    }
+  }
+  if (newSigns > 0 && sidecarSigningUnavailable()) {
+    return fail(503, 'unavailable', 'Sidecar signing is unavailable.');
   }
   if (newSigns > 0) {
     const globalUsed = countSigns('all', now);
@@ -942,7 +952,6 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
     bumpSigns('all', newSigns, now);
     bumpSigns(String(agentId), newSigns, now);
   }
-  bumpDaily(agentId, now);
   for (const row of rows) {
     const prior = existing.get(idempotencyTuple(row));
     if (prior) {
@@ -982,6 +991,7 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
       return fail(503, 'unavailable', 'Sidecar store is unavailable.');
     }
   }
+  bumpDaily(agentId, now);
   return {
     ok: true,
     status: 200,

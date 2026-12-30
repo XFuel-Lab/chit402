@@ -474,6 +474,17 @@ test('persist failure answers 503 and returns no receipt', async () => {
   const retried = await ingest(cappedBook, [validRow({ call_id: 'persist-cap-2' })], cappedKey);
   assert.equal(retried.status, 429);
   delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_DAILY_BATCH_CAP = '1';
+  const dailyBook = newBook();
+  const dailyKey = (await mint(dailyBook)).body.sidecar_key;
+  setSidecarPersistFailForTests(true);
+  const dailyFail = await ingest(dailyBook, [validRow({ call_id: 'daily-fail' })], dailyKey);
+  assert.equal(dailyFail.status, 503);
+  setSidecarPersistFailForTests(false);
+  const dailyRetry = await ingest(dailyBook, [validRow({ call_id: 'daily-fail' })], dailyKey);
+  assert.equal(dailyRetry.status, 200, dailyRetry.text);
+  delete process.env.CHIT_SIDECAR_DAILY_BATCH_CAP;
 });
 
 test('stored receipt is issuer-signed, reported, and unpaid', async () => {
@@ -1333,6 +1344,18 @@ test('sign caps, key symlink refusal, and corrupt complete lines fail closed', a
   assert.equal(raced.filter((row) => row.status === 429).length, 1);
   delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
 
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY = '1';
+  const dupBook = newBook();
+  const dupKey = (await mint(dupBook)).body.sidecar_key;
+  const dupRow = validRow({ call_id: 'dup-once' });
+  const dup = await ingest(dupBook, [dupRow, dupRow], dupKey);
+  assert.equal(dup.status, 200, dup.text);
+  assert.equal(dup.body.receipts.length, 2);
+  assert.equal(dup.body.receipts[0].receipt_id, dup.body.receipts[1].receipt_id);
+  assert.equal(storedCount(dupBook.agent_id), 1);
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+
   const keysDir = fs.mkdtempSync(path.join(tmp, 'key-link-'));
   const target = path.join(keysDir, 'target.json');
   fs.writeFileSync(target, 'keep-key\n', 'utf8');
@@ -1429,6 +1452,31 @@ test('issuer-root signing refuses sidecar receipts instead of omitting reported 
     assert.equal(refused.status, 503);
     assert.equal(refused.body.error, 'unavailable');
     assert.equal(storedCount(book.agent_id), 0);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value == null) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+
+  const storedBook = newBook();
+  const storedKey = (await mint(storedBook)).body.sidecar_key;
+  const storedRow = validRow({ call_id: 'v11-retry' });
+  const accepted = await ingest(storedBook, [storedRow], storedKey);
+  assert.equal(accepted.status, 200, accepted.text);
+  process.env.ISSUER_ROOT_ENABLED = 'true';
+  try {
+    const replay = await ingest(storedBook, [storedRow], storedKey);
+    assert.equal(replay.status, 200, replay.text);
+    assert.equal(replay.body.receipts[0].receipt_id, accepted.body.receipts[0].receipt_id);
+    assert.equal(replay.body.receipts[0].idempotent, true);
+    delete process.env.ISSUER_ROOT_REGISTRY;
+    delete process.env.ISSUER_ROOT_SEQ;
+    delete process.env.ISSUER_ROOT_HASH;
+    delete process.env.ISSUER_PRIVATE_KEY;
+    const incomplete = await ingest(storedBook, [validRow({ call_id: 'v11-incomplete' })], storedKey);
+    assert.equal(incomplete.status, 503);
+    assert.equal(incomplete.body.error, 'unavailable');
   } finally {
     for (const [name, value] of Object.entries(saved)) {
       if (value == null) delete process.env[name];
