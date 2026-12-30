@@ -23,8 +23,10 @@ export const STATUS_UNREADABLE = STATUS_UNKNOWN;
 export const STATUS_UNREACHABLE = STATUS_UNKNOWN;
 export const STATUS_NO_RECEIPT = STATUS_UNKNOWN;
 export const VERIFY_FAIL_NOTE = "The signature or proof doesn't verify.";
-export const SELLER_UNCHECKED_NOTE = "Seller name isn't on the receipt, not checked";
+export const SELLER_UNCHECKED_NOTE = "Seller name isn't on the receipt, not checked.";
+export const SELLER_WALLET_UNCHECKED_NOTE = "Seller wallet isn't on the receipt, not checked.";
 export const WEEKLY_ID_ONLY_NOTE = 'This reference has no leaf, so only the receipt id was matched.';
+export const DUPLICATE_REF_NOTE = 'This reference appears more than once.';
 export const EXCLUDED_ROW_NOTE = 'An excluded row is on weekly-spend.csv and left out of the bank files.';
 export const RECEIPT_FETCH_TIMEOUT_MS = 10000;
 const STATUS_ORDER = [
@@ -663,6 +665,14 @@ export function receiptMismatches(receipt, row) {
   return misses;
 }
 
+export function joinPackNotes(notes) {
+  return (Array.isArray(notes) ? notes : [notes])
+    .map((note) => String(note || '').trim())
+    .filter(Boolean)
+    .map((note) => (/[.!?]$/.test(note) ? note : `${note}.`))
+    .join(' ');
+}
+
 export function mismatchNote(misses) {
   return (Array.isArray(misses) ? misses : []).map((miss) => {
     if (miss.field === 'Amount') return `Amount in file ${miss.file}, receipt says ${miss.receipt}.`;
@@ -734,16 +744,16 @@ export async function fetchPublicReceipt(row, {
 export function classifyRow(row, fetchResult, { sample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
   if (!parsed && row?.ref && !packRefReadable(row.ref)) {
-    return { status: STATUS_UNKNOWN, note: 'Reference not readable' };
+    return { status: STATUS_UNKNOWN, note: 'Reference not readable.' };
   }
   if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
-    return { status: STATUS_NO_RECEIPT, note: 'No public receipt' };
+    return { status: STATUS_NO_RECEIPT, note: 'No public receipt.' };
   }
   if (!fetchResult || fetchResult.kind === 'missing') {
-    return { status: STATUS_NO_RECEIPT, note: 'No public receipt' };
+    return { status: STATUS_NO_RECEIPT, note: 'No public receipt.' };
   }
   if (fetchResult.kind !== 'ok') {
-    return { status: STATUS_UNREACHABLE, note: "Couldn't reach the receipt", retry: true };
+    return { status: STATUS_UNREACHABLE, note: "Couldn't reach the receipt.", retry: true };
   }
   if (!receiptBodyReadable(fetchResult.receipt)) {
     return { status: STATUS_UNREADABLE, note: "Couldn't read the receipt." };
@@ -759,10 +769,10 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
   if (parsed?.leaf === 'weekly') notes.push(WEEKLY_ID_ONLY_NOTE);
   const seller = sellerCheck(fetchResult.receipt, row);
   if (!seller.checked) {
-    notes.push(seller.kind === 'wallet' ? "Seller wallet isn't on the receipt, not checked" : SELLER_UNCHECKED_NOTE);
-    return { status: STATUS_VERIFIED_AMOUNT, note: notes.join(' ') };
+    notes.push(seller.kind === 'wallet' ? SELLER_WALLET_UNCHECKED_NOTE : SELLER_UNCHECKED_NOTE);
+    return { status: STATUS_VERIFIED_AMOUNT, note: joinPackNotes(notes) };
   }
-  return { status: STATUS_CHECKED, note: notes.join(' ') };
+  return { status: STATUS_CHECKED, note: joinPackNotes(notes) };
 }
 
 export function statusSummary(rows, { sample = false } = {}) {
@@ -804,7 +814,7 @@ export function flagDuplicateRefs(rows) {
     const ref = String(row?.ref || '');
     if (ref && counts.get(ref) > 1) {
       row.duplicate = true;
-      row.note = [row.note, 'This reference appears more than once.'].filter(Boolean).join(' ');
+      row.note = joinPackNotes([row.note, DUPLICATE_REF_NOTE]);
     }
   }
   return list;

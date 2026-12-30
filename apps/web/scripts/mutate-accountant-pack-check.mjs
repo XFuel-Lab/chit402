@@ -102,7 +102,7 @@ const mutants = [
   { id: 'G04', file: 'checker', find: 'checked = { ok: false, verdict: \'INVALID\' };', replace: 'checked = { ok: true, verdict: \'VERIFIED_PUBLIC\' };', note: 'a verify throw is treated as verified' },
   { id: 'L01', file: 'checker', find: 'if (!got.startsWith(leaf)) {', replace: 'if (false) {', note: 'a pack ref leaf is not compared with the receipt leaf' },
   { id: 'K01', file: 'verifier', find: 'parsed.header.kid !== ISSUER_KID', replace: 'false', note: 'a wrong attestation kid still verifies' },
-  { id: 'N05', file: 'checker', find: 'row.note = [row.note, \'This reference appears more than once.\'].filter(Boolean).join(\' \');', replace: 'row.note = row.note;', note: 'duplicate refs are not flagged' },
+  { id: 'N05', file: 'checker', find: 'row.note = joinPackNotes([row.note, DUPLICATE_REF_NOTE]);', replace: 'row.note = row.note;', note: 'duplicate refs are not flagged' },
   { id: 'N06', file: 'checker', find: 'return (a === -1 ? STATUS_ORDER.length : a) - (b === -1 ? STATUS_ORDER.length : b);', replace: 'return 0;', note: 'exception rows are not listed first' },
   { id: 'N07', file: 'verifier', find: 'if (folded !== root) return fail(\'inclusion_failed\');', replace: 'if (false) return fail(\'inclusion_failed\');', note: 'a broken inclusion proof still verifies' },
   { id: 'N08', file: 'verifier', find: 'if (!headOk) return fail(\'head_signature_invalid\');', replace: 'if (false) return fail(\'head_signature_invalid\');', note: 'a bad signed head still verifies' },

@@ -204,7 +204,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
   assert.equal(sample.summary, 'This is the sample pack. Sample rows have no public receipts.');
   assert.equal(sample.rows.length, weeklyCount);
   assert.equal(sample.rows.every((row) => row.status === STATUS_NO_RECEIPT), true);
-  assert.equal(sample.rows.every((row) => row.note === 'No public receipt'), true);
+  assert.equal(sample.rows.every((row) => row.note === 'No public receipt.'), true);
   assert.equal(sample.rows.some((row) => String(row.amount).startsWith('-')), false);
   assert.equal(sample.rows.some((row) => row.amount === '$4.20 USDC'), true);
   assert.equal(sample.rows.some((row) => row.amount === '$0.002 USDC'), true);
@@ -221,7 +221,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
   assert.equal(good.rows[0].status, 'Receipt verified, amount matches');
-  assert.equal(good.rows[0].note, "Seller name isn't on the receipt, not checked");
+  assert.equal(good.rows[0].note, "Seller name isn't on the receipt, not checked.");
   assert.equal(good.rows[0].amount, '$0.002 USDC');
   assert.equal(good.summary, '1 amount only');
 
@@ -240,7 +240,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     { kind: 'missing', receipt: null },
   );
   assert.equal(missing.status, STATUS_NO_RECEIPT);
-  assert.equal(missing.note, 'No public receipt');
+  assert.equal(missing.note, 'No public receipt.');
 
   const noneFiles = packFiles({ entries: [liveRow({ row_hash: '' })] });
   let fetched = 0;
@@ -254,7 +254,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     },
   );
   assert.equal(none.rows[0].status, STATUS_NO_RECEIPT);
-  assert.equal(none.rows[0].note, 'No public receipt');
+  assert.equal(none.rows[0].note, 'No public receipt.');
   assert.equal(fetched, 0);
   assert.equal(classifyRow(
     { parsedRef: parsePackRef('chit:3155b7d8:none'), amountAtomic: '2000' },
@@ -273,7 +273,7 @@ test('sample rows and a missing hash show No public receipt, and a bad amount do
     { fetchImpl: receiptFetch({}, { status: 404 }) },
   );
   assert.equal(absent.rows[0].status, STATUS_NO_RECEIPT);
-  assert.equal(absent.rows[0].note, 'No public receipt');
+  assert.equal(absent.rows[0].note, 'No public receipt.');
 
   const unreachable = await checkPackFiles(
     [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }],
@@ -537,7 +537,7 @@ test('seller checks use the wallet when both sides have one, and say when the na
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
   assert.equal(unchecked.rows[0].status, 'Receipt verified, amount matches');
-  assert.equal(unchecked.rows[0].note, "Seller name isn't on the receipt, not checked");
+  assert.equal(unchecked.rows[0].note, "Seller name isn't on the receipt, not checked.");
   assert.notEqual(unchecked.rows[0].status, 'Verified');
 
   const matchedWallet = packFiles({ entries: [liveRow({ payee: PAY_TO })] });
@@ -672,7 +672,7 @@ test('receipt id compare ignores case, and settled amount is preferred over gros
     { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
   );
   assert.equal(cased.rows[0].status, 'Receipt verified, amount matches');
-  assert.equal(cased.rows[0].note, "Seller name isn't on the receipt, not checked");
+  assert.equal(cased.rows[0].note, "Seller name isn't on the receipt, not checked.");
 
   assert.equal(receiptAmountAtomic({ amount_settled: '2000', amount_gross: '9999' }), '2000');
   const splitAmount = structuredClone(PUBLIC_RECEIPT);
@@ -692,17 +692,17 @@ test('JSON 404 is no public receipt, and JSON or landing 5xx is Could not reach 
   const files = [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }];
   const jsonMissing = await checkPackFiles(files, { fetchImpl: splitFetch({ jsonStatus: 404 }) });
   assert.equal(jsonMissing.rows[0].status, STATUS_NO_RECEIPT);
-  assert.equal(jsonMissing.rows[0].note, 'No public receipt');
+  assert.equal(jsonMissing.rows[0].note, 'No public receipt.');
   assert.equal(jsonMissing.rows[0].retry, false);
 
   const jsonDown = await checkPackFiles(files, { fetchImpl: splitFetch({ jsonStatus: 503 }) });
   assert.equal(jsonDown.rows[0].status, STATUS_UNREACHABLE);
-  assert.equal(jsonDown.rows[0].note, "Couldn't reach the receipt");
+  assert.equal(jsonDown.rows[0].note, "Couldn't reach the receipt.");
   assert.equal(jsonDown.rows[0].retry, true);
 
   const landingDown = await checkPackFiles(files, { fetchImpl: splitFetch({ landingStatus: 502 }) });
   assert.equal(landingDown.rows[0].status, STATUS_UNREACHABLE);
-  assert.equal(landingDown.rows[0].note, "Couldn't reach the receipt");
+  assert.equal(landingDown.rows[0].note, "Couldn't reach the receipt.");
   assert.equal(landingDown.rows[0].retry, true);
 });
 
@@ -720,7 +720,7 @@ test('sample rows never fetch, the full receipt id is used, and the chit- prefix
   );
   assert.equal(sample.sample, true);
   assert.equal(sampleFetches, 0);
-  assert.equal(sample.rows.every((row) => row.note === 'No public receipt'), true);
+  assert.equal(sample.rows.every((row) => row.note === 'No public receipt.'), true);
 
   const hashed = packFiles({ entries: [liveRow()] });
   const manifest = JSON.parse(hashed['manifest.json']);
@@ -740,7 +740,7 @@ test('sample rows never fetch, the full receipt id is used, and the chit- prefix
   );
   assert.equal(hashedSample.sample, true);
   assert.equal(hashedSampleFetches, 0);
-  assert.equal(hashedSample.rows[0].note, 'No public receipt');
+  assert.equal(hashedSample.rows[0].note, 'No public receipt.');
 
   const weeklyUrls = [];
   const lone = await checkPackFiles(
@@ -832,7 +832,7 @@ test('the summary counts amount-only rows apart from verified rows, and uppercas
     { fetchImpl: receiptFetch(noPayTo) },
   );
   assert.equal(walletUnchecked.rows[0].status, 'Receipt verified, amount matches');
-  assert.equal(walletUnchecked.rows[0].note, "Seller wallet isn't on the receipt, not checked");
+  assert.equal(walletUnchecked.rows[0].note, "Seller wallet isn't on the receipt, not checked.");
 
   for (const leaf of [HASH.slice(0, 15), `${HASH.slice(0, 16)}a`]) {
     const bad = named['xero.csv'].replace(HASH.slice(0, 16), leaf);
@@ -841,7 +841,35 @@ test('the summary counts amount-only rows apart from verified rows, and uppercas
       { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
     );
     assert.equal(unreadable.rows[0].status, 'Unknown');
-    assert.equal(unreadable.rows[0].note, 'Reference not readable');
+    assert.equal(unreadable.rows[0].note, 'Reference not readable.');
+  }
+});
+
+test('joined row notes end with a period and do not run together', async () => {
+  const mixed = await checkPackFiles(
+    [{
+      name: 'weekly-spend.csv',
+      text: [
+        'time,trust,payee,call,amount,rail,receipt_url',
+        `2026-12-17T12:00:00.000Z,Checked,${PAY_TO},receipt,2000,base,https://api.chit402.com/receipt/${LIVE_ID}`,
+        `2026-12-17T12:01:00.000Z,Checked,CANARYSELLER-ALPHA,receipt,2000,base,https://api.chit402.com/receipt/${LIVE_ID}`,
+      ].join('\n'),
+    }],
+    { fetchImpl: receiptFetch(PUBLIC_RECEIPT) },
+  );
+  const amountOnly = mixed.rows.find((row) => row.status === 'Receipt verified, amount matches');
+  const verified = mixed.rows.find((row) => row.status === 'Verified');
+  assert.equal(
+    amountOnly?.note,
+    "This reference has no leaf, so only the receipt id was matched. Seller name isn't on the receipt, not checked. This reference appears more than once.",
+  );
+  assert.equal(
+    verified?.note,
+    'This reference has no leaf, so only the receipt id was matched. This reference appears more than once.',
+  );
+  for (const row of mixed.rows) {
+    assert.equal(/[^.!?]\s+[A-Z]/.test(row.note), false);
+    assert.equal(row.note.endsWith('.'), true);
   }
 });
 
