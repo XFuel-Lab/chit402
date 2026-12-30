@@ -50,7 +50,10 @@ export default function Layout() {
             <span>{config.name}</span>
           </NavLink>
 
-          <nav style={{ ...styles.nav, ...(menuOpen ? styles.navOpen : {}) }}>
+          <nav
+            className={menuOpen ? 'site-nav site-nav-open' : 'site-nav'}
+            style={{ ...styles.nav, ...(menuOpen ? styles.navOpen : {}) }}
+          >
             {navLinks.map(({ to, label, external }) => (
               external ? (
                 <a

@@ -252,6 +252,13 @@ if (isMain) {
     }
     
     let newHtml = transformHtml(indexHtml, route, content);
+    if (route === '/check') {
+      newHtml = newHtml
+        .replace(/\s*<link rel="preconnect" href="https:\/\/fonts\.googleapis\.com" \/>/, '')
+        .replace(/\s*<link rel="preconnect" href="https:\/\/fonts\.gstatic\.com" crossorigin \/>/, '')
+        .replace(/\s*<link href="https:\/\/fonts\.googleapis\.com\/css2\?[^"]+" rel="stylesheet" \/>/, '')
+        .replace('</head>', '  <meta name="referrer" content="no-referrer" />\n</head>');
+    }
     if (STATIC_ROUTES.includes(route)) {
       const page = contentForRoute(route, env, verifyUrl);
       if (!page) throw new Error(`missing static page for ${route}`);

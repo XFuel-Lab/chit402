@@ -1,0 +1,334 @@
+/**
+ * Accountant Pack upload checker. File parsing stays local. Receipt reads are mocked unless noted.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  COMPLETENESS_NOTE,
+  STATUS_CHECKED,
+  STATUS_COULD_NOT,
+  STATUS_NO_RECEIPT,
+  checkPackFiles,
+  classifyRow,
+  decimalToAtomic,
+  packCheckView,
+  parseCsv,
+  parseManifest,
+  parsePackRef,
+  parseQuickbooksCsv,
+  parseWeeklySpendCsv,
+  parseXeroCsv,
+  readPackFiles,
+  reconcilePack,
+  refFromQuickbooksDescription,
+} from '../src/lib/accountantPackCheck.mjs';
+import {
+  buildAccountantPack,
+  buildZipStore,
+  readZipEntries,
+} from '../src/lib/accountantPack.mjs';
+import { sampleAccountantBook, sampleReceiptUrl, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
+import { readFileSync } from 'node:fs';
+
+const LIVE_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const HASH = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+function liveRow(extra = {}) {
+  return {
+    task_id: LIVE_ID,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    evidence: 'collected',
+    collected: true,
+    agent_id: 7,
+    agent_name: 'Ops',
+    route: { hub: 'chit402', model: 'receipt' },
+    payment: { rail: 'base', amount: '2000', ref: 'base:1' },
+    payee: 'Chit402',
+    row_hash: HASH,
+    ...extra,
+  };
+}
+
+function packFiles(book) {
+  const zip = buildAccountantPack(book, { apiHost: 'https://api.chit402.com' });
+  return Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text]));
+}
+
+function sampleFiles() {
+  const now = Date.parse('2026-12-27T12:00:00.000Z');
+  const book = sampleAccountantBook(sampleTreasuryEntries(now), now);
+  const zip = buildAccountantPack(book, {
+    apiHost: 'https://api.chit402.com',
+    receiptUrlFor: (id) => sampleReceiptUrl(id, 'https://api.chit402.com'),
+  });
+  return { zip, files: Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text])) };
+}
+
+function receiptFetch(receipt, { status = 200 } = {}) {
+  return async (url) => {
+    const href = String(url);
+    if (href.includes('format=json')) {
+      return {
+        ok: status === 200,
+        status,
+        url: href,
+        json: async () => receipt,
+      };
+    }
+    return {
+      ok: status === 200,
+      status,
+      url: `https://api.chit402.com/receipt/${LIVE_ID}`,
+      json: async () => receipt,
+    };
+  };
+}
+
+test('pack ref parsing accepts a leaf hash or none and rejects other text', () => {
+  assert.deepEqual(parsePackRef('chit:3155b7d8:0123456789abcdef'), {
+    ref: 'chit:3155b7d8:0123456789abcdef',
+    shortId: '3155b7d8',
+    leaf: '0123456789abcdef',
+    missingHash: false,
+  });
+  assert.equal(parsePackRef('chit:3155b7d8:none')?.missingHash, true);
+  assert.equal(parsePackRef('chit:3155b7d8:0123456789abcde'), null);
+  assert.equal(parsePackRef('not-a-ref'), null);
+  assert.equal(refFromQuickbooksDescription('Paid Chit402 (Chit receipt chit:3155b7d8:none)')?.ref, 'chit:3155b7d8:none');
+  assert.equal(refFromQuickbooksDescription('Paid Chit402 chit:3155b7d8:0123456789abcdef')?.leaf, '0123456789abcdef');
+});
+
+test('CSV parsing keeps quoted commas, strips a BOM, and accepts CRLF', () => {
+  const csv = '\uFEFFDate,Description,Amount\r\n2026/12/17,"Paid Northwind, Inc. (Chit receipt chit:3155b7d8:none)",-0.002\r\n';
+  const parsed = parseCsv(csv);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.rows[0][0], 'Date');
+  assert.equal(parsed.rows[1][0], '2026/12/17');
+  assert.equal(parsed.rows[1][2], '-0.002');
+  assert.equal(parsed.rows[1][1], 'Paid Northwind, Inc. (Chit receipt chit:3155b7d8:none)');
+  const qb = parseQuickbooksCsv(csv);
+  assert.equal(qb.ok, true);
+  assert.equal(qb.rows[0].time, '2026/12/17');
+  assert.equal(qb.rows[0].ref, 'chit:3155b7d8:none');
+  assert.equal(qb.rows[0].amountAtomic, '2000');
+  assert.equal(qb.rows[0].refund, false);
+  assert.equal(parseXeroCsv("*Date,*Amount,Payee,Description,Reference\n2026/12/17,-0.002,Chit402,Paid Chit402,'chit:3155b7d8:none\n").rows[0].ref, 'chit:3155b7d8:none');
+  assert.equal(refFromQuickbooksDescription('chit:3155b7d8:none paid later'), null);
+  assert.equal(refFromQuickbooksDescription('Paid (Chit receipt chit:3155b7d8:none) extra'), null);
+});
+
+test('the four pack files and a zip parse into the same finance refs', async () => {
+  const files = packFiles({ entries: [liveRow()] });
+  assert.equal(parseWeeklySpendCsv(files['weekly-spend.csv']).rows[0].amountAtomic, '2000');
+  assert.equal(parseQuickbooksCsv(files['quickbooks.csv']).rows[0].ref, `chit:3155b7d8:${HASH.slice(0, 16)}`);
+  assert.equal(parseXeroCsv(files['xero.csv']).rows[0].ref, `chit:3155b7d8:${HASH.slice(0, 16)}`);
+  assert.equal(parseManifest(files['manifest.json']).manifest.row_count, 1);
+  const zip = buildZipStore([
+    { name: 'weekly-spend.csv', data: files['weekly-spend.csv'] },
+    { name: 'quickbooks.csv', data: files['quickbooks.csv'] },
+    { name: 'xero.csv', data: files['xero.csv'] },
+    { name: 'manifest.json', data: files['manifest.json'] },
+    { name: 'book-audit.json', data: files['book-audit.json'] },
+  ]);
+  const loaded = readPackFiles([{ name: 'accountant-pack.zip', bytes: zip }]);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.files['xero.csv'], files['xero.csv']);
+  assert.equal(loaded.files['manifest.json'], files['manifest.json']);
+  assert.equal(parseManifest(loaded.files['manifest.json']).manifest.row_count, 1);
+});
+
+test('malformed CSV, a wrong file, and a broken zip stay calm parse errors', async () => {
+  assert.equal(parseCsv('Date,Description,Amount\n"unclosed').ok, false);
+  assert.equal(parseQuickbooksCsv('nope,still,nope\n1,2,3\n').ok, false);
+  assert.equal(parseQuickbooksCsv('Date,Description,Memo\n2026/12/17,Paid,-0.002\n').ok, false);
+  assert.equal(parseXeroCsv('Date,Amount\n1,2\n').ok, false);
+  assert.equal(parseXeroCsv('*Date,*Amount,Payee,Description,Memo\n2026/12/17,-0.002,Chit402,Paid,chit:3155b7d8:none\n').ok, false);
+  assert.equal(parseWeeklySpendCsv('a,b,c\n1,2,3\n').ok, false);
+  assert.equal(parseWeeklySpendCsv('time,trust,payee,call,amount,receipt_url\n2026-12-17T12:00:00.000Z,Checked,Chit402,receipt,2000,\n').ok, false);
+  assert.equal(parseManifest('{').ok, false);
+  assert.equal(parseManifest('{"schema":"chit402.finance_export.v1"}').ok, false);
+  assert.equal(decimalToAtomic('1.1234567'), '');
+  const wrong = readPackFiles([{ name: 'notes.txt', text: 'hello', bytes: new TextEncoder().encode('hello') }]);
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.error, /not an Accountant Pack file/);
+  const broken = await checkPackFiles([{ name: 'pack.zip', bytes: new Uint8Array([0x50, 0x4b, 0x00, 0x00]) }]);
+  assert.equal(broken.ok, false);
+  assert.match(broken.error, /zip|Accountant Pack/);
+  const emptyZip = await checkPackFiles([{ name: 'empty.zip', bytes: buildZipStore([]) }]);
+  assert.equal(emptyZip.ok, false);
+  assert.equal(emptyZip.error, 'This zip could not be read.');
+  const badCsv = await checkPackFiles([{ name: 'quickbooks.csv', text: 'Date,Description,Amount\n"unclosed' }]);
+  assert.equal(badCsv.ok, false);
+  assert.match(badCsv.error, /unclosed quote|QuickBooks/);
+});
+
+test('manifest reconciliation matches excluded counts and sums and notices a changed sum', () => {
+  const { files } = sampleFiles();
+  const matched = reconcilePack(files);
+  assert.equal(matched.match, true);
+  assert.deepEqual(matched.notes, ['Excluded counts and sums match the manifest.']);
+  const manifest = JSON.parse(files['manifest.json']);
+  manifest.excluded.other_rail.sum = '0';
+  const changed = reconcilePack({ ...files, 'manifest.json': JSON.stringify(manifest) });
+  assert.equal(changed.match, false);
+  assert.equal(changed.notes.some((note) => /do not match/.test(note)), true);
+  const bank = reconcilePack({ ...files, 'xero.csv': files['xero.csv'].replace('-0.002', '-0.003') });
+  assert.equal(bank.match, false);
+  assert.equal(bank.notes.some((note) => /bank rows/.test(note)), true);
+  const weekly = reconcilePack({ ...files, 'weekly-spend.csv': files['weekly-spend.csv'].replace(',2000,base,', ',3000,base,') });
+  assert.equal(weekly.match, false);
+  assert.equal(weekly.notes.some((note) => /weekly-spend/.test(note)), true);
+});
+
+test('sample rows and a missing hash show No public receipt, and a bad amount could not be checked', async () => {
+  const { zip } = sampleFiles();
+  const sample = await checkPackFiles([{ name: 'sample.zip', bytes: zip }]);
+  assert.equal(sample.summary, '0 of 5 rows check out');
+  assert.equal(sample.rows.every((row) => row.status === STATUS_NO_RECEIPT), true);
+  assert.equal(sample.completeness, COMPLETENESS_NOTE);
+  assert.equal(sample.completeness.includes('\u2014'), false);
+
+  const good = await checkPackFiles(
+    [{ name: 'quickbooks.csv', text: packFiles({ entries: [liveRow()] })['quickbooks.csv'] }, { name: 'manifest.json', text: packFiles({ entries: [liveRow()] })['manifest.json'] }],
+    { fetchImpl: receiptFetch({ task_id: LIVE_ID, receipt_id: LIVE_ID, amount_settled: '2000' }) },
+  );
+  assert.equal(good.rows[0].status, STATUS_CHECKED);
+  assert.equal(good.summary, '1 of 1 rows check out');
+
+  const bad = await checkPackFiles(
+    [{ name: 'xero.csv', text: packFiles({ entries: [liveRow({ payment: { rail: 'base', amount: '3000', ref: 'base:1' } })] })['xero.csv'] }],
+    { fetchImpl: receiptFetch({ task_id: LIVE_ID, receipt_id: LIVE_ID, amount_settled: '2000' }) },
+  );
+  assert.equal(bad.rows[0].status, STATUS_COULD_NOT);
+
+  const missing = classifyRow(
+    { ref: 'chit:3155b7d8:0123456789abcdef', parsedRef: parsePackRef('chit:3155b7d8:0123456789abcdef'), amountAtomic: '2000' },
+    { kind: 'missing', receipt: null },
+  );
+  assert.equal(missing.status, STATUS_NO_RECEIPT);
+
+  const noneFiles = packFiles({ entries: [liveRow({ row_hash: '' })] });
+  let fetched = 0;
+  const none = await checkPackFiles(
+    [{ name: 'xero.csv', text: noneFiles['xero.csv'] }],
+    {
+      fetchImpl: async () => {
+        fetched += 1;
+        return { ok: true, status: 200, url: `https://api.chit402.com/receipt/${LIVE_ID}`, json: async () => ({ task_id: LIVE_ID, amount_settled: '2000' }) };
+      },
+    },
+  );
+  assert.equal(none.rows[0].status, STATUS_NO_RECEIPT);
+  assert.equal(fetched, 0);
+  assert.equal(classifyRow(
+    { parsedRef: parsePackRef('chit:3155b7d8:none'), amountAtomic: '2000' },
+    { kind: 'ok', receipt: { task_id: LIVE_ID, amount_settled: '2000' } },
+  ).status, STATUS_NO_RECEIPT);
+
+  const wrongId = await checkPackFiles(
+    [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }],
+    { fetchImpl: receiptFetch({ task_id: 'chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', amount_settled: '2000' }) },
+  );
+  assert.equal(wrongId.rows[0].status, STATUS_COULD_NOT);
+
+  const absent = await checkPackFiles(
+    [{ name: 'xero.csv', text: packFiles({ entries: [liveRow()] })['xero.csv'] }],
+    { fetchImpl: receiptFetch({}, { status: 404 }) },
+  );
+  assert.equal(absent.rows[0].status, STATUS_NO_RECEIPT);
+});
+
+test('checked totals keep USDC and USD apart and leave refunds out of spend', async () => {
+  const view = packCheckView({
+    summary: '2 of 2 rows check out',
+    completeness: COMPLETENESS_NOTE,
+    reconciliation: { notes: ['Excluded counts and sums match the manifest.'] },
+    rows: [],
+    totals: {
+      spend: { USDC: '1.5', USD: '2' },
+      refunds: { USDC: '0.25', USD: '0' },
+    },
+  });
+  assert.equal(view.spend, '$1.50 USDC · $2.00 USD');
+  assert.equal(view.refunds, 'Refunds $0.25 USDC');
+  assert.equal(view.completeness.includes('nothing is missing'), true);
+  assert.equal(decimalToAtomic('-1.5'), '1500000');
+
+  const refundPack = packFiles({
+    entries: [
+      liveRow(),
+      liveRow({
+        task_id: 'chit-bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        act: 'refund',
+        payment: { rail: 'base', amount: '1000', ref: 'base:2' },
+        row_hash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      }),
+    ],
+  });
+  const checkedQb = parseQuickbooksCsv(refundPack['quickbooks.csv']);
+  assert.equal(checkedQb.rows[0].refund, false);
+  assert.equal(checkedQb.rows[1].refund, true);
+  const checked = await checkPackFiles(
+    [{ name: 'quickbooks.csv', text: refundPack['quickbooks.csv'] }],
+    {
+      fetchImpl: async (url) => ({
+        ok: true,
+        status: 200,
+        url: String(url).includes('bbbbbbbb')
+          ? 'https://api.chit402.com/receipt/chit-bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+          : `https://api.chit402.com/receipt/${LIVE_ID}`,
+        json: async () => ({
+          task_id: String(url).includes('bbbbbbbb') ? 'chit-bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee' : LIVE_ID,
+          amount_settled: String(url).includes('bbbbbbbb') ? '1000' : '2000',
+        }),
+      }),
+    },
+  );
+  assert.equal(checked.totals.spend.USDC, '0.002');
+  assert.equal(checked.totals.refunds.USDC, '0.001');
+  assert.equal(checked.totals.spend.USD, '0');
+});
+
+test('a USD weekly row stays in the USD total when that row checks out', async () => {
+  const result = await checkPackFiles(
+    [{
+      name: 'weekly-spend.csv',
+      text: 'time,trust,payee,call,amount,rail,receipt_url\n2026-12-17T12:00:00.000Z,Checked,Card shop,seat,2500000,stripe,https://api.chit402.com/receipt/chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15\n',
+    }],
+    { fetchImpl: receiptFetch({ task_id: LIVE_ID, amount_settled: '2500000' }) },
+  );
+  assert.equal(result.rows[0].status, STATUS_CHECKED);
+  assert.equal(result.totals.spend.USD, '2.5');
+  assert.equal(result.totals.spend.USDC, '0');
+  assert.equal(result.rows[0].asset, 'USD');
+});
+
+test('/check drops Google Fonts, sets no-referrer, and keeps pack copy free of em dashes', () => {
+  const prerender = readFileSync(new URL('../scripts/prerender-titles.mjs', import.meta.url), 'utf8');
+  assert.match(prerender, /fonts\\.googleapis\\.com/);
+  assert.match(prerender, /no-referrer/);
+  const page = readFileSync(new URL('../src/pages/ReceiptCheck.tsx', import.meta.url), 'utf8');
+  const checker = readFileSync(new URL('../src/lib/accountantPackCheck.mjs', import.meta.url), 'utf8');
+  assert.equal(page.includes('\u2014'), false);
+  assert.equal(checker.includes('\u2014'), false);
+  assert.match(page, /no-referrer/);
+  assert.match(page, /fonts\.googleapis\.com/);
+  const web = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url), 'utf8'));
+  const rootConfig = JSON.parse(readFileSync(new URL('../../../vercel.json', import.meta.url), 'utf8'));
+  for (const [label, vercel] of [['apps/web', web], ['root', rootConfig]]) {
+    for (const source of ['/check', '/check/']) {
+      const block = vercel.headers.find((item) => item.source === source);
+      assert.ok(block, `${label} ${source}`);
+      assert.equal(
+        block.headers.some((item) => item.key === 'Referrer-Policy' && item.value === 'no-referrer'),
+        true,
+        `${label} ${source}`,
+      );
+      assert.equal(
+        vercel.rewrites.some((item) => item.source === source && item.destination === '/check/index.html'),
+        true,
+        `${label} rewrite ${source}`,
+      );
+    }
+  }
+});

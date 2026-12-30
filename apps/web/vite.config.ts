@@ -17,6 +17,29 @@ export default defineConfig({
         target: 'http://127.0.0.1:3002',
         changeOrigin: true,
       },
+      '/pack-receipt': {
+        target: 'https://api.chit402.com',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/pack-receipt/, '/receipt'),
+      },
+      '/receipt': {
+        target: 'https://api.chit402.com',
+        changeOrigin: true,
+      },
+    },
+  },
+  preview: {
+    allowedHosts: ['www.chit402.com', 'chit402.com', 'localhost', '127.0.0.1'],
+    proxy: {
+      '/pack-receipt': {
+        target: 'https://api.chit402.com',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/pack-receipt/, '/receipt'),
+      },
+      '/receipt': {
+        target: 'https://api.chit402.com',
+        changeOrigin: true,
+      },
     },
   },
   build: { outDir: 'dist', sourcemap: true },

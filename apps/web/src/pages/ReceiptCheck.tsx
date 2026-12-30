@@ -11,9 +11,33 @@ import {
   type ReceiptCheckView,
 } from '../lib/receiptCheckCore.mjs';
 import { checkContent } from '../content/checkContent.mjs';
+import {
+  checkPackFiles,
+  packCheckView,
+} from '../lib/accountantPackCheck.mjs';
 
 function feedbackUrl() {
   return import.meta.env.DEV ? '/v1/receipts/feedback' : `${getApiHost()}/v1/receipts/feedback`;
+}
+
+function packReceiptFetch(input: RequestInfo | URL, init?: RequestInit) {
+  const url = String(input);
+  const local = typeof window !== 'undefined' && window.location.protocol !== 'https:';
+  const next = local
+    ? url
+      .replace('https://api.chit402.com/receipt/', '/pack-receipt/')
+      .replace(/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/receipt\//, '/pack-receipt/')
+    : url;
+  return fetch(next, init);
+}
+
+async function filesFromList(list: FileList | File[]) {
+  const files = [];
+  for (const file of Array.from(list)) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    files.push({ name: file.name, bytes, text: new TextDecoder().decode(bytes) });
+  }
+  return files;
 }
 
 function CheckFeedback({ view, receipt }: { view: ReceiptCheckView; receipt: string }) {
@@ -130,6 +154,56 @@ export default function ReceiptCheck() {
   const appliedQueryId = useRef('');
   const checkSeq = useRef(0);
   const dropSeq = useRef(0);
+  const packSeq = useRef(0);
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const [packPending, setPackPending] = useState(false);
+  const [packDrag, setPackDrag] = useState(false);
+  const [packView, setPackView] = useState<ReturnType<typeof packCheckView> | null>(null);
+
+  useEffect(() => {
+    const meta = document.createElement('meta');
+    meta.name = 'referrer';
+    meta.content = 'no-referrer';
+    document.head.appendChild(meta);
+    const fonts = Array.from(document.querySelectorAll('link[href*="fonts.googleapis.com"], link[href*="fonts.gstatic.com"]'));
+    for (const link of fonts) link.remove();
+    const previousSans = document.documentElement.style.getPropertyValue('--font-sans');
+    const previousMono = document.documentElement.style.getPropertyValue('--font-mono');
+    document.documentElement.style.setProperty('--font-sans', 'ui-sans-serif, system-ui, sans-serif');
+    document.documentElement.style.setProperty('--font-mono', 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace');
+    return () => {
+      meta.remove();
+      if (previousSans) document.documentElement.style.setProperty('--font-sans', previousSans);
+      else document.documentElement.style.removeProperty('--font-sans');
+      if (previousMono) document.documentElement.style.setProperty('--font-mono', previousMono);
+      else document.documentElement.style.removeProperty('--font-mono');
+    };
+  }, []);
+
+  async function runPackCheck(list: FileList | File[]) {
+    const seq = ++packSeq.current;
+    setPackPending(true);
+    setPackView(null);
+    try {
+      const files = await filesFromList(list);
+      const result = await checkPackFiles(files, { fetchImpl: packReceiptFetch as typeof fetch });
+      if (seq !== packSeq.current) return;
+      setPackView(packCheckView(result));
+    } catch {
+      if (seq !== packSeq.current) return;
+      setPackView(packCheckView({
+        ok: false,
+        error: 'This pack could not be read.',
+        summary: '',
+        rows: [],
+        reconciliation: { notes: [] },
+        completeness: '',
+        totals: { spend: { USDC: '0', USD: '0' }, refunds: { USDC: '0', USD: '0' } },
+      }));
+    } finally {
+      if (seq === packSeq.current) setPackPending(false);
+    }
+  }
 
   async function runCheck(pasted: string) {
     const value = pasted.trim();
@@ -325,6 +399,70 @@ export default function ReceiptCheck() {
             <CheckFeedback key={view.requestId || 'local'} view={view} receipt={input} />
           </section>
         )}
+
+        <section className="pack-check" aria-labelledby="pack-check-heading">
+          <h2 id="pack-check-heading">Check an Accountant Pack</h2>
+          <p>Drop the zip, or weekly-spend.csv, quickbooks.csv, xero.csv, and manifest.json. The files stay in this browser. Each row is checked against its public receipt.</p>
+          <div
+            className={packDrag ? 'pack-check-drop pack-check-drop-active' : 'pack-check-drop'}
+            onDragOver={(event) => {
+              event.preventDefault();
+              setPackDrag(true);
+            }}
+            onDragLeave={() => setPackDrag(false)}
+            onDrop={(event) => {
+              event.preventDefault();
+              setPackDrag(false);
+              if (event.dataTransfer.files?.length) void runPackCheck(event.dataTransfer.files);
+            }}
+          >
+            <p>Drop the pack here</p>
+            <button
+              type="button"
+              className="pack-check-choose"
+              onClick={() => fileInput.current?.click()}
+              disabled={packPending}
+            >
+              {packPending ? 'Checking rows' : 'Choose files'}
+            </button>
+            <input
+              ref={fileInput}
+              className="pack-check-file"
+              type="file"
+              multiple
+              accept=".zip,.csv,.json,application/zip,text/csv,application/json"
+              onChange={(event) => {
+                if (event.target.files?.length) void runPackCheck(event.target.files);
+                event.target.value = '';
+              }}
+            />
+          </div>
+          {packView && (
+            <div className="pack-check-result" aria-live="polite">
+              {packView.error && <p className="pack-check-note">{packView.error}</p>}
+              {packView.summary && <p className="pack-check-summary">{packView.summary}</p>}
+              {packView.spend && <p className="pack-check-total">Checked spend {packView.spend}</p>}
+              {packView.refunds && <p className="pack-check-total">{packView.refunds}</p>}
+              {packView.reconciliation.map((note) => (
+                <p key={note} className="pack-check-note">{note}</p>
+              ))}
+              {packView.summary && <p className="pack-check-note">{packView.completeness}</p>}
+              {packView.rows.length > 0 && (
+                <ul className="pack-check-rows">
+                  {packView.rows.map((row) => (
+                    <li key={`${row.ref}:${row.amount}:${row.payee}`} className="pack-check-row">
+                      <span className="pack-check-status">{row.status}</span>
+                      <span className="pack-check-ref">{row.ref || 'No reference'}</span>
+                      <span className="pack-check-payee">{row.payee}</span>
+                      <span className="pack-check-amount">{row.amount} {row.asset}</span>
+                      <span className="pack-check-note">{row.note}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
 
         <p className="receipt-check-foot">
           <Link to={checkContent.verifyHref}>{checkContent.verifyLabel}</Link>
