@@ -2194,6 +2194,21 @@ test('sidecar usageOf keeps unknown counts null and ignores non-integer values',
   assert.strictEqual(missingTotal.prompt_tokens, 3);
   assert.strictEqual(missingTotal.completion_tokens, 5);
   assert.strictEqual(missingTotal.total_tokens, null);
+
+  const negZero = usageOf({
+    ...sidecarTask,
+    usage: { prompt_tokens: -0, completion_tokens: -0, total_tokens: -0, source: 'upstream_reported' },
+  });
+  assert.equal(Object.is(negZero.prompt_tokens, 0), true);
+  assert.equal(Object.is(negZero.completion_tokens, 0), true);
+  assert.equal(Object.is(negZero.total_tokens, 0), true);
+});
+
+test('sidecar signed usage treats missing token keys as null', async () => {
+  const signed = await canonicalSignedClaims({ kind: 'sidecar', usage: {} });
+  assert.strictEqual(signed.usage.prompt_tokens, null);
+  assert.strictEqual(signed.usage.completion_tokens, null);
+  assert.strictEqual(signed.usage.total_tokens, null);
 });
 
 test('sidecar rows with unknown token counts stay out of book totals, caps, and stats', async () => {

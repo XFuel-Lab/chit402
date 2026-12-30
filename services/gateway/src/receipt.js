@@ -1538,15 +1538,9 @@ function sidecarUsageClaim(view) {
     ? view.usage
     : {};
   return {
-    prompt_tokens: sidecarTokenCount(
-      Object.prototype.hasOwnProperty.call(usage, 'prompt_tokens') ? usage.prompt_tokens : null,
-    ),
-    completion_tokens: sidecarTokenCount(
-      Object.prototype.hasOwnProperty.call(usage, 'completion_tokens') ? usage.completion_tokens : null,
-    ),
-    total_tokens: sidecarTokenCount(
-      Object.prototype.hasOwnProperty.call(usage, 'total_tokens') ? usage.total_tokens : null,
-    ),
+    prompt_tokens: sidecarTokenCount(usage.prompt_tokens),
+    completion_tokens: sidecarTokenCount(usage.completion_tokens),
+    total_tokens: sidecarTokenCount(usage.total_tokens),
     source: typeof usage.source === 'string' ? usage.source : null,
   };
 }
@@ -2738,7 +2732,7 @@ function sidecarUsageTask(task) {
 
 function sidecarTokenCount(value) {
   if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0) {
-    return value;
+    return value === 0 ? 0 : value;
   }
   return null;
 }
