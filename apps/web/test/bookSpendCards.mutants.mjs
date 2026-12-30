@@ -82,7 +82,7 @@ function killingTests(output) {
   const names = [];
   for (const line of output.split('\n')) {
     const match = line.match(/^\s*not ok \d+ - (.+)$/) || line.match(/^\s*✖ (.+?)(?: \([\d.]+m?s\))?$/);
-    if (match) names.push(match[1].trim());
+    if (match && match[1].trim() !== 'failing tests:') names.push(match[1].trim());
   }
   return names;
 }
@@ -93,7 +93,7 @@ function runTests() {
   return spawnSync('node', [
     '--test',
     '--test-name-pattern',
-    '^(?!Layout wires|card time and seller|desktop spend table|a pointer open|refund card tap targets|refund charge label|refund action text)',
+    '^(spend card expand|spend cards stay|spend card labels|phone card seller|Escape closes|aria-expanded|opening the menu)',
     ...behaviorTests,
   ], {
     cwd: root,
