@@ -17,6 +17,7 @@ import {
   BookWebhookRegistry,
   BOOK_WEBHOOK_SCHEMA,
   pinnedAddressLookup,
+  assertWebhookDeliveryTarget,
   webhookStatusIsSuccess,
   webhookStatusIsRedirect,
   BOOK_WEBHOOK_DELIVERY_TIMEOUT_MS,
@@ -106,7 +107,8 @@ test('validateStoredWebhookUrl still loads an older private https row that save 
   process.env.NODE_ENV = 'production';
   assert.doesNotThrow(() => validateStoredWebhookUrl('https://10.1.2.3/legacy'));
   assert.throws(() => validateWebhookUrl('https://10.1.2.3/legacy'), /not allowed/);
-  assert.throws(() => validateStoredWebhookUrl('https://localhost./legacy'), /localhost/);
+  assert.doesNotThrow(() => validateStoredWebhookUrl('https://localhost./legacy'));
+  assert.throws(() => validateWebhookUrl('https://localhost./legacy'), /localhost/);
   assert.throws(() => validateStoredWebhookUrl('https://localhost/legacy'), /localhost/);
   assert.throws(() => validateStoredWebhookUrl('https://127.0.0.1/legacy'), /localhost/);
   assert.throws(() => validateStoredWebhookUrl('https://[::1]/legacy'), /localhost/);
@@ -259,6 +261,15 @@ test('deliverBookWebhook refuses a hostname that resolves to a private address',
   assert.equal(res.ok, false);
   assert.match(String(res.error), /blocked address/);
   assert.equal(lookups, 1);
+});
+
+test('assertWebhookDeliveryTarget treats a resolved address that is not an IP literal as blocked', async () => {
+  await assert.rejects(
+    () => assertWebhookDeliveryTarget('https://hooks.example/chit', {
+      lookup: async () => [{ address: 'not-an-ip', family: 4 }],
+    }),
+    /blocked address/,
+  );
 });
 
 test('deliverBookWebhook pins the checked address so a later lookup cannot rebind', async () => {

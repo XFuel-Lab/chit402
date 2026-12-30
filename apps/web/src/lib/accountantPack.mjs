@@ -500,7 +500,7 @@ Files
 - weekly-report.html: a printable summary. Open it in a browser.
 - README.txt: this note.
 
-Amounts are USDC. Dates are UTC in YYYY/MM/DD form. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, other rails, and rows with no valid date, are still in weekly-spend.csv. Owed refunds are not in these files and remain in weekly-spend.csv.
+Amounts are USDC. Dates in quickbooks.csv and xero.csv are UTC in YYYY/MM/DD form. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, other rails, and rows with no valid date, are still in weekly-spend.csv. Owed refunds are not in these files and remain in weekly-spend.csv.
 
 Check a receipt
   npx chit402-verify@latest <receipt-url>

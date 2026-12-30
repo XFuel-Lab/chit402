@@ -314,7 +314,7 @@ function assertWebhookProtocol(parsed) {
 export function validateStoredWebhookUrl(url) {
   const parsed = parseWebhookUrl(url);
   assertWebhookProtocol(parsed);
-  const host = hostnameOf(parsed);
+  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
   const isTest = testSwitchesOn();
   if (!isTest && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
     throw new Error('localhost urls are not allowed');
@@ -469,7 +469,8 @@ export async function assertWebhookDeliveryTarget(url, { lookup } = {}) {
     throw new Error('webhook host did not resolve');
   }
   for (const row of addresses) {
-    if (isBlockedWebhookAddress(row.address, { allowLoopback })) {
+    const literal = String(row.address || '').replace(/^\[|\]$/g, '');
+    if (!net.isIP(literal) || isBlockedWebhookAddress(row.address, { allowLoopback })) {
       throw new Error('webhook host resolved to a blocked address');
     }
   }

@@ -313,7 +313,7 @@ test('formula text in seller or cost center is escaped and the pack README expla
   assert.match(files['README.txt'], /quickbooks\.csv/);
   assert.match(files['README.txt'], /xero\.csv/);
   assert.match(files['README.txt'], /Amounts are USDC/);
-  assert.match(files['README.txt'], /Dates are UTC in YYYY\/MM\/DD form/);
+  assert.match(files['README.txt'], /Dates in quickbooks\.csv and xero\.csv are UTC in YYYY\/MM\/DD form/);
   assert.match(files['README.txt'], /rows with no valid date/);
   assert.match(files['README.txt'], /Owed refunds are not in these files and remain in weekly-spend\.csv/);
   assert.match(files['README.txt'], /weekly-spend\.csv/);
