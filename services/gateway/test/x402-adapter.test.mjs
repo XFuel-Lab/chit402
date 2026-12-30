@@ -14,10 +14,14 @@ import {
   BAZAAR_EXTENSION_KEY,
   isSolanaNetwork,
   isEvmNetwork,
-  RESPONSES_RESOURCE_DESCRIPTION,
   A2A_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
+import {
+  listingResponsesDescription,
+  listingSharedDefault,
+  listingVariantB,
+} from '../src/listing-copy.js';
 import {
   SOLANA_NETWORKS,
   PAYAI_FACILITATOR_URL,
@@ -145,7 +149,7 @@ test('buildPaymentChallenge: /v1/chat/completions resource catalogs OpenAI bazaa
   );
 });
 
-const RESPONSES_DESCRIPTION = RESPONSES_RESOURCE_DESCRIPTION;
+const RESPONSES_DESCRIPTION = listingResponsesDescription(['base']);
 
 const RESPONSES_INPUT_EXAMPLE = {
   model: 'xfuel/auto',
@@ -199,15 +203,8 @@ const TASK_OUTPUT_EXAMPLE = {
   net_amount: '49750',
 };
 
-const DEFAULT_BASE_DESCRIPTION = 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-  + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-  + 'POST /v1/chat/completions is the x402 USDC door on Base. Returns signed receipt + public verify_url. '
-  + 'Paying this host is real mainnet USDC.';
-
-const DEFAULT_SOLANA_DESCRIPTION = 'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
-  + 'Treasury desk and possession book for agent spend — export, policy, evidence. '
-  + 'POST /v1/chat/completions is the x402 USDC door on Base and Solana. Returns signed receipt + public verify_url. '
-  + 'Paying this host is real mainnet USDC.';
+const DEFAULT_BASE_DESCRIPTION = listingSharedDefault(['base']);
+const DEFAULT_SOLANA_DESCRIPTION = listingSharedDefault(['base', 'solana']);
 
 function decodePaymentRequired(headers) {
   return JSON.parse(Buffer.from(headers['PAYMENT-REQUIRED'], 'base64').toString('utf8'));
@@ -453,9 +450,8 @@ test('buildPaymentChallenge: description mentions real USDC settlement', async (
   const sharedDescription = shared.resource.description;
   assert.equal(sharedDescription, DEFAULT_BASE_DESCRIPTION);
   assert.ok(sharedDescription.includes('USDC'), 'shared default mentions USDC');
-  assert.ok(sharedDescription.includes('x402'), 'shared default mentions x402');
   assert.ok(sharedDescription.includes('receipt'), 'shared default mentions receipt');
-  assert.ok(sharedDescription.includes('verify_url'), 'shared default mentions verify_url');
+  assert.ok(sharedDescription.includes('USDC on Base'), 'shared default names the enabled rail');
 });
 
 test('buildPaymentChallenge: stores bazaar fields on the bound challenge', async () => {
@@ -764,8 +760,8 @@ test('buildPaymentChallenge: dual-network 402 lists both Base and Solana', async
   assert.ok(String(body.accepts[1].network).startsWith('solana'));
 });
 
-test('buildPaymentChallenge: chat Variant B omits Solana while accepts still lists it', async () => {
-  const { LISTING_VARIANT_B } = await import('../src/listing-copy.js');
+test('buildPaymentChallenge: chat Variant B names enabled rails while accepts lists them', async () => {
+  const description = listingVariantB(['base', 'solana']);
   const { body } = await buildPaymentChallenge({
     taskId: 'task-chat-variant-b',
     maxAmountRequired: '2000',
@@ -773,7 +769,7 @@ test('buildPaymentChallenge: chat Variant B omits Solana while accepts still lis
     payTo: '0xBasetreasury',
     baseUrl: 'https://api.xfuel.app',
     resource: 'https://api.xfuel.app/v1/chat/completions',
-    description: LISTING_VARIANT_B,
+    description,
     solana: {
       enabled: true,
       payTo: 'SolanaATAaddress123',
@@ -781,8 +777,9 @@ test('buildPaymentChallenge: chat Variant B omits Solana while accepts still lis
     },
   });
 
-  assert.equal(body.resource.description, LISTING_VARIANT_B);
-  assert.equal(body.resource.description.includes('Solana'), false);
+  assert.equal(body.resource.description, description);
+  assert.equal(body.resource.description.includes('Solana'), true);
+  assert.equal(body.resource.description.includes("agent's cap"), false);
   assert.equal(body.accepts.length, 2, 'Solana stays on accepts');
   assert.equal(body.accepts[0].amount, '2000');
   assert.ok(body.resource.iconUrl.endsWith('/chit402-icon.png'));

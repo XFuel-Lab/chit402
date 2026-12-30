@@ -29,13 +29,20 @@ process.env.TASK_STORE_DIR = path.join(tmp, 'tasks');
 process.env.M2M_API_KEYS = '';
 
 const {
-  LISTING_VARIANT_A,
-  LISTING_VARIANT_B,
+  chainPhrase,
+  enabledPaymentNetworks,
   isChatCompletionsResource,
+  listingA2aSummary,
+  listingChatSummary,
+  listingResponsesDescription,
+  listingResponsesSummary,
+  listingSharedDefault,
+  listingTaskSummary,
+  listingVariantA,
+  listingVariantB,
 } = await import('../src/listing-copy.js');
 const {
   buildPaymentChallenge,
-  RESPONSES_RESOURCE_DESCRIPTION,
   A2A_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } = await import('../src/x402-adapter.js');
@@ -50,7 +57,15 @@ const SOL_PAY_TO = 'SolanaATAaddress123456789012345678901234';
 const BASE_ASSET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const SOL_ASSET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
-const RESPONSES_BLURB = RESPONSES_RESOURCE_DESCRIPTION;
+const PAYMENT_NETWORKS = enabledPaymentNetworks({
+  network: 'base',
+  solana: { enabled: true, payTo: SOL_PAY_TO, network: 'solana' },
+});
+const LISTING_VARIANT_A = listingVariantA(PAYMENT_NETWORKS);
+const LISTING_VARIANT_B = listingVariantB(PAYMENT_NETWORKS);
+const SHARED_DEFAULT = listingSharedDefault(PAYMENT_NETWORKS);
+const REGISTER_DEFAULT = listingSharedDefault(['base']);
+const RESPONSES_BLURB = listingResponsesDescription(PAYMENT_NETWORKS);
 const A2A_BLURB = A2A_RESOURCE_DESCRIPTION;
 const TASK_BLURB = TASK_REQUEST_RESOURCE_DESCRIPTION;
 const BASE_ACCEPT_DESC = '$0.002 per signed receipt. House-routed inference is quoted at provider cost + 1% when that is '
@@ -146,14 +161,18 @@ after(async () => {
 });
 
 test('locked listing strings have the approved length and no em dash', () => {
-  assert.equal(LISTING_VARIANT_A.length, 302);
-  assert.equal(LISTING_VARIANT_B.length, 314);
-  assert.ok(LISTING_VARIANT_A.length <= 500);
-  assert.ok(LISTING_VARIANT_B.length <= 500);
+  assert.ok(LISTING_VARIANT_A.length <= 300);
+  assert.ok(LISTING_VARIANT_B.length <= 300);
+  assert.ok(SHARED_DEFAULT.length <= 300);
   assert.equal(EM.test(LISTING_VARIANT_A), false);
   assert.equal(EM.test(LISTING_VARIANT_B), false);
+  assert.equal(EM.test(SHARED_DEFAULT), false);
   assert.equal(LISTING_VARIANT_A.includes('billion'), false);
   assert.equal(LISTING_VARIANT_B.includes('billion'), false);
+  assert.equal(LISTING_VARIANT_A.includes("agent's cap"), false);
+  assert.equal(LISTING_VARIANT_B.includes("agent's cap"), false);
+  assert.match(LISTING_VARIANT_A, /Multi-chain USDC \(Base and Solana\)/);
+  assert.match(LISTING_VARIANT_B, /Multi-chain USDC \(Base and Solana\)/);
   const src = readFileSync(new URL('../src/listing-copy.js', import.meta.url), 'utf8');
   assert.equal(src.includes('\u2014'), false);
   assert.equal(src.includes('\u2013'), false);
@@ -221,6 +240,12 @@ test('manifest and OpenAPI use Variant A and B only on the named fields', () => 
   assert.match(spec.info['x-guidance'], /https:\/\/www\.chit402\.com\/trust/);
   assert.match(spec.info['x-guidance'], /fail-closed/);
   assert.notEqual(spec.info['x-guidance'], LISTING_VARIANT_A);
+  assert.equal(spec.paths['/v1/chat/completions'].post.description, LISTING_VARIANT_B);
+  assert.equal(spec.paths['/v1/responses'].post.description, RESPONSES_BLURB);
+  assert.equal(spec.paths['/v1/chat/completions'].post.summary, listingChatSummary(PAYMENT_NETWORKS));
+  assert.equal(spec.paths['/v1/responses'].post.summary, listingResponsesSummary(PAYMENT_NETWORKS));
+  assert.equal(spec.paths['/a2a-message'].post.summary, listingA2aSummary(PAYMENT_NETWORKS));
+  assert.equal(spec.paths['/task-request'].post.summary, listingTaskSummary(PAYMENT_NETWORKS));
   const src = readFileSync(new URL('../src/x402-discovery.js', import.meta.url), 'utf8');
   assert.match(src, /Issuer trust \(pin JWKS \+ kid OOB\): https:\/\/www\.chit402\.com\/trust/);
 });
@@ -240,7 +265,7 @@ test('unpaid POST /v1/chat/completions 402 is Variant B with the PNG icon', asyn
   assert.equal(body.accepts[0].amount, '2000');
   assert.equal(body.accepts[0].scheme, 'exact');
   assert.equal(body.accepts[0].network, 'eip155:8453');
-  assert.equal(body.resource.description.includes('Solana'), false);
+  assert.equal(body.resource.description.includes('Solana'), true);
   assert.ok(body.accepts.some((a) => String(a.network).startsWith('solana')));
 });
 
@@ -252,7 +277,7 @@ test('unpaid POST /v1/responses 402 describes the Responses route', async () => 
   });
   assert.equal(res.status, 402);
   const body = await res.json();
-  assert.equal(body.resource.description, RESPONSES_RESOURCE_DESCRIPTION);
+  assert.equal(body.resource.description, RESPONSES_BLURB);
   assert.notEqual(body.resource.description, LISTING_VARIANT_B);
   assert.equal(EM.test(body.resource.description), false);
   assert.equal(body.resource.description.includes('POST /v1/chat/completions is the x402 USDC door'), false);
@@ -298,7 +323,7 @@ test('register is Base-only and the board stamp keeps the default description', 
   });
   assert.equal(register.kind, 'challenge');
   assert.notEqual(register.body.resource.description, LISTING_VARIANT_B);
-  assert.match(register.body.resource.description, /Treasury desk/);
+  assert.equal(register.body.resource.description, REGISTER_DEFAULT);
   assert.deepEqual(stableAccepts(register.body.accepts), [baseAccept()]);
   assert.equal(register.body.accepts.some((a) => String(a.network).startsWith('solana')), false);
 
@@ -311,6 +336,48 @@ test('register is Base-only and the board stamp keeps the default description', 
   });
   assert.equal(board.kind, 'challenge');
   assert.notEqual(board.body.resource.description, LISTING_VARIANT_B);
-  assert.match(board.body.resource.description, /Treasury desk/);
+  assert.equal(board.body.resource.description, SHARED_DEFAULT);
   assert.deepEqual(stableAccepts(board.body.accepts), [baseAccept(), solAccept()]);
+});
+
+test('chain phrase lists only enabled networks for 1, 2 and 3 rails', () => {
+  assert.equal(chainPhrase(['base']), 'USDC on Base');
+  assert.equal(chainPhrase(['base', 'solana']), 'Multi-chain USDC (Base and Solana)');
+  assert.equal(
+    chainPhrase(['base', 'solana', 'arc-testnet']),
+    'Multi-chain USDC (Base, Solana and Arc Testnet)',
+  );
+  assert.equal(chainPhrase(['eip155:8453']), 'USDC on Base');
+  assert.equal(chainPhrase(['eip155:1']), 'USDC on eip155:1');
+  assert.equal(
+    chainPhrase(['base', 'solana', 'eip155:1']),
+    'Multi-chain USDC (Base, Solana and eip155:1)',
+  );
+
+  const one = ['base'];
+  const two = ['base', 'solana'];
+  const three = ['base', 'solana', 'eip155:1'];
+  for (const networks of [one, two, three]) {
+    const phrase = chainPhrase(networks);
+    for (const text of [
+      listingSharedDefault(networks),
+      listingVariantA(networks),
+      listingVariantB(networks),
+      listingResponsesDescription(networks),
+      listingChatSummary(networks),
+      listingResponsesSummary(networks),
+      listingA2aSummary(networks),
+      listingTaskSummary(networks),
+    ]) {
+      assert.equal(text.includes(phrase), true, text);
+      assert.equal(EM.test(text), false, text);
+      assert.equal(text.includes("agent's cap"), false, text);
+    }
+    if (networks.length === 1) {
+      assert.equal(listingVariantA(networks).includes('Solana'), false);
+      assert.equal(listingVariantB(networks).includes('Multi-chain'), false);
+    } else {
+      assert.equal(listingVariantA(networks).includes('Multi-chain USDC'), true);
+    }
+  }
 });

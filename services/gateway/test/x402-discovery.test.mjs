@@ -1,14 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildX402Manifest, buildOpenApiSpec } from '../src/x402-discovery.js';
-import { LISTING_VARIANT_A } from '../src/listing-copy.js';
+import {
+  enabledPaymentNetworks,
+  listingResponsesDescription,
+  listingVariantA,
+} from '../src/listing-copy.js';
+import config from '../src/config.js';
 import {
   buildPaymentChallenge,
   BAZAAR_EXTENSION_KEY,
   A2A_RESOURCE_DESCRIPTION,
-  RESPONSES_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from '../src/x402-adapter.js';
+
+const PAYMENT_NETWORKS = enabledPaymentNetworks({
+  network: config.x402.network,
+  solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
+});
+const LISTING_VARIANT_A = listingVariantA(PAYMENT_NETWORKS);
+const RESPONSES_RESOURCE_DESCRIPTION = listingResponsesDescription(PAYMENT_NETWORKS);
 
 test('buildX402Manifest: describes paid resources in the v2 bazaar shape', () => {
   const m = buildX402Manifest('https://api.xfuel.app');

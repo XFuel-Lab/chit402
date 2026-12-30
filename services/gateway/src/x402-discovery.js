@@ -6,12 +6,20 @@ import {
   toCaip2Network,
   usdcFor,
   BAZAAR_DISCOVERY_TAGS,
-  RESPONSES_RESOURCE_DESCRIPTION,
   A2A_RESOURCE_DESCRIPTION,
   TASK_REQUEST_RESOURCE_DESCRIPTION,
 } from './x402-adapter.js';
 import { buildIconUrl } from './xfuel-icon.js';
-import { LISTING_VARIANT_A, LISTING_VARIANT_B } from './listing-copy.js';
+import {
+  enabledPaymentNetworks,
+  listingA2aSummary,
+  listingChatSummary,
+  listingResponsesDescription,
+  listingResponsesSummary,
+  listingTaskSummary,
+  listingVariantA,
+  listingVariantB,
+} from './listing-copy.js';
 import { defaultFacilitatorUrlForNetwork, PAYAI_FACILITATOR_URL, PAYAI_DEFAULT_FEE_PAYER } from './x402-facilitator.js';
 import { describePricing } from './pricing.js';
 import {
@@ -887,8 +895,11 @@ export function buildX402Manifest(baseUrl = '') {
   const solUsdcInfo = solNetwork ? usdcFor(solNetwork) : null;
 
   // Service-level CDP listing copy. Per-resource blurbs stay on each resource.
-  // Variant A does not follow the Solana accepts[] rail; that drop is intentional.
-  const description = LISTING_VARIANT_A;
+  const paymentNetworks = enabledPaymentNetworks({
+    network: x.network,
+    solana: solanaEnabled ? x.solana : undefined,
+  });
+  const description = listingVariantA(paymentNetworks);
 
   // Per CDP Bazaar spec: tags ≤5. Per naming law: Chit402 is the public/searchable name.
   const serviceName = 'Chit402';
@@ -967,7 +978,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description: LISTING_VARIANT_B,
+        description: listingVariantB(paymentNetworks),
         accepts,
         input: CHAT_COMPLETIONS_INPUT_SCHEMA,
         outputSchema: CHAT_COMPLETIONS_OUTPUT_SCHEMA,
@@ -980,7 +991,7 @@ export function buildX402Manifest(baseUrl = '') {
         serviceName,
         tags,
         iconUrl,
-        description: RESPONSES_RESOURCE_DESCRIPTION,
+        description: listingResponsesDescription(paymentNetworks),
         accepts,
         input: RESPONSES_INPUT_SCHEMA,
         outputSchema: RESPONSES_OUTPUT_SCHEMA,
@@ -1084,6 +1095,10 @@ export function buildOpenApiSpec(baseUrl = '') {
   const base = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
   const x = config.x402;
   const solanaEnabled = x.solana?.enabled && x.solana?.payTo;
+  const paymentNetworks = enabledPaymentNetworks({
+    network: x.network,
+    solana: solanaEnabled ? x.solana : undefined,
+  });
   const ownershipProofs = [x.payTo, solanaEnabled ? x.solana.payTo : null].filter(Boolean);
   const chatSchema = schemaWithPending(CHAT_COMPLETIONS_OUTPUT_SCHEMA, CHAT_PENDING_SCHEMA);
   const responsesSchema = schemaWithPending(RESPONSES_OUTPUT_SCHEMA, RESPONSES_PENDING_SCHEMA);
@@ -1168,14 +1183,8 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const chatPost = {
     operationId: 'chatCompletions',
-    summary: 'Signed receipt for who paid which call. Chat completions (default).',
-    description:
-      'Signed receipt for who paid which call. Chat completions is the default: send model and messages, '
-      + 'get the answer plus a signed receipt with a public verify_url. '
-      + 'No account. No API key. A wallet that can pay the 402 is enough. '
-      + 'Pay per request in USDC on Base or Solana (x402 exact scheme). '
-      + 'Returns a chat.completion plus the signed Chit receipt. '
-      + 'Unauthenticated calls receive HTTP 402 before body validation.',
+    summary: listingChatSummary(paymentNetworks),
+    description: listingVariantB(paymentNetworks),
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
     parameters: [paidIdempotencyParameter],
@@ -1204,7 +1213,7 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const a2aPost = {
     operationId: 'a2aMessage',
-    summary: 'Signed receipt for who paid which call. A2A agent card address.',
+    summary: listingA2aSummary(paymentNetworks),
     description: A2A_RESOURCE_DESCRIPTION,
     tags: ['A2A'],
     'x-payment-info': paymentInfo,
@@ -1233,7 +1242,7 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const taskPost = {
     operationId: 'taskRequest',
-    summary: 'Signed receipt for who paid which call. Task with status check.',
+    summary: listingTaskSummary(paymentNetworks),
     description: TASK_REQUEST_RESOURCE_DESCRIPTION,
     tags: ['Tasks'],
     'x-payment-info': paymentInfo,
@@ -1256,8 +1265,8 @@ export function buildOpenApiSpec(baseUrl = '') {
 
   const responsesPost = {
     operationId: 'responses',
-    summary: 'Signed receipt for who paid which call. Responses API format.',
-    description: RESPONSES_RESOURCE_DESCRIPTION,
+    summary: listingResponsesSummary(paymentNetworks),
+    description: listingResponsesDescription(paymentNetworks),
     tags: ['Chat'],
     'x-payment-info': paymentInfo,
     parameters: [paidIdempotencyParameter],
@@ -1288,7 +1297,7 @@ export function buildOpenApiSpec(baseUrl = '') {
     info: {
       title: 'Chit402',
       version: '1.0.0',
-      description: LISTING_VARIANT_A,
+      description: listingVariantA(paymentNetworks),
       'x-guidance':
         'Signed spend receipts for agent x402 payments — who paid which call, verifiable by a third party. '
         + 'Treasury desk for agent spend — export, policy, evidence. '
