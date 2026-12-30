@@ -216,6 +216,26 @@ test('live rows keep missing evidence and missing timestamps', () => {
   assert.equal(live[0].agent_name, 'Agent 187');
   assert.equal(live[0].evidence, 'collected');
   assert.equal(live[0].what_bought, 'chit402 theta/qwen3_8_flash');
+  const prefixed = liveEntriesToTreasuryRows([
+    {
+      task_id: 'live-openrouter',
+      route: { hub: 'openrouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-openrouter-case',
+      route: { hub: 'OpenRouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-other-hub',
+      route: { hub: 'openrouter', model: 'anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+  ], 1);
+  assert.equal(prefixed[0].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[1].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[2].what_bought, 'openrouter anthropic/claude-x');
   assert.equal(live[0].collected_at, null);
   assert.equal(spendStatusLabel(live[0]), 'Verified');
   assert.equal(live[1].evidence, 'policy_blocked');

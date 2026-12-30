@@ -492,6 +492,14 @@ export function withoutLiveSample(row) {
   return rest;
 }
 
+function liveWhatBought(hub, model) {
+  if (!model) return String(hub);
+  const hubText = String(hub);
+  const modelText = String(model);
+  if (modelText.toLowerCase().startsWith(`${hubText.toLowerCase()}/`)) return modelText;
+  return `${hubText} ${modelText}`;
+}
+
 export function liveEntriesToTreasuryRows(entries, agentId) {
   const id = agentId != null ? String(agentId) : 'live';
   return (Array.isArray(entries) ? entries : []).map((row) => {
@@ -499,7 +507,7 @@ export function liveEntriesToTreasuryRows(entries, agentId) {
     const hub = live?.route?.hub || live?.payee || 'Paid call';
     const model = live?.route?.model;
     const what = live?.what_bought
-      || (model ? `${hub} ${model}` : String(hub));
+      || liveWhatBought(hub, model);
     return {
       ...live,
       agent_id: live?.agent_id != null ? String(live.agent_id) : id,
