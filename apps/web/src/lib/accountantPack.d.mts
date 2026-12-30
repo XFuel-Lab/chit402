@@ -3,6 +3,24 @@ export const ACCOUNTANT_PACK_FILES: string[];
 export function canonicalShortReceiptId(taskId: string | null | undefined): string | null;
 export function receiptShareUrl(taskId: string | null | undefined, apiHost?: string | null): string;
 export function csvSafeCell(value: unknown): string;
+export function csvAmountCell(value: unknown): string;
+export function isFinanceExportRow(row: unknown): boolean;
+export function atomicToUsdcDecimal(atomic: unknown): string;
+export function sellerRowForPack(row: unknown): unknown;
+export function financeSellerName(row: unknown): string;
+export function financeCostCenter(row: unknown, book?: unknown): string;
+export function quickbooksCsv(
+  entries: unknown,
+  apiHost?: string | null,
+  book?: unknown,
+  receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null,
+): string;
+export function xeroCsv(
+  entries: unknown,
+  apiHost?: string | null,
+  book?: unknown,
+  receiptUrlFor?: ((taskId: string, apiHost?: string | null) => string) | null,
+): string;
 export function humanTrustLabel(evidence: string | null | undefined): string;
 export function bookWeekIsPartial(book: unknown): boolean;
 export function weeklySpendCsv(

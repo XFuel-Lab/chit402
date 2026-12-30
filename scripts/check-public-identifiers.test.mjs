@@ -47,6 +47,28 @@ test('rfc section numbers are not addresses', () => {
   assert.deepEqual(scanContent('docs/product/receipt-merkle.md', section), []);
 });
 
+test('book webhook IANA network addresses are allowed only in that file', () => {
+  const webhookPath = 'services/gateway/src/book-webhook.js';
+  const allowed = [
+    '10.0.0.0',
+    '100.64.0.0',
+    '169.254.0.0',
+    '172.16.0.0',
+    '192.0.0.0',
+    '192.31.196.0',
+    '192.52.193.0',
+    '192.88.99.0',
+    '192.168.0.0',
+    '192.175.48.0',
+    '198.18.0.0',
+    '224.0.0.0',
+    '240.0.0.0',
+  ];
+  assert.deepEqual(scanContent(webhookPath, allowed.join('\n')), []);
+  assert.deepEqual(rules(scanContent('deploy/readme.md', '10.0.0.0\n')), ['ipv4']);
+  assert.deepEqual(rules(scanContent(webhookPath, '10.0.0.1\n')), ['ipv4']);
+});
+
 test('ipv4 in a test fixture is allowed', () => {
   assert.equal(isTestFixture('packages/verify/test/fixtures/sample.json'), true);
   assert.deepEqual(scanContent('services/gateway/test/prover.test.mjs', badIp), []);

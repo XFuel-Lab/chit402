@@ -52,6 +52,8 @@ import { bookCredentialsReady } from '../lib/bookStorageCore.mjs';
 import { BOOK_OPEN_COPY } from '../lib/weeklyBook.mjs';
 import { fetchAcceptanceView } from '../lib/bookPhase2.mjs';
 import { bookReviewControlsEnabled } from '../lib/bookReviewSwitch.mjs';
+import { bookWebhookPanelSurface } from '../lib/bookWebhookSwitch.mjs';
+import BookWebhookPanel from '../components/BookWebhookPanel';
 import { doubleChargeAlerts, doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import BookSellerLine from '../components/BookSellerLine';
 import { buildAccountantPack, receiptShareUrl } from '../lib/accountantPack.mjs';
@@ -990,6 +992,14 @@ function PrincipalBook({ active }: { active: boolean }) {
         />
         {exportMessage ? (
           <p className="book-empty-teach">{exportMessage}</p>
+        ) : null}
+
+        {bookWebhookPanelSurface({ live: liveReady && !sampleMode, sampleOnly: sampleMode }).showPanel && book ? (
+          <BookWebhookPanel
+            apiV1={apiV1}
+            agentId={book.agent_id}
+            session={sessionInput.trim()}
+          />
         ) : null}
 
         <BookKpiStrip

@@ -28,6 +28,7 @@
   "test/book-session-replay-guard.test.mjs": 1841,
   "test/book-summary.test.mjs": 327,
   "test/book-trust.test.mjs": 401,
+  "test/book-webhook-harden.test.mjs": 2500,
   "test/book-webhook.test.mjs": 532,
   "test/bundle1-persist-relayer.test.mjs": 435,
   "test/by-tx-stamp-parent.test.mjs": 754,

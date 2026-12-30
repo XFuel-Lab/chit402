@@ -19,17 +19,9 @@ const res = await fetch('${apiV1}/chat/completions', {
 });
 // Read x-xfuel-verify-url header or body xfuel.verify_url`;
 
-  const sidecarExample = `npm install chit402-sidecar
+  const sidecarNote = 'The sidecar package is not available on npm today.';
 
-import { createSidecarFetch } from 'chit402-sidecar';
-
-const fetch = createSidecarFetch({
-  signingSecret: env.XFUEL_SIGNING_SECRET,
-  onReceipt: (receipt) => console.log(receipt.task_id),
-});`;
-
-  const workerExample = `// Worker source: packages/sidecar/worker in the Chit402 repo
-npm install chit402-sidecar`;
+  const workerExample = `// Worker source: packages/sidecar/worker in the Chit402 repo`;
 
   return (
     <div className="page docs-page">
@@ -59,20 +51,19 @@ npm install chit402-sidecar`;
         <div className="docs-panel">
           <h2>Path B — Sidecar stamp</h2>
           <p>
-            Keep the provider you already pay. Wrap fetch with <code>createSidecarFetch</code> from{' '}
-            <code>chit402-sidecar</code>. Without a collected USDC <code>payment.ref</code>, that
+            Keep the provider you already pay. A sidecar stamp can wrap fetch and record a
+            client-attested receipt. Without a collected USDC <code>payment.ref</code>, that
             receipt is client-attested. Ingest to the book when the principal is registered.
           </p>
-          <pre className="docs-code">
-            <code>{sidecarExample}</code>
-          </pre>
+          <p>{sidecarNote}</p>
         </div>
 
         <div className="docs-panel">
           <h2>Edge worker</h2>
           <p>
-            The Worker proxy lives at <code>packages/sidecar/worker</code> in the repo. Install{' '}
-            <code>chit402-sidecar</code>.
+            The Worker proxy lives at <code>packages/sidecar/worker</code> in the repo.
+            {' '}
+            {sidecarNote}
           </p>
           <pre className="docs-code">
             <code>{workerExample}</code>

@@ -6,7 +6,8 @@
  * Prints rule, path, and line only. Matched values are never written.
  *
  * IPv4 allowlist: test fixtures, RFC 5737 documentation ranges,
- * 127.0.0.0/8, and 0.0.0.0.
+ * 127.0.0.0/8, and 0.0.0.0. Thirteen IANA special-purpose network
+ * addresses are allowed only in services/gateway/src/book-webhook.js.
  * Secret and mnemonic allowlist: test fixtures whose line also carries
  * a clearly fake marker (EXAMPLE, FAKE, PLACEHOLDER, NOTAREAL, CHANGEME, DUMMY).
  * Account ids, server home paths, consumer mailboxes, and the retired
@@ -77,13 +78,34 @@ function isDotEnv(relPath) {
   return base.startsWith('.env');
 }
 
-function isAllowedIpv4(ip) {
+const BOOK_WEBHOOK_PATH = 'services/gateway/src/book-webhook.js';
+const BOOK_WEBHOOK_IPV4 = new Set(
+  [
+    [10, 0, 0, 0],
+    [100, 64, 0, 0],
+    [169, 254, 0, 0],
+    [172, 16, 0, 0],
+    [192, 0, 0, 0],
+    [192, 31, 196, 0],
+    [192, 52, 193, 0],
+    [192, 88, 99, 0],
+    [192, 168, 0, 0],
+    [192, 175, 48, 0],
+    [198, 18, 0, 0],
+    [224, 0, 0, 0],
+    [240, 0, 0, 0],
+  ].map((octets) => octets.join('.')),
+);
+
+function isAllowedIpv4(ip, relPath) {
   const [a, b, c] = ip.split('.').map(Number);
   if (ip === '0.0.0.0') return true;
   if (a === 127) return true;
   if (a === 192 && b === 0 && c === 2) return true;
   if (a === 198 && b === 51 && c === 100) return true;
   if (a === 203 && b === 0 && c === 113) return true;
+  const pathName = String(relPath || '').replaceAll('\\', '/');
+  if (pathName === BOOK_WEBHOOK_PATH && BOOK_WEBHOOK_IPV4.has(ip)) return true;
   return false;
 }
 
@@ -174,7 +196,7 @@ export function scanContent(relPath, text) {
     while (ip) {
       const prev = ip.index > 0 ? line[ip.index - 1] : '';
       const sectionNumber = prev === '§' || prev === 'v' || prev === 'V';
-      if (!sectionNumber && !fixture && !isAllowedIpv4(ip[0])) {
+      if (!sectionNumber && !fixture && !isAllowedIpv4(ip[0], relPath)) {
         add('ipv4');
         break;
       }
