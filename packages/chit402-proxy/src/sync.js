@@ -189,11 +189,33 @@ export function createSync({
   const gatewayUrl = new URL(gatewayHref);
   let paused = false;
   let inFlight = false;
+  let inFlightDone = Promise.resolve();
+  let releaseInFlight = () => {};
+  let flushChain = Promise.resolve();
   let stopped = false;
   let backoffAttempt = 0;
   let waitUntil = 0;
   let flushTimer = null;
   let waitTimer = null;
+
+  function beginInFlight() {
+    inFlight = true;
+    inFlightDone = new Promise((resolve) => {
+      releaseInFlight = resolve;
+    });
+  }
+
+  function endInFlight() {
+    inFlight = false;
+    releaseInFlight();
+  }
+
+  function serializedFlush(fn) {
+    const run = flushChain.then(fn, fn);
+    flushChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   let logged404 = 0;
   let logged401 = false;
   let loggedPause = false;
@@ -300,7 +322,15 @@ export function createSync({
     }
   }
 
-  async function tick({ force = false } = {}) {
+  async function tick({ force = false, wait = false } = {}) {
+    if (inFlight) {
+      if (!wait) return;
+      await inFlightDone;
+    }
+    if (force) {
+      waitUntil = 0;
+      clearWait();
+    }
     if (stopped || paused || inFlight) return;
     if (!force && waiting()) return;
     if (force && waiting()) return;
@@ -313,7 +343,7 @@ export function createSync({
     if (!pending.length) return;
     const batches = splitBatches(pending);
     if (!batches.length) return;
-    inFlight = true;
+    beginInFlight();
     try {
       const batch = batches[0];
       const result = await uploadBatch(batch);
@@ -321,7 +351,7 @@ export function createSync({
     } catch {
       applyBackoff(null);
     } finally {
-      inFlight = false;
+      endInFlight();
     }
     if (!paused && !stopped && !waiting()) {
       const left = store.matching(gatewayHref, agentId);
@@ -342,12 +372,12 @@ export function createSync({
       if (pending.length >= MAX_BATCH_ROWS) tick().catch(() => {});
     },
     flush() {
-      return tick({ force: false });
+      return serializedFlush(() => tick({ force: false, wait: true }));
     },
     forceFlush() {
       waitUntil = 0;
       clearWait();
-      return tick({ force: true });
+      return serializedFlush(() => tick({ force: true, wait: true }));
     },
     pause() { paused = true; },
     get paused() { return paused; },

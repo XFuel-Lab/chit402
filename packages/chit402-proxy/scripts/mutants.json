@@ -52,6 +52,7 @@
     { "id": "torn_line", "file": "src/store.js", "find": "if (!endsWithNl) {", "replace": "if (false && !endsWithNl) {", "note": "torn line recovery" },
     { "id": "lock_alive", "file": "src/store.js", "find": "if (pidAlive(pid)) {", "replace": "if (false && pidAlive(pid)) {", "note": "lock check" },
     { "id": "retry_after", "file": "src/sync.js", "find": "const retryMs = parseRetryAfter(retryAfterHeader, now());", "replace": "const retryMs = null;", "note": "Retry-After handling" },
+    { "id": "flush_await_inflight", "file": "src/sync.js", "find": "      await inFlightDone;", "replace": "      void inFlightDone;", "note": "flush waits for an in-flight upload" },
     { "id": "pause_401", "file": "src/sync.js", "find": "paused = true;", "replace": "paused = false;", "note": "401 pause", "nth": 1 },
     { "id": "batch_100", "file": "src/sync.js", "find": "const MAX_BATCH_ROWS = 100;", "replace": "const MAX_BATCH_ROWS = 1000;", "note": "batch row cap" },
     { "id": "batch_bytes", "file": "src/sync.js", "find": "const MAX_BATCH_BYTES = 900_000;", "replace": "const MAX_BATCH_BYTES = 9_000_000;", "note": "batch byte cap" },

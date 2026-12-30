@@ -458,3 +458,70 @@ test('413 splits a batch', async () => {
     await closeServer(gateway.server);
   }
 });
+
+test('flush waits for an interval upload already in flight', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let sawUpload;
+  const uploadStarted = new Promise((resolve) => { sawUpload = resolve; });
+  const gateway = await startGateway(async (req, res, entry) => {
+    sawUpload();
+    await held;
+    defaultGatewayHandler(req, res, entry);
+  });
+  const dataDir = tmpDir();
+  const intervalFns = [];
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options: {
+        flushMs: 40,
+        uploadTimeoutMs: 2000,
+        timers: {
+          setTimeout,
+          clearTimeout,
+          setInterval(fn) {
+            intervalFns.push(fn);
+            return { unref() {} };
+          },
+          clearInterval() {},
+        },
+      },
+    });
+    await postChat(boot.port);
+    const queuedAt = Date.now();
+    while (!readQueue(dataDir)[0]) {
+      if (Date.now() - queuedAt > 1500) assert.fail('queue row missing');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(intervalFns.length, 1);
+    intervalFns[0]();
+    await uploadStarted;
+    assert.equal(boot.proxy.sync._state().inFlight, true);
+    let settled = false;
+    const flushing = boot.proxy.flush().then(() => { settled = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(boot.proxy.sync._state().inFlight, true);
+    assert.equal(readQueue(dataDir).length, 1);
+    release();
+    await flushing;
+    assert.equal(settled, true);
+    assert.equal(boot.proxy.sync._state().inFlight, false);
+    assert.equal(readArchive(dataDir).length, 1);
+    assert.equal(readQueue(dataDir).length, 0);
+  } finally {
+    release();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
