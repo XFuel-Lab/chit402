@@ -248,30 +248,47 @@ function packReceiptUrl(row, apiHost, receiptUrlFor) {
 const LEAF_HEX_RE = /^(?:0x)?([0-9a-f]{16,})$/i;
 const DECIMAL_RE = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
 const XERO_REFERENCE_MAX = 255;
+const QB_DESCRIPTION_MAX = 255;
+const SHORT_ID_MAX = 240;
 const PACK_TIMEZONE = 'UTC';
 const PACK_TIMESTAMP = 'collected_at';
 const GAS_OUTSIDE_BOOK_NOTE = 'Gas is outside the book.';
 const MISSING_ROW_HASH_NOTE = 'Rows with no row_hash use chit:<short_id>:none.';
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const NAIVE_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+function normalizePackTimestamp(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  if (DATE_ONLY_RE.test(raw)) return `${raw}T00:00:00.000Z`;
+  if (NAIVE_DATETIME_RE.test(raw)) return `${raw}Z`;
+  return raw;
+}
 
 function collectedAtMs(row) {
-  const ts = Date.parse(row?.collected_at || '');
+  const ts = Date.parse(normalizePackTimestamp(row?.collected_at || ''));
   return Number.isFinite(ts) ? ts : null;
 }
 
 export function utcCollectedAt(iso) {
-  const raw = String(iso || '').trim();
-  if (!raw) return '';
-  const d = new Date(raw);
+  const normalized = normalizePackTimestamp(iso);
+  if (!normalized) return '';
+  const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return '';
   return d.toISOString();
+}
+
+function normalizePeriodBound(value) {
+  if (value == null || value === '') return null;
+  return utcCollectedAt(value) || String(value);
 }
 
 export function packPeriodBounds(book) {
   const from = book?.summary?.from ?? book?.coverage?.scope?.from ?? null;
   const to = book?.summary?.to ?? book?.coverage?.scope?.to ?? null;
   return {
-    from: from == null || from === '' ? null : String(from),
-    to: to == null || to === '' ? null : String(to),
+    from: normalizePeriodBound(from),
+    to: normalizePeriodBound(to),
     timezone: PACK_TIMEZONE,
     timestamp: PACK_TIMESTAMP,
   };
@@ -282,8 +299,8 @@ export function rowInPackPeriod(row, book, { keepUndated = false } = {}) {
   if (!from && !to) return true;
   const ts = collectedAtMs(row);
   if (ts == null) return keepUndated;
-  const fromMs = from ? Date.parse(from) : null;
-  const toMs = to ? Date.parse(to) : null;
+  const fromMs = from ? Date.parse(normalizePackTimestamp(from)) : null;
+  const toMs = to ? Date.parse(normalizePackTimestamp(to)) : null;
   if (fromMs != null && Number.isFinite(fromMs) && ts < fromMs) return false;
   if (toMs != null && Number.isFinite(toMs) && ts > toMs) return false;
   return true;
@@ -371,23 +388,45 @@ function packBookForExport(book) {
   return { ...clean, entries };
 }
 
+function shortenUuidToken(value) {
+  const text = String(value || '').trim();
+  if (FULL_UUID_RE.test(text)) return text.slice(0, 8).toLowerCase();
+  const prefixed = text.match(/^chit-([0-9a-f-]{36})$/i);
+  if (prefixed && FULL_UUID_RE.test(prefixed[1])) return prefixed[1].slice(0, 8).toLowerCase();
+  return '';
+}
+
+function cleanShortToken(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const uuid = shortenUuidToken(raw);
+  if (uuid) return uuid;
+  const canonical = canonicalShortReceiptId(raw);
+  if (canonical) return canonical.replace(/^chit-/i, '');
+  const cleaned = raw.replace(/^chit[:-]/i, '').replace(/[^A-Za-z0-9._-]/g, '');
+  const nestedUuid = shortenUuidToken(cleaned);
+  if (nestedUuid) return nestedUuid;
+  return cleaned.slice(0, SHORT_ID_MAX);
+}
+
 export function financeShortId(row) {
   const explicit = row?.short_id != null ? String(row.short_id).trim() : '';
   if (explicit) {
-    const cleaned = explicit.replace(/^chit[:-]/i, '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 240);
+    const cleaned = cleanShortToken(explicit);
     if (cleaned) return cleaned;
   }
-  const canonical = canonicalShortReceiptId(row?.task_id);
-  if (canonical) return canonical.replace(/^chit-/i, '');
-  const task = String(row?.task_id || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 240);
+  const task = cleanShortToken(row?.task_id);
   return task || 'unknown';
 }
 
 export function financeRowRef(row) {
   const hash = packRowHash(row);
   const tail = hash ? hash.slice(0, 16) : 'none';
-  const ref = `chit:${financeShortId(row)}:${tail}`;
-  return ref.length > XERO_REFERENCE_MAX ? ref.slice(0, XERO_REFERENCE_MAX) : ref;
+  const overhead = 'chit:'.length + 1 + tail.length;
+  const maxShort = Math.max(1, XERO_REFERENCE_MAX - overhead);
+  let short = financeShortId(row);
+  if (short.length > maxShort) short = short.slice(0, maxShort);
+  return `chit:${short}:${tail}`;
 }
 
 function rowDecimalAmount(row) {
@@ -466,10 +505,9 @@ export function financeExportManifest(book) {
       continue;
     }
     const skip = financeSkipClass(row, clean) || 'other';
-    if (skip === 'out_of_period') continue;
     if (!excluded[skip]) excluded[skip] = emptyExcludedBucket();
     excluded[skip].count += 1;
-    const outflow = rowOutflowDecimal(row);
+    const outflow = excludedOutflowDecimal(row, skip);
     excluded[skip].sum = addDecimalStrings(excluded[skip].sum, outflow);
     excludedOutflows.push(outflow);
   }
@@ -484,8 +522,8 @@ export function financeExportManifest(book) {
     signed: false,
     ...(clean.sample === true ? { sample: true } : {}),
     period: {
-      start: start || null,
-      end: end || null,
+      start: start ? (utcCollectedAt(start) || start) : null,
+      end: end ? (utcCollectedAt(end) || end) : null,
       timezone: PACK_TIMEZONE,
       timestamp: PACK_TIMESTAMP,
     },
@@ -557,7 +595,27 @@ export function weeklySpendCsv(entries, apiHost, book = null, receiptUrlFor = nu
 }
 
 function isReturnedRefundRow(row) {
-  return row?.act === 'refund';
+  if (row?.act !== 'refund') return false;
+  if (row?.evidence === 'refund_owed' || row?.refund_status === 'owed' || row?.event === 'refund_owed') {
+    return false;
+  }
+  return true;
+}
+
+function excludedOutflowDecimal(row, skip) {
+  const outflow = rowOutflowDecimal(row);
+  if (skip === 'refund_owed' && String(outflow).startsWith('-')) return String(outflow).slice(1);
+  return outflow;
+}
+
+function rowShowsVerifiedCheck(row) {
+  if (humanTrustLabel(evidenceOf(row)) !== 'Checked') return false;
+  if (row?.collected === false) return false;
+  if (row?.evidence === 'refund_owed' || row?.refund_status === 'owed' || row?.event === 'refund_owed') {
+    return false;
+  }
+  const amount = integerAtomicAmount(row);
+  return amount != null && amount !== '0';
 }
 
 function isUsdcRail(row) {
@@ -600,14 +658,9 @@ export function atomicToUsdcDecimal(atomic) {
 }
 
 function bankStatementDate(iso) {
-  const raw = String(iso || '').trim();
-  if (!raw) return '';
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return '';
-  const year = d.getUTCFullYear();
-  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
-  return `${year}/${month}/${day}`;
+  const utc = utcCollectedAt(iso);
+  if (!utc) return '';
+  return `${utc.slice(0, 4)}/${utc.slice(5, 7)}/${utc.slice(8, 10)}`;
 }
 
 export function sellerRowForPack(row) {
@@ -646,7 +699,10 @@ function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } =
   if (url) parts.push(url);
   const memo = parts.join(' ');
   if (!includeRef) return memo;
-  return `${memo} (Chit receipt ${financeRowRef(row)})`;
+  const suffix = ` (Chit receipt ${financeRowRef(row)})`;
+  const maxMemo = Math.max(0, QB_DESCRIPTION_MAX - suffix.length);
+  const clipped = memo.length > maxMemo ? memo.slice(0, maxMemo) : memo;
+  return `${clipped}${suffix}`;
 }
 
 function financeExportRows(entries, book, apiHost, receiptUrlFor) {
@@ -736,11 +792,20 @@ function esc(value) {
 
 function verifiedCheckHtml(row, url) {
   const ref = financeRowRef(row);
-  const mark = `<span class="verified-check" aria-hidden="true">&#10003;</span><small class="short-code">${esc(ref)}</small>`;
+  const checked = rowShowsVerifiedCheck(row);
+  const mark = checked
+    ? `<span class="verified-check" aria-hidden="true">&#10003;</span>`
+    : `<span class="unchecked-mark" aria-hidden="true">–</span>`;
+  const body = `${mark}<small class="short-code">${esc(ref)}</small>`;
   if (url) {
-    return `<a class="verified-link" href="${esc(url)}" title="${esc(ref)}">${mark}</a>`;
+    return `<a class="verified-link" href="${esc(url)}" title="${esc(ref)}">${body}</a>`;
   }
-  return `<span class="verified-link" title="${esc(ref)}">${mark}</span>`;
+  return `<span class="verified-link" title="${esc(ref)}">${body}</span>`;
+}
+
+function receiptLinkHtml(url) {
+  if (!url) return '';
+  return `<a class="receipt-link" href="${esc(url)}" title="${esc(url)}">${esc(url)}</a>`;
 }
 
 export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } = {}) {
@@ -751,9 +816,9 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
     const url = packReceiptUrl(row, apiHost, receiptUrlFor);
     const check = verifiedCheckHtml(row, url);
     const receiptCell = url
-      ? `${check}<a href="${esc(url)}">${esc(url)}</a>`
+      ? `${check}${receiptLinkHtml(url)}`
       : `${check}${book?.sample ? 'Sample row. No public receipt.' : ''}`;
-    return `<tr><td>${esc(utcCollectedAt(row?.collected_at) || row?.collected_at || '')}</td><td>${esc(humanTrustLabel(evidence))}</td><td>${esc(rowPayee(row))}</td><td>${esc(row?.route?.model || '')}</td><td>${esc(reportAmount(row))}</td><td>${esc(rowRail(row))}</td><td>${receiptCell}</td></tr>`;
+    return `<tr class="spend-row"><td data-label="Time">${esc(utcCollectedAt(row?.collected_at) || row?.collected_at || '')}</td><td data-label="Trust">${esc(humanTrustLabel(evidence))}</td><td data-label="Payee">${esc(rowPayee(row))}</td><td data-label="Call">${esc(row?.route?.model || '')}</td><td data-label="Amount">${esc(reportAmount(row))}</td><td data-label="Rail">${esc(rowRail(row))}</td><td data-label="Receipt" class="receipt-cell">${receiptCell}</td></tr>`;
   }).join('');
   const coverageNote = packCoverageNote(book);
   const sampleBanner = book?.sample ? '<p>Sample treasury. Not live money.</p>' : '';
@@ -761,15 +826,44 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Chit402 weekly spend</title>
 <style>
-  body { font: 15px/1.45 system-ui, sans-serif; color: #111; max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+  html, body { max-width: 100%; overflow-x: hidden; }
+  body { font: 15px/1.45 system-ui, sans-serif; color: #111; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
   table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
-  th, td { border-bottom: 1px solid #ddd; padding: 0.4rem 0.35rem; text-align: left; }
+  th, td { border-bottom: 1px solid #ddd; padding: 0.4rem 0.35rem; text-align: left; vertical-align: top; }
   th { font-size: 0.75rem; text-transform: uppercase; color: #555; }
+  td[data-label="Time"] { white-space: nowrap; }
   .verified-check { color: #0a7a32; font-weight: 700; margin-right: 0.25rem; }
-  .short-code { color: #555; font-size: 0.7rem; margin-right: 0.35rem; }
+  .unchecked-mark { color: #8a8a8a; margin-right: 0.25rem; }
+  .short-code { color: #333; font-size: 13px; margin-right: 0.35rem; white-space: nowrap; }
   .verified-link { text-decoration: none; margin-right: 0.35rem; }
+  .receipt-cell { max-width: 22rem; }
+  .receipt-link { display: inline-block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; hyphens: none; word-break: keep-all; }
+  @media (max-width: 639px) {
+    body { margin: 1rem auto; padding: 0 0.75rem; }
+    table, thead, tbody, th, td, tr { display: block; width: 100%; }
+    thead { display: none; }
+    tr.spend-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "time amount" "payee payee" "trust trust" "receipt receipt"; gap: 0.15rem 0.6rem; border: 1px solid #ddd; border-radius: 8px; margin: 0 0 0.75rem; padding: 0.65rem 0.7rem; }
+    td { display: block; border: none; padding: 0; min-width: 0; }
+    td::before { content: attr(data-label); display: block; font-size: 0.7rem; text-transform: uppercase; color: #666; }
+    td[data-label="Time"] { grid-area: time; white-space: normal; }
+    td[data-label="Amount"] { grid-area: amount; text-align: right; }
+    td[data-label="Payee"] { grid-area: payee; }
+    td[data-label="Trust"] { grid-area: trust; }
+    td[data-label="Receipt"] { grid-area: receipt; }
+    td[data-label="Call"], td[data-label="Rail"] { display: none; }
+    .receipt-cell { max-width: 100%; }
+  }
+  @media print {
+    html, body { overflow: visible; }
+    body { max-width: none; margin: 0.45in; padding: 0; }
+    table { width: 100%; }
+    .receipt-cell { max-width: 2.6in; }
+    .receipt-link { max-width: 2.4in; }
+    tr.spend-row { break-inside: avoid; }
+  }
 </style>
 </head>
 <body>
@@ -787,25 +881,12 @@ ${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 `;
 }
 
-function financeReadmeCounts(book) {
-  const clean = stripSecrets(book && typeof book === 'object' ? book : {});
-  const entries = packPeriodRows(clean.entries, clean, { keepUndated: true });
-  let verified = 0;
-  let leftOut = 0;
-  for (const row of entries) {
-    if (isFinanceIncludedRow(row, clean)) verified += 1;
-    else if (financeSkipClass(row, clean) !== 'out_of_period') leftOut += 1;
-  }
-  return { verified, leftOut };
-}
-
 export function accountantReadme(book) {
   const coverageNote = packCoverageNote(book);
   const sampleNote = book?.sample
     ? 'Sample Accountant Pack. Not live money. Sample-only rows have no public receipt URL. quickbooks.csv and xero.csv contain sample data.\n\n'
     : '';
-  const { verified, leftOut } = financeReadmeCounts(book);
-  const humanLine = `${verified} rows verified. ${leftOut} left out (reported, unverified, blocked, other rail, refund owed). To check every row, upload this file at chit402.com/check.`;
+  const humanLine = 'Each bank row carries a reference anyone can look up. The CSV files do not prove that no rows were removed. A completeness check comes later.';
   return `Chit402 Accountant Pack
 
 ${sampleNote}This ZIP is a weekly spend pack for an accountant. It does not contain a session token or any other secret.

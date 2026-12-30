@@ -333,8 +333,11 @@ test('formula text in seller or cost center is escaped and the pack README expla
   assert.match(files['README.txt'], /Owed refunds are not in these files and remain in weekly-spend\.csv/);
   assert.match(files['README.txt'], /weekly-spend\.csv/);
   assert.match(files['README.txt'], /agent name or agent id is used as the cost center in the description/);
-  assert.match(files['README.txt'], /1 rows verified\. 1 left out \(reported, unverified, blocked, other rail, refund owed\)\. To check every row, upload this file at chit402\.com\/check\./);
+  assert.match(files['README.txt'], /Each bank row carries a reference anyone can look up\./);
   assert.match(files['README.txt'], /The CSV files do not prove that no rows were removed\. A completeness check comes later\./);
+  assert.equal(files['README.txt'].includes('rows verified'), false);
+  assert.equal(files['README.txt'].includes('chit402.com/check'), false);
+  assert.equal(files['README.txt'].includes('Verified'), false);
   assert.match(files['README.txt'], /manifest\.json is not signed yet|This file is not signed yet/);
   assert.match(files['README.txt'], /collected_at in UTC/);
   assert.equal(files['manifest.json'].includes('"schema": "chit402.finance_export.v1"'), true);

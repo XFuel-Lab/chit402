@@ -397,7 +397,9 @@ test('sample pack manifest is marked sample true', () => {
   assert.equal(manifest.sample, true);
   assert.equal(manifest.signed, false);
   assert.equal(manifest.schema, 'chit402.finance_export.v1');
-  assert.match(files['README.txt'], /1 rows verified\. 0 left out/);
+  assert.match(files['README.txt'], /Each bank row carries a reference anyone can look up\./);
+  assert.equal(files['README.txt'].includes('rows verified'), false);
+  assert.equal(files['README.txt'].includes('Verified'), false);
   const live = JSON.parse(packFiles({ agent_id: 7, entries: [paid()] })['manifest.json']);
   assert.equal(Object.hasOwn(live, 'sample'), false);
 });
@@ -549,17 +551,26 @@ test('rows with no row_hash use :none and the manifest counts them', () => {
   assert.equal(Object.hasOwn(manifest.rows[0], 'status'), false);
   assert.equal(manifest.missing_row_hash_count, 1);
   assert.match(manifest.missing_row_hash_note, /none/);
-  assert.match(
-    files['README.txt'],
-    /1 rows verified\. 1 left out \(reported, unverified, blocked, other rail, refund owed\)\. To check every row, upload this file at chit402\.com\/check\./,
-  );
+  assert.match(files['README.txt'], /Each bank row carries a reference anyone can look up\./);
   assert.match(files['README.txt'], /The CSV files do not prove that no rows were removed\. A completeness check comes later\./);
+  assert.equal(files['README.txt'].includes('rows verified'), false);
+  assert.equal(files['README.txt'].includes('chit402.com/check'), false);
+  assert.equal(files['README.txt'].includes('Verified'), false);
+  assert.equal((files['README.txt'].match(/do not prove that no rows were removed/g) || []).length, 2);
   assert.equal(files['README.txt'].includes('chit402-verify --pack'), false);
   assert.equal(files['quickbooks.csv'].includes('chit:aaaaaaaa:none'), true);
   assert.equal(files['xero.csv'].includes('chit:aaaaaaaa:none'), true);
 });
 
-test('weekly report shows a green check linked to the receipt with the ref shown small', () => {
+function spendRows(html) {
+  return String(html || '').split('<tr class="spend-row">').slice(1);
+}
+
+function rowByTrust(html, trust) {
+  return spendRows(html).find((row) => row.includes(`data-label="Trust">${trust}<`)) || '';
+}
+
+test('weekly report shows a green check only on rows that were checked and paid', () => {
   const html = weeklyReportHtml({
     agent_id: 7,
     entries: [
@@ -570,14 +581,51 @@ test('weekly report shows a green check linked to the receipt with the ref shown
         collected: false,
         payment: { rail: 'reported', amount: '9000', ref: 'or:1' },
       }),
+      {
+        task_id: 'uv-1',
+        evidence: 'UNVERIFIED',
+        collected: false,
+        collected_at: '2026-12-17T12:00:00.000Z',
+        payment: { rail: 'usdc', amount: '3000', ref: 'base:uv' },
+      },
+      {
+        task_id: 'owed-1',
+        evidence: 'refund_owed',
+        collected: false,
+        collected_at: '2026-12-17T12:00:00.000Z',
+        refund_status: 'owed',
+        payment: { rail: 'usdc', amount: '4000', ref: 'base:owed' },
+      },
+      paid({
+        task_id: 'inflow-1',
+        evidence: 'inflow_claimed',
+        collected: false,
+        inflow_claim: { bucket: 'ops' },
+        payment: { rail: 'usdc', amount: '5000', ref: 'base:in' },
+      }),
     ],
   }, { apiHost: 'https://api.chit402.com' });
-  assert.match(html, /class="verified-check"/);
+  const checked = rowByTrust(html, 'Checked');
+  assert.match(checked, /class="verified-check"/);
   assert.match(html, /color: #0a7a32/);
   assert.match(html, /href="https:\/\/www\.chit402\.com\/r\/chit-aaaaaaaa"/);
   assert.match(html, /title="chit:aaaaaaaa:0123456789abcdef"/);
   assert.match(html, /<small class="short-code">chit:aaaaaaaa:0123456789abcdef<\/small>/);
-  assert.equal((html.match(/class="verified-check"/g) || []).length, 2);
+  assert.match(html, /font-size: 13px/);
+  assert.equal((html.match(/class="verified-check"/g) || []).length, 1);
+  assert.equal(rowByTrust(html, 'Could not check').includes('class="verified-check"'), false);
+  assert.match(rowByTrust(html, 'Could not check'), /class="unchecked-mark"/);
+  const reported = spendRows(html).find((row) => row.includes('reported-1') || row.includes('9000 reported')) || '';
+  assert.equal(reported.includes('class="verified-check"'), false);
+  assert.match(reported, /class="unchecked-mark"/);
+  const unverified = spendRows(html).find((row) => row.includes('uv-1') || row.includes('Could not check')) || '';
+  assert.equal(unverified.includes('class="verified-check"'), false);
+  const owed = spendRows(html).find((row) => row.includes('owed-1') || row.includes('4000')) || '';
+  assert.equal(owed.includes('class="verified-check"'), false);
+  assert.match(owed, /class="unchecked-mark"/);
+  const selfReported = rowByTrust(html, 'Self-reported');
+  assert.equal(selfReported.includes('class="verified-check"'), false);
+  assert.match(selfReported, /class="unchecked-mark"/);
   const unverifiedHtml = weeklyReportHtml({
     entries: [{
       task_id: 'uv-1',
@@ -587,7 +635,8 @@ test('weekly report shows a green check linked to the receipt with the ref shown
       payment: { rail: 'usdc', amount: null, ref: 'base:uv' },
     }],
   });
-  assert.equal((unverifiedHtml.match(/class="verified-check"/g) || []).length, 1);
+  assert.equal((unverifiedHtml.match(/class="verified-check"/g) || []).length, 0);
+  assert.match(unverifiedHtml, /class="unchecked-mark"/);
   const files = packFiles({
     agent_id: 7,
     entries: [paid(), paid({ task_id: TASK_B, row_hash: ROW_HASH_B, payment: { rail: 'usdc', amount: '2000', ref: 'base:2' } })],
@@ -596,6 +645,9 @@ test('weekly report shows a green check linked to the receipt with the ref shown
   assert.equal(files['xero.csv'].includes('✓'), false);
   assert.equal(files['weekly-spend.csv'].includes('✓'), false);
   assert.equal(files['weekly-report.html'].includes('✓') || files['weekly-report.html'].includes('&#10003;'), true);
+  assert.match(files['weekly-report.html'], /white-space: nowrap/);
+  assert.match(files['weekly-report.html'], /@media \(max-width: 639px\)/);
+  assert.match(files['weekly-report.html'], /@media print/);
 });
 
 test('mutation pins cover hash length, skip classes, escaping, and pack guards', () => {
@@ -644,8 +696,9 @@ test('mutation pins cover hash length, skip classes, escaping, and pack guards',
   const html = weeklyReportHtml(undatedBook, { apiHost: 'https://api.chit402.com' });
   assert.match(html, /2000 reported/);
   assert.match(html, /undated-1/);
-  assert.match(files['README.txt'], /1 rows verified\. 1 left out/);
+  assert.match(files['README.txt'], /Each bank row carries a reference anyone can look up\./);
   assert.match(files['README.txt'], /Rows left out of those two files/);
+  assert.equal(files['README.txt'].includes('rows verified'), false);
   const xero = xeroCsv([paid()], 'https://api.chit402.com', { agent_id: 7 });
   assert.equal(xero.includes('Chit receipt'), false);
   assert.match(xero, /cost center Research specialist/);
@@ -662,4 +715,255 @@ test('mutation pins cover hash length, skip classes, escaping, and pack guards',
     }),
     /full book id would leak/,
   );
+});
+
+test('hash, short-id, period, and excluded-sum mutants die on strict assertions', () => {
+  assert.equal(packRowHash({ row_hash: '0123456789abcde' }), '');
+  assert.equal(financeRowRef({ task_id: TASK, row_hash: '0123456789abcde' }), 'chit:aaaaaaaa:none');
+  assert.equal(packRowHash({ row_hash: ROW_HASH.toUpperCase() }), ROW_HASH);
+  assert.equal(financeRowRef(paid({ row_hash: ROW_HASH.toUpperCase() })), 'chit:aaaaaaaa:0123456789abcdef');
+  assert.equal(financeShortId({ short_id: 'a'.repeat(240) }), 'a'.repeat(240));
+  assert.equal(financeShortId({ short_id: 'a'.repeat(240) }).length, 240);
+  assert.equal(financeShortId({ short_id: 'a'.repeat(241) }), 'a'.repeat(240));
+  assert.equal(financeShortId({ short_id: 'a'.repeat(241) }).length, 240);
+  assert.equal(financeShortId({ task_id: 'b'.repeat(241) }).length, 240);
+  const coverageOnly = {
+    coverage: { scope: { from: '2026-12-11T00:00:00.000Z', to: '2026-12-18T00:00:00.000Z' } },
+  };
+  assert.deepEqual(packPeriodBounds(coverageOnly), {
+    from: '2026-12-11T00:00:00.000Z',
+    to: '2026-12-18T00:00:00.000Z',
+    timezone: 'UTC',
+    timestamp: 'collected_at',
+  });
+  assert.equal(rowInPackPeriod(paid(), coverageOnly), true);
+  assert.equal(rowInPackPeriod(paid({ collected_at: '2026-12-10T23:59:59.999Z' }), coverageOnly), false);
+  assert.equal(rowInPackPeriod(paid({ collected_at: '2026-12-18T00:00:00.001Z' }), coverageOnly), false);
+  const coverageFiles = packFiles({
+    agent_id: 7,
+    coverage: { scope: { from: '2026-12-11T00:00:00.000Z', to: '2026-12-18T00:00:00.000Z' } },
+    entries: [
+      paid(),
+      paid({
+        task_id: TASK_B,
+        row_hash: ROW_HASH_B,
+        collected_at: '2026-12-10T12:00:00.000Z',
+        payment: { rail: 'usdc', amount: '2000', ref: 'base:out' },
+      }),
+    ],
+  });
+  assert.equal(coverageFiles['quickbooks.csv'].includes('chit:bbbbbbbb:'), false);
+  assert.equal(JSON.parse(coverageFiles['manifest.json']).row_count, 1);
+  const accumulated = JSON.parse(financeExportManifest({
+    agent_id: 7,
+    entries: [
+      paid({
+        task_id: 'reported-a',
+        evidence: 'openrouter_reported',
+        collected: false,
+        payment: { rail: 'reported', amount: '200000', ref: 'or:a' },
+      }),
+      paid({
+        task_id: 'reported-b',
+        evidence: 'openrouter_reported',
+        collected: false,
+        payment: { rail: 'reported', amount: '300000', ref: 'or:b' },
+      }),
+    ],
+  }));
+  assert.equal(accumulated.excluded.reported.count, 2);
+  assert.equal(accumulated.excluded.reported.sum, '0.5');
+  assert.equal(accumulated.excluded.reported.sum === '0.3', false);
+});
+
+test('sample refs, UUID refs, description caps, and refund-owed signs stay public-safe', () => {
+  assert.equal(
+    financeRowRef({ task_id: 'chit-sample-solana-standup-brief', row_hash: ROW_HASH }),
+    'chit:sample-solana-standup-brief:0123456789abcdef',
+  );
+  assert.equal(financeRowRef({ task_id: 'chit-sample-solana-standup-brief' }).includes('chit:chit-'), false);
+  assert.equal(financeShortId({ task_id: '3155b7d8-4315-44bc-bfdc-bf6b78ff2d15' }), '3155b7d8');
+  assert.equal(
+    financeRowRef({ task_id: '3155b7d8-4315-44bc-bfdc-bf6b78ff2d15', row_hash: ROW_HASH }),
+    'chit:3155b7d8:0123456789abcdef',
+  );
+  assert.equal(financeRowRef({ task_id: '3155b7d8-4315-44bc-bfdc-bf6b78ff2d15' }).includes('3155b7d8-4315'), false);
+  assert.equal(financeShortId({ short_id: 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE' }), 'aaaaaaaa');
+  const longPayee = `Vendor ${'Q'.repeat(280)}`;
+  const qb = quickbooksCsv([paid({ payee: longPayee })], 'https://api.chit402.com', { agent_id: 7 });
+  const qbLine = parseCsv(qb)[1];
+  const qbDesc = qbLine.slice(qbLine.indexOf(',') + 1, qbLine.lastIndexOf(','));
+  const unquoted = qbDesc.startsWith('"') ? qbDesc.slice(1, -1).replace(/""/g, '"') : qbDesc;
+  assert.equal(unquoted.length, 255);
+  assert.equal(unquoted.endsWith('(Chit receipt chit:aaaaaaaa:0123456789abcdef)'), true);
+  assert.equal(unquoted.includes('0123456789abcde)'), false);
+  const cappedRef = financeRowRef(paid({ short_id: 'a'.repeat(250), row_hash: ROW_HASH }));
+  assert.equal(cappedRef.length, 255);
+  assert.equal(cappedRef.endsWith(':0123456789abcdef'), true);
+  const owedRefund = {
+    task_id: 'owed-refund',
+    act: 'refund',
+    evidence: 'refund_owed',
+    refund_status: 'owed',
+    collected: false,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    payment: { rail: 'usdc', amount: '1000', ref: 'base:owed' },
+  };
+  const owedManifest = JSON.parse(financeExportManifest({ agent_id: 7, entries: [owedRefund] }));
+  assert.equal(owedManifest.excluded.refund_owed.count, 1);
+  assert.equal(owedManifest.excluded.refund_owed.sum, '0.001');
+  assert.equal(owedManifest.excluded.refund_owed.sum.startsWith('-'), false);
+  assert.equal(String(owedManifest.reconciliation.excluded_sum).includes('-0.001'), false);
+});
+
+test('date-only period starts and zone-less timestamps normalize to UTC', () => {
+  assert.equal(utcCollectedAt('2026-12-11'), '2026-12-11T00:00:00.000Z');
+  assert.equal(utcCollectedAt('2026-12-17T12:00:00'), '2026-12-17T12:00:00.000Z');
+  const book = {
+    agent_id: 7,
+    entries: [paid({ collected_at: '2026-12-17T12:00:00' })],
+    summary: { from: '2026-12-11', to: '2026-12-18' },
+  };
+  assert.deepEqual(packPeriodBounds(book), {
+    from: '2026-12-11T00:00:00.000Z',
+    to: '2026-12-18T00:00:00.000Z',
+    timezone: 'UTC',
+    timestamp: 'collected_at',
+  });
+  const files = packFiles(book);
+  const manifest = JSON.parse(files['manifest.json']);
+  assert.equal(manifest.period.start, '2026-12-11T00:00:00.000Z');
+  assert.equal(manifest.period.end.includes('T'), true);
+  assert.match(files['quickbooks.csv'], /^Date,Description,Amount\n2026\/12\/17,/);
+  assert.equal(files['weekly-spend.csv'].includes('2026-12-17T12:00:00.000Z'), true);
+  const zoned = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { utcCollectedAt, packPeriodBounds } from ${JSON.stringify(new URL('../src/lib/accountantPack.mjs', import.meta.url).href)};
+    const bounds = packPeriodBounds({ summary: { from: '2026-12-11', to: '2026-12-18T00:00:00' } });
+    process.stdout.write([
+      utcCollectedAt('2026-12-11'),
+      utcCollectedAt('2026-12-17T12:00:00'),
+      bounds.from,
+      bounds.to,
+    ].join('|'));
+  `], { encoding: 'utf8', env: { ...process.env, TZ: 'America/New_York' } });
+  assert.equal(
+    zoned,
+    '2026-12-11T00:00:00.000Z|2026-12-17T12:00:00.000Z|2026-12-11T00:00:00.000Z|2026-12-18T00:00:00.000Z',
+  );
+});
+
+test('skip-class fallbacks, invalid dates, and README completeness stay pinned', () => {
+  const periodBook = { summary: { from: '2026-12-11T00:00:00.000Z', to: '2026-12-18T00:00:00.000Z' } };
+  assert.equal(financeSkipClass(paid({ collected_at: '' }), periodBook), 'invalid_date');
+  assert.equal(financeSkipClass(paid({ collected_at: 'not-a-date' }), periodBook), 'invalid_date');
+  assert.equal(financeSkipClass({
+    task_id: 'owed-status',
+    evidence: 'collected',
+    collected: false,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    refund_status: 'owed',
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:owed' },
+  }), 'refund_owed');
+  assert.equal(financeSkipClass({
+    task_id: 'blk-event',
+    event: 'policy_blocked',
+    collected: false,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:blk' },
+  }), 'blocked');
+  assert.equal(financeSkipClass(paid({
+    evidence: 'collected',
+    payment: { rail: 'reported', amount: '2000', ref: 'r:1' },
+  })), 'reported');
+  assert.equal(financeSkipClass(paid({
+    evidence: 'collected',
+    collected: false,
+    inflow_claim: { bucket: 'ops' },
+  })), 'inflow');
+  const badDate = packFiles({
+    agent_id: 7,
+    entries: [paid(), paid({ task_id: TASK_B, row_hash: ROW_HASH_B, collected_at: 'not-a-date' })],
+  });
+  assert.equal(badDate['quickbooks.csv'].includes('chit:bbbbbbbb:'), false);
+  assert.equal(JSON.parse(badDate['manifest.json']).excluded.invalid_date.count, 1);
+  const readme = packFiles({ agent_id: 7, entries: [paid()] })['README.txt'];
+  assert.equal((readme.match(/do not prove that no rows were removed/g) || []).length, 2);
+  assert.equal(readme.includes('prove that no rows were removed') && !readme.includes('do not prove that no rows were removed'), false);
+  assert.equal(utcCollectedAt(''), '');
+  assert.equal(utcCollectedAt('   '), '');
+  assert.equal(financeShortId({ task_id: 'xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' }), 'aaaaaaaa');
+  assert.equal(financeRowRef({ task_id: 'xfuel-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', row_hash: ROW_HASH }), 'chit:aaaaaaaa:0123456789abcdef');
+  assert.equal(financeSkipClass({
+    task_id: 'blk-evidence',
+    evidence: 'collected',
+    event: 'policy_blocked',
+    collected: false,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:blk' },
+  }), 'blocked');
+  assert.equal(financeSkipClass({
+    task_id: 'arr-1',
+    evidence: 'ARRIVAL_UNVERIFIED',
+    collected: false,
+    collected_at: '2026-12-17T12:00:00.000Z',
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:arr' },
+  }), 'unverified');
+  assert.deepEqual(packPeriodBounds({}), {
+    from: null,
+    to: null,
+    timezone: 'UTC',
+    timestamp: 'collected_at',
+  });
+  assert.equal(passRowHashThrough(null), null);
+  assert.equal(addDecimalStrings('', ''), '0');
+  const expanded = JSON.parse(financeExportManifest({
+    agent_id: 7,
+    entries: [
+      paid({ collected_at: '2026-12-16T12:00:00.000Z' }),
+      paid({
+        task_id: TASK_B,
+        row_hash: ROW_HASH_B,
+        collected_at: '2026-12-18T12:00:00.000Z',
+        payment: { rail: 'usdc', amount: '2000', ref: 'base:2' },
+      }),
+    ],
+  }));
+  assert.equal(expanded.period.start, '2026-12-16T12:00:00.000Z');
+  assert.equal(expanded.period.end, '2026-12-18T12:00:00.000Z');
+  const owedStatus = JSON.parse(financeExportManifest({
+    agent_id: 7,
+    entries: [{
+      task_id: 'owed-status-refund',
+      act: 'refund',
+      evidence: 'collected',
+      refund_status: 'owed',
+      collected: false,
+      collected_at: '2026-12-17T12:00:00.000Z',
+      payment: { rail: 'usdc', amount: '1000', ref: 'base:owed' },
+    }],
+  }));
+  assert.equal(owedStatus.excluded.refund_owed.sum, '0.001');
+  const owedEvent = JSON.parse(financeExportManifest({
+    agent_id: 7,
+    entries: [{
+      task_id: 'owed-event-refund',
+      act: 'refund',
+      event: 'refund_owed',
+      collected: false,
+      collected_at: '2026-12-17T12:00:00.000Z',
+      payment: { rail: 'usdc', amount: '1000', ref: 'base:owed' },
+    }],
+  }));
+  assert.equal(owedEvent.excluded.unverified.sum, '0.001');
+  assert.equal(String(owedEvent.reconciliation.excluded_sum).startsWith('-'), false);
+  const checkedOwedHtml = weeklyReportHtml({
+    entries: [paid({ refund_status: 'owed' })],
+  }, { apiHost: 'https://api.chit402.com' });
+  assert.equal(checkedOwedHtml.includes('class="verified-check"'), false);
+  assert.match(checkedOwedHtml, /class="unchecked-mark"/);
+  const zeroHtml = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'usdc', amount: '0', ref: 'base:0' } })],
+  });
+  assert.equal(zeroHtml.includes('class="verified-check"'), false);
+  assert.doesNotThrow(() => buildAccountantPack({ book_id: '', agent_id: 7, entries: [paid()] }));
 });
