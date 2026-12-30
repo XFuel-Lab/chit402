@@ -145,6 +145,8 @@ test('desktop spend table markup stays the snapshot', () => {
   assert.equal(feed.includes('aria-expanded={expanded}'), true);
   assert.equal(feed.includes('className="book-spend-card-toggle"'), true);
   assert.equal(feed.includes('Open original charge'), true);
+  assert.equal(feed.includes('Original charge'), true);
+  assert.equal(feed.includes('href={verifyHref(refund.originalId as string)}'), true);
   assert.equal(feed.includes('book-spend-card-full-what'), false);
   assert.equal(feed.includes('formatSpendCardUsd'), true);
   assert.equal(feed.includes('spendCardRewriteUsd'), true);
@@ -181,9 +183,10 @@ test('desktop spend table CSS stays the snapshot and mobile cards start below 64
   assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-amount'), true);
   assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-agent'), true);
   assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-agent {\n    white-space: normal;\n    overflow: visible;\n    text-overflow: unset;\n    overflow-wrap: anywhere;\n  }'), true);
-  assert.equal(mobile.includes('.book-spend-card .book-refund-chip .book-ghost-action {\n    min-height: 44px;\n    margin-top: 0;\n    margin-bottom: 0;\n  }'), true);
-  assert.equal(mobile.includes('.book-spend-card:has(.book-refund-chip) .book-spend-card-actions'), true);
+  assert.equal(mobile.includes('.book-spend-card .book-refund-chip .book-ghost-action'), false);
+  assert.equal(mobile.includes('Open original charge'), false);
   assert.equal(/margin-top:\s*-/.test(mobile.slice(mobile.indexOf('.book-spend-card .book-refund-chip'))), false);
+  assert.equal(/margin:\s*-/.test(mobile.slice(mobile.indexOf('.book-spend-card-actions'))), false);
   assert.equal(css.includes('.book-table thead { display: none; }'), true);
   assert.equal(css.includes('.site-nav { display: none !important; }'), true);
   assert.equal(css.includes('.site-nav.is-open {'), true);
@@ -276,11 +279,13 @@ function refundSpacingFixture(css) {
   </style></head><body>
     <article class="book-spend-card is-open is-refund" id="refund-card">
       <div class="book-spend-card-panel"><div class="book-spend-card-panel-inner">
-        <div class="book-refund-chip"><span id="refund-label">Linked to the original charge</span>
-          <button type="button" class="book-ghost-action" id="charge">Open original charge</button>
+        <div class="book-seller-line">
+          <span class="book-seller-cap" id="refund-cap">Final total: $0.00 (within your $80.00 cap)</span>
         </div>
-        <div class="book-row-actions book-spend-card-actions">
-          <a class="book-ghost-action" id="verify" href="#verify">Verify</a>
+        <div class="book-refund-chip"><span id="refund-label">Linked to the original charge</span></div>
+        <div class="book-row-actions book-spend-card-actions" id="refund-actions">
+          <a class="book-ghost-action" id="charge" href="/receipt/chit-sample-base-weekly-plan">Original charge</a>
+          <span class="book-muted" id="sample">Sample row</span>
           <button type="button" class="book-ghost-action" id="copy">Copy link</button>
           <button type="button" class="book-ghost-action" id="details">Details</button>
         </div>
@@ -288,7 +293,10 @@ function refundSpacingFixture(css) {
     </article>
     <article class="book-spend-card is-open" id="normal-card">
       <div class="book-spend-card-panel"><div class="book-spend-card-panel-inner">
-        <div class="book-row-actions book-spend-card-actions">
+        <div class="book-seller-line">
+          <span class="book-seller-cap" id="normal-cap">Final total: $4.20 (within your $18.00 daily cap)</span>
+        </div>
+        <div class="book-row-actions book-spend-card-actions" id="normal-actions">
           <a class="book-ghost-action" id="normal-verify" href="#verify">Verify</a>
           <button type="button" class="book-ghost-action" id="normal-copy">Copy link</button>
           <button type="button" class="book-ghost-action" id="normal-details">Details</button>
@@ -317,30 +325,53 @@ async function measureRefundSpacing(css, width) {
           const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           return Boolean(el && (el.id === id || el.closest('#' + id)));
         };
-        const charge = box('charge');
-        const actions = ['verify', 'copy', 'details'].map(box);
-        const actionTop = Math.min(...actions.map((item) => item.top));
-        const aboveEdge = document.elementFromPoint(charge.left + 8, charge.bottom - 1);
-        const belowEdge = document.elementFromPoint(charge.left + 8, actionTop + 1);
-        const refundCard = document.getElementById('refund-card').getBoundingClientRect();
-        const normalCard = document.getElementById('normal-card').getBoundingClientRect();
+        const ids = ['charge', 'copy', 'details'];
+        const targets = ids.map((id) => ({ id, ...box(id) }));
+        const gaps = [];
+        for (let i = 0; i < targets.length; i += 1) {
+          for (let j = i + 1; j < targets.length; j += 1) {
+            const a = targets[i];
+            const b = targets[j];
+            const overlapX = a.left < b.right && a.right > b.left;
+            const overlapY = a.top < b.bottom && a.bottom > b.top;
+            if (overlapX && overlapY) gaps.push(-1);
+            else if (overlapY) gaps.push(Math.max(0, Math.max(a.left, b.left) - Math.min(a.right, b.right)));
+            else if (overlapX) gaps.push(Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)));
+            else gaps.push(Math.hypot(
+              Math.max(0, Math.max(a.left, b.left) - Math.min(a.right, b.right)),
+              Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)),
+            ));
+          }
+        }
+        const refundActions = document.getElementById('refund-actions').getBoundingClientRect();
+        const normalActions = document.getElementById('normal-actions').getBoundingClientRect();
+        const refundLabel = textRect(document.getElementById('refund-label'));
+        const normalCap = textRect(document.getElementById('normal-cap'));
+        const card = document.getElementById('refund-card');
+        const clipped = ids.some((id) => {
+          const el = document.getElementById(id);
+          return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+        });
         return {
-          labelGap: textRect(document.getElementById('charge')).top - textRect(document.getElementById('refund-label')).bottom,
-          refundInset: refundCard.bottom - textRect(document.getElementById('verify')).bottom,
-          normalInset: normalCard.bottom - textRect(document.getElementById('normal-verify')).bottom,
-          charge,
-          verify: box('verify'),
+          href: document.getElementById('charge').getAttribute('href'),
+          label: document.getElementById('charge').textContent.trim(),
+          firstAction: document.getElementById('refund-actions').firstElementChild.id,
+          detailGap: refundActions.top - refundLabel.bottom,
+          normalGap: normalActions.top - normalCap.bottom,
+          charge: box('charge'),
           copy: box('copy'),
           details: box('details'),
-          boxGap: actionTop - charge.bottom,
-          edgeHitsCharge: Boolean(aboveEdge && (aboveEdge.id === 'charge' || aboveEdge.closest('#charge'))),
-          edgeHitsAction: Boolean(belowEdge && belowEdge.closest('.book-spend-card-actions')),
+          minGap: Math.min(...gaps),
           hits: {
             charge: hit('charge'),
-            verify: hit('verify'),
             copy: hit('copy'),
             details: hit('details'),
           },
+          scrollWidth: card.scrollWidth,
+          clientWidth: card.clientWidth,
+          pageScroll: document.documentElement.scrollWidth,
+          pageClient: document.documentElement.clientWidth,
+          clipped,
         };
       })()`,
       returnByValue: true,
@@ -349,40 +380,31 @@ async function measureRefundSpacing(css, width) {
   });
 }
 
-test('refund card tap targets stay 44px and do not overlap the action row', async () => {
+test('refund original-charge action has the charge href and a 44px target', async () => {
   const css = read('src/index.css');
   for (const width of [360, 390]) {
     const measured = await measureRefundSpacing(css, width);
+    assert.equal(measured.label, 'Original charge');
+    assert.equal(measured.href, '/receipt/chit-sample-base-weekly-plan');
+    assert.equal(measured.firstAction, 'charge');
     assert.equal(measured.charge.height, 44);
-    assert.equal(measured.verify.height, 44);
     assert.equal(measured.copy.height, 44);
     assert.equal(measured.details.height, 44);
     assert.equal(measured.hits.charge, true);
-    assert.equal(measured.hits.verify, true);
     assert.equal(measured.hits.copy, true);
     assert.equal(measured.hits.details, true);
-    assert.equal(measured.boxGap, 0);
-    assert.equal(measured.edgeHitsCharge, true);
-    assert.equal(measured.edgeHitsAction, true);
-    const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
-    assert.equal(overlaps(measured.charge, measured.verify), false);
-    assert.equal(overlaps(measured.charge, measured.copy), false);
-    assert.equal(overlaps(measured.charge, measured.details), false);
+    assert.equal(measured.minGap >= 0, true);
+    assert.equal(measured.scrollWidth <= measured.clientWidth, true);
+    assert.equal(measured.pageScroll <= measured.pageClient, true);
+    assert.equal(measured.clipped, false);
   }
 });
 
-test('refund charge label sits within 12px of the charge link', async () => {
+test('refund detail line sits within 16px of the action row', async () => {
   const css = read('src/index.css');
   for (const width of [360, 390]) {
     const measured = await measureRefundSpacing(css, width);
-    assert.equal(measured.labelGap <= 12, true);
-  }
-});
-
-test('refund action text bottom inset matches a normal card', async () => {
-  const css = read('src/index.css');
-  for (const width of [360, 390]) {
-    const measured = await measureRefundSpacing(css, width);
-    assert.equal(Math.abs(measured.refundInset - measured.normalInset) <= 2, true);
+    assert.equal(measured.detailGap <= 16, true);
+    assert.equal(Math.abs(measured.detailGap - measured.normalGap) <= 2, true);
   }
 });

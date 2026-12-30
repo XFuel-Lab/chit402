@@ -303,33 +303,39 @@ export default function BookSpendFeed({
                   {refund.kind !== 'none' ? (
                     <div className="book-refund-chip">
                       <span>{refund.label}</span>
-                      {refund.kind === 'charge' && refund.refundId && onJumpToTask ? (
-                        <button
-                          type="button"
-                          className="book-ghost-action"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onJumpToTask(refund.refundId as string);
-                          }}
-                        >
-                          Open refund
-                        </button>
-                      ) : null}
-                      {refund.kind === 'refund' && refund.originalId && onJumpToTask ? (
-                        <button
-                          type="button"
-                          className="book-ghost-action"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onJumpToTask(refund.originalId as string);
-                          }}
-                        >
-                          Open original charge
-                        </button>
-                      ) : null}
                     </div>
                   ) : null}
                   <div className="book-row-actions book-spend-card-actions">
+                    {refund.kind === 'refund' && refund.originalId ? (
+                      <a
+                        className="book-ghost-action"
+                        href={verifyHref(refund.originalId as string)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (onJumpToTask) {
+                            event.preventDefault();
+                            onJumpToTask(refund.originalId as string);
+                          }
+                        }}
+                      >
+                        Original charge
+                      </a>
+                    ) : null}
+                    {refund.kind === 'charge' && refund.refundId ? (
+                      <a
+                        className="book-ghost-action"
+                        href={verifyHref(refund.refundId as string)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (onJumpToTask) {
+                            event.preventDefault();
+                            onJumpToTask(refund.refundId as string);
+                          }
+                        }}
+                      >
+                        Refund
+                      </a>
+                    ) : null}
                     {hideReceipt ? (
                       <span className="book-muted">No receipt</span>
                     ) : (!canVerify || canVerify(row.task_id)) ? (
