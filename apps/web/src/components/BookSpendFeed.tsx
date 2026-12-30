@@ -24,6 +24,7 @@ import {
   spendCardToggleLabel,
   spendCardWhatBought,
   spendCardWhen,
+  spendCardRewriteUsd,
 } from '../lib/bookSpendCards.mjs';
 import BookSellerLine from './BookSellerLine';
 
@@ -296,6 +297,7 @@ export default function BookSpendFeed({
                     caps={caps}
                     showCap
                     compact
+                    rewriteCapLine={spendCardRewriteUsd}
                     doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
                   />
                   {refund.kind !== 'none' ? (

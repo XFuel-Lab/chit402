@@ -22,6 +22,15 @@ export function formatSpendCardUsd(atomic) {
   return `${match[1]}$${match[2]}.${frac.padEnd(2, '0')}`;
 }
 
+/** Rewrite every USD token in a card line to the same two-decimal rule. */
+export function spendCardRewriteUsd(text) {
+  if (text == null) return '';
+  return String(text).replace(/\$(\d+)(?:\.(\d+))?/g, (full, whole, frac = '') => {
+    if (frac.length > 2) return full;
+    return `$${whole}.${frac.padEnd(2, '0')}`;
+  });
+}
+
 export function isSpendCardMobileWidth(width) {
   const n = Number(width);
   return Number.isFinite(n) && n > 0 && n < SPEND_CARD_DESKTOP_MIN_PX;

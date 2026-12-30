@@ -22,6 +22,7 @@ import {
   spendCardWhatBought,
   spendCardWhen,
   formatSpendCardUsd,
+  spendCardRewriteUsd,
 } from '../src/lib/bookSpendCards.mjs';
 import { formatSpendUsd, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
 
@@ -85,6 +86,17 @@ test('spend card labels truncate sources stay intact and refund amounts stay $0.
   assert.equal(formatSpendCardUsd('8600000'), '$8.60');
   assert.equal(formatSpendCardUsd('2000'), '$0.002');
   assert.equal(formatSpendCardUsd('0'), '$0.00');
+  assert.equal(formatSpendCardUsd('1000000'), '$1.00');
+  assert.equal(formatSpendCardUsd(null), '$0.00');
+  assert.equal(spendCardRewriteUsd('Final total: $4.2 (within your $18.00 cap)'), 'Final total: $4.20 (within your $18.00 cap)');
+  assert.equal(spendCardRewriteUsd('Final total: $1.8 (within your $18.00 cap)'), 'Final total: $1.80 (within your $18.00 cap)');
+  assert.equal(spendCardRewriteUsd('Final total: $12.5 (within your $40.00 cap)'), 'Final total: $12.50 (within your $40.00 cap)');
+  assert.equal(spendCardRewriteUsd('Final total: $0.002 (within your $80.00 cap)'), 'Final total: $0.002 (within your $80.00 cap)');
+  assert.equal(spendCardRewriteUsd('Final total: $0.00 (within your $80.00 cap)'), 'Final total: $0.00 (within your $80.00 cap)');
+  assert.equal(spendCardRewriteUsd(''), '');
+  assert.equal(spendCardRewriteUsd(null), '');
+  assert.equal(spendCardRewriteUsd('$4.20 and $0.002'), '$4.20 and $0.002');
+  assert.equal(formatSpendCardUsd('abc'), '$0.00');
   assert.equal(spendCardAmountText(refund, false, formatSpendCardUsd), '$0.00');
   assert.equal(spendCardAmountText(live, false, formatSpendCardUsd), '$0.002');
   assert.equal(spendCardAmountText({ payment: { amount: '4200000' } }, false, formatSpendCardUsd), '$4.20');
@@ -122,6 +134,8 @@ test('desktop spend table markup stays the snapshot', () => {
   assert.equal(feed.includes('Open original charge'), true);
   assert.equal(feed.includes('book-spend-card-full-what'), false);
   assert.equal(feed.includes('formatSpendCardUsd'), true);
+  assert.equal(feed.includes('spendCardRewriteUsd'), true);
+  assert.equal(feed.includes('rewriteCapLine={spendCardRewriteUsd}'), true);
   assert.equal(feed.includes('is-hidden'), true);
   assert.equal(feed.includes('Copy link') || feed.includes('compactCopyLabel(false)'), true);
   assert.equal(feed.includes(EM), false);
@@ -150,7 +164,13 @@ test('desktop spend table CSS stays the snapshot and mobile cards start below 64
   assert.equal(mobile.includes('text-overflow: ellipsis'), true);
   assert.equal(mobile.includes('.book-spend-card-amount.is-hidden'), true);
   assert.equal(mobile.includes('text-align: right'), true);
+  assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-what'), true);
+  assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-amount'), true);
   assert.equal(css.includes('.book-table thead { display: none; }'), true);
   assert.equal(css.includes('.site-nav { display: none !important; }'), true);
-  assert.equal(css.includes('.site-nav.is-open { display: flex !important; }'), true);
+  assert.equal(css.includes('.site-nav.is-open {'), true);
+  assert.equal(css.includes('display: flex !important;'), true);
+  assert.equal(css.includes('min-width: 44px'), true);
+  assert.equal(css.includes('.site-nav-layer'), true);
+  assert.equal(css.includes('@media (prefers-reduced-motion: reduce)'), true);
 });

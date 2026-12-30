@@ -654,9 +654,47 @@ select.input {
   .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
   .page { padding: 2rem 0; }
   .container { padding: 0 1rem; }
-  .header-burger { display: flex !important; }
+  .header-burger {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 !important;
+  }
   .site-nav { display: none !important; }
-  .site-nav.is-open { display: flex !important; }
+  .site-nav.is-open {
+    display: flex !important;
+    align-items: stretch !important;
+  }
+  .site-nav.is-open a {
+    min-height: 44px;
+    min-width: 44px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+  .site-nav-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    animation: site-nav-fade 0.18s ease;
+  }
+  .site-nav-backdrop {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: rgba(10, 10, 15, 0.96);
+    backdrop-filter: blur(16px);
+    cursor: pointer;
+  }
+  .site-nav-layer .site-nav.is-open {
+    z-index: 201;
+    animation: site-nav-slide 0.18s ease;
+  }
   .book-budget-strip { grid-template-columns: 1fr; }
   .book-kpi-strip { grid-template-columns: repeat(2, 1fr); }
   .book-session-row { flex-direction: column; }
@@ -687,6 +725,21 @@ select.input {
   h1 { font-size: 1.5rem; }
   .btn { padding: 0.6rem 1.2rem; font-size: 0.9rem; }
   .book-kpi-strip { grid-template-columns: 1fr; }
+}
+
+@keyframes site-nav-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes site-nav-slide {
+  from { transform: translateY(-8px); opacity: 0.96; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .site-nav-layer,
+  .site-nav-layer .site-nav.is-open {
+    animation: none;
+  }
 }
 
 /* Weekly book: white receipt stub on a black frame. */
@@ -1421,6 +1474,13 @@ select.input {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .book-spend-card.is-open .book-spend-card-amount {
+    max-width: 58%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: unset;
+    overflow-wrap: anywhere;
+  }
   .book-spend-card-amount.is-hidden {
     font-family: var(--font-sans);
     font-weight: 600;
@@ -1436,13 +1496,20 @@ select.input {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .book-spend-card.is-open .book-spend-card-what {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: unset;
+    overflow-wrap: anywhere;
+  }
   .book-spend-card-line3 {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.35rem;
     min-width: 0;
     min-height: 22px;
-    overflow: hidden;
+    overflow: visible;
   }
   .book-spend-card-line3 .badge {
     flex-shrink: 0;
@@ -1450,11 +1517,10 @@ select.input {
     font-size: 0.7rem;
   }
   .book-spend-card-when {
-    min-width: 0;
-    color: var(--text-muted);
+    flex: 0 0 auto;
+    color: var(--text-secondary);
     font-size: 0.75rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow: visible;
     white-space: nowrap;
   }
   .book-spend-card-line3 .book-rail-chip {
@@ -1514,8 +1580,11 @@ select.input {
   }
   .book-spend-card .book-seller-line {
     display: grid;
-    gap: 0.12rem;
-    margin: 0.4rem 0 0;
+    gap: 0.08rem;
+    margin: 0.28rem 0 0;
+  }
+  .book-spend-card .book-seller-k {
+    color: var(--text-secondary);
   }
   .book-spend-card .book-seller-main {
     display: grid;
@@ -1548,10 +1617,14 @@ select.input {
   }
   .book-spend-card .book-refund-chip {
     display: grid;
-    gap: 0.08rem;
-    margin-top: 0.28rem;
+    gap: 0.04rem;
+    margin-top: 0.16rem;
     font-size: 0.76rem;
     line-height: 1.3;
+  }
+  .book-spend-card.is-refund .book-refund-chip .book-ghost-action {
+    min-height: 44px;
+    margin-top: -0.15rem;
   }
   .book-spend-card-actions {
     display: flex;
@@ -1559,8 +1632,8 @@ select.input {
     justify-content: flex-start;
     flex-wrap: wrap;
     gap: 0.1rem 0.15rem;
-    margin-top: 0.2rem;
-    padding-top: 0.05rem;
+    margin-top: 0.04rem;
+    padding-top: 0;
   }
   .book-spend-card-actions .book-muted {
     display: inline-flex;
