@@ -6,7 +6,7 @@ const CHIT_LLMS = `# ${HOME_TITLE}
 
 > Who paid which call. Export, policy, evidence. The book shows what every agent spent.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url.
-> Cost-plus, quoted, receipted — pay x402 USDC on Base or Solana.
+> Cost-plus, quoted, receipted, pay x402 USDC on Base or Solana.
 > The wire is api.chit402.com/v1.
 
 ## Already pay OpenRouter? Keep your route
@@ -34,12 +34,12 @@ Guide: https://github.com/XFuel-Lab/chit402/blob/main/docs/product/openrouter-br
 - /trust    : Issuer trust: current ES256 key, issuer history, and chit402-verify. https://www.chit402.com/trust
 - /docs/receipt-check : Recompute public receipt hashes and check the signed issuer key history. https://www.chit402.com/docs/receipt-check
 - /docs/verify : Exit codes for chit402-verify 0.4 and one anchor per verdict reason. https://www.chit402.com/docs/verify
-- /         : Treasury desk — who paid which call. Export, policy, evidence. https://chit402.com/book
+- /         : Treasury desk, who paid which call. Export, policy, evidence. https://chit402.com/book
 - /docs/chit-in-15-lines : Chat /v1 install wire at api.chit402.com/v1 (paid x402 only).
 - /docs/1f916-link : Draft v0, feedback welcome. Link a 1F916 Agent Record entry (chit_receipt_id, optional chit_verify_url) to a Chit receipt (unsigned agent_record_entry.fingerprint, registry 1f916). Money-moving entries require the receipt id; without it the claim is unverified payment claim. Chit issues the receipt from the facilitator settlement (tx hash, network, payer on PAYMENT-RESPONSE). Specimen 1 and Specimen 2 are stamped: listing 55 payout 0x909d738d79ff4c9885cd9ed0755636565ee3ddf0406ef6f454e7fbf797990ce9 is https://api.chit402.com/receipt/foreign-x402-muq262x0-1467b076fc62 and listing 45 payout 0x233acdcf3d78436d63a0dba00092fb9a8fe806a3ecd1b415a4d364144baffebd is https://api.chit402.com/receipt/foreign-x402-muq264r9-69896464bb19. Both public receipts are unsigned shells; chit402-verify exits 2 COULD_NOT_CHECK on them. https://www.chit402.com/docs/1f916-link
 - /docs/eliza : Eliza plugin stub (coming: @xfuel/plugin-elizaos).
 - /audit    : Public Base and Solana USDC spend audit. Paste a wallet, no signup. Totals are withheld when the scan is incomplete. https://www.chit402.com/audit
-- /v1       : Not the API — points you to api.chit402.com/v1.
+- /v1       : Not the API, points you to api.chit402.com/v1.
 
 ## Proof objects
 
@@ -89,9 +89,9 @@ POST /v1/chat/completions is bait. Wire: api.chit402.com (same paths as below).
 
 ## Foreign ingest (possession-gated)
 
-Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the possession book.
+Spent elsewhere, stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the book.
 
-- POST /v1/agents/:agent_id/book/ingest : foreign ingest. Requires register session (401 without possession). After possession, the submitter pays a $0.002 stamp (2000 atomic USDC) via x402 on Base or Solana — HTTP 402 unless a pilot waiver key applies. The stamp does not debit prepaid budget. USDC verify and cemented Nano sends fail closed. evidence foreign_ingest. Returns verify_url. Naked tx rejected. x402 v2 PAYMENT-RESPONSE (transaction, network eip155:8453, payer, or the base64 header) is accepted and stored as base:0x….
+- POST /v1/agents/:agent_id/book/ingest : foreign ingest. Requires register session (401 without possession). After possession, the submitter pays a $0.002 stamp (2000 atomic USDC) via x402 on Base or Solana, HTTP 402 unless a pilot waiver key applies. The stamp does not debit prepaid budget. USDC verify and cemented Nano sends fail closed. evidence foreign_ingest. Returns verify_url. Naked tx rejected. x402 v2 PAYMENT-RESPONSE (transaction, network eip155:8453, payer, or the base64 header) is accepted and stored as base:0x….
 - /docs/cloudflare-x402 : Receipts for Cloudflare Monetization Gateway (x402 v2, Coinbase facilitator, USDC on Base, US-only closed beta). Buyer posts PAYMENT-RESPONSE. Evidence foreign_ingest. https://www.chit402.com/docs/cloudflare-x402
 - MCP: ingest_foreign_x402 (= same path). OpenAPI on api.chit402.com/openapi.json (Book · Discovery). Docs: docs/doors/foreign-paybox-ingest.md
 
@@ -132,12 +132,12 @@ Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a ceme
 - POST /a2a-message       : A2A agent card address. Same body as chat completions. Unauth POST {} → 402.
 - POST /task-request      : task with status check (not the public door).
 - GET  /v1/sessions/:delegation_hash : session status (active / expired / revoked).
-- POST /v1/sessions/:delegation_hash/challenge : interactive prove-key nonce (TTL 2–5 min). Publishes SessionAct types.
-- POST /v1/sessions/:delegation_hash/act : SessionAct (handoff | read_private | redeem). Types are stable (delegationHash, nonce, action, resource, deadline, targetAgent, payloadHash — Chit402 / Base 8453). Body is { action, resource, signature, challenge_id } or 1-shot { action, resource, signature, nonce, deadline, target_agent?, payload_hash? }. Child handoff JWS embeds SessionAct + kind/action; settlement is inherited from parent_receipt_id.
+- POST /v1/sessions/:delegation_hash/challenge : interactive prove-key nonce (TTL 2-5 min). Publishes SessionAct types.
+- POST /v1/sessions/:delegation_hash/act : SessionAct (handoff | read_private | redeem). Types are stable (delegationHash, nonce, action, resource, deadline, targetAgent, payloadHash, Chit402 / Base 8453). Body is { action, resource, signature, challenge_id } or 1-shot { action, resource, signature, nonce, deadline, target_agent?, payload_hash? }. Child handoff JWS embeds SessionAct + kind/action; settlement is inherited from parent_receipt_id.
 
 ## SDK
 
-- npm install xfuel-sdk — client.chatCompletions() with x402 for unauthenticated calls.
+- npm install xfuel-sdk, client.chatCompletions() with x402 for unauthenticated calls.
 - createMockPayer() is for a local mock facilitator only. This host rejects it.
 
 ## Docs
@@ -157,7 +157,7 @@ const XFUEL_LLMS = `# XFuel Protocol
 > and amount. No account. No API key. A wallet that can pay the 402 is
 > enough. Register is only to hold the book after a collected receipt.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount,
-> verify_url. Cost-plus, quoted, receipted — pay x402 USDC on Base (CDP) or
+> verify_url. Cost-plus, quoted, receipted, pay x402 USDC on Base (CDP) or
 > Solana (PayAI). POST /a2a-message is the same paid door (A2A card URL).
 > Partner API keys may skip payment when configured. GET|POST
 > /v1/agents/:agent_id/book is possession-gated (last-N spend + budget Y /
@@ -167,10 +167,10 @@ const XFUEL_LLMS = `# XFuel Protocol
 
 ## Money pages (xfuel.app)
 
-- /agent-shop : Live catalog — Theta, Akash, xfuel/auto, and openrouter/* (bring-your-own-key). GET /v1/models shows what's live.
+- /agent-shop : Live catalog, Theta, Akash, xfuel/auto, and openrouter/* (bring-your-own-key). GET /v1/models shows what's live.
 - /book       : Possession-gated last-N collected spend. This agent spent Y on this job.
 - /book-bot   : Paste-into-bot prompt. Your SEO bot spent it. You hold the book.
-- /v1         : Not the API — points you to api.chit402.com/v1.
+- /v1         : Not the API, points you to api.chit402.com/v1.
 - /pricing    : USDC on Base and Solana. Cost-plus, quoted, receipted.
 
 ## Start here (chat completions / responses)
@@ -194,7 +194,7 @@ Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completion
 - Point any compatible chat client's baseURL at this host + /v1. Receipt in x-xfuel-*
   headers and the "xfuel" body field (ES256 issuer signature; it does not prove USDC moved).
 - A collected call returns the book session in the x-xfuel-book-session response header, not in the receipt body. The header is not CORS-exposed. Browsers get a session via register or rotate.
-- proof_outcome may be pending on the chat body — poll GET /task-status.
+- proof_outcome may be pending on the chat body, poll GET /task-status.
 
 ## Paid door (USDC / x402)
 
@@ -230,7 +230,7 @@ Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completion
 
 ## SDK
 
-- npm install xfuel-sdk — client.chatCompletions() with x402 for unauthenticated calls.
+- npm install xfuel-sdk, client.chatCompletions() with x402 for unauthenticated calls.
 - createMockPayer() is for a local mock facilitator only. This host rejects it.
 
 ## Docs

@@ -149,6 +149,11 @@ test('buildOpenApiSpec: x402scan document lists chat first with x-payment-info',
   assert.match(spec.info['x-guidance'], /\/v1\/chat\/completions/);
   assert.match(spec.info['x-guidance'], /fail-closed/);
   assert.ok(!/public door is POST \/task-request/i.test(spec.info['x-guidance']));
+  assert.equal(
+    spec.info['x-guidance'].includes('Public verification uses issuer_signature and the public keys.'),
+    true,
+  );
+  assert.equal(/co_signature lets anyone verify/i.test(spec.info['x-guidance']), false);
   assert.deepEqual(spec.servers, [{ url: 'https://api.xfuel.app' }]);
 
   const pathKeys = Object.keys(spec.paths);

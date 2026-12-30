@@ -312,7 +312,7 @@ const AGENTS_BOOK_OUTPUT_SCHEMA = {
               'Possession/settlement evidence. RECORDED_BY_SETTLE = recorder accepted at settle, not yet closed; a finished call is collected. '
               + 'ARRIVAL_UNVERIFIED = explicit omission when ingress_receipt missing at cutoff; '
               + 'inflow_claimed = signed bucket/allocation without payment.ref; '
-              + 'UNVERIFIED when payer/payment.ref/amount cannot be proven — never treated as zero payment.',
+              + 'UNVERIFIED when payer/payment.ref/amount cannot be proven, never treated as zero payment.',
           },
           payment: {
             type: 'object',
@@ -415,7 +415,7 @@ const AGENTS_BOOK_OUTPUT_SCHEMA = {
           },
           inflow_corrections: {
             type: 'array',
-            description: 'Append-only corrections to inflow_claim — never scrape-later.',
+            description: 'Append-only corrections to inflow_claim, never scrape-later.',
           },
           fulfillment: {
             type: 'object',
@@ -617,16 +617,16 @@ const AGENTS_BOOK_INGEST_OUTPUT_SCHEMA = {
         resource: { type: 'string', description: 'Original foreign 402 resource URL.' },
       },
     },
-    verify_url: { type: 'string', description: 'Public GET /receipt/:task_id — same chrome as native stamps.' },
+    verify_url: { type: 'string', description: 'Public GET /receipt/:task_id, same chrome as native stamps.' },
     foreign_x402: { type: 'boolean', description: 'Always true for ingest.' },
     source: { type: 'string', enum: ['foreign_ingest'], description: 'Chit recorded spend executed elsewhere.' },
-    evidence: { type: 'string', enum: ['foreign_ingest'], description: 'Book/export evidence — not a native completion hop.' },
+    evidence: { type: 'string', enum: ['foreign_ingest'], description: 'Book/export evidence, not a native completion hop.' },
     fulfillment: FULFILLMENT_OPENAPI_SCHEMA,
     recorded_at: { type: 'string' },
     signature: {
       type: 'object',
       nullable: true,
-      description: 'HMAC means "Chit recorded this" — not merchant attestation.',
+      description: 'HMAC means "Chit recorded this", not merchant attestation.',
       properties: {
         alg: { type: 'string' },
         scope: { type: 'string', enum: ['recorded'] },
@@ -780,7 +780,7 @@ const AGENTS_BOOK_OP = {
     + 'and docs https://www.chit402.com/docs/private-spend. '
     + 'Wrong proof or an unknown agent_id returns 403 with no JSON body. '
     + 'Not a public index. Only collected rows appear. '
-    + 'This route is not the paid door — that stays POST /v1/chat/completions.',
+    + 'This route is not the paid door, that stays POST /v1/chat/completions.',
   tags: ['Agents'],
   parameters: [
     {
@@ -920,7 +920,7 @@ export function buildX402Manifest(baseUrl = '') {
       extra: { name, version, challengeRequired: true },
       description:
         '$0.002 per signed receipt. House-routed inference is quoted at provider cost + 1% when that is '
-        + 'higher. Fetch a live 402 first — see `pricing` on this manifest and POST /task-quote for an exact figure.',
+        + 'higher. Fetch a live 402 first, see `pricing` on this manifest and POST /task-quote for an exact figure.',
     },
   ];
 
@@ -1317,7 +1317,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         + 'GET|POST /v1/agents/{agent_id}/book is a possession-gated last-N collected '
         + 'spend pack with budget Y / remaining for that agent_id. It is not a public index. '
         + 'Private Spend is default for registered sessions (X-XFuel-Session header). '
-        + 'Receipts carry dual signatures. The co_signature lets anyone verify a receipt from the public keys. '
+        + 'Receipts carry dual signatures. Public verification uses issuer_signature and the public keys. The co_signature is an HMAC checked with a shared secret. '
         + 'Issuer trust (pin JWKS + kid OOB): https://www.chit402.com/trust '
         + 'POST /task-request is a lower-level M2M alternative that returns task_id for '
         + 'polling. Do not treat it as the public door.',
@@ -1464,9 +1464,9 @@ export function buildOpenApiSpec(baseUrl = '') {
           operationId: 'ingestForeignX402',
           summary: 'Spent elsewhere → stamp here',
           description:
-            'Spent elsewhere → stamp here. Record PayBox, MoonPay, or other x402 shop spend, or a cemented Nano (XNO) send, on the possession book. '
+            'Spent elsewhere, stamp here. Record PayBox, MoonPay, or other x402 shop spend, or a cemented Nano (XNO) send, on the book. '
             + 'Possession-gated (401 without session). After possession the submitter pays a $0.002 stamp '
-            + '(STAMP_FEE_UNITS 2000, USDC 6 decimals) via x402 on Base or Solana — HTTP 402 unless a pilot waiver key applies. '
+            + '(STAMP_FEE_UNITS 2000, USDC 6 decimals) via x402 on Base or Solana, HTTP 402 unless a pilot waiver key applies. '
             + 'The stamp does not debit prepaid budget. Accepts full x402 envelopes '
             + '(payment_required + payment_response), a minimal foreign_invoice '
             + '(amount, payer, payTo, tx/payment_ref, resource or hub), or nano '
@@ -1474,7 +1474,7 @@ export function buildOpenApiSpec(baseUrl = '') {
             + 'x402 v2 PAYMENT-RESPONSE ({ success, transaction, network, payer }, or the base64 header) '
             + 'is accepted: transaction maps to tx, and eip155:8453 is stored as base. '
             + 'On-chain USDC or cemented Nano verify required (fail closed). Returns verify_url like native completions. '
-            + 'source/evidence foreign_ingest — Chit did not execute the hop. Demo keys never write.',
+            + 'source/evidence foreign_ingest, Chit did not execute the hop. Demo keys never write.',
           tags: ['Book', 'Discovery'],
           parameters: [
             {
@@ -1545,7 +1545,7 @@ export function buildOpenApiSpec(baseUrl = '') {
             'Caps are limits set with the book session, enforced on spends made under that session, not signed, and changeable by the session holder. '
             + 'They sit beside the book, not in the router. Set daily_cap, hourly_cap (clock hour UTC), '
             + 'model_allowlist, kill_switch, require_payment_ref, tier2_above (USDC atomic), '
-            + 'approval_ttl (seconds — high-blast SessionAct re-challenge window), or risk_tiers '
+            + 'approval_ttl (seconds, high-blast SessionAct re-challenge window), or risk_tiers '
             + '({ high: string[], low: string[] }). Demo keys cannot write policy rows.',
           tags: ['Agents'],
           parameters: [{ name: 'agent_id', in: 'path', required: true, schema: { type: 'integer' } }],
@@ -1755,7 +1755,7 @@ export function buildOpenApiSpec(baseUrl = '') {
           summary: 'Read a slice by assignment token',
           description:
             'Read entries from a slice using an assignment token. Token IS the access credential. '
-            + 'Does not require possession — the token was issued by the possession holder.',
+            + 'Does not require possession, the token was issued by the possession holder.',
           tags: ['Agents'],
           parameters: [{ name: 'token', in: 'query', required: true, schema: { type: 'string' } }],
           responses: {
@@ -1819,8 +1819,8 @@ export function buildOpenApiSpec(baseUrl = '') {
             'Possession-gated ledger escrow beside the book. Hold signal = collected x402 receipt '
             + 'already on the book (not an on-chain escrow contract in v1). '
             + 'Actions: open (record intent + required output hash and/or proof tier), '
-            + 'release (principal satisfied — verifies settlement metadata, not closed-weight model), '
-            + 'clawback (ties into dispute claim_types — stand vs refund instruction), '
+            + 'release (principal satisfied, verifies settlement metadata, not closed-weight model), '
+            + 'clawback (ties into dispute claim_types, stand vs refund instruction), '
             + 'status. Demo keys rejected.',
           tags: ['Agents'],
           parameters: [{ name: 'agent_id', in: 'path', required: true, schema: { type: 'integer' } }],
@@ -1835,7 +1835,7 @@ export function buildOpenApiSpec(baseUrl = '') {
                     action: { type: 'string', enum: ['open', 'release', 'clawback', 'status'] },
                     task_id: { type: 'string', description: 'Required for open; optional lookup for status/release/clawback' },
                     escrow_id: { type: 'string' },
-                    amount: { type: 'string', description: 'USDC atomic units — optional validation against ledger' },
+                    amount: { type: 'string', description: 'USDC atomic units, optional validation against ledger' },
                     expires_at: { type: 'string', format: 'date-time' },
                     required: {
                       type: 'object',
@@ -1868,7 +1868,7 @@ export function buildOpenApiSpec(baseUrl = '') {
           summary: 'List A2A escrow jobs',
           description:
             'List agent-to-agent escrow jobs for the principal (possession holder). '
-            + 'Thin v1 on ledger escrow + machine dispute — not on-chain hold.',
+            + 'Thin v1 on ledger escrow + machine dispute, not on-chain hold.',
           tags: ['Agents'],
           parameters: [{ name: 'agent_id', in: 'path', required: true, schema: { type: 'integer' } }],
           responses: {
@@ -1936,7 +1936,7 @@ export function buildOpenApiSpec(baseUrl = '') {
           summary: 'Get treasury webhook config (redacted)',
           description:
             'Possession-gated read of the per-agent book webhook. Returns url_host, enabled, events, '
-            + 'and delivery stats — never the full URL or secret after create. '
+            + 'and delivery stats, never the full URL or secret after create. '
             + 'Register once; rows push automatically (not request-per-row).',
           tags: ['Agents'],
           parameters: [{ name: 'agent_id', in: 'path', required: true, schema: { type: 'integer' } }],
@@ -2018,7 +2018,7 @@ export function buildOpenApiSpec(baseUrl = '') {
         delete: {
           operationId: 'deleteBookWebhook',
           summary: 'Clear treasury webhook',
-          description: 'Possession-gated DELETE — stops push delivery for this agent_id.',
+          description: 'Possession-gated DELETE, stops push delivery for this agent_id.',
           tags: ['Agents'],
           parameters: [{ name: 'agent_id', in: 'path', required: true, schema: { type: 'integer' } }],
           responses: {
@@ -2033,7 +2033,7 @@ export function buildOpenApiSpec(baseUrl = '') {
           operationId: 'rotateBookSession',
           summary: 'Rotate session',
           description:
-            'Rotate the possession session. Old session becomes invalid. Book (entries) stays — '
+            'Rotate the possession session. Old session becomes invalid. Book (entries) stays, '
             + 'tied to agent_id, not session. payer_wallet ↔ payment.ref bindings on ledger rows '
             + 'and public /receipt/:taskId survive rotate without dashboard trust.',
           tags: ['Agents'],
@@ -2056,7 +2056,7 @@ export function buildOpenApiSpec(baseUrl = '') {
             + 'Published fields only: endpoint host, amount, outcome, latency, date, verify link. '
             + 'Text is untrusted_text and must be rendered as plain text. '
             + 'House, self, and foreign rows are labeled. A foreign row carries '
-            + '"recorded by XFuel, not attested by the merchant" and no transaction details beyond the amount. '
+            + '"recorded by Chit402, not attested by the merchant" and no transaction details beyond the amount. '
             + 'Taken-down posts are tombstones. Ops-hidden posts are omitted. '
             + 'This is not the paid door.',
           tags: ['Board'],
@@ -2110,7 +2110,7 @@ export function buildOpenApiSpec(baseUrl = '') {
             + 'The stamp does not debit prepaid budget. Pass receipt_ref when that payment is already on the poster\'s book '
             + '(spend-backed; 403 otherwise). Omit receipt_ref only when the book has no unused collected or foreign receipt; '
             + 'the stamp payment then backs the post (stamp-backed). One receipt backs one post or one confirm. '
-            + 'outcome is success, error, double_charge, or price_jump — a warning is an outcome, not a type. '
+            + 'outcome is success, error, double_charge, or price_jump, a warning is an outcome, not a type. '
             + 'endpoint is an https URL; only the host is published. '
             + 'Text that looks like a secret (sk-, Bearer token, PEM block, 64-hex key) is rejected and not stored. '
             + 'Jobs and offers are later phases. Not the x402scan paid door.',
@@ -2304,7 +2304,7 @@ export function buildOpenApiSpec(baseUrl = '') {
             + 'A receipt that already backs a post or a confirm cannot back another. '
             + 'confirm_count is how many agents paid this too and does not include house. '
             + 'A house confirm is labeled house. Foreign confirms publish amount and the '
-            + 'recorded-by-XFuel notice only.',
+            + 'recorded-by-Chit402 notice only.',
           tags: ['Board'],
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: {
@@ -2708,7 +2708,7 @@ export function buildOpenApiSpec(baseUrl = '') {
           summary: 'Tier-2 in-proof payment binding specimen (settlement metadata)',
           description:
             'Public chit402.tier2_in_proof_binding.v1 specimen describing Tier-2 SP1 payment-binding '
-            + 'and settlement metadata — not zkML or Tier-3 verified inference. '
+            + 'and settlement metadata, not zkML or Tier-3 verified inference. '
             + 'Design reference only: the Tier-2 settlement proof add-on is not currently offered. '
             + 'See docs/product/tier2-in-proof-binding-smoke.md.',
           tags: ['Specimens'],
@@ -2721,7 +2721,7 @@ export function buildOpenApiSpec(baseUrl = '') {
       '/public/specimens/fulfillment-foreign-research.json': {
         get: {
           operationId: 'getFulfillmentForeignResearchSpecimen',
-          summary: 'Fulfillment receipt v1 — foreign research job specimen',
+          summary: 'Fulfillment receipt v1, foreign research job specimen',
           description:
             'Public chit402.fulfillment_receipt_specimen.v1 with a non-completions paid job '
             + '(foreign_ingest, job_kind research, output_commitment). '

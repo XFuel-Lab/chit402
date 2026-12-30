@@ -360,7 +360,8 @@ test('buildAgentCard is A2A v1.0', () => {
   assert.ok(card.skills.some((s) => s.id === 'agent-book'));
   assert.ok(card.skills.some((s) => s.id === 'foreign-ingest'));
   const ingestSkill = card.skills.find((s) => s.id === 'foreign-ingest');
-  assert.match(ingestSkill.description, /spent elsewhere → stamp here/i);
+  assert.match(ingestSkill.description, /spent elsewhere, stamp here/i);
+  assert.doesNotMatch(ingestSkill.description, /possession book/i);
   assert.ok(ingestSkill.tags.includes('possession'));
   assert.doesNotMatch(JSON.stringify(card), /free path/i);
 });

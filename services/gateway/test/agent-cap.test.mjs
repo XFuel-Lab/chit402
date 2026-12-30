@@ -87,7 +87,7 @@ const { installEchoChainReader, clearChainReaderForTests } = await import('../sr
 installEchoChainReader();
 
 const { createApp } = await import('../src/server.js');
-const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana (multi-chain). No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const { resetHubCatalogCache } = await import('../src/hub-catalog.js');
 const { setChatInferenceForTests } = await import('../src/openai-gateway.js');
 const { AgentRegistry } = await import('../src/agent-registry.js');

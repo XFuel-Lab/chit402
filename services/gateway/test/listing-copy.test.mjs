@@ -39,10 +39,12 @@ const {
   listingChatSummary,
   listingResponsesDescription,
   listingResponsesSummary,
+  listingFundsLine,
   listingSharedDefault,
   listingTaskSummary,
   listingVariantA,
   listingVariantB,
+  allEnabledRailsMainnet,
 } = await import('../src/listing-copy.js');
 const {
   buildPaymentChallenge,
@@ -60,9 +62,9 @@ const SOL_PAY_TO = 'SolanaATAaddress123456789012345678901234';
 const BASE_ASSET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const SOL_ASSET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
-const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana (multi-chain). No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const LISTING_VARIANT_B = 'OpenAI-compatible chat completions. Pay $0.002 per call in USDC on Base or Solana and get the answer plus a signed receipt with a public verify_url: who paid, to whom, how much and when. Chit402 does not rate the API or the agent.';
-const SHARED_DEFAULT = 'Multi-chain: pay per call in USDC on Base or Solana and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
+const SHARED_DEFAULT = 'Pay per call in USDC on Base or Solana and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
 const REGISTER_DEFAULT = 'Pay per call in USDC on Base and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
 const RESPONSES_BLURB = 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base or Solana.';
 const CHAT_SUMMARY = 'OpenAI-compatible chat completions. Multi-chain USDC on Base or Solana.';
@@ -72,7 +74,7 @@ const TASK_SUMMARY = 'Task route with a signed receipt and status check. Multi-c
 const A2A_BLURB = A2A_RESOURCE_DESCRIPTION;
 const TASK_BLURB = TASK_REQUEST_RESOURCE_DESCRIPTION;
 const BASE_ACCEPT_DESC = '$0.002 per signed receipt. House-routed inference is quoted at provider cost + 1% when that is '
-  + 'higher. Fetch a live 402 first — see `pricing` on this manifest and POST /task-quote for an exact figure.';
+  + 'higher. Fetch a live 402 first, see `pricing` on this manifest and POST /task-quote for an exact figure.';
 const SOL_ACCEPT_DESC = 'Solana USDC payment via PayAI facilitator. Fetch a live 402 first. Same pricing as Base.';
 
 function offerJcs(body) {
@@ -174,13 +176,18 @@ test('locked listing strings have the approved length and no em dash', () => {
   assert.equal(LISTING_VARIANT_B.includes('billion'), false);
   assert.equal(LISTING_VARIANT_A.includes("agent's cap"), false);
   assert.equal(LISTING_VARIANT_B.includes("agent's cap"), false);
-  assert.match(LISTING_VARIANT_A, /USDC on Base or Solana \(multi-chain\)/);
+  assert.match(LISTING_VARIANT_A, /USDC on Base or Solana/);
   assert.match(LISTING_VARIANT_B, /USDC on Base or Solana/);
-  assert.equal(SHARED_DEFAULT.startsWith('Multi-chain: pay per call in USDC on Base or Solana'), true);
+  assert.equal(SHARED_DEFAULT.startsWith('Pay per call in USDC on Base or Solana'), true);
+  assert.equal(LISTING_VARIANT_A.includes('multi-chain'), false);
+  assert.equal(SHARED_DEFAULT.includes('Multi-chain'), false);
   const src = readFileSync(new URL('../src/listing-copy.js', import.meta.url), 'utf8');
   assert.equal(src.includes('\u2014'), false);
   assert.equal(src.includes('\u2013'), false);
   assert.equal(src.includes('billion'), false);
+  assert.equal(isChatCompletionsResource(null), false);
+  assert.equal(isChatCompletionsResource(undefined), false);
+  assert.equal(isChatCompletionsResource(''), false);
   assert.equal(isChatCompletionsResource('https://api.chit402.com/v1/chat/completions'), true);
   assert.equal(isChatCompletionsResource('https://api.chit402.com/v1/chat/completions?x=1'), true);
   assert.equal(isChatCompletionsResource('/v1/chat/completions'), true);
@@ -245,6 +252,16 @@ test('manifest and OpenAPI use Variant A and B only on the named fields', () => 
   assert.match(spec.info['x-guidance'], /fail-closed/);
   assert.equal(spec.info['x-guidance'].includes('possession book'), false);
   assert.equal(EM.test(spec.info['x-guidance']), false);
+  assert.equal(
+    spec.info['x-guidance'].includes('Public verification uses issuer_signature and the public keys.'),
+    true,
+  );
+  assert.equal(
+    spec.info['x-guidance'].includes('The co_signature is an HMAC checked with a shared secret.'),
+    true,
+  );
+  assert.equal(/co_signature lets anyone verify/i.test(spec.info['x-guidance']), false);
+  assert.equal(/co_signature.{0,80}public keys/i.test(spec.info['x-guidance']), false);
   assert.notEqual(spec.info['x-guidance'], LISTING_VARIANT_A);
   assert.equal(spec.paths['/v1/chat/completions'].post.description, LISTING_VARIANT_B);
   assert.equal(spec.paths['/v1/responses'].post.description, RESPONSES_BLURB);
@@ -415,11 +432,11 @@ test('chain phrase lists only enabled networks for 1, 2 and 3 rails', () => {
   );
   assert.equal(
     listingSharedDefault(['base-sepolia', 'solana-devnet']),
-    'Multi-chain: pay per call in USDC on Base Sepolia or Solana Devnet and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Test network: no real funds.',
+    'Pay per call in USDC on Base Sepolia or Solana Devnet and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Test network: no real funds.',
   );
   assert.equal(
     listingSharedDefault(['base', 'solana-devnet']),
-    'Multi-chain: pay per call in USDC on Base or Solana Devnet and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Test network: no real funds.',
+    'Pay per call in USDC on Base or Solana Devnet and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Base is mainnet USDC. Solana Devnet is a test network.',
   );
   assert.equal(listingResponsesDescription(['base', 'solana']), RESPONSES_BLURB);
   assert.equal(listingChatSummary(['base']), 'OpenAI-compatible chat completions. USDC on Base.');
@@ -491,4 +508,174 @@ test('chat handshake names a non-Base primary from config', () => {
     'OpenAI-compatible chat completions. Pay $0.002 per call in USDC on Base Sepolia and get the answer plus a signed receipt with a public verify_url: who paid, to whom, how much and when. Chit402 does not rate the API or the agent.',
   );
   assert.equal(got.network, 'eip155:84532');
+});
+
+test('public verification copy names issuer_signature and never claims co_signature is public', () => {
+  const spec = buildOpenApiSpec('https://api.chit402.com');
+  const guidance = spec.info['x-guidance'];
+  assert.equal(guidance.includes('issuer_signature'), true);
+  assert.equal(
+    guidance.includes('Public verification uses issuer_signature and the public keys.'),
+    true,
+  );
+  assert.equal(
+    guidance.includes('The co_signature is an HMAC checked with a shared secret.'),
+    true,
+  );
+  assert.equal(/co_signature lets anyone verify/i.test(guidance), false);
+  assert.equal(/co_signature.{0,80}public keys/i.test(guidance), false);
+  assert.equal(/anyone can verify co_signature/i.test(guidance), false);
+  assert.equal(/co_signature.{0,40}publicly verifiable/i.test(guidance), false);
+
+  const src = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
+  const start = src.indexOf('const LLMS_TXT = `');
+  const end = src.indexOf('`;', start);
+  const llms = src.slice(start, end);
+  assert.equal(llms.includes('Public verification uses issuer_signature.'), true);
+  assert.equal(llms.includes('The co_signature is an HMAC checked with a shared secret.'), true);
+  assert.equal(/co_signature lets anyone verify/i.test(llms), false);
+  assert.equal(/anyone can verify co_signature/i.test(llms), false);
+  assert.equal(/co_signature.{0,40}publicly verifiable/i.test(llms), false);
+});
+
+test('funds line is mainnet, testnet, or per-rail for mixed configs', () => {
+  assert.equal(allEnabledRailsMainnet([]), false);
+  assert.equal(allEnabledRailsMainnet(null), false);
+  assert.equal(allEnabledRailsMainnet(['base']), true);
+  assert.equal(allEnabledRailsMainnet(['base', 'solana']), true);
+  assert.equal(allEnabledRailsMainnet(['arc']), true);
+  assert.equal(allEnabledRailsMainnet(['base-sepolia']), false);
+  assert.equal(allEnabledRailsMainnet(['base', 'solana-devnet']), false);
+
+  assert.equal(listingFundsLine(['base']), 'Paying this host is real mainnet USDC.');
+  assert.equal(listingFundsLine(['base', 'solana']), 'Paying this host is real mainnet USDC.');
+  assert.equal(listingFundsLine(['arc']), 'Paying this host is real mainnet USDC.');
+  assert.equal(listingFundsLine(['base-sepolia']), 'Test network: no real funds.');
+  assert.equal(listingFundsLine(['base-sepolia', 'solana-devnet']), 'Test network: no real funds.');
+  assert.equal(listingFundsLine(['arc-testnet']), 'Test network: no real funds.');
+  assert.equal(listingFundsLine([]), 'Test network: no real funds.');
+  assert.equal(
+    listingFundsLine(['base', 'solana-devnet']),
+    'Base is mainnet USDC. Solana Devnet is a test network.',
+  );
+  assert.equal(
+    listingFundsLine(['base-sepolia', 'solana']),
+    'Base Sepolia is a test network. Solana is mainnet USDC.',
+  );
+  assert.equal(
+    listingSharedDefault(['base', 'solana-devnet']).includes('Test network: no real funds.'),
+    false,
+  );
+  assert.equal(
+    listingSharedDefault(['base', 'solana']).endsWith('Paying this host is real mainnet USDC.'),
+    true,
+  );
+  assert.equal(
+    listingSharedDefault(['base-sepolia', 'solana-devnet']).endsWith('Test network: no real funds.'),
+    true,
+  );
+});
+
+test('agent card chain text follows enabled rails and the Solana gate', () => {
+  const cases = [
+    {
+      env: {
+        X402_NETWORK: 'base',
+        X402_SOLANA_ENABLED: 'true',
+        X402_SOLANA_PAY_TO: 'SolanaATAaddress123456789012345678901234',
+        X402_SOLANA_NETWORK: 'solana',
+      },
+      phrase: 'USDC on Base or Solana.',
+      absent: 'USDC on Base.',
+    },
+    {
+      env: {
+        X402_NETWORK: 'base',
+        X402_SOLANA_ENABLED: 'false',
+        X402_SOLANA_PAY_TO: 'SolanaATAaddress123456789012345678901234',
+        X402_SOLANA_NETWORK: 'solana',
+      },
+      phrase: 'USDC on Base.',
+      absent: 'Solana',
+    },
+    {
+      env: {
+        X402_NETWORK: 'base',
+        X402_SOLANA_ENABLED: 'true',
+        X402_SOLANA_PAY_TO: '',
+        X402_SOLANA_NETWORK: 'solana',
+      },
+      phrase: 'USDC on Base.',
+      absent: 'Solana',
+    },
+    {
+      env: {
+        X402_NETWORK: 'base-sepolia',
+        X402_SOLANA_ENABLED: 'false',
+        X402_SOLANA_PAY_TO: '',
+        X402_SOLANA_NETWORK: 'solana',
+      },
+      phrase: 'USDC on Base Sepolia.',
+      absent: 'Solana',
+    },
+    {
+      env: {
+        X402_NETWORK: 'base',
+        X402_SOLANA_ENABLED: 'true',
+        X402_SOLANA_PAY_TO: 'SolanaATAaddress123456789012345678901234',
+        X402_SOLANA_NETWORK: 'solana-devnet',
+      },
+      phrase: 'USDC on Base or Solana Devnet.',
+      absent: 'USDC on Base.',
+    },
+  ];
+  for (const row of cases) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      process.env.NODE_ENV = 'test';
+      process.env.X402_PAY_TO = '0x1111111111111111111111111111111111111111';
+      process.env.X402_NETWORK = ${JSON.stringify(row.env.X402_NETWORK)};
+      process.env.X402_SOLANA_ENABLED = ${JSON.stringify(row.env.X402_SOLANA_ENABLED)};
+      process.env.X402_SOLANA_PAY_TO = ${JSON.stringify(row.env.X402_SOLANA_PAY_TO)};
+      process.env.X402_SOLANA_NETWORK = ${JSON.stringify(row.env.X402_SOLANA_NETWORK)};
+      const { buildAgentCard } = await import(${JSON.stringify(new URL('../src/agent-card.js', import.meta.url).href)});
+      const { buildX402Manifest, buildOpenApiSpec } = await import(${JSON.stringify(new URL('../src/x402-discovery.js', import.meta.url).href)});
+      const card = buildAgentCard('https://api.chit402.com');
+      const manifest = buildX402Manifest('https://api.chit402.com');
+      const spec = buildOpenApiSpec('https://api.chit402.com');
+      const ingest = card.skills.find((skill) => skill.id === 'foreign-ingest');
+      process.stdout.write(JSON.stringify({
+        description: card.description,
+        ingest: ingest?.description || '',
+        manifest: manifest.description,
+        openapi: spec.info.description,
+        accepts: (manifest.resources[0]?.accepts || []).map((a) => a.network),
+        proofs: spec['x-discovery']?.ownershipProofs || [],
+      }));
+    `], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      encoding: 'utf8',
+      env: { ...process.env, NODE_ENV: 'test', ISSUER_TEST_KEY: '1' },
+      timeout: 20000,
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const got = JSON.parse(child.stdout.trim().split('\n').at(-1));
+    assert.equal(got.description.includes(`Cost-plus, quoted, receipted. ${row.phrase}`), true, row.phrase);
+    if (row.absent === 'USDC on Base.') {
+      assert.equal(got.description.includes('Cost-plus, quoted, receipted. USDC on Base.'), false);
+    } else {
+      assert.equal(got.description.includes(row.absent), false, row.absent);
+    }
+    assert.equal(got.description.includes('A book for principals: see what every agent spent.'), true);
+    assert.equal(/possession book/i.test(got.ingest), false);
+    assert.equal(got.ingest.includes('on the book.'), true);
+    assert.equal(got.manifest.includes(row.phrase.replace(/\.$/, '')), true, got.manifest);
+    assert.equal(got.openapi.includes(row.phrase.replace(/\.$/, '')), true, got.openapi);
+    const solanaOn = row.env.X402_SOLANA_ENABLED === 'true' && row.env.X402_SOLANA_PAY_TO !== '';
+    assert.equal(got.accepts.some((network) => String(network).startsWith('solana')), solanaOn, row.phrase);
+    assert.equal(got.proofs.includes('SolanaATAaddress123456789012345678901234'), solanaOn, row.phrase);
+    if (row.env.X402_SOLANA_NETWORK === 'solana-devnet' && solanaOn) {
+      assert.equal(got.manifest.includes('Solana Devnet'), true, got.manifest);
+      assert.equal(got.accepts.some((network) => String(network).includes('EtWTRABZaYq6iMfeYKouRu166VU2xqa1') || String(network).includes('devnet')), true, String(got.accepts));
+    }
+  }
 });

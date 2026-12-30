@@ -199,7 +199,7 @@ const TASK_OUTPUT_EXAMPLE = {
 };
 
 const DEFAULT_BASE_DESCRIPTION = 'Pay per call in USDC on Base and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
-const DEFAULT_SOLANA_DESCRIPTION = 'Multi-chain: pay per call in USDC on Base or Solana and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
+const DEFAULT_SOLANA_DESCRIPTION = 'Pay per call in USDC on Base or Solana and get a signed receipt anyone can check: who paid, to whom, how much and when. Open your book to see what every agent spent. Paying this host is real mainnet USDC.';
 
 function decodePaymentRequired(headers) {
   return JSON.parse(Buffer.from(headers['PAYMENT-REQUIRED'], 'base64').toString('utf8'));

@@ -20,7 +20,7 @@ const LEAD = 'Signed receipts for agent x402 payments. Anyone can check who paid
 const PAID_LEAD = /^Signed receipt for who paid which call/;
 const EM = /[\u2014\u2013]/;
 const PHRASE = 'USDC on Base or Solana';
-const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana (multi-chain). No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
+const LISTING_VARIANT_A = 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. $0.002 per receipt in USDC on Base or Solana. No account required. Receipts are anchored on Base. Chit402 does not rate the API or the agent.';
 const LISTING_VARIANT_B = 'OpenAI-compatible chat completions. Pay $0.002 per call in USDC on Base or Solana and get the answer plus a signed receipt with a public verify_url: who paid, to whom, how much and when. Chit402 does not rate the API or the agent.';
 const ROUTE_COPY = {
   '/v1/responses': 'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base or Solana.',

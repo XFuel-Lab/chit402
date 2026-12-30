@@ -42,7 +42,6 @@ export function friendlyNetworkName(network) {
   const lower = raw.toLowerCase();
   if (Object.hasOwn(NETWORK_FRIENDLY_NAMES, raw)) return NETWORK_FRIENDLY_NAMES[raw];
   if (Object.hasOwn(NETWORK_FRIENDLY_NAMES, lower)) return NETWORK_FRIENDLY_NAMES[lower];
-  if (raw.includes(':')) return raw;
   return raw;
 }
 
@@ -133,9 +132,8 @@ export function enabledPaymentNetworks(opts = {}) {
  * @returns {string}
  */
 export function listingVariantA(networks) {
-  const multi = enabledNetworkNames(networks).length >= 2 ? ' (multi-chain)' : '';
   return 'A signed receipt for every paid agent call. Anyone can check who paid, to whom, how much and when. '
-    + `$0.002 per receipt in ${chainPhrase(networks)}${multi}. No account required. Receipts are anchored on Base. `
+    + `$0.002 per receipt in ${chainPhrase(networks)}. No account required. Receipts are anchored on Base. `
     + 'Chit402 does not rate the API or the agent.';
 }
 
@@ -153,14 +151,28 @@ export function listingVariantB(networks) {
  * @param {string[]} networks
  * @returns {string}
  */
+export function listingFundsLine(networks) {
+  const names = enabledNetworkNames(networks);
+  if (names.length > 0 && names.every((name) => MAINNET_NAMES.has(name))) {
+    return 'Paying this host is real mainnet USDC.';
+  }
+  if (names.length > 0 && names.every((name) => !MAINNET_NAMES.has(name))) {
+    return 'Test network: no real funds.';
+  }
+  if (names.length === 0) return 'Test network: no real funds.';
+  return names.map((name) => (
+    MAINNET_NAMES.has(name) ? `${name} is mainnet USDC.` : `${name} is a test network.`
+  )).join(' ');
+}
+
+/**
+ * @param {string[]} networks
+ * @returns {string}
+ */
 export function listingSharedDefault(networks) {
-  const lead = enabledNetworkNames(networks).length >= 2 ? 'Multi-chain: pay' : 'Pay';
-  const funds = allEnabledRailsMainnet(networks)
-    ? 'Paying this host is real mainnet USDC.'
-    : 'Test network: no real funds.';
-  return `${lead} per call in ${chainPhrase(networks)} and get a signed receipt anyone can check: `
+  return `Pay per call in ${chainPhrase(networks)} and get a signed receipt anyone can check: `
     + 'who paid, to whom, how much and when. Open your book to see what every agent spent. '
-    + funds;
+    + listingFundsLine(networks);
 }
 
 /**

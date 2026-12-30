@@ -475,7 +475,8 @@ test('host config has correct Chit SEO values', () => {
   assert.equal(seoFieldValue(titleExpr), HOME_TITLE, 'chit seo.title === HOME_TITLE');
   assert.equal(seoFieldValue(ogExpr), HOME_TITLE, 'chit seo.ogTitle === HOME_TITLE');
   assert.match(hostConfig, /description:.*Who paid which call/i, 'Chit description leads with who paid which call');
-  assert.match(hostConfig, /ogDescription:.*Possession book for agent spend/i, 'Chit ogDescription names possession book');
+  assert.match(hostConfig, /ogDescription:.*The book shows what every agent spent/i, 'Chit ogDescription names the book');
+  assert.doesNotMatch(hostConfig.match(/const CHIT_CONFIG: HostConfig = \{([\s\S]*?)\n\};/)?.[1] ?? '', /Possession book|—/, 'Chit SEO drops possession book and em dash');
   assert.doesNotMatch(hostConfig, /wallet moves/i, 'Chit SEO must not lead with wallet-move');
   assert.match(hostConfig, /chit402\.com/, 'Config has chit402.com domain');
   assert.match(hostConfig, /@chit402/, 'Config has @chit402 Twitter handle');
@@ -732,7 +733,7 @@ test('middleware CHIT_SEO uses Chit402 titles (not Chit)', () => {
   assert.ok(/title:\s*HOME_TITLE/.test(middleware), 'middleware CHIT_SEO title reads HOME_TITLE');
   assert.ok(/ogTitle:\s*HOME_TITLE/.test(middleware), 'middleware CHIT_SEO ogTitle reads HOME_TITLE');
   assert.ok(
-    /description:\s*['"]Who paid which call — export, policy, evidence\. Possession book for agent spend\.['"]/.test(middleware),
+    /description:\s*['"]Who paid which call\. Export, policy, evidence\. The book shows what every agent spent\.['"]/.test(middleware),
     'middleware CHIT_SEO description uses locked copy'
   );
   assert.doesNotMatch(middleware, /wallet moves/i, 'middleware must not lead with wallet-move');

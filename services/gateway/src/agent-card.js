@@ -17,7 +17,7 @@ export function buildAgentCard(baseUrl = '') {
   const abs = (p) => (base ? `${base}${p}` : p);
   const paymentNetworks = enabledPaymentNetworks({
     network: config.x402.network,
-    solana: config.x402.solana?.enabled && config.x402.solana?.payTo ? config.x402.solana : undefined,
+    solana: config.x402.solana,
   });
 
   return {
@@ -116,8 +116,8 @@ export function buildAgentCard(baseUrl = '') {
         id: 'foreign-ingest',
         name: 'Foreign x402 book stamp',
         description:
-          'POST /v1/agents/:agent_id/book/ingest — spent elsewhere → stamp here. '
-          + 'Record x402 spend at another shop, or a cemented Nano send, on the possession book. '
+          'POST /v1/agents/:agent_id/book/ingest: spent elsewhere, stamp here. '
+          + 'Record x402 spend at another shop, or a cemented Nano send, on the book. '
           + 'Possession-gated (401 without session). Submitter pays a $0.002 x402 stamp on Base or Solana '
           + '(not debited from prepaid budget) unless a pilot waiver key applies. '
           + 'evidence foreign_ingest. Returns verify_url like native completions. '
@@ -131,7 +131,7 @@ export function buildAgentCard(baseUrl = '') {
         id: 'erc8004-validate',
         name: 'ERC-8004 validate',
         description:
-          'POST /erc8004/validate turns a settled receipt into a score (0–100) for a registered agent_id.',
+          'POST /erc8004/validate turns a settled receipt into a score (0 to 100) for a registered agent_id.',
         tags: ['erc8004', 'validation'],
         examples: ['POST /erc8004/validate with { task_id, request_hash, agent_id }'],
       },
