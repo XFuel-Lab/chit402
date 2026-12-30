@@ -1417,6 +1417,9 @@ test('unknown rail, receipt wrapper fallback, kept-ref prefix, and seller clip s
   const keptDesc = quickbooksDescription(quickbooksCsv([keptRow], 'https://api.chit402.com', { agent_id: 7 }));
   assert.equal(keptDesc.length <= 255, true);
   assert.equal(keptDesc.startsWith('Paid '), true);
+  assert.equal(keptDesc.startsWith('Paid Northw'), true);
+  assert.equal(keptDesc.startsWith('Paid Ops'), false);
+  assert.equal(keptDesc.includes(' cost center '), false);
   assert.equal(keptDesc.includes(keptRef), true);
   assert.equal(keptDesc.includes('(Chit receipt '), false);
 
