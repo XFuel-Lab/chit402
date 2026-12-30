@@ -195,6 +195,7 @@ test('Accountant Pack ZIP has the pack files, CSV formula safety, and no session
     'weekly-spend.csv',
     'quickbooks.csv',
     'xero.csv',
+    'manifest.json',
     'book-audit.json',
     'weekly-report.html',
     'README.txt',
@@ -211,6 +212,7 @@ test('Accountant Pack ZIP has the pack files, CSV formula safety, and no session
   });
   assert.match(nanoHtml, /5000 nano/);
   assert.equal(nanoHtml.includes('$0.005'), false);
+  assert.equal(nanoHtml.includes('Amount not checked'), false);
   const truncatedPack = buildAccountantPack({
     ...book,
     coverage: { truncated: true, universe_count: 250 },
@@ -392,6 +394,7 @@ test('Accountant Pack ZIP headers and CRCs verify without the pack reader', () =
     'weekly-spend.csv',
     'quickbooks.csv',
     'xero.csv',
+    'manifest.json',
     'book-audit.json',
     'weekly-report.html',
     'README.txt',
@@ -402,8 +405,9 @@ test('pack rows keep rails, partial coverage, share URLs, and escaped HTML', () 
   const other = weeklyReportHtml({
     entries: [row({ payment: { rail: 'sol', amount: '5000', ref: 'sol:1' } })],
   });
-  assert.match(other, /5000 sol/);
-  assert.equal(other.includes('$'), false);
+  assert.match(other, /\$0\.005 USDC/);
+  assert.match(other, />Solana</);
+  assert.equal(other.includes('5000 sol'), false);
 
   for (const coverage of [
     { truncated: true, universe_count: 250, complete: false },
