@@ -94,6 +94,18 @@
       "headers": [
         { "key": "Referrer-Policy", "value": "no-referrer" }
       ]
+    },
+    {
+      "source": "/check",
+      "headers": [
+        { "key": "Referrer-Policy", "value": "no-referrer" }
+      ]
+    },
+    {
+      "source": "/check/",
+      "headers": [
+        { "key": "Referrer-Policy", "value": "no-referrer" }
+      ]
     }
   ],
   "rewrites": [
@@ -117,6 +129,7 @@
     { "source": "/docs/private-spend", "destination": "/docs/private-spend/index.html" },
     { "source": "/docs/receipt-check", "destination": "/docs/receipt-check/index.html" },
     { "source": "/check", "destination": "/check/index.html" },
+    { "source": "/check/", "destination": "/check/index.html" },
     { "source": "/docs/verify", "destination": "/docs/verify/index.html" },
     { "source": "/v1", "destination": "/v1/index.html" },
     { "source": "/((?!api(?:/|$)).*)", "destination": "/index.html" }
