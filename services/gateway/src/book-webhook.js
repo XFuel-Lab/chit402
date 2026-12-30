@@ -73,7 +73,7 @@ function validateStoredWebhook(key, row) {
 
 /**
  * Per-agent webhook registry.
- * One webhook URL per agent_id — treasury desk endpoint registered via possession session.
+ * One webhook URL per agent_id: treasury desk endpoint registered via possession session.
  * When persist is on, the map is book-webhooks.json in the agents dir.
  */
 export class BookWebhookRegistry {
@@ -314,7 +314,7 @@ function assertWebhookProtocol(parsed) {
 export function validateStoredWebhookUrl(url) {
   const parsed = parseWebhookUrl(url);
   assertWebhookProtocol(parsed);
-  const host = parsed.hostname.toLowerCase();
+  const host = hostnameOf(parsed);
   const isTest = testSwitchesOn();
   if (!isTest && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
     throw new Error('localhost urls are not allowed');
@@ -322,112 +322,98 @@ export function validateStoredWebhookUrl(url) {
 }
 
 function hostnameOf(parsed) {
-  return String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  let host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  return host;
 }
 
-function parseIpv4(ip) {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
-  if (!match) return null;
-  const parts = match.slice(1).map((part) => Number(part));
-  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
-  return parts;
+const IPV4_SPECIAL = new net.BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.31.196.0', 24],
+  ['192.52.193.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['192.175.48.0', 24],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+]) {
+  IPV4_SPECIAL.addSubnet(network, prefix, 'ipv4');
 }
 
-function ipv4Blocked(parts, { allowLoopback = false } = {}) {
-  const [a, b] = parts;
-  if (a === 0) return true;
-  if (a === 10) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 127) return !allowLoopback;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a >= 224) return true;
-  return false;
+const IPV4_LOOPBACK = new net.BlockList();
+IPV4_LOOPBACK.addSubnet('127.0.0.0', 8, 'ipv4');
+
+const IPV6_MAPPED = new net.BlockList();
+IPV6_MAPPED.addSubnet('::ffff:0:0', 96, 'ipv6');
+
+const IPV6_GLOBAL = new net.BlockList();
+IPV6_GLOBAL.addSubnet('2000::', 3, 'ipv6');
+
+const IPV6_GLOBAL_BLOCKED = new net.BlockList();
+for (const [network, prefix] of [
+  ['2001::', 23],
+  ['2001:db8::', 32],
+  ['2002::', 16],
+  ['3fff::', 20],
+]) {
+  IPV6_GLOBAL_BLOCKED.addSubnet(network, prefix, 'ipv6');
 }
 
-function expandIpv6(ip) {
-  const raw = String(ip || '').toLowerCase();
-  if (!raw.includes(':')) return null;
-  const halves = raw.split('::');
-  if (halves.length > 2) return null;
-  const head = halves[0] ? halves[0].split(':') : [];
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  if (head.some((part) => part.includes('.')) || tail.some((part) => part.includes('.'))) {
-    const last = (tail.length ? tail : head).at(-1);
-    const v4 = parseIpv4(last);
-    if (!v4) return null;
-    const mapped = `${v4[0].toString(16)}${v4[1].toString(16).padStart(2, '0')}:${v4[2].toString(16)}${v4[3].toString(16).padStart(2, '0')}`;
-    if (tail.length) tail[tail.length - 1] = mapped;
-    else head[head.length - 1] = mapped;
-    const rebuiltHead = halves[0] && halves[0].includes('.')
-      ? halves[0].replace(last, mapped)
-      : halves[0];
-    const rebuiltTail = halves.length === 2 && halves[1] && halves[1].includes('.')
-      ? halves[1].replace(last, mapped)
-      : (halves[1] || '');
-    return expandIpv6(`${rebuiltHead}${halves.length === 2 ? '::' : ''}${rebuiltTail}`);
-  }
-  const filled = halves.length === 2
-    ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail]
-    : head;
-  if (filled.length !== 8) return null;
-  const nums = filled.map((part) => {
-    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
-    return Number.parseInt(part, 16);
-  });
-  if (nums.some((part) => part == null)) return null;
-  return nums;
+const IPV6_LOOPBACK = new net.BlockList();
+IPV6_LOOPBACK.addAddress('::1', 'ipv6');
+
+function ipv4FromMapped(ip) {
+  if (!IPV6_MAPPED.check(ip, 'ipv6')) return null;
+  const host = new URL(`http://[${ip}]`).hostname.replace(/^\[|\]$/g, '');
+  const parts = host.split(':');
+  const hi = Number.parseInt(parts[parts.length - 2], 16);
+  const lo = Number.parseInt(parts[parts.length - 1], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
-function ipv4FromMapped(parts) {
-  if (!parts) return null;
-  const mapped = parts[0] === 0 && parts[1] === 0 && parts[2] === 0 && parts[3] === 0
-    && parts[4] === 0 && parts[5] === 0xffff;
-  if (!mapped) return null;
-  return [
-    (parts[6] >> 8) & 0xff,
-    parts[6] & 0xff,
-    (parts[7] >> 8) & 0xff,
-    parts[7] & 0xff,
-  ];
+function ipv4Blocked(ip, allowLoopback) {
+  if (allowLoopback && IPV4_LOOPBACK.check(ip, 'ipv4')) return false;
+  return IPV4_SPECIAL.check(ip, 'ipv4');
 }
 
-function ipv6Blocked(ip, { allowLoopback = false } = {}) {
-  const parts = expandIpv6(ip);
-  if (!parts) return true;
-  const mapped = ipv4FromMapped(parts);
-  if (mapped) return ipv4Blocked(mapped, { allowLoopback });
-  const first = parts[0];
-  if (parts.every((part) => part === 0)) return true;
-  if (parts.slice(0, 7).every((part) => part === 0) && parts[7] === 1) return !allowLoopback;
-  if ((first & 0xfe00) === 0xfc00) return true;
-  if ((first & 0xffc0) === 0xfe80) return true;
-  if ((first & 0xff00) === 0xff00) return true;
-  if (first === 0xfd00 && parts[1] === 0x0ec2 && parts[7] === 0x0254) return true;
-  return false;
+function ipv6Blocked(ip, allowLoopback) {
+  const mapped = ipv4FromMapped(ip);
+  if (mapped) return ipv4Blocked(mapped, allowLoopback);
+  if (allowLoopback && IPV6_LOOPBACK.check(ip, 'ipv6')) return false;
+  if (!IPV6_GLOBAL.check(ip, 'ipv6')) return true;
+  return IPV6_GLOBAL_BLOCKED.check(ip, 'ipv6');
 }
 
-/** True when an IP literal is private, loopback, link-local, CGNAT, multicast, unspecified, or metadata. */
+/** True when an IP literal is outside public unicast, or is an IANA special-purpose address. */
 export function isBlockedWebhookAddress(address, { allowLoopback = false } = {}) {
   const ip = String(address || '').replace(/^\[|\]$/g, '').toLowerCase();
   if (!ip) return true;
-  if (net.isIP(ip) === 4) {
-    const parts = parseIpv4(ip);
-    return !parts || ipv4Blocked(parts, { allowLoopback });
-  }
-  if (net.isIP(ip) === 6 || ip.includes(':')) {
-    return ipv6Blocked(ip, { allowLoopback });
-  }
+  const kind = net.isIP(ip);
+  if (kind === 4) return ipv4Blocked(ip, allowLoopback);
+  if (kind === 6) return ipv6Blocked(ip, allowLoopback);
   return false;
 }
 
-function hostIsBlockedLiteral(host, { allowLoopback = false } = {}) {
-  const name = String(host || '').replace(/^\[|\]$/g, '').toLowerCase();
+function hostIsBlockedLiteral(host, allowLoopback) {
+  const name = hostnameOf({ hostname: host });
   if (!name) return true;
-  if (name === 'localhost' || name.endsWith('.localhost')) return !allowLoopback;
   if (net.isIP(name)) return isBlockedWebhookAddress(name, { allowLoopback });
   return false;
+}
+
+function hostIsLocalName(host) {
+  return host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1';
 }
 
 /** HTTPS only; localhost allowed only in NODE_ENV=test. Save and deliver use this stricter check. */
@@ -439,24 +425,30 @@ export function validateWebhookUrl(url) {
   }
   const host = hostnameOf(parsed);
   const allowLoopback = testSwitchesOn();
-  if (!allowLoopback && (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1')) {
+  if (!allowLoopback && hostIsLocalName(host)) {
     throw new Error('localhost urls are not allowed');
   }
-  if (hostIsBlockedLiteral(host, { allowLoopback })) {
-    throw new Error('url host is not allowed');
+  if (hostIsBlockedLiteral(host, allowLoopback)) {
+    throw new Error(hostIsLocalName(host) ? 'localhost urls are not allowed' : 'url host is not allowed');
   }
 }
 
 export function webhookUrlHost(url) {
   try {
-    return new URL(url).host || null;
+    const host = new URL(url).host;
+    return host ? host : null;
   } catch {
     return null;
   }
 }
 
+export function webhookConnectPort(parsed) {
+  if (parsed.port) return Number(parsed.port);
+  return parsed.protocol === 'https:' ? 443 : 80;
+}
+
 async function resolveWebhookAddresses(hostname, lookup = dns.promises.lookup) {
-  const host = String(hostname || '').replace(/^\[|\]$/g, '');
+  const host = hostnameOf({ hostname });
   if (net.isIP(host)) {
     return [{ address: host, family: net.isIP(host) }];
   }
@@ -484,35 +476,105 @@ export async function assertWebhookDeliveryTarget(url, { lookup } = {}) {
   return { parsed, address: addresses[0].address, family: addresses[0].family };
 }
 
-function postPinnedWebhook(parsed, { address, family, headers, body, timeoutMs = 10000 }) {
+/** Pin DNS to one checked address. Node may call this with options.all true or false. */
+export function pinnedAddressLookup(address, family) {
+  return (_hostname, options, callback) => {
+    if (typeof options === 'function') {
+      callback = options;
+      options = {};
+    }
+    if (options && options.all) {
+      callback(null, [{ address, family }]);
+      return;
+    }
+    callback(null, address, family);
+  };
+}
+
+function postPinnedWebhook(parsed, { address, family, headers, body, onRequest }) {
   const lib = parsed.protocol === 'https:' ? https : http;
+  const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
   return new Promise((resolve, reject) => {
     const req = lib.request({
       protocol: parsed.protocol,
-      hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
-      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      hostname: hostnameOf(parsed),
+      port: webhookConnectPort(parsed),
       path: `${parsed.pathname}${parsed.search}`,
       method: 'POST',
-      headers: { ...headers, Host: parsed.host },
-      servername: parsed.hostname.replace(/^\[|\]$/g, ''),
-      lookup: (_hostname, options, callback) => {
-        if (options && options.all) {
-          callback(null, [{ address, family }]);
-          return;
-        }
-        callback(null, address, family);
+      headers: {
+        ...headers,
+        Host: parsed.host,
+        'Content-Length': payload.byteLength,
       },
+      servername: hostnameOf(parsed),
+      lookup: pinnedAddressLookup(address, family),
     }, (res) => {
-      res.resume();
-      resolve({ status: res.statusCode || 0, headers: res.headers });
+      const status = res.statusCode;
+      res.destroy();
+      resolve({ status, headers: res.headers });
     });
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error('timeout'));
-    });
+    onRequest(req);
     req.on('error', reject);
-    req.write(body);
+    req.write(payload);
     req.end();
   });
+}
+
+export function webhookStatusIsSuccess(status) {
+  return status >= 200 && status < 300;
+}
+
+export function webhookStatusIsRedirect(status) {
+  return status >= 300 && status < 400;
+}
+
+export const BOOK_WEBHOOK_DELIVERY_TIMEOUT_MS = 10000;
+
+function deliveryTimeoutMs(deps) {
+  const n = Number(deps?.timeoutMs);
+  return Number.isFinite(n) && n > 0 ? n : BOOK_WEBHOOK_DELIVERY_TIMEOUT_MS;
+}
+
+function isNonRetryableDeliveryError(err) {
+  const msg = String(err?.message || '');
+  return msg.includes('blocked address')
+    || msg.includes('not allowed')
+    || msg.includes('credentials')
+    || msg.includes('must use https');
+}
+
+async function runDeliveryAttempt(url, headers, body, deps) {
+  const timeoutMs = deliveryTimeoutMs(deps);
+  let req = null;
+  let timer = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (req) req.destroy(new Error('timeout'));
+      reject(new Error('timeout'));
+    }, timeoutMs);
+  });
+  try {
+    const work = (async () => {
+      const target = await assertWebhookDeliveryTarget(url, { lookup: deps.lookup });
+      if (timedOut) throw new Error('timeout');
+      return postPinnedWebhook(target.parsed, {
+        address: target.address,
+        family: target.family,
+        headers,
+        body,
+        onRequest: (next) => {
+          req = next;
+          if (timedOut) next.destroy(new Error('timeout'));
+        },
+      });
+    })();
+    work.catch(() => {});
+    return await Promise.race([work, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** @param {string[]|undefined|null} events */
@@ -576,7 +638,7 @@ export function bookWebhookEventOf(entry) {
 
 /**
  * Build a flat envelope aligned with book export columns (hemei specimen shape).
- * @param {object} entry — ledger row (final state)
+ * @param {object} entry ledger row (final state)
  * @param {string} baseUrl
  * @param {{ deliveryId?: string }} [opts]
  */
@@ -661,6 +723,7 @@ export async function deliverBookWebhook(url, envelope, secret, ref = '', deps =
   const body = JSON.stringify(envelope);
   const headers = {
     'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
     'X-Chit-Event': envelope?.event || '',
     'X-XFuel-Event': envelope?.event || '',
     'X-Chit-Delivery-Id': envelope?.delivery_id || '',
@@ -679,25 +742,22 @@ export async function deliverBookWebhook(url, envelope, secret, ref = '', deps =
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const target = await assertWebhookDeliveryTarget(url, { lookup: deps.lookup });
-      const res = await postPinnedWebhook(target.parsed, {
-        address: target.address,
-        family: target.family,
-        headers,
-        body,
-      });
-      if (res.status >= 300 && res.status < 400) {
-        lastError = `HTTP ${res.status}`;
-        logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook redirect refused');
-      } else if (res.status >= 200 && res.status < 300) {
+      const res = await runDeliveryAttempt(url, headers, body, deps);
+      if (webhookStatusIsSuccess(res.status)) {
         return { ok: true, status: res.status };
-      } else {
-        lastError = `HTTP ${res.status}`;
-        logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook non-2xx');
       }
+      lastError = `HTTP ${res.status}`;
+      if (webhookStatusIsRedirect(res.status)) {
+        logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook redirect refused');
+        return { ok: false, status: null, error: lastError };
+      }
+      logger.warn({ host, status: res.status, attempt, ref, agentId: envelope?.agent_id }, 'Book webhook non-2xx');
     } catch (err) {
       lastError = err.message?.slice(0, 160) || 'delivery error';
       logger.warn({ host, attempt, ref, err: lastError, agentId: envelope?.agent_id }, 'Book webhook delivery failed');
+      if (isNonRetryableDeliveryError(err)) {
+        return { ok: false, status: null, error: lastError };
+      }
     }
     if (attempt < attempts) {
       await new Promise(r => setTimeout(r, 500));
@@ -707,7 +767,7 @@ export async function deliverBookWebhook(url, envelope, secret, ref = '', deps =
 }
 
 /**
- * Fire webhook asynchronously — never blocks the settle path.
+ * Fire webhook asynchronously. Never blocks the settle path.
  * @param {object} entry
  * @param {{ registry?: BookWebhookRegistry, baseUrl?: string }} deps
  */

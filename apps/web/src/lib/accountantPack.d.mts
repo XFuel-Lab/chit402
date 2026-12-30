@@ -6,6 +6,7 @@ export function csvSafeCell(value: unknown): string;
 export function csvAmountCell(value: unknown): string;
 export function isFinanceExportRow(row: unknown): boolean;
 export function atomicToUsdcDecimal(atomic: unknown): string;
+export function sellerRowForPack(row: unknown): unknown;
 export function financeSellerName(row: unknown): string;
 export function financeCostCenter(row: unknown, book?: unknown): string;
 export function quickbooksCsv(

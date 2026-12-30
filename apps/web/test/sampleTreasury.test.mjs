@@ -360,6 +360,7 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
   assert.equal(files['weekly-spend.csv'].includes('chit-sample-solana-rpc-quote') && files['weekly-spend.csv'].includes('/receipt/chit-sample-'), false);
   assert.match(files['weekly-spend.csv'], new RegExp(LIVE_RECEIPT_TASK_ID));
   assert.match(files['README.txt'], /Not live money/);
+  assert.match(files['README.txt'], /quickbooks\.csv and xero\.csv contain sample data/);
   const coverage = verifiedCoverage(rows);
   assert.equal(coverage.verified < coverage.receipts, true);
   const alerts = exceptionAlerts({

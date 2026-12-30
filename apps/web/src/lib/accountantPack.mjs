@@ -267,11 +267,8 @@ export function weeklySpendCsv(entries, apiHost, book = null, receiptUrlFor = nu
   return `${lines.join('\n')}\n`;
 }
 
-function isLinkedRefundRow(row) {
-  if (!row || typeof row !== 'object') return false;
-  return row.act === 'refund'
-    || row.evidence === 'refund_owed'
-    || row.event === 'refund_owed';
+function isReturnedRefundRow(row) {
+  return row?.act === 'refund';
 }
 
 function isUsdcRail(row) {
@@ -324,14 +321,14 @@ function bankStatementDate(iso) {
   return `${year}/${month}/${day}`;
 }
 
-function sellerRowForPack(row) {
+export function sellerRowForPack(row) {
   if (row?.sample === true) return row;
   return withoutLiveSample(row);
 }
 
 export function financeSellerName(row) {
   const seller = resolveSeller(sellerRowForPack(row));
-  const name = seller?.display || seller?.name || '';
+  const name = seller?.display || '';
   return name || 'Unknown seller';
 }
 
@@ -346,7 +343,7 @@ export function financeCostCenter(row, book = null) {
 function financeAmountDecimal(row) {
   const atomic = integerAtomicAmount(row);
   if (atomic == null) return '';
-  const signed = isLinkedRefundRow(row) ? atomic : `-${atomic}`;
+  const signed = isReturnedRefundRow(row) ? atomic : `-${atomic}`;
   return atomicToUsdcDecimal(signed);
 }
 
@@ -354,7 +351,7 @@ function financeMemo(row, book, apiHost, receiptUrlFor) {
   const seller = financeSellerName(row);
   const costCenter = financeCostCenter(row, book);
   const url = packReceiptUrl(row, apiHost, receiptUrlFor);
-  const kind = isLinkedRefundRow(row) ? 'Refund' : 'Paid';
+  const kind = isReturnedRefundRow(row) ? 'Refund' : 'Paid';
   const parts = [kind, seller];
   if (costCenter) parts.push(`cost center ${costCenter}`);
   if (url) parts.push(url);
@@ -365,10 +362,12 @@ function financeExportRows(entries, book, apiHost, receiptUrlFor) {
   const rows = [];
   for (const row of Array.isArray(entries) ? entries : []) {
     if (!isFinanceExportRow(row)) continue;
+    const date = bankStatementDate(row?.collected_at);
+    if (!date) continue;
     const amount = financeAmountDecimal(row);
     if (!amount) continue;
     rows.push({
-      date: bankStatementDate(row?.collected_at),
+      date,
       amount,
       payee: financeSellerName(row),
       description: financeMemo(row, book, apiHost, receiptUrlFor),
@@ -380,7 +379,7 @@ function financeExportRows(entries, book, apiHost, receiptUrlFor) {
 
 /**
  * QuickBooks Online 3-column bank CSV: Date, Description, Amount.
- * Spend is negative. A linked refund row is positive.
+ * Spend is negative. A returned refund row is positive.
  */
 export function quickbooksCsv(entries, apiHost, book = null, receiptUrlFor = null) {
   const lines = ['Date,Description,Amount'];
@@ -396,7 +395,7 @@ export function quickbooksCsv(entries, apiHost, book = null, receiptUrlFor = nul
 
 /**
  * Xero bank statement CSV: *Date, *Amount, Payee, Description, Reference.
- * Spend is negative. A linked refund row is positive.
+ * Spend is negative. A returned refund row is positive.
  */
 export function xeroCsv(entries, apiHost, book = null, receiptUrlFor = null) {
   const lines = ['*Date,*Amount,Payee,Description,Reference'];
@@ -486,7 +485,7 @@ ${coverageNote ? `<p>${esc(coverageNote)}</p>` : ''}
 export function accountantReadme(book) {
   const coverageNote = packCoverageNote(book);
   const sampleNote = book?.sample
-    ? 'Sample Accountant Pack. Not live money. Sample-only rows have no public receipt URL.\n\n'
+    ? 'Sample Accountant Pack. Not live money. Sample-only rows have no public receipt URL. quickbooks.csv and xero.csv contain sample data.\n\n'
     : '';
   return `Chit402 Accountant Pack
 
@@ -495,13 +494,13 @@ ${coverageNote ? `\n${coverageNote}\n` : ''}
 
 Files
 - weekly-spend.csv: one row per call. Amounts stay in the original units. Trust is Checked, Self-reported, or Could not check.
-- quickbooks.csv: QuickBooks Online 3-column bank statement. Columns are Date, Description, Amount. Amounts are USDC. Spend is negative. A linked refund is positive. Only checked paid USDC rows are included.
-- xero.csv: Xero bank statement. Columns are *Date, *Amount, Payee, Description, Reference. Amounts are USDC. Spend is negative. A linked refund is positive. Only checked paid USDC rows are included.
+- quickbooks.csv: QuickBooks Online 3-column bank statement. Columns are Date, Description, Amount. Amounts are USDC. Spend is negative. A returned refund is positive. Only checked paid USDC rows are included.
+- xero.csv: Xero bank statement. Columns are *Date, *Amount, Payee, Description, Reference. Amounts are USDC. Spend is negative. A returned refund is positive. Only checked paid USDC rows are included.
 - book-audit.json: the same period as structured JSON.
 - weekly-report.html: a printable summary. Open it in a browser.
 - README.txt: this note.
 
-Amounts are USDC. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, and other rails, are still in weekly-spend.csv.
+Amounts are USDC. Dates are UTC in YYYY/MM/DD form. quickbooks.csv and xero.csv convert 6-decimal atomic units to exact decimal USDC. There is no cost center field on the book today, so the agent name or agent id is used as the cost center in the description or reference. The receipt share URL is in the description. Rows left out of those two files, including reported, unverified, blocked, inflow, other rails, and rows with no valid date, are still in weekly-spend.csv. Owed refunds are not in these files and remain in weekly-spend.csv.
 
 Check a receipt
   npx chit402-verify@latest <receipt-url>

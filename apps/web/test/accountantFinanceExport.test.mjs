@@ -14,6 +14,7 @@ import {
   financeCostCenter,
   financeSellerName,
   isFinanceExportRow,
+  sellerRowForPack,
   quickbooksCsv,
   readZipEntries,
   xeroCsv,
@@ -86,8 +87,8 @@ test('isFinanceExportRow keeps checked paid USDC spend and drops the rest', () =
   assert.equal(isFinanceExportRow(paid({ payment: { rail: 'base', amount: '2000', ref: 'base:1' } })), true);
   assert.equal(isFinanceExportRow(paid({ payment: { rail: 'solana', amount: '2000', ref: 'sol:1' } })), true);
   assert.equal(isFinanceExportRow(paid({ collected: undefined })), true);
-  assert.equal(isFinanceExportRow(null), false);
-  assert.equal(isFinanceExportRow('row'), false);
+  assert.doesNotThrow(() => assert.equal(isFinanceExportRow(null), false));
+  assert.doesNotThrow(() => assert.equal(isFinanceExportRow('row'), false));
   assert.equal(isFinanceExportRow(paid({ evidence: 'openrouter_reported' })), false);
   assert.equal(isFinanceExportRow(paid({ evidence: 'UNVERIFIED' })), false);
   assert.equal(isFinanceExportRow(paid({ evidence: 'ARRIVAL_UNVERIFIED' })), false);
@@ -143,7 +144,7 @@ test('Xero CSV uses the bank-statement headers and puts seller, memo, and cost c
   assert.equal(csv.includes(EM), false);
 });
 
-test('a linked refund row is a positive inflow and spend stays negative', () => {
+test('a returned refund row is a positive inflow and spend stays negative', () => {
   const refund = paid({
     task_id: 'chit-bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee',
     act: 'refund',
@@ -157,38 +158,106 @@ test('a linked refund row is a positive inflow and spend stays negative', () => 
   assert.match(qb, /Refund /);
   assert.match(xero, /,0\.002,/);
   assert.match(xero, /,-0\.002,/);
-  const owed = paid({
+  const owed = {
+    task_id: 'owed-1',
     evidence: 'refund_owed',
+    payment: { ref: 'base:owed', rail: 'usdc', amount: '2000' },
+    collected_at: '2026-12-17T12:00:00.000Z',
     collected: false,
+    refund_status: 'owed',
     act: 'refund',
-    payment: { rail: 'usdc', amount: '2000', ref: 'base:owed' },
-  });
+  };
   assert.equal(isFinanceExportRow(owed), false);
   assert.equal(quickbooksCsv([owed]).includes('0.002'), false);
+  const eventOwed = paid({
+    evidence: 'collected',
+    event: 'refund_owed',
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:event-owed' },
+  });
+  const eventCsv = quickbooksCsv([eventOwed]);
+  assert.match(eventCsv, /,-0\.002\n/);
+  assert.equal(eventCsv.includes(',0.002\n'), false);
+  const evidenceOwedPaid = paid({
+    evidence: 'refund_owed',
+    collected: true,
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:evidence-owed' },
+  });
+  assert.equal(isFinanceExportRow(evidenceOwedPaid), false);
+  const collectedFalseRefund = paid({
+    act: 'refund',
+    collected: false,
+    payment: { rail: 'usdc', amount: '2000', ref: 'base:unrefund' },
+  });
+  assert.equal(isFinanceExportRow(collectedFalseRefund), false);
+  assert.equal(quickbooksCsv([collectedFalseRefund]).includes('0.002'), false);
 });
 
-test('live rows resolve seller through withoutLiveSample and sample rows keep sample behavior', () => {
-  const live = paid({
-    sample: true,
-    merchant_name: 'Design shop',
-    payee: 'Design shop',
+function rowOfCollected(extra = {}) {
+  return {
+    task_id: TASK,
+    evidence: 'collected',
+    payment: { ref: 'base:1', rail: 'usdc', amount: '2000' },
+    collected_at: '2026-12-17T12:00:00.000Z',
+    route: { model: 'receipt', hub: 'chit402' },
+    collected: true,
+    receipt_lane: 'checked',
+    ...extra,
+  };
+}
+
+function rowOfForeignIngest(extra = {}) {
+  return {
+    task_id: 'foreign-same-payer',
     evidence: 'foreign_ingest',
-    route: { hub: 'stripe', model: 'card-checkout' },
-  });
-  const stripped = withoutLiveSample(live);
-  assert.equal(Object.prototype.hasOwnProperty.call(stripped, 'sample'), false);
-  assert.equal(financeSellerName(live), resolveSeller(live).display);
-  const liveNamed = paid({
-    sample: false,
-    merchant_name: 'Print shop',
-    payee: 'Print shop',
-    evidence: 'foreign_ingest',
-    route: { hub: 'other', model: 'job' },
-  });
-  assert.equal(financeSellerName(liveNamed), resolveSeller(withoutLiveSample(liveNamed)).display);
-  assert.equal(financeSellerName(liveNamed), 'Print shop');
-  const sample = paid({ sample: true, payee: 'Icon shop', merchant_name: 'Icon shop' });
+    payment: { ref: 'base:0xsamepayer', rail: 'usdc', amount: '40000' },
+    collected_at: '2026-12-17T12:00:00.000Z',
+    route: { model: '/infer', hub: 'shop.example' },
+    collected: true,
+    payer_wallet: '0xabc',
+    receipt_lane: 'checked',
+    ...extra,
+  };
+}
+
+test('seller tests use default book rowOf shapes for collected, foreign_ingest, and excluded evidence', () => {
+  const collected = rowOfCollected();
+  assert.equal(Object.prototype.hasOwnProperty.call(collected, 'payee'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(collected, 'sample'), false);
+  assert.equal(financeSellerName(collected), resolveSeller(withoutLiveSample(collected)).display);
+  assert.equal(financeSellerName(collected), 'Chit402');
+  const ingest = rowOfForeignIngest();
+  assert.equal(Object.prototype.hasOwnProperty.call(ingest, 'payee'), false);
+  assert.equal(financeSellerName(ingest), resolveSeller(withoutLiveSample(ingest)).display);
+  assert.equal(financeSellerName(ingest), 'shop.example');
+  const liveStamped = rowOfForeignIngest({ sample: false, route: { model: '/infer', hub: 'other.example' } });
+  assert.equal(Object.prototype.hasOwnProperty.call(sellerRowForPack(liveStamped), 'sample'), false);
+  assert.equal(financeSellerName(liveStamped), resolveSeller(withoutLiveSample(liveStamped)).display);
+  const sample = { ...rowOfCollected(), sample: true, payee: 'Icon shop', merchant_name: 'Icon shop' };
+  assert.equal(sellerRowForPack(sample), sample);
+  assert.equal(sellerRowForPack(sample).sample, true);
   assert.equal(financeSellerName(sample), resolveSeller(sample).display);
+  assert.equal(sellerRowForPack({ sample: false, task_id: 'x' }).sample, undefined);
+  assert.equal(sellerRowForPack({ sample: 'true', task_id: 'x' }).sample, undefined);
+  const excluded = [
+    { task_id: 'uv-1', evidence: 'UNVERIFIED', payment: { ref: 'base:uv', rail: 'usdc', amount: null }, collected_at: '2026-12-17T12:00:00.000Z', collected: false },
+    { task_id: 'av-1', evidence: 'ARRIVAL_UNVERIFIED', payment: { ref: 'base:av', rail: 'usdc', amount: null }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, arrival_status: 'unverified' },
+    { task_id: 'blk-1', evidence: 'policy_blocked', payment: { ref: 'base:blk', rail: 'usdc', amount: '2000' }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, event: 'policy_blocked' },
+    { task_id: 'in-1', evidence: 'inflow_claimed', payment: { ref: 'base:in', rail: 'usdc', amount: '2000' }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, inflow_claim: { bucket: 'ops' } },
+    { task_id: 'or-1', evidence: 'openrouter_reported', payment: { ref: 'or:1', rail: 'reported', amount: '9000' }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, source: 'openrouter_broadcast' },
+    { task_id: 'owed-1', evidence: 'refund_owed', payment: { ref: 'base:owed', rail: 'usdc', amount: '2000' }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, refund_status: 'owed' },
+    { task_id: 'rec-1', evidence: 'RECORDED_BY_SETTLE', payment: { ref: 'base:rec', rail: 'usdc', amount: '2000' }, collected_at: '2026-12-17T12:00:00.000Z', collected: false, recorded_by: 'settle' },
+  ];
+  for (const row of excluded) {
+    assert.equal(isFinanceExportRow(row), false, row.evidence);
+    assert.equal(quickbooksCsv([row]).includes('0.002'), false, row.evidence);
+    assert.equal(xeroCsv([row]).includes(row.task_id), false, row.evidence);
+  }
+  const csv = xeroCsv([collected, ingest], 'https://api.chit402.com', { agent_id: 7 });
+  assert.match(csv, /Chit402/);
+  assert.match(csv, /shop\.example/);
+  const bookSrc = read('../src/pages/Book.tsx');
+  assert.equal(bookSrc.includes('buildAccountantPack(book,'), true);
+  assert.equal(bookSrc.includes('weekly: true'), false);
 });
 
 test('cost center falls back from agent name to agent id to the book agent id', () => {
@@ -244,8 +313,12 @@ test('formula text in seller or cost center is escaped and the pack README expla
   assert.match(files['README.txt'], /quickbooks\.csv/);
   assert.match(files['README.txt'], /xero\.csv/);
   assert.match(files['README.txt'], /Amounts are USDC/);
+  assert.match(files['README.txt'], /Dates are UTC in YYYY\/MM\/DD form/);
+  assert.match(files['README.txt'], /rows with no valid date/);
+  assert.match(files['README.txt'], /Owed refunds are not in these files and remain in weekly-spend\.csv/);
   assert.match(files['README.txt'], /weekly-spend\.csv/);
   assert.match(files['README.txt'], /agent name or agent id is used as the cost center/);
+  assert.equal(files['README.txt'].includes('quickbooks.csv and xero.csv contain sample data'), false);
   assert.equal(files['README.txt'].includes(EM), false);
   assert.equal(files['README.txt'].includes('XFuel'), false);
   const packSrc = read('../src/lib/accountantPack.mjs');
@@ -254,9 +327,27 @@ test('formula text in seller or cost center is escaped and the pack README expla
   assert.equal(packSrc.includes(EM), false);
 });
 
-test('invalid dates stay blank and non-array entries produce only headers', () => {
-  const csv = quickbooksCsv([paid({ collected_at: 'not-a-date' })]);
-  assert.match(csv, /^Date,Description,Amount\n,/);
+test('invalid dates are left out and UTC dates pad month and day', () => {
+  const csv = quickbooksCsv([
+    paid({ collected_at: 'not-a-date' }),
+    paid({ task_id: 'blank-date', collected_at: '' }),
+    paid({ task_id: 'missing-date', collected_at: null }),
+    paid({ collected_at: '2026-01-05T00:00:00.000Z', payment: { rail: 'usdc', amount: '2000', ref: 'base:pad' } }),
+  ]);
+  assert.equal(csv.includes('not-a-date'), false);
+  assert.equal(csv.includes('blank-date'), false);
+  assert.equal(csv.includes(',-1.5'), false);
+  assert.match(csv, /^Date,Description,Amount\n2026\/01\/05,/);
+  assert.equal(csv.trimEnd().split('\n').length, 2);
+  const xero = xeroCsv([paid({ collected_at: '2026-01-05T23:30:00.000Z' })]);
+  assert.match(xero, /^[^]*\n2026\/01\/05,/);
   assert.equal(quickbooksCsv(null), 'Date,Description,Amount\n');
   assert.equal(xeroCsv(undefined), '*Date,*Amount,Payee,Description,Reference\n');
+  const sampleZip = buildAccountantPack({
+    sample: true,
+    agent_id: 7,
+    entries: [paid({ sample: true })],
+  }, { apiHost: 'https://api.chit402.com' });
+  const sampleReadme = Object.fromEntries(readZipEntries(sampleZip).map((entry) => [entry.name, entry.text]))['README.txt'];
+  assert.match(sampleReadme, /quickbooks\.csv and xero\.csv contain sample data/);
 });

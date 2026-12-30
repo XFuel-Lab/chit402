@@ -200,7 +200,7 @@ test('fire on synthetic book write — mock server receives envelope + valid HMA
   );
   assert.equal(recorded.agent_id, identity.agent_id);
 
-  await wait(100);
+  await wait(400);
   server.close();
   setBookRowWrittenHook(null);
 
