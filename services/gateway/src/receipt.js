@@ -1520,8 +1520,8 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
 }
 
 /**
- * Sidecar receipts sign the reported call fields. Other receipts omit these
- * keys, so their canonical bytes stay unchanged.
+ * Sidecar receipts sign the reported call fields and top-level usage.
+ * Other receipts omit these keys, so their canonical bytes stay unchanged.
  */
 function sidecarReceiptView(view) {
   return view?.kind === 'sidecar' || view?.source === 'sidecar';
@@ -1533,6 +1533,18 @@ function sidecarVerificationClaim(view) {
   return { status: 'unverified', reason: 'sidecar_reported' };
 }
 
+function sidecarUsageClaim(view) {
+  const usage = view?.usage && typeof view.usage === 'object' && !Array.isArray(view.usage)
+    ? view.usage
+    : {};
+  return {
+    prompt_tokens: sidecarTokenCount(usage.prompt_tokens),
+    completion_tokens: sidecarTokenCount(usage.completion_tokens),
+    total_tokens: sidecarTokenCount(usage.total_tokens),
+    source: typeof usage.source === 'string' ? usage.source : null,
+  };
+}
+
 function sidecarSignedClaims(view) {
   if (!sidecarReceiptView(view)) return {};
   const payment = paymentClaimsOf(view);
@@ -1541,6 +1553,7 @@ function sidecarSignedClaims(view) {
     source: view.source ?? 'sidecar',
     reported: view.reported ?? null,
     verification: sidecarVerificationClaim(view),
+    usage: sidecarUsageClaim(view),
     payment: {
       ...payment,
       collected: view.payment?.collected === true,
@@ -2712,10 +2725,36 @@ function isSymbolicLabel(value) {
   return blocklist.some(label => lower === label || lower.includes(label + '-') || lower.startsWith(label));
 }
 
+function sidecarUsageTask(task) {
+  return task?.meta?.sidecarReceipt === true
+    || task?.kind === 'sidecar';
+}
+
+function sidecarTokenCount(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0) {
+    return value === 0 ? 0 : value;
+  }
+  return null;
+}
+
 /** Token counts from the served call — never prompts or raw output. */
 export function usageOf(task) {
   const u = task?.usage || task?.result?.usage || null;
   if (!u || typeof u !== 'object') return null;
+  if (sidecarUsageTask(task)) {
+    return {
+      prompt_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'prompt_tokens') ? u.prompt_tokens : null,
+      ),
+      completion_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'completion_tokens') ? u.completion_tokens : null,
+      ),
+      total_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'total_tokens') ? u.total_tokens : null,
+      ),
+      source: u.source || u.xfuel_source || null,
+    };
+  }
   const prompt = Number(u.prompt_tokens);
   const completion = Number(u.completion_tokens);
   const total = Number(u.total_tokens);
