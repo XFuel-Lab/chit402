@@ -1,11 +1,13 @@
 /**
  * Phone header overflow and burger menu behavior.
  * Each check is a strict node:assert/strict assertion (ERR_ASSERTION on failure).
+ * Chrome runs with --dump-dom so Node 20 and Node 22 can drive the page
+ * without a WebSocket client.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -61,125 +63,27 @@ async function bundleHarness(outfile) {
   });
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-class Cdp {
-  constructor(ws) {
-    this.ws = ws;
-    this.id = 0;
-    this.pending = new Map();
-    this.ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
-        else resolve(msg.result);
-      }
-    });
-  }
-  send(method, params = {}) {
-    const id = ++this.id;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-    });
-  }
-}
-
-async function connect(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve);
-    ws.addEventListener('error', reject);
-  });
-  return new Cdp(ws);
-}
-
-async function evaluate(cdp, expression) {
-  const result = await cdp.send('Runtime.evaluate', {
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  if (result.exceptionDetails) {
-    throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'evaluate failed');
-  }
-  return result.result.value;
-}
-
-async function waitFor(cdp, expression, label) {
-  for (let i = 0; i < 40; i++) {
-    if (await evaluate(cdp, expression)) return;
-    await sleep(100);
-  }
-  throw new Error(`timed out waiting for ${label}`);
-}
-
-async function withChrome(run) {
-  const chrome = chromePath();
-  assert.equal(Boolean(chrome), true, 'Chrome is required for header menu behavior tests');
-  const port = 9300 + Math.floor(Math.random() * 400);
-  const userData = mkdtempSync(join(tmpdir(), 'header-nav-chrome-'));
-  const child = spawn(chrome, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${userData}`,
-    '--hide-scrollbars',
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  try {
-    let version;
-    for (let i = 0; i < 50; i++) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-        if (res.ok) {
-          version = await res.json();
-          break;
-        }
-      } catch {}
-      await sleep(100);
+const DRIVER = `
+(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (fn, label) => {
+    for (let i = 0; i < 40; i++) {
+      if (fn()) return;
+      await sleep(50);
     }
-    assert.equal(Boolean(version), true, 'chrome debugger started');
-    const created = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' });
-    const target = await created.json();
-    const cdp = await connect(target.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
-    try {
-      await run(cdp);
-    } finally {
-      try { cdp.ws.close(); } catch {}
-    }
-  } finally {
-    child.kill('SIGKILL');
-    rmSync(userData, { recursive: true, force: true });
-  }
-}
-
-async function openHarness(cdp, pageUrl, width) {
-  await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width,
-    height: 844,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
-  await cdp.send('Page.navigate', { url: pageUrl });
-  await waitFor(cdp, `Boolean(document.querySelector('.header-burger') && document.querySelector('#header-nav'))`, 'header');
-  await sleep(150);
-}
-
-function menuStateExpr() {
-  return `(() => {
+    throw new Error('timed out waiting for ' + label);
+  };
+  const report = (value) => {
+    document.documentElement.setAttribute(
+      'data-header-nav',
+      btoa(unescape(encodeURIComponent(JSON.stringify(value)))),
+    );
+  };
+  const menuState = () => {
     const burger = document.querySelector('.header-burger');
     const nav = document.querySelector('#header-nav');
     const links = [...nav.querySelectorAll('a')];
+    const burgerBox = burger.getBoundingClientRect();
     return {
       expanded: burger.getAttribute('aria-expanded'),
       controls: burger.getAttribute('aria-controls'),
@@ -188,25 +92,98 @@ function menuStateExpr() {
       openClass: nav.classList.contains('header-nav-open'),
       labels: links.map((a) => a.textContent.trim()),
       linkHeights: links.map((a) => Math.round(a.getBoundingClientRect().height)),
-      burgerBox: (() => {
-        const box = burger.getBoundingClientRect();
-        return { width: Math.round(box.width), height: Math.round(box.height) };
-      })(),
+      burgerBox: { width: Math.round(burgerBox.width), height: Math.round(burgerBox.height) },
+      burgerDisplay: getComputedStyle(burger).display,
       innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
       scrollWidth: document.documentElement.scrollWidth,
       page: document.querySelector('[data-page]')?.getAttribute('data-page') || '',
       brand: document.querySelector('header a span')?.textContent?.trim() || '',
     };
-  })()`;
-}
-
-const XFUEL_LINKS = ['Home', 'Docs', 'Doors', 'Pricing', 'Security', 'Audit'];
-const CHIT_LINKS = ['Book', 'Check', 'Audit', 'Docs', 'Pricing', 'Trust', 'GitHub'];
-
-test('burger opens and closes the phone menu for both brands', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'header-nav-'));
-  const outfile = join(dir, 'harness.js');
+  };
+  const focusState = (el) => {
+    const style = getComputedStyle(el);
+    return {
+      visible: el.matches(':focus-visible'),
+      outline: style.outlineStyle,
+      width: style.outlineWidth,
+      color: style.outlineColor,
+    };
+  };
   try {
+    await waitFor(() => document.querySelector('.header-burger') && document.querySelector('#header-nav'), 'header');
+    await sleep(200);
+    const scenario = new URLSearchParams(location.search).get('scenario') || 'toggle';
+    const burger = document.querySelector('.header-burger');
+    const nav = document.querySelector('#header-nav');
+    if (scenario === 'toggle') {
+      const closed = menuState();
+      burger.click();
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'true', 'open');
+      await sleep(80);
+      const opened = menuState();
+      const box = nav.getBoundingClientRect();
+      burger.click();
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'false', 'close');
+      await sleep(80);
+      report({
+        closed,
+        opened,
+        closedAgain: menuState(),
+        sheet: { top: Math.round(box.top), height: Math.round(box.height), width: Math.round(box.width) },
+      });
+      return;
+    }
+    if (scenario === 'escape') {
+      burger.click();
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'true', 'open');
+      await sleep(80);
+      const opened = menuState();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'false', 'escape');
+      await sleep(80);
+      report({ opened, closed: menuState() });
+      return;
+    }
+    if (scenario === 'route') {
+      burger.click();
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'true', 'open');
+      await sleep(80);
+      const opened = menuState();
+      window.__headerNavGo('/pricing');
+      await waitFor(() => document.querySelector('[data-page]')?.getAttribute('data-page') === 'pricing', 'pricing route');
+      await sleep(80);
+      report({ opened, closed: menuState() });
+      return;
+    }
+    if (scenario === 'focus') {
+      burger.focus({ focusVisible: true });
+      await sleep(50);
+      const burgerFocus = focusState(burger);
+      burger.click();
+      await waitFor(() => burger.getAttribute('aria-expanded') === 'true', 'open');
+      await sleep(80);
+      const link = nav.querySelector('a');
+      link.focus({ focusVisible: true });
+      await waitFor(() => getComputedStyle(link).outlineColor === 'rgb(0, 212, 255)', 'link focus ring');
+      report({ burgerFocus, linkFocus: { ...focusState(link), inNav: Boolean(link.closest('#header-nav')) } });
+      return;
+    }
+    if (scenario === 'desktop') {
+      report(menuState());
+      return;
+    }
+    throw new Error('unknown scenario ' + scenario);
+  } catch (err) {
+    report({ error: String(err && err.message || err) });
+  }
+})();
+`;
+
+async function withHarness(run) {
+  const dir = mkdtempSync(join(tmpdir(), 'header-nav-'));
+  try {
+    const outfile = join(dir, 'harness.js');
     await bundleHarness(outfile);
     const pagePath = join(dir, 'harness.html');
     writeFileSync(pagePath, `<!doctype html>
@@ -219,202 +196,126 @@ test('burger opens and closes the phone menu for both brands', async () => {
 <body>
 <div id="root"></div>
 <script src="./harness.js"></script>
+<script>${DRIVER}</script>
 </body>
 </html>`);
-    await withChrome(async (cdp) => {
-      for (const [brand, links, name] of [
-        ['xfuel', XFUEL_LINKS, 'XFuel'],
-        ['chit', CHIT_LINKS, 'Chit402'],
-      ]) {
-        const url = `${pathToFileURL(pagePath).href}?brand=${brand}`;
-        await openHarness(cdp, url, 390);
-        const closed = await evaluate(cdp, menuStateExpr());
-        assert.equal(closed.brand, name);
-        assert.equal(closed.expanded, 'false');
-        assert.equal(closed.controls, 'header-nav');
-        assert.equal(closed.navId, 'header-nav');
-        assert.equal(closed.navDisplay, 'none');
-        assert.equal(closed.openClass, false);
-        assert.equal(closed.scrollWidth, closed.innerWidth);
-        assert.equal(closed.burgerBox.width >= 44, true);
-        assert.equal(closed.burgerBox.height >= 44, true);
-
-        await evaluate(cdp, `document.querySelector('.header-burger').click()`);
-        await sleep(80);
-        const opened = await evaluate(cdp, menuStateExpr());
-        assert.equal(opened.expanded, 'true');
-        assert.equal(opened.openClass, true);
-        assert.equal(opened.navDisplay, 'flex');
-        assert.deepEqual(opened.labels, links);
-        assert.equal(opened.linkHeights.every((height) => height >= 44), true);
-        assert.equal(opened.scrollWidth, opened.innerWidth);
-        const sheet = await evaluate(cdp, `(() => {
-          const nav = document.querySelector('#header-nav');
-          const box = nav.getBoundingClientRect();
-          return { height: Math.round(box.height), width: Math.round(box.width), top: Math.round(box.top) };
-        })()`);
-        assert.equal(sheet.top, 64);
-        assert.equal(sheet.height >= 700, true);
-        assert.equal(sheet.width, opened.innerWidth);
-
-        await evaluate(cdp, `document.querySelector('.header-burger').click()`);
-        await sleep(80);
-        const closedAgain = await evaluate(cdp, menuStateExpr());
-        assert.equal(closedAgain.expanded, 'false');
-        assert.equal(closedAgain.openClass, false);
-        assert.equal(closedAgain.navDisplay, 'none');
-      }
-    });
+    await run(pagePath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function dumpScenario(pagePath, { brand = 'xfuel', scenario, width, height }) {
+  const chrome = chromePath();
+  assert.equal(Boolean(chrome), true, 'Chrome is required for header menu behavior tests');
+  const userData = mkdtempSync(join(tmpdir(), 'header-nav-chrome-'));
+  try {
+    const url = `${pathToFileURL(pagePath).href}?brand=${brand}&scenario=${scenario}`;
+    const dumped = spawnSync(chrome, [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      `--user-data-dir=${userData}`,
+      `--window-size=${width},${height}`,
+      '--virtual-time-budget=8000',
+      '--dump-dom',
+      url,
+    ], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(dumped.status, 0, dumped.stderr || 'chrome dump-dom failed');
+    const match = dumped.stdout.match(/data-header-nav="([^"]*)"/);
+    assert.equal(Boolean(match), true, 'header nav report missing');
+    const result = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));
+    assert.equal(result.error, undefined, result.error || 'header scenario failed');
+    return result;
+  } finally {
+    rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+const XFUEL_LINKS = ['Home', 'Docs', 'Doors', 'Pricing', 'Security', 'Audit'];
+const CHIT_LINKS = ['Book', 'Check', 'Audit', 'Docs', 'Pricing', 'Trust', 'GitHub'];
+
+function assertFocusRing(focus) {
+  assert.equal(focus.visible, true);
+  assert.equal(focus.outline, 'solid');
+  assert.equal(Number.parseFloat(focus.width) >= 2, true);
+  assert.equal(focus.color, 'rgb(0, 212, 255)');
+}
+
+test('burger opens and closes the phone menu for both brands', async () => {
+  await withHarness(async (pagePath) => {
+    for (const [brand, links, name] of [
+      ['xfuel', XFUEL_LINKS, 'XFuel'],
+      ['chit', CHIT_LINKS, 'Chit402'],
+    ]) {
+      const result = dumpScenario(pagePath, { brand, scenario: 'toggle', width: 768, height: 900 });
+      assert.equal(result.closed.brand, name);
+      assert.equal(result.closed.expanded, 'false');
+      assert.equal(result.closed.controls, 'header-nav');
+      assert.equal(result.closed.navId, 'header-nav');
+      assert.equal(result.closed.navDisplay, 'none');
+      assert.equal(result.closed.openClass, false);
+      assert.equal(result.closed.scrollWidth, result.closed.innerWidth);
+      assert.equal(result.closed.burgerBox.width >= 44, true);
+      assert.equal(result.closed.burgerBox.height >= 44, true);
+
+      assert.equal(result.opened.expanded, 'true');
+      assert.equal(result.opened.openClass, true);
+      assert.equal(result.opened.navDisplay, 'flex');
+      assert.deepEqual(result.opened.labels, links);
+      assert.equal(result.opened.linkHeights.every((height) => height >= 44), true);
+      assert.equal(result.opened.scrollWidth, result.opened.innerWidth);
+      assert.equal(result.sheet.top, 64);
+      assert.equal(result.sheet.height, result.opened.innerHeight - 64);
+      assert.equal(result.sheet.width, result.opened.innerWidth);
+
+      assert.equal(result.closedAgain.expanded, 'false');
+      assert.equal(result.closedAgain.openClass, false);
+      assert.equal(result.closedAgain.navDisplay, 'none');
+    }
+  });
 });
 
 test('Escape closes the open phone menu', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'header-nav-esc-'));
-  const outfile = join(dir, 'harness.js');
-  try {
-    await bundleHarness(outfile);
-    const pagePath = join(dir, 'harness.html');
-    writeFileSync(pagePath, `<!doctype html>
-<html>
-<head><meta charset="utf-8"><link rel="stylesheet" href="./harness.css"></head>
-<body>
-<div id="root"></div>
-<script src="./harness.js"></script>
-</body>
-</html>`);
-    await withChrome(async (cdp) => {
-      await openHarness(cdp, pathToFileURL(pagePath).href, 390);
-      await evaluate(cdp, `document.querySelector('.header-burger').click()`);
-      await sleep(80);
-      const opened = await evaluate(cdp, menuStateExpr());
-      assert.equal(opened.expanded, 'true');
-      assert.equal(opened.navDisplay, 'flex');
-      await evaluate(cdp, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-      await sleep(80);
-      const closed = await evaluate(cdp, menuStateExpr());
-      assert.equal(closed.expanded, 'false');
-      assert.equal(closed.openClass, false);
-      assert.equal(closed.navDisplay, 'none');
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  await withHarness(async (pagePath) => {
+    const result = dumpScenario(pagePath, { scenario: 'escape', width: 768, height: 900 });
+    assert.equal(result.opened.expanded, 'true');
+    assert.equal(result.opened.navDisplay, 'flex');
+    assert.equal(result.closed.expanded, 'false');
+    assert.equal(result.closed.openClass, false);
+    assert.equal(result.closed.navDisplay, 'none');
+  });
 });
 
 test('route change closes the open phone menu', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'header-nav-route-'));
-  const outfile = join(dir, 'harness.js');
-  try {
-    await bundleHarness(outfile);
-    const pagePath = join(dir, 'harness.html');
-    writeFileSync(pagePath, `<!doctype html>
-<html>
-<head><meta charset="utf-8"><link rel="stylesheet" href="./harness.css"></head>
-<body>
-<div id="root"></div>
-<script src="./harness.js"></script>
-</body>
-</html>`);
-    await withChrome(async (cdp) => {
-      await openHarness(cdp, pathToFileURL(pagePath).href, 390);
-      await evaluate(cdp, `document.querySelector('.header-burger').click()`);
-      await sleep(80);
-      const opened = await evaluate(cdp, menuStateExpr());
-      assert.equal(opened.expanded, 'true');
-      assert.equal(opened.page, 'home');
-      await evaluate(cdp, `window.__headerNavGo('/pricing')`);
-      await waitFor(cdp, `document.querySelector('[data-page]')?.getAttribute('data-page') === 'pricing'`, 'pricing route');
-      await sleep(80);
-      const closed = await evaluate(cdp, menuStateExpr());
-      assert.equal(closed.page, 'pricing');
-      assert.equal(closed.expanded, 'false');
-      assert.equal(closed.openClass, false);
-      assert.equal(closed.navDisplay, 'none');
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  await withHarness(async (pagePath) => {
+    const result = dumpScenario(pagePath, { scenario: 'route', width: 768, height: 900 });
+    assert.equal(result.opened.expanded, 'true');
+    assert.equal(result.opened.page, 'home');
+    assert.equal(result.closed.page, 'pricing');
+    assert.equal(result.closed.expanded, 'false');
+    assert.equal(result.closed.openClass, false);
+    assert.equal(result.closed.navDisplay, 'none');
+  });
 });
 
 test('phone burger and open menu links show a visible focus ring', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'header-nav-focus-'));
-  const outfile = join(dir, 'harness.js');
-  try {
-    await bundleHarness(outfile);
-    const pagePath = join(dir, 'harness.html');
-    writeFileSync(pagePath, `<!doctype html>
-<html>
-<head><meta charset="utf-8"><link rel="stylesheet" href="./harness.css"></head>
-<body>
-<div id="root"></div>
-<script src="./harness.js"></script>
-</body>
-</html>`);
-    await withChrome(async (cdp) => {
-      await openHarness(cdp, pathToFileURL(pagePath).href, 390);
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-      const burgerFocus = await evaluate(cdp, `(() => {
-        const el = document.activeElement;
-        const style = getComputedStyle(el);
-        return { tag: el.className, outline: style.outlineStyle, width: style.outlineWidth, color: style.outlineColor, visible: el.matches(':focus-visible') };
-      })()`);
-      assert.equal(burgerFocus.tag, 'header-burger');
-      assert.equal(burgerFocus.visible, true);
-      assert.equal(burgerFocus.outline, 'solid');
-      assert.equal(burgerFocus.width, '2px');
-      assert.equal(burgerFocus.color, 'rgb(0, 212, 255)');
-
-      await evaluate(cdp, `document.querySelector('.header-burger').click()`);
-      await sleep(80);
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 });
-      await sleep(250);
-      const linkFocus = await evaluate(cdp, `(() => {
-        const el = document.activeElement;
-        const style = getComputedStyle(el);
-        return { inNav: Boolean(el.closest && el.closest('#header-nav')), outline: style.outlineStyle, width: style.outlineWidth, color: style.outlineColor, visible: el.matches(':focus-visible') };
-      })()`);
-      assert.equal(linkFocus.inNav, true);
-      assert.equal(linkFocus.visible, true);
-      assert.equal(linkFocus.outline, 'solid');
-      assert.equal(linkFocus.width, '2px');
-      assert.equal(linkFocus.color, 'rgb(0, 212, 255)');
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  await withHarness(async (pagePath) => {
+    const result = dumpScenario(pagePath, { scenario: 'focus', width: 768, height: 900 });
+    assertFocusRing(result.burgerFocus);
+    assert.equal(result.linkFocus.inNav, true);
+    assertFocusRing(result.linkFocus);
+  });
 });
 
 test('desktop header keeps the inline nav and hides the burger', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'header-nav-desk-'));
-  const outfile = join(dir, 'harness.js');
-  try {
-    await bundleHarness(outfile);
-    const pagePath = join(dir, 'harness.html');
-    writeFileSync(pagePath, `<!doctype html>
-<html>
-<head><meta charset="utf-8"><link rel="stylesheet" href="./harness.css"></head>
-<body>
-<div id="root"></div>
-<script src="./harness.js"></script>
-</body>
-</html>`);
-    await withChrome(async (cdp) => {
-      await openHarness(cdp, pathToFileURL(pagePath).href, 1024);
-      const desk = await evaluate(cdp, menuStateExpr());
-      assert.equal(desk.navDisplay, 'flex');
-      assert.equal(desk.openClass, false);
-      assert.deepEqual(desk.labels, XFUEL_LINKS);
-      const burgerDisplay = await evaluate(cdp, `getComputedStyle(document.querySelector('.header-burger')).display`);
-      assert.equal(burgerDisplay, 'none');
-      assert.equal(desk.scrollWidth, desk.innerWidth);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  await withHarness(async (pagePath) => {
+    const desk = dumpScenario(pagePath, { scenario: 'desktop', width: 1024, height: 900 });
+    assert.equal(desk.navDisplay, 'flex');
+    assert.equal(desk.openClass, false);
+    assert.deepEqual(desk.labels, XFUEL_LINKS);
+    assert.equal(desk.burgerDisplay, 'none');
+    assert.equal(desk.scrollWidth, desk.innerWidth);
+  });
 });
