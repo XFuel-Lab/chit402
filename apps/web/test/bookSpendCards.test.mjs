@@ -271,45 +271,168 @@ test('phone card seller line rewrites the cap total to $4.20', async () => {
   assert.equal(desktopHtml.includes('$4.20'), false);
 });
 
-function refundSpacingFixture(css, width) {
-  const cardWidth = width - 82;
+const ORIGINAL_RECEIPT_ID = 'charge-receipt-3';
+const REFUND_ROW_ID = 'refund-row-9';
+const REFUND_OWN_RECEIPT_ID = 'refund-receipt-77';
+const SAMPLE_NORMAL_ID = 'sample-normal-4';
+const REAL_NORMAL_ID = 'real-live-7';
+
+const feedRows = [
+  {
+    task_id: ORIGINAL_RECEIPT_ID,
+    receipt_id: ORIGINAL_RECEIPT_ID,
+    agent_id: 'agent-a',
+    agent_name: 'Coordinator',
+    what_bought: 'Paid model call for the weekly plan',
+    evidence: 'collected',
+    collected: true,
+    payment: { rail: 'base', amount: '2000', ref: 'base:charge-3' },
+    payee: 'Chit402',
+    refund_status: 'owed',
+    linked_refund_id: REFUND_ROW_ID,
+  },
+  {
+    task_id: REFUND_ROW_ID,
+    receipt_id: REFUND_OWN_RECEIPT_ID,
+    parent_ref: ORIGINAL_RECEIPT_ID,
+    act: 'refund',
+    evidence: 'refund_owed',
+    agent_id: 'agent-a',
+    agent_name: 'Coordinator',
+    what_bought: 'Refund for the weekly plan call',
+    collected: false,
+    payment: { rail: 'base', amount: '0', ref: 'base:refund-9' },
+    payee: 'Chit402',
+  },
+  {
+    task_id: SAMPLE_NORMAL_ID,
+    receipt_id: 'sample-receipt-4',
+    agent_id: 'agent-b',
+    agent_name: 'Research specialist',
+    what_bought: 'Monday standup research brief',
+    evidence: 'collected',
+    collected: true,
+    payment: { rail: 'solana', amount: '4200000' },
+    payee: 'Research API',
+  },
+  {
+    task_id: REAL_NORMAL_ID,
+    receipt_id: 'real-receipt-7',
+    agent_id: 'agent-a',
+    agent_name: 'Coordinator',
+    what_bought: 'Paid Chit402 receipt for $0.002 USDC on Base',
+    evidence: 'collected',
+    collected: true,
+    payment: { rail: 'base', amount: '2000' },
+    payee: 'Chit402',
+  },
+];
+
+function feedCanVerify(taskId) {
+  return taskId === REAL_NORMAL_ID;
+}
+
+async function renderComponent(entry, exportName, props) {
+  const require = createRequire(new URL('../package.json', import.meta.url));
+  const { build } = require('esbuild');
+  const outfile = join(root, 'test', `.book-feed-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);
+  try {
+    await build({
+      absWorkingDir: root,
+      entryPoints: [entry],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+      jsx: 'automatic',
+      external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/server'],
+      logLevel: 'silent',
+    });
+    const mod = await import(pathToFileURL(outfile).href);
+    const Component = mod[exportName] || mod.default;
+    const React = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    return renderToStaticMarkup(React.createElement(Component, props));
+  } finally {
+    rmSync(outfile, { force: true });
+  }
+}
+
+async function renderSpendFeed() {
+  return renderComponent('src/components/BookSpendFeed.tsx', 'default', {
+    rows: feedRows,
+    verifyHref: (taskId) => `/receipt/${taskId}`,
+    shareHref: (taskId) => `/book?task=${taskId}`,
+    canVerify: feedCanVerify,
+    onOpen: () => {},
+    caps: { dailyCapAtomic: '80000000' },
+  });
+}
+
+function cardArticles(html) {
+  return html.split('<article').slice(1).map((chunk) => `<article${chunk.split('</article>')[0]}</article>`);
+}
+
+function cardBy(html, predicate) {
+  const card = cardArticles(html).find(predicate);
+  assert.equal(Boolean(card), true);
+  return card;
+}
+
+function actionMarkup(card) {
+  const start = card.indexOf('book-spend-card-actions');
+  assert.notEqual(start, -1);
+  const open = card.lastIndexOf('<div', start);
+  const end = card.indexOf('</div>', start);
+  return card.slice(open, end + '</div>'.length);
+}
+
+function actionLabels(actions) {
+  return [...actions.matchAll(/<(?:a|button)\b[^>]*>([^<]*)<\/(?:a|button)>/g)].map((match) => match[1].trim());
+}
+
+function firstAction(actions) {
+  const match = actions.match(/<(a|button)\b([^>]*)>([^<]*)<\/\1>/);
+  assert.equal(Boolean(match), true);
+  return { tag: match[1], attrs: match[2], label: match[3].trim() };
+}
+
+function hrefOf(attrs) {
+  const match = attrs.match(/\bhref="([^"]*)"/);
+  return match ? match[1] : '';
+}
+
+function openCards(html) {
+  return html
+    .replace(/class="book-spend-card(?=[" ])/g, 'class="book-spend-card is-open')
+    .replace(/aria-expanded="false"/g, 'aria-expanded="true"')
+    .replace(/aria-hidden="true"/g, 'aria-hidden="false"')
+    .replace(/\sinert(?:="")?/g, '');
+}
+
+function cardsSection(html) {
+  const start = html.indexOf('<div class="book-spend-cards"');
+  assert.notEqual(start, -1);
+  return html.slice(start);
+}
+
+function phoneFixture(css, width, body) {
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     ${css}
-    body { margin: 0; background: #000; }
-    .book-spend-card { width: ${cardWidth}px; }
+    html, body { margin: 0; background: #000; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   </style></head><body>
-    <article class="book-spend-card is-open is-refund" id="refund-card">
-      <div class="book-spend-card-panel"><div class="book-spend-card-panel-inner">
-        <div class="book-seller-line">
-          <span class="book-seller-cap" id="refund-cap">Final total: $0.00 (within your $80.00 cap)</span>
-        </div>
-        <div class="book-refund-chip"><span id="refund-label">Linked to the original charge</span></div>
-        <p class="book-muted book-spend-card-note" id="refund-note">Sample row</p>
-        <div class="book-row-actions book-spend-card-actions" id="refund-actions">
-          <a class="book-ghost-action" id="charge" href="/receipt/chit-sample-base-weekly-plan">Original charge</a>
-          <button type="button" class="book-ghost-action" id="copy">Copy link</button>
-          <button type="button" class="book-ghost-action" id="details">Details</button>
-        </div>
-      </div></div>
-    </article>
-    <article class="book-spend-card is-open" id="normal-card">
-      <div class="book-spend-card-panel"><div class="book-spend-card-panel-inner">
-        <div class="book-seller-line">
-          <span class="book-seller-cap" id="normal-cap">Final total: $4.20 (within your $18.00 daily cap)</span>
-        </div>
-        <p class="book-muted book-spend-card-note" id="normal-note">Sample row</p>
-        <div class="book-row-actions book-spend-card-actions" id="normal-actions">
-          <a class="book-ghost-action" id="normal-verify" href="#verify">Verify</a>
-          <button type="button" class="book-ghost-action" id="normal-copy">Copy link</button>
-          <button type="button" class="book-ghost-action" id="normal-details">Details</button>
-        </div>
-      </div></div>
-    </article>
+    <div class="container" style="width:${width}px;padding:0 1rem;box-sizing:border-box">${body}</div>
   </body></html>`;
 }
 
+async function refundSpacingFixture(css, width) {
+  const html = openCards(await renderSpendFeed());
+  return phoneFixture(css, width, cardsSection(html));
+}
+
 async function measureRefundSpacing(css, width) {
-  return withChromePage(refundSpacingFixture(css, width), { width, height: 844 }, async (send) => {
+  const fixture = await refundSpacingFixture(css, width);
+  return withChromePage(fixture, { width, height: 844 }, async (send) => {
     const evaluated = await send('Runtime.evaluate', {
       expression: `(() => {
         const textRect = (el) => {
@@ -318,22 +441,31 @@ async function measureRefundSpacing(css, width) {
           const r = range.getBoundingClientRect();
           return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
         };
-        const box = (id) => {
-          const r = document.getElementById(id).getBoundingClientRect();
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
           return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height, width: r.width };
         };
-        const hit = (id) => {
-          const r = document.getElementById(id).getBoundingClientRect();
-          const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          return Boolean(el && (el.id === id || el.closest('#' + id)));
+        const hit = (el) => {
+          el.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const r = el.getBoundingClientRect();
+          const found = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(found && (found === el || el.contains(found)));
         };
-        const ids = ['charge', 'copy', 'details'];
-        const targets = ids.map((id) => ({ id, ...box(id) }));
+        const refund = document.querySelector('.book-spend-card.is-refund');
+        const normal = [...document.querySelectorAll('.book-spend-card')].find((card) => !card.classList.contains('is-refund') && (card.textContent || '').includes('Monday standup research brief'));
+        const actionRow = refund.querySelector('.book-spend-card-actions');
+        const normalRow = normal.querySelector('.book-spend-card-actions');
+        const actions = [...actionRow.querySelectorAll('a, button')];
+        actions.forEach((el, index) => { el.id = 'refund-action-' + index; });
+        const charge = actions[0];
+        const copy = actions.find((el) => el.textContent.trim() === 'Copy link');
+        const details = actions.find((el) => el.textContent.trim() === 'Details');
+        const targets = [charge, copy, details];
         const gaps = [];
         for (let i = 0; i < targets.length; i += 1) {
           for (let j = i + 1; j < targets.length; j += 1) {
-            const a = targets[i];
-            const b = targets[j];
+            const a = box(targets[i]);
+            const b = box(targets[j]);
             const overlapX = a.left < b.right && a.right > b.left;
             const overlapY = a.top < b.bottom && a.bottom > b.top;
             if (overlapX && overlapY) gaps.push(-1);
@@ -345,43 +477,35 @@ async function measureRefundSpacing(css, width) {
             ));
           }
         }
-        const refundActions = document.getElementById('refund-actions').getBoundingClientRect();
-        const normalActions = document.getElementById('normal-actions').getBoundingClientRect();
-        const refundNote = textRect(document.getElementById('refund-note'));
-        const normalNote = textRect(document.getElementById('normal-note'));
-        const actionRow = document.getElementById('refund-actions');
-        const actionText = actionRow.textContent.replace(/\\s+/g, ' ').trim();
-        const tops = ids.map((id) => document.getElementById(id).offsetTop);
-        const card = document.getElementById('refund-card');
-        const clipped = ids.some((id) => {
-          const el = document.getElementById(id);
-          return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
-        });
+        const refundNote = refund.querySelector('.book-spend-card-note');
+        const normalNote = normal.querySelector('.book-spend-card-note');
+        const tops = targets.map((el) => el.offsetTop);
+        const clipped = targets.some((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1);
         return {
-          href: document.getElementById('charge').getAttribute('href'),
-          label: document.getElementById('charge').textContent.trim(),
-          firstAction: document.getElementById('refund-actions').firstElementChild.id,
-          detailGap: refundActions.top - refundNote.bottom,
-          normalGap: normalActions.top - normalNote.bottom,
+          href: charge.getAttribute('href'),
+          label: charge.textContent.trim(),
+          firstAction: actionRow.firstElementChild === charge,
+          detailGap: actionRow.getBoundingClientRect().top - textRect(refundNote).bottom,
+          normalGap: normalRow.getBoundingClientRect().top - textRect(normalNote).bottom,
           sameLine: tops.every((top) => top === tops[0]),
-          actionText,
+          actionText: targets.map((el) => el.textContent.trim()).join(' '),
           nonAction: [...actionRow.childNodes].some((node) => {
             if (node.nodeType === Node.TEXT_NODE) return node.textContent.trim() !== '';
             return !(node.matches && node.matches('a, button'));
           }),
-          charge: box('charge'),
-          copy: box('copy'),
-          details: box('details'),
+          charge: box(charge),
+          copy: box(copy),
+          details: box(details),
           minGap: Math.min(...gaps),
           hits: {
-            charge: hit('charge'),
-            copy: hit('copy'),
-            details: hit('details'),
+            charge: hit(charge),
+            copy: hit(copy),
+            details: hit(details),
           },
-          scrollWidth: card.scrollWidth,
-          clientWidth: card.clientWidth,
+          scrollWidth: refund.scrollWidth,
+          clientWidth: refund.clientWidth,
           pageScroll: document.documentElement.scrollWidth,
-          pageClient: document.documentElement.clientWidth,
+          pageClient: window.innerWidth,
           clipped,
         };
       })()`,
@@ -391,13 +515,100 @@ async function measureRefundSpacing(css, width) {
   });
 }
 
-test('refund original-charge action has the charge href and a 44px target', async () => {
+test('phone card refund original charge href uses the original receipt', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed();
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'feed html');
+  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_ROW_ID);
+  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_OWN_RECEIPT_ID);
+  assert.notEqual(REFUND_ROW_ID, REFUND_OWN_RECEIPT_ID);
+  const refund = cardBy(html, (card) => card.includes('is-refund'));
+  const actions = actionMarkup(refund);
+  const first = firstAction(actions);
+  assert.equal(first.label, 'Original charge');
+  assert.equal(hrefOf(first.attrs), `/receipt/${ORIGINAL_RECEIPT_ID}`);
+  assert.equal(hrefOf(first.attrs).includes(REFUND_ROW_ID), false);
+  assert.equal(hrefOf(first.attrs).includes(REFUND_OWN_RECEIPT_ID), false);
+  assert.equal(actions.includes(`/receipt/${REFUND_ROW_ID}`), false);
+});
+
+test('phone card actions follow refund and normal kind', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed();
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'feed html');
+  const refund = cardBy(html, (card) => card.includes('is-refund'));
+  const sample = cardBy(html, (card) => card.includes('Monday standup research brief'));
+  const real = cardBy(html, (card) => card.includes('Paid Chit402 receipt'));
+  assert.deepEqual(actionLabels(actionMarkup(refund)), ['Original charge', 'Copy link', 'Details']);
+  assert.deepEqual(actionLabels(actionMarkup(sample)), ['Copy link', 'Details']);
+  assert.deepEqual(actionLabels(actionMarkup(real)), ['Verify', 'Copy link', 'Details']);
+  const verify = actionMarkup(real).match(/<a\b([^>]*)>Verify<\/a>/);
+  assert.equal(Boolean(verify), true);
+  assert.equal(hrefOf(verify[1]), `/receipt/${REAL_NORMAL_ID}`);
+});
+
+test('phone card sample note stays a detail line', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed();
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'feed html');
+  const refund = cardBy(html, (card) => card.includes('is-refund'));
+  const sample = cardBy(html, (card) => card.includes('Monday standup research brief'));
+  const real = cardBy(html, (card) => card.includes('Paid Chit402 receipt'));
+  for (const card of [refund, sample]) {
+    assert.equal(card.includes('class="book-muted book-spend-card-note">Sample row</p>'), true);
+    assert.equal(actionMarkup(card).includes('Sample row'), false);
+  }
+  assert.equal(real.includes('Sample row'), false);
+  assert.equal(real.includes('book-spend-card-note'), false);
+});
+
+function contrastRatio(fg, bg) {
+  const lin = (channel) => {
+    const c = channel / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = (hex) => {
+    const n = hex.replace('#', '');
+    const rgb = [0, 2, 4].map((i) => lin(parseInt(n.slice(i, i + 2), 16)));
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  const a = luminance(fg);
+  const b = luminance(bg);
+  const [hi, lo] = a > b ? [a, b] : [b, a];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+test('phone sample note contrast stays at least 4.5:1', () => {
+  const css = read('src/index.css');
+  const mobile = css.slice(css.indexOf('@media (max-width: 639px)'));
+  const note = extractCssBlock(mobile, '.book-spend-card .book-spend-card-note {');
+  assert.equal(note.includes('color: var(--text-secondary);'), true);
+  assert.equal(note.includes('var(--text-muted)'), false);
+  assert.equal(css.includes('--text-secondary: #8a8a9a;'), true);
+  const cardBg = '#161616';
+  assert.equal(contrastRatio('#8a8a9a', cardBg) >= 4.5, true);
+  assert.equal(contrastRatio('#55556a', cardBg) < 4.5, true);
+});
+
+test('phone card refund original-charge action has the charge href and a 44px target', async () => {
   const css = read('src/index.css');
   for (const width of [360, 390, 430]) {
     const measured = await measureRefundSpacing(css, width);
     assert.equal(measured.label, 'Original charge');
-    assert.equal(measured.href, '/receipt/chit-sample-base-weekly-plan');
-    assert.equal(measured.firstAction, 'charge');
+    assert.equal(measured.href, `/receipt/${ORIGINAL_RECEIPT_ID}`);
+    assert.equal(measured.firstAction, true);
     assert.equal(measured.charge.height, 44);
     assert.equal(measured.copy.height, 44);
     assert.equal(measured.details.height, 44);
@@ -417,11 +628,113 @@ test('refund original-charge action has the charge href and a 44px target', asyn
   }
 });
 
-test('refund detail line sits within 16px of the action row', async () => {
+test('phone card refund detail line sits within 16px of the action row', async () => {
   const css = read('src/index.css');
   for (const width of [360, 390, 430]) {
     const measured = await measureRefundSpacing(css, width);
     assert.equal(measured.detailGap <= 16, true);
     assert.equal(Math.abs(measured.detailGap - measured.normalGap) <= 2, true);
+  }
+});
+
+test('phone agent controls stay on one row', async () => {
+  const css = read('src/index.css');
+  let html = '';
+  try {
+    html = await renderComponent('src/components/BookAgentCards.tsx', 'default', {
+      interactive: true,
+      agents: [{
+        id: 'agent-a',
+        name: 'Coordinator',
+        agentId: '1',
+        rail: 'base',
+        spentAtomic: '2000',
+        capAtomic: '80000000',
+        paused: false,
+        status: 'Active',
+        pct: 4,
+      }],
+    });
+  } catch (err) {
+    assert.fail(`BookAgentCards render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'agent html');
+  assert.equal(html.includes('New cap'), true);
+  assert.equal(html.includes('Set cap'), true);
+  assert.equal(html.includes('Pause'), true);
+  for (const width of [360, 390, 430]) {
+    const measured = await withChromePage(phoneFixture(css, width, html), { width, height: 844 }, async (send) => {
+      const evaluated = await send('Runtime.evaluate', {
+        expression: `(() => {
+          const row = document.querySelector('.book-agent-controls');
+          const input = row.querySelector('input');
+          const buttons = [...row.querySelectorAll('button')];
+          const items = [input, ...buttons];
+          items.forEach((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
+          const tops = items.map((el) => el.offsetTop);
+          return {
+            sameLine: tops.every((top) => top === tops[0]),
+            tops,
+            heights: items.map((el) => el.getBoundingClientRect().height),
+            widths: buttons.map((el) => el.getBoundingClientRect().width),
+            clipped: buttons.some((el) => {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              const text = range.getBoundingClientRect();
+              const box = el.getBoundingClientRect();
+              return text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.width < 1;
+            }),
+            labels: buttons.map((el) => el.textContent.trim()),
+            inputFlex: input.getBoundingClientRect().width > 0,
+            rowScroll: row.scrollWidth,
+            rowClient: row.clientWidth,
+            pad: getComputedStyle(buttons[0]).paddingLeft,
+          };
+        })()`,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      let value = evaluated.result.result.value;
+      for (let i = 0; i < 8 && value && value.pad !== '10.4px'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const again = await send('Runtime.evaluate', {
+          expression: `(() => {
+            const row = document.querySelector('.book-agent-controls');
+            const input = row.querySelector('input');
+            const buttons = [...row.querySelectorAll('button')];
+            const items = [input, ...buttons];
+            const tops = items.map((el) => el.offsetTop);
+            return {
+              sameLine: tops.every((top) => top === tops[0]),
+              tops,
+              heights: items.map((el) => el.getBoundingClientRect().height),
+              widths: buttons.map((el) => el.getBoundingClientRect().width),
+              clipped: buttons.some((el) => {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const text = range.getBoundingClientRect();
+                const box = el.getBoundingClientRect();
+                return text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.width < 1;
+              }),
+              labels: buttons.map((el) => el.textContent.trim()),
+              inputFlex: input.getBoundingClientRect().width > 0,
+              rowScroll: row.scrollWidth,
+              rowClient: row.clientWidth,
+              pad: getComputedStyle(buttons[0]).paddingLeft,
+            };
+          })()`,
+          returnByValue: true,
+        });
+        value = again.result.result.value;
+      }
+      return value;
+    });
+    assert.equal(measured.sameLine, true);
+    assert.equal(measured.heights.every((height) => height >= 44), true);
+    assert.equal(measured.widths.every((widthPx) => widthPx >= 44), true);
+    assert.equal(measured.clipped, false);
+    assert.deepEqual(measured.labels, ['Set cap', 'Pause']);
+    assert.equal(measured.inputFlex, true);
+    assert.equal(measured.rowScroll <= measured.rowClient + 1, true);
   }
 });

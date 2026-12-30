@@ -18,6 +18,8 @@ const files = {
   menu: join(root, 'src/lib/siteMenu.mjs'),
   cards: join(root, 'src/lib/bookSpendCards.mjs'),
   seller: join(root, 'src/components/BookSellerLine.tsx'),
+  feed: join(root, 'src/components/BookSpendFeed.tsx'),
+  css: join(root, 'src/index.css'),
 };
 const original = Object.fromEntries(Object.entries(files).map(([key, path]) => [key, readFileSync(path, 'utf8')]));
 const hash = (text) => createHash('sha256').update(text).digest('hex');
@@ -35,10 +37,61 @@ const mutants = [
   { id: 'S2_bypass_raw', file: 'seller', find: 'const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);', replace: 'const capLine = rawCapLine;' },
   { id: 'S3_pass_null', file: 'seller', find: 'const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);', replace: 'const capLine = applySpendCardCapLine(rawCapLine, null);' },
   { id: 'S4_swap_args', file: 'seller', find: 'const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);', replace: 'const capLine = applySpendCardCapLine(rewriteCapLine, rawCapLine);' },
-  { id: 'S5_inline_or', file: 'seller', find: 'const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);', replace: "const capLine = rawCapLine || typeof rewriteCapLine === 'function' ? rewriteCapLine(rawCapLine) : rawCapLine;", equivalent: true, reason: 'review marked inline && to || equivalent; a present cap line is truthy on the rows that show a cap' },
+  { id: 'S5_inline_or', file: 'seller', find: 'const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);', replace: "const capLine = rawCapLine || typeof rewriteCapLine === 'function' ? rewriteCapLine(rawCapLine) : rawCapLine;" },
   { id: 'M1_escape_key', file: 'menu', find: "key === 'Escape'", replace: "key === 'Esc'" },
   { id: 'M5_aria_true', file: 'menu', find: "return open === true ? 'true' : 'false';", replace: "return open === true ? 'false' : 'true';" },
   { id: 'M16_width_eq', file: 'menu', find: 'n <= SITE_MENU_MAX_PX', replace: 'n < SITE_MENU_MAX_PX' },
+  { id: 'F1_refund_kind', file: 'feed', find: "{refund.kind === 'refund' && refund.originalId ? (", replace: "{refund.kind === 'charge' && refund.originalId ? (" },
+  { id: 'F3_href_task', file: 'feed', find: 'href={verifyHref(refund.originalId as string)}', replace: 'href={verifyHref(row.task_id)}' },
+  { id: 'F6_label', file: 'feed', find: '                        Original charge\n', replace: '                        Open original charge\n' },
+  { id: 'F7_sample_invert', file: 'feed', find: ') : (canVerify && !canVerify(row.task_id)) ? (', replace: ') : (canVerify && canVerify(row.task_id)) ? (' },
+  { id: 'F8_sample_action', file: 'feed', find: `                  ) : (canVerify && !canVerify(row.task_id)) ? (
+                    <p className="book-muted book-spend-card-note">Sample row</p>
+                  ) : null}
+                  <div className="book-row-actions book-spend-card-actions">`, replace: `                  ) : null}
+                  <div className="book-row-actions book-spend-card-actions">
+                    {(canVerify && !canVerify(row.task_id)) ? (
+                      <span className="book-muted">Sample row</span>
+                    ) : null}` },
+  { id: 'F9_href_refund', file: 'feed', find: 'href={verifyHref(refund.originalId as string)}', replace: 'href={verifyHref(refund.refundId as string)}' },
+  { id: 'C_note_muted', file: 'css', find: `  .book-spend-card .book-spend-card-note {
+    margin: 0.16rem 0 0;
+    color: var(--text-secondary);`, replace: `  .book-spend-card .book-spend-card-note {
+    margin: 0.16rem 0 0;
+    color: var(--text-muted);` },
+  { id: 'C_action_min_height', file: 'css', find: `  .book-spend-card-actions .book-ghost-action,
+  .book-spend-card .book-seller-line .book-ghost-action {
+    min-height: 44px;`, replace: `  .book-spend-card-actions .book-ghost-action,
+  .book-spend-card .book-seller-line .book-ghost-action {
+    min-height: 32px;` },
+  { id: 'C_action_nowrap', file: 'css', find: `    padding: 0.4rem 0.35rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;`, replace: `    padding: 0.4rem 0.35rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: normal;` },
+  { id: 'C_action_min_width', file: 'css', find: `    min-height: 44px;
+    min-width: 44px;
+    max-width: 100%;
+    padding: 0.4rem 0.35rem;`, replace: `    min-height: 44px;
+    min-width: 24px;
+    max-width: 100%;
+    padding: 0.4rem 0.35rem;` },
+  { id: 'C_agent_wrap', file: 'css', find: `  .book-agent-controls {
+    flex-wrap: nowrap;`, replace: `  .book-agent-controls {
+    flex-wrap: wrap;` },
+  { id: 'C_agent_shrink', file: 'css', find: `    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 0.65rem;`, replace: `    flex: 0 1 auto;
+    flex-shrink: 1;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 0.65rem;` },
 ];
 
 const behaviorTests = [
@@ -62,6 +115,24 @@ function treeStatus() {
 function checkMutant(path) {
   if (path.endsWith('.mjs') || path.endsWith('.js')) {
     return spawnSync('node', ['--check', path], { encoding: 'utf8' });
+  }
+  if (path.endsWith('.css')) {
+    const css = readFileSync(path, 'utf8');
+    let depth = 0;
+    for (const ch of css) {
+      if (ch === '{') depth += 1;
+      if (ch === '}') depth -= 1;
+      if (depth < 0) return { status: 1, stdout: '', stderr: 'unbalanced css braces' };
+    }
+    if (depth !== 0) return { status: 1, stdout: '', stderr: 'unbalanced css braces' };
+    const dir = mkdtempSync(join(tmpdir(), 'mutant-check-'));
+    const outfile = join(dir, 'mutant.mjs');
+    try {
+      writeFileSync(outfile, `export const css = ${JSON.stringify(css)};\n`);
+      return spawnSync('node', ['--check', outfile], { encoding: 'utf8' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
   const require = createRequire(join(root, 'package.json'));
   const { transformSync } = require('esbuild');
@@ -93,12 +164,12 @@ function runTests() {
   return spawnSync('node', [
     '--test',
     '--test-name-pattern',
-    '^(spend card expand|spend cards stay|spend card labels|phone card seller|Escape closes|aria-expanded|opening the menu)',
+    '^(spend card expand|spend cards stay|spend card labels|phone card|phone agent|phone sample|Escape closes|aria-expanded|opening the menu)',
     ...behaviorTests,
   ], {
     cwd: root,
     encoding: 'utf8',
-    timeout: 60000,
+    timeout: 180000,
   });
 }
 

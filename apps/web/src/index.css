@@ -1644,7 +1644,7 @@ select.input {
   }
   .book-spend-card .book-spend-card-note {
     margin: 0.16rem 0 0;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 0.82rem;
     line-height: 1.3;
   }
@@ -1680,6 +1680,27 @@ select.input {
   .book-spend-card .book-seller-line .book-ghost-action:focus-visible {
     outline: 2px solid var(--accent-cyan);
     outline-offset: 2px;
+  }
+  .book-agent-controls {
+    flex-wrap: nowrap;
+    align-items: center;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  .book-agent-controls .input {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    min-height: 44px;
+  }
+  .book-agent-controls .btn {
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 0.65rem;
+    font-size: 0.85rem;
+    white-space: nowrap;
   }
 }
 
