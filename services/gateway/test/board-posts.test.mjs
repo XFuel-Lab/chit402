@@ -267,7 +267,7 @@ test('public rendering is plain text with only the published fields', async () =
   assert.match(post.date, /^\d{4}-\d{2}-\d{2}$/);
   assert.match(post.verify_url, /^https:\/\/api\.chit402\.com\/receipt\/foreign-task-1$/);
   assert.deepEqual(post.labels, ['house', 'self', 'foreign']);
-  assert.equal(post.foreign_notice, 'recorded by XFuel, not attested by the merchant');
+  assert.equal(post.foreign_notice, 'recorded by Chit402, not attested by the merchant');
   assert.equal(post.counts_on_scoreboard, false);
   const blob = JSON.stringify(post);
   assert.equal(blob.includes('receipt_key'), false);
@@ -828,7 +828,7 @@ test('a receipt that backs a post cannot back a confirm, and the reverse', async
   });
   assert.equal(ok.status, 201);
   assert.equal(ok.body.confirm_count, 1);
-  assert.equal(ok.body.confirm.foreign_notice, 'recorded by XFuel, not attested by the merchant');
+  assert.equal(ok.body.confirm.foreign_notice, 'recorded by Chit402, not attested by the merchant');
   assert.equal(ok.body.confirm.amount, '9000');
   assert.equal(ok.body.confirm.verify_url, undefined);
   assert.equal(JSON.stringify(ok.body).includes('0x' + '44'.repeat(32)), false);

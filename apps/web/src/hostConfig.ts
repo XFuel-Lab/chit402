@@ -45,9 +45,9 @@ const CHIT_CONFIG: HostConfig = {
   publicContactEmail: 'hello@chit402.com',
   seo: {
     title: HOME_TITLE,
-    description: 'Who paid which call — export, policy, evidence. Possession book for agent spend.',
+    description: 'Who paid which call. Export, policy, evidence. The book shows what every agent spent.',
     ogTitle: HOME_TITLE,
-    ogDescription: 'Who paid which call — export, policy, evidence. Possession book for agent spend.',
+    ogDescription: 'Who paid which call. Export, policy, evidence. The book shows what every agent spent.',
   },
 };
 
