@@ -570,6 +570,10 @@ test('router walk: POST-only book routes match BOOK_POST_ONLY_SUBROUTES', () => 
       if (pathName === '/v1/agents/:agent_id/book/acceptance/reversal') continue;
       // The flag-gated MPP evidence write stays unmatched (404) while the flag is off.
       if (pathName === '/v1/agents/:agent_id/book/mpp') continue;
+      // Flag-gated sidecar writes stay unmatched (404) while the flag is off.
+      if (pathName === '/v1/agents/:agent_id/book/sidecar') continue;
+      if (pathName === '/v1/agents/:agent_id/book/sidecar-key') continue;
+      if (pathName === '/v1/agents/:agent_id/book/sidecar-key/revoke') continue;
       assert.ok(BOOK_POST_ONLY_SUBROUTES.includes(pathName), pathName);
     }
   }

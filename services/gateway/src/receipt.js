@@ -1515,6 +1515,52 @@ export async function canonicalSignedClaims(receipt, { iat = null } = {}) {
     } : {}),
     payload_version: payloadVersion,
     ...(openRouterSignedClaim(view) ? { openrouter: openRouterSignedClaim(view) } : {}),
+    ...sidecarSignedClaims(view),
+  };
+}
+
+/**
+ * Sidecar receipts sign the reported call fields and top-level usage.
+ * Other receipts omit these keys, so their canonical bytes stay unchanged.
+ */
+function sidecarReceiptView(view) {
+  return view?.kind === 'sidecar' || view?.source === 'sidecar';
+}
+
+function sidecarVerificationClaim(view) {
+  const value = view?.verification;
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  return { status: 'unverified', reason: 'sidecar_reported' };
+}
+
+function sidecarUsageClaim(view) {
+  const usage = view?.usage && typeof view.usage === 'object' && !Array.isArray(view.usage)
+    ? view.usage
+    : {};
+  return {
+    prompt_tokens: sidecarTokenCount(usage.prompt_tokens),
+    completion_tokens: sidecarTokenCount(usage.completion_tokens),
+    total_tokens: sidecarTokenCount(usage.total_tokens),
+    source: typeof usage.source === 'string' ? usage.source : null,
+  };
+}
+
+function sidecarSignedClaims(view) {
+  if (!sidecarReceiptView(view)) return {};
+  const payment = paymentClaimsOf(view);
+  return {
+    evidence: view.evidence ?? 'sidecar_reported',
+    source: view.source ?? 'sidecar',
+    reported: view.reported ?? null,
+    verification: sidecarVerificationClaim(view),
+    usage: sidecarUsageClaim(view),
+    payment: {
+      ...payment,
+      collected: view.payment?.collected === true,
+      gross_amount: '0',
+      net_amount: '0',
+      fee_amount: '0',
+    },
   };
 }
 
@@ -2065,7 +2111,7 @@ function sessionClaimsFrozen(cachedClaims, draft) {
     === settlementIdentity(draft, { claimEra: true, claimId: comparedDraftSeat });
 }
 
-async function signV11Receipt(receipt, { baseUrl = '', iat = null } = {}) {
+async function signV11Receipt(receipt, { baseUrl = '', iat = null, skipIssuanceCap = false } = {}) {
   assertIssuanceOpen();
   // Stale mirror pin still refuses issuance. The pin is not a v11 field.
   issuerHistoryMirrorClaim(await currentIssuerHistory());
@@ -2116,7 +2162,7 @@ async function signV11Receipt(receipt, { baseUrl = '', iat = null } = {}) {
   const { jws, kid: signedKid } = await signJwsAsync(claims, {
     jku: jwksUri.startsWith('http') ? jwksUri : null,
     payloadUtf8,
-    capKind: 'receipt',
+    capKind: skipIssuanceCap ? null : 'receipt',
     receiptId,
   });
   bindIssuerRoot(claims, signedKid, getIssuerPublicKeyJwk());
@@ -2134,9 +2180,9 @@ async function signV11Receipt(receipt, { baseUrl = '', iat = null } = {}) {
   };
 }
 
-async function signReceiptEcdsa(receipt, { baseUrl = '', iat = null } = {}) {
+async function signReceiptEcdsa(receipt, { baseUrl = '', iat = null, skipIssuanceCap = false } = {}) {
   try {
-    return await signReceiptEcdsaUnlocked(receipt, { baseUrl, iat });
+    return await signReceiptEcdsaUnlocked(receipt, { baseUrl, iat, skipIssuanceCap });
   } catch (err) {
     recordReceiptFailure({
       stage: 'sign',
@@ -2149,16 +2195,21 @@ async function signReceiptEcdsa(receipt, { baseUrl = '', iat = null } = {}) {
   }
 }
 
-async function signReceiptEcdsaUnlocked(receipt, { baseUrl = '', iat = null } = {}) {
+async function signReceiptEcdsaUnlocked(receipt, { baseUrl = '', iat = null, skipIssuanceCap = false } = {}) {
+  if (sidecarReceiptView(receipt) && issuerRootActive()) {
+    const err = new Error('sidecar receipts cannot be signed while the issuer root is active');
+    err.code = 'sidecar_v11_unsupported';
+    throw err;
+  }
   assertIssuanceOpen();
-  if (issuerRootActive()) return await signV11Receipt(receipt, { baseUrl, iat });
+  if (issuerRootActive()) return await signV11Receipt(receipt, { baseUrl, iat, skipIssuanceCap });
   const draft = await canonicalSignedClaims(receipt, { iat });
   const canonicalize = draft.payload_version === ISSUER_ROOT_PAYLOAD_VERSION ? jcsRfc8785 : undefined;
   const sealed = sealCanonicalObject(draft, RECEIPT_CANONICAL_FIELDS, canonicalize);
   const jwksUri = buildJwksUri(baseUrl);
   const { jws, kid } = await signJwsAsync(sealed.claims, {
     jku: jwksUri.startsWith('http') ? jwksUri : null,
-    capKind: 'receipt',
+    capKind: skipIssuanceCap ? null : 'receipt',
     receiptId: receipt.task_id || receipt.receipt_id || null,
   });
   const issuer_jwk = getIssuerPublicKeyJwk();
@@ -2674,10 +2725,36 @@ function isSymbolicLabel(value) {
   return blocklist.some(label => lower === label || lower.includes(label + '-') || lower.startsWith(label));
 }
 
+function sidecarUsageTask(task) {
+  return task?.meta?.sidecarReceipt === true
+    || task?.kind === 'sidecar';
+}
+
+function sidecarTokenCount(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0) {
+    return value === 0 ? 0 : value;
+  }
+  return null;
+}
+
 /** Token counts from the served call — never prompts or raw output. */
 export function usageOf(task) {
   const u = task?.usage || task?.result?.usage || null;
   if (!u || typeof u !== 'object') return null;
+  if (sidecarUsageTask(task)) {
+    return {
+      prompt_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'prompt_tokens') ? u.prompt_tokens : null,
+      ),
+      completion_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'completion_tokens') ? u.completion_tokens : null,
+      ),
+      total_tokens: sidecarTokenCount(
+        Object.prototype.hasOwnProperty.call(u, 'total_tokens') ? u.total_tokens : null,
+      ),
+      source: u.source || u.xfuel_source || null,
+    };
+  }
   const prompt = Number(u.prompt_tokens);
   const completion = Number(u.completion_tokens);
   const total = Number(u.total_tokens);
@@ -2733,7 +2810,7 @@ export function servedClaimForTests(task) {
   return outputDraft({ value: 'abc', kind: 'sha256_of_output' }, task);
 }
 
-export async function buildReceipt(task, { baseUrl = '', signingSecret = null, coSignerSecret = null, viPolicy = null, reqHost = null, apiKeyHash = null, agentId = null, agentPubkey = null, payerWallet = null, payTo = null, persistSignature = false, readOnly = false } = {}) {
+export async function buildReceipt(task, { baseUrl = '', signingSecret = null, coSignerSecret = null, viPolicy = null, reqHost = null, apiKeyHash = null, agentId = null, agentPubkey = null, payerWallet = null, payTo = null, persistSignature = false, readOnly = false, skipIssuanceCap = false } = {}) {
   if (agentId != null && task && typeof task === 'object') {
     task.meta = task.meta || {};
     if (task.meta.agentId == null && task.meta.agent_id == null) {
@@ -3019,11 +3096,27 @@ export async function buildReceipt(task, { baseUrl = '', signingSecret = null, c
       issuer_signature: null,
     };
   }
+  if (task?.meta?.sidecarReceipt === true) {
+    draft.reported = task.meta.sidecarReported || null;
+    draft.evidence = task.meta.sidecarEvidence || 'sidecar_reported';
+    draft.source = task.meta.sidecarSource || 'sidecar';
+    draft.verification = Object.prototype.hasOwnProperty.call(task.meta, 'sidecarVerification')
+      ? task.meta.sidecarVerification
+      : null;
+    draft.verify_url = null;
+    if (draft.payment && typeof draft.payment === 'object') {
+      draft.payment.collected = false;
+      draft.payment.gross_amount = '0';
+      draft.payment.net_amount = '0';
+      draft.payment.fee_amount = '0';
+    }
+  }
   if (!keepStoredSignature && !issuer_signature?.jws) {
     try {
-      issuer_signature = await signReceiptEcdsa(draft, { baseUrl: base, iat: createdAt });
+      issuer_signature = await signReceiptEcdsa(draft, { baseUrl: base, iat: createdAt, skipIssuanceCap });
       rememberIssuerSignature(issuer_signature);
     } catch (err) {
+      if (err?.code === 'sidecar_v11_unsupported') throw err;
       if (err?.code !== 'payment_unbound') throw err;
       return {
         schema: draft.schema,
