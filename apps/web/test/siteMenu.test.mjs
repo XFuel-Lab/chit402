@@ -4,11 +4,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { withChromePage } from './chromePage.mjs';
 import {
   SITE_MENU_BURGER_FOCUS,
   SITE_MENU_MAX_PX,
@@ -125,91 +124,6 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   assert.equal(css.includes('.site-nav.is-open a:focus,'), false);
   assert.equal(css.includes('.site-nav.is-open a:focus-visible'), true);
 });
-
-function chromeBin() {
-  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
-    const found = spawnSync('which', [name], { encoding: 'utf8' });
-    if (found.status === 0 && found.stdout.trim()) return found.stdout.trim();
-  }
-  return '';
-}
-
-async function waitForJson(url) {
-  const start = Date.now();
-  while (Date.now() - start < 8000) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return res.json();
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.fail(`chrome debugger did not start at ${url}`);
-}
-
-async function withChromePage(html, viewport, run) {
-  const bin = chromeBin();
-  assert.notEqual(bin, '', 'chrome is required for the menu focus-ring check');
-  const dir = mkdtempSync(join(tmpdir(), 'site-menu-focus-'));
-  const file = join(dir, 'menu.html');
-  writeFileSync(file, html);
-  const port = 9555 + Math.floor(Math.random() * 200);
-  const profile = mkdtempSync(join(tmpdir(), 'site-menu-chrome-'));
-  const chrome = spawn(bin, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`,
-    `--window-size=${viewport.width},${viewport.height}`,
-    'about:blank',
-  ], { stdio: 'ignore' });
-  try {
-    await waitForJson(`http://127.0.0.1:${port}/json/version`);
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const pageTarget = targets.find((item) => item.type === 'page') || targets[0];
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve);
-      ws.addEventListener('error', reject);
-    });
-    let nextId = 0;
-    const pending = new Map();
-    ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id && pending.has(msg.id)) pending.get(msg.id)(msg);
-    });
-    const send = (method, params = {}) => new Promise((resolve) => {
-      const id = ++nextId;
-      pending.set(id, resolve);
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-    await send('Page.enable');
-    await send('Runtime.enable');
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: true,
-    });
-    await send('Page.navigate', { url: pathToFileURL(file).href });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    const widthCheck = await send('Runtime.evaluate', { expression: 'innerWidth', returnByValue: true });
-    assert.equal(widthCheck.result.result.value, viewport.width);
-    const result = await run(send);
-    ws.close();
-    return result;
-  } finally {
-    chrome.kill('SIGKILL');
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(profile, { recursive: true, force: true });
-  }
-}
 
 async function firstLinkRing(send) {
   const evaluated = await send('Runtime.evaluate', {

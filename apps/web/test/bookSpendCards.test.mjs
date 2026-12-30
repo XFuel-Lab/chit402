@@ -4,12 +4,11 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromePage } from './chromePage.mjs';
 import {
   SPEND_CARD_DESKTOP_MIN_PX,
   SPEND_CARD_MOBILE_MAX_PX,
@@ -268,91 +267,6 @@ test('phone card seller line rewrites the cap total to $4.20', async () => {
   assert.equal(desktopHtml.includes('Final total: $4.2 (within your $18.00 daily cap)'), true);
   assert.equal(desktopHtml.includes('$4.20'), false);
 });
-
-function chromeBin() {
-  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
-    const found = spawnSync('which', [name], { encoding: 'utf8' });
-    if (found.status === 0 && found.stdout.trim()) return found.stdout.trim();
-  }
-  return '';
-}
-
-async function waitForJson(url) {
-  const start = Date.now();
-  while (Date.now() - start < 8000) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return res.json();
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.fail(`chrome debugger did not start at ${url}`);
-}
-
-async function withChromePage(html, viewport, run) {
-  const bin = chromeBin();
-  assert.notEqual(bin, '', 'chrome is required for the tap-target check');
-  const dir = mkdtempSync(join(tmpdir(), 'book-refund-gap-'));
-  const file = join(dir, 'card.html');
-  writeFileSync(file, html);
-  const port = 9333 + Math.floor(Math.random() * 200);
-  const profile = mkdtempSync(join(tmpdir(), 'book-refund-chrome-'));
-  const chrome = spawn(bin, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`,
-    `--window-size=${viewport.width},${viewport.height}`,
-    'about:blank',
-  ], { stdio: 'ignore' });
-  try {
-    await waitForJson(`http://127.0.0.1:${port}/json/version`);
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const pageTarget = targets.find((item) => item.type === 'page') || targets[0];
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve);
-      ws.addEventListener('error', reject);
-    });
-    let nextId = 0;
-    const pending = new Map();
-    ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id && pending.has(msg.id)) pending.get(msg.id)(msg);
-    });
-    const send = (method, params = {}) => new Promise((resolve) => {
-      const id = ++nextId;
-      pending.set(id, resolve);
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-    await send('Page.enable');
-    await send('Runtime.enable');
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: true,
-    });
-    await send('Page.navigate', { url: pathToFileURL(file).href });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    const widthCheck = await send('Runtime.evaluate', { expression: 'innerWidth', returnByValue: true });
-    assert.equal(widthCheck.result.result.value, viewport.width);
-    const result = await run(send);
-    ws.close();
-    return result;
-  } finally {
-    chrome.kill('SIGKILL');
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(profile, { recursive: true, force: true });
-  }
-}
 
 test('refund card tap targets stay 44px and do not overlap the action row', async () => {
   const css = read('src/index.css');
