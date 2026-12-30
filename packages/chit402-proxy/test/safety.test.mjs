@@ -602,8 +602,12 @@ test('close clears the drain timer', async () => {
 test('shutdown timeout counts unfinished rows once', async () => {
   let release;
   const held = new Promise((resolve) => { release = resolve; });
+  let sawUpstream;
+  const upstreamSawRequest = new Promise((resolve) => { sawUpstream = resolve; });
   const upstream = await startUpstream(async (req, res) => {
+    sawUpstream();
     await held;
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(jsonCompletion()));
   });
@@ -617,15 +621,16 @@ test('shutdown timeout counts unfinished rows once', async () => {
       dataDir,
     });
     const pending = postChat(boot.port).catch(() => null);
-    await delay(30);
-    await boot.rawClose();
+    await upstreamSawRequest;
+    const shutdown = boot.rawClose();
+    await shutdown;
+    assert.equal(boot.logs.text().includes('shutdown_unrecorded'), true);
     release();
     await pending;
     assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
     assert.equal(readQueue(dataDir).length, 0);
     assert.equal(readCounters(dataDir).unrecorded, 1);
     assert.equal(boot.logs.text().split('shutdown_unrecorded').length - 1, 1);
-    await delay(50);
     assert.equal(readQueue(dataDir).length, 0);
     assert.equal(boot.proxy.store.recording, false);
     assert.equal(boot.proxy.store.saveRow({ row: { sidecar_id: 'late' } }), false);
