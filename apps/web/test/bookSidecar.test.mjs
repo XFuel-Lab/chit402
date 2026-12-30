@@ -3,9 +3,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   SIDECAR_CHIP,
   SIDECAR_DRAWER_NOTE,
@@ -388,7 +389,102 @@ test('reported sidecar rows never render Verified or a green chip', () => {
   assert.equal(drawer.includes("status === 'Verified' ? 'badge-green'"), true);
   assert.equal(drawer.includes('sidecarStatus ? sidecarStatus.className'), true);
   assert.equal(drawer.includes('sidecarStatus.className}>{sidecarStatus.label}'), true);
-  assert.equal(feed.includes('sidecarStatus?.className'), true);
+  assert.equal(feed.includes('sidecarStatus?.className'), false);
+  const amountCell = feed.slice(
+    feed.indexOf('data-label="Amount & rail"'),
+    feed.indexOf('data-label="Status"'),
+  );
+  assert.equal(amountCell.includes('sidecarCostLabel(row.cost_reported)'), true);
+  assert.equal(amountCell.includes('sidecarStatus'), false);
+  assert.equal(amountCell.includes('Reported'), false);
+  assert.equal(amountCell.includes('book-reported-chip'), false);
+  const statusCell = feed.slice(
+    feed.indexOf('data-label="Status"'),
+    feed.indexOf('data-label="When"'),
+  );
+  assert.equal(statusCell.includes('sidecarStatus.className'), true);
+  assert.equal((feed.match(/book-spend-row-sidecar/g) || []).length, 1);
+  const css = read('src/index.css');
+  assert.equal(css.includes('.book-spend-feed tr.book-spend-row-sidecar td[data-label="Agent"]'), true);
+  assert.equal(css.includes('.book-spend-feed tr.book-spend-row-sidecar td[data-label="When"]'), true);
+  assert.equal(css.includes('white-space: nowrap'), true);
+});
+
+async function renderSpendFeed(rows) {
+  const require = createRequire(new URL('../package.json', import.meta.url));
+  const { build } = require('esbuild');
+  const outfile = join(root, 'test', '.book-spend-feed.mjs');
+  try {
+    await build({
+      absWorkingDir: root,
+      entryPoints: ['src/components/BookSpendFeed.tsx'],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+      jsx: 'automatic',
+      external: ['react', 'react/jsx-runtime'],
+      logLevel: 'silent',
+    });
+    const { default: BookSpendFeed } = await import(`${pathToFileURL(outfile).href}?t=${Date.now()}`);
+    const React = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    return renderToStaticMarkup(React.createElement(BookSpendFeed, {
+      rows,
+      verifyHref: (taskId) => `/v1/receipts/${taskId}`,
+      shareHref: (taskId) => `/r/${taskId}`,
+      onOpen: () => {},
+    }));
+  } finally {
+    rmSync(outfile, { force: true });
+  }
+}
+
+function sidecarFeedRows(html) {
+  return [...html.matchAll(/<tr class="book-spend-row book-spend-row-sidecar">([\s\S]*?)<\/tr>/g)]
+    .map((match) => match[1]);
+}
+
+function cellHtml(rowHtml, label) {
+  const encoded = label.replaceAll('&', '&amp;');
+  const start = Math.max(
+    rowHtml.indexOf(`data-label="${label}"`),
+    rowHtml.indexOf(`data-label="${encoded}"`),
+  );
+  assert.equal(start >= 0, true, label);
+  const open = rowHtml.lastIndexOf('<td', start);
+  const close = rowHtml.indexOf('</td>', start);
+  return rowHtml.slice(open, close);
+}
+
+test('a rendered sidecar row has exactly one Reported chip', async () => {
+  const paid = sidecarRowsToTreasuryRows([sidecarRow({
+    receipt_id: 'sidecar-paid',
+    cost_reported: { amount: '0.0042', currency: 'USD' },
+  })], 1)[0];
+  const missing = sidecarRowsToTreasuryRows([sidecarRow({
+    receipt_id: 'sidecar-missing',
+    cost_reported: null,
+    requested_model: 'example/<img>',
+  })], 1)[0];
+  paid.agent_name = 'Agent 1';
+  missing.agent_name = 'Agent 1';
+  const html = await renderSpendFeed([paid, missing]);
+  const rows = sidecarFeedRows(html);
+  assert.equal(rows.length, 2);
+  const amounts = [];
+  for (const row of rows) {
+    const chips = row.match(/book-reported-chip/g) || [];
+    assert.equal(chips.length, 1);
+    const amount = cellHtml(row, 'Amount & rail');
+    const status = cellHtml(row, 'Status');
+    assert.equal(amount.includes('book-reported-chip'), false);
+    assert.equal(amount.includes('Reported'), false);
+    assert.equal(status.includes('book-reported-chip'), true);
+    assert.equal(status.includes('>Reported<'), true);
+    amounts.push(amount.replace(/<[^>]+>/g, '').trim());
+  }
+  assert.deepEqual(amounts, ['$0.0042', 'Not reported']);
 });
 
 test('public sample book stays free of sidecar rows and reported copy', () => {

@@ -620,6 +620,15 @@ select.input {
   background: rgba(148, 163, 184, 0.16);
   color: #94a3b8;
 }
+@media (min-width: 769px) {
+  .book-spend-feed tr.book-spend-row-sidecar td[data-label="Agent"],
+  .book-spend-feed tr.book-spend-row-sidecar td[data-label="When"] {
+    white-space: nowrap;
+  }
+  .book-spend-feed tr.book-spend-row-sidecar td[data-label="What it bought"] {
+    width: 100%;
+  }
+}
 .book-sidecar-drawer {
   margin: 0 0 1rem;
   padding: 0.85rem 0.95rem;

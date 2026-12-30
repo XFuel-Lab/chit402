@@ -134,7 +134,7 @@ export default function BookSpendFeed({
             return (
               <tr
                 key={row.task_id}
-                className="book-spend-row"
+                className={sidecar ? 'book-spend-row book-spend-row-sidecar' : 'book-spend-row'}
                 onClick={() => onOpen(row)}
               >
                 <td data-label="Agent">{row.agent_name || row.agent_id || 'Agent'}</td>
@@ -179,13 +179,7 @@ export default function BookSpendFeed({
                 </td>
                 <td data-label="Amount & rail">
                   {sidecar
-                    ? (
-                      <>
-                        {sidecarCostLabel(row.cost_reported)}
-                        {' '}
-                        <span className={sidecarStatus?.className}>{sidecarStatus?.label}</span>
-                      </>
-                    )
+                    ? sidecarCostLabel(row.cost_reported)
                     : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}
                   {sidecar ? null : (
                     <>

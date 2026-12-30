@@ -15,7 +15,7 @@ const ts = require('../../../apps/web/node_modules/typescript/lib/typescript.js'
 
 const gatewayRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = join(gatewayRoot, '../..');
-const TIMEOUT_MS = 45_000;
+const TIMEOUT_MS = 60_000;
 
 const FILES = [
   'services/gateway/src/sidecar-rows-book.js',
@@ -322,6 +322,13 @@ const mutants = [
     kind: 'web',
     from: "export const SIDECAR_UNAVAILABLE = 'Sidecar rows are unavailable right now.';",
     to: "export const SIDECAR_UNAVAILABLE = 'Sidecar error';",
+  },
+  {
+    name: 'put the Reported chip back in the amount cell',
+    file: 'apps/web/src/components/BookSpendFeed.tsx',
+    kind: 'web',
+    from: '                    ? sidecarCostLabel(row.cost_reported)',
+    to: '                    ? (<>{sidecarCostLabel(row.cost_reported)} <span className={sidecarStatus?.className}>{sidecarStatus?.label}</span></>)',
   },
   {
     name: 'use a green chip on the feed status',
