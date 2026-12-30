@@ -507,6 +507,8 @@ async function measureRefundSpacing(css, width) {
           pageScroll: document.documentElement.scrollWidth,
           pageClient: window.innerWidth,
           clipped,
+          whiteSpace: targets.map((el) => getComputedStyle(el).whiteSpace),
+          minWidth: targets.map((el) => getComputedStyle(el).minWidth),
         };
       })()`,
       returnByValue: true,
@@ -625,6 +627,8 @@ test('phone card refund original-charge action has the charge href and a 44px ta
     assert.equal(measured.charge.width >= 44, true);
     assert.equal(measured.copy.width >= 44, true);
     assert.equal(measured.details.width >= 44, true);
+    assert.deepEqual(measured.whiteSpace, ['nowrap', 'nowrap', 'nowrap']);
+    assert.deepEqual(measured.minWidth, ['44px', '44px', '44px']);
   }
 });
 
