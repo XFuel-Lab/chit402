@@ -111,8 +111,52 @@ test('validateStoredWebhookUrl still loads an older private https row that save 
   assert.throws(() => validateWebhookUrl('https://localhost./legacy'), /localhost/);
   assert.throws(() => validateStoredWebhookUrl('https://localhost/legacy'), /localhost/);
   assert.throws(() => validateStoredWebhookUrl('https://127.0.0.1/legacy'), /localhost/);
-  assert.throws(() => validateStoredWebhookUrl('https://[::1]/legacy'), /localhost/);
+  assert.doesNotThrow(() => validateStoredWebhookUrl('https://[::1]/legacy'));
+  assert.throws(() => validateWebhookUrl('https://[::1]/legacy'), /localhost/);
   process.env.NODE_ENV = prev;
+});
+
+test('a persisted https://[::1]/h row still boots and delivery to it is refused', async () => {
+  const prev = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'book-webhook-v6-boot-'));
+  const now = Date.now();
+  const row = (agentId, url) => ({
+    agent_id: agentId,
+    url,
+    secret: `secret-${agentId}`,
+    events: ['collected'],
+    enabled: true,
+    createdAt: now,
+    updatedAt: now,
+    deliveries: 0,
+    failures: 0,
+    lastStatus: null,
+    lastError: null,
+  });
+  fs.writeFileSync(path.join(dir, 'book-webhooks.json'), JSON.stringify({
+    version: 1,
+    webhooks: {
+      1: row(1, 'https://[::1]/h'),
+      2: row(2, 'https://hooks.example/h'),
+    },
+  }));
+  try {
+    const registry = new BookWebhookRegistry({ dir, persist: true });
+    assert.equal(registry.get(1).url, 'https://[::1]/h');
+    assert.equal(registry.get(2).url, 'https://hooks.example/h');
+    const delivered = await deliverBookWebhook(registry.get(1).url, {
+      schema: BOOK_WEBHOOK_SCHEMA,
+      delivery_id: 'v6-boot',
+      event: 'collected',
+      agent_id: 1,
+      task_id: 't-v6-boot',
+    }, registry.get(1).secret, 't-v6-boot');
+    assert.equal(delivered.ok, false);
+    assert.match(String(delivered.error), /localhost|not allowed/);
+  } finally {
+    process.env.NODE_ENV = prev;
+  }
 });
 
 test('stored webhook file with a legacy private URL still boots', () => {
@@ -524,13 +568,14 @@ test('delivery status boundaries 199 200 299 300 399 400 and retry counts', asyn
 test('each delivery attempt sends Content-Length and destroys the response after headers', async () => {
   let contentLength = null;
   let ended = false;
+  let late = null;
   const server = http.createServer((req, res) => {
     contentLength = req.headers['content-length'];
     req.on('data', () => {});
     req.on('end', () => {
       res.writeHead(200);
       res.flushHeaders();
-      setTimeout(() => {
+      late = setTimeout(() => {
         ended = true;
         res.end('later');
       }, 400);
@@ -547,13 +592,19 @@ test('each delivery attempt sends Content-Length and destroys the response after
   };
   const body = JSON.stringify(envelope);
   const started = Date.now();
-  const res = await deliverBookWebhook(`http://127.0.0.1:${port}/h`, envelope, 's', 't-len', { timeoutMs: 250 });
-  const elapsed = Date.now() - started;
-  server.close();
-  assert.equal(res.ok, true);
-  assert.equal(contentLength, String(Buffer.byteLength(body)));
-  assert.equal(elapsed < 350, true, String(elapsed));
-  assert.equal(ended, false);
+  try {
+    const res = await deliverBookWebhook(`http://127.0.0.1:${port}/h`, envelope, 's', 't-len', { timeoutMs: 250 });
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true);
+    assert.equal(contentLength, String(Buffer.byteLength(body)));
+    assert.equal(elapsed < 350, true, String(elapsed));
+    assert.equal(ended, false);
+  } finally {
+    if (late) clearTimeout(late);
+    await new Promise((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
 });
 
 test('timeoutMs of 1 is honored and a late lookup cannot deliver after the deadline', async () => {

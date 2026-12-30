@@ -314,7 +314,7 @@ function assertWebhookProtocol(parsed) {
 export function validateStoredWebhookUrl(url) {
   const parsed = parseWebhookUrl(url);
   assertWebhookProtocol(parsed);
-  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const host = parsed.hostname.toLowerCase();
   const isTest = testSwitchesOn();
   if (!isTest && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
     throw new Error('localhost urls are not allowed');
