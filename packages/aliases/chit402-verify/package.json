@@ -56,6 +56,6 @@
     "directory": "packages/aliases/chit402-verify"
   },
   "dependencies": {
-    "chit402-verify": "file:../../verify"
+    "chit402-verify": "0.5.8"
   }
 }

@@ -67,8 +67,9 @@ npx chit402-verify - < receipt.json
 # An http or https URL or a receipt id is not read, and that run exits 2.
 npx chit402-verify receipt.json --offline
 
-# Sidecar-reported receipt. Exit 2, reason sidecar_reported. Not a payment.
-# Optional local digest check. A mismatch is exit 1. Nothing is fetched.
+# Sidecar-reported receipt. could_not_check, exit 2, reason sidecar_reported. Not a payment.
+# Optional local digest check. Each file must be a regular file of at most 8 MiB.
+# A mismatch is exit 1. Nothing is fetched.
 npx chit402-verify sidecar.json --offline --request-file request.bin --request-salt <64 hex> --response-file response.bin --response-salt <64 hex>
 
 # Buyer acceptance rows are checked only when this flag is passed.

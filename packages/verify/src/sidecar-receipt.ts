@@ -39,7 +39,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-/** Signed claims only. An outer sidecar label is not enough. */
+/**
+ * Signed claims only. An outer sidecar label is not enough.
+ * Signed `source === 'sidecar'` alone enters this lane, matching the gateway
+ * predicate `kind === 'sidecar' || source === 'sidecar'`.
+ */
 export function signedClaimsAreSidecar(claims: Record<string, unknown> | null | undefined): boolean {
   if (!claims) return false;
   if (claims.source === 'sidecar' || claims.kind === 'sidecar') return true;
@@ -138,6 +142,11 @@ export function applySidecarVerdict(
   digestMismatch: boolean,
 ): VerifyVerdict {
   if (!signedClaimsAreSidecar(claims)) return verdict;
+  // An earlier exit 1 stays the reported failure. A local digest mismatch
+  // does not replace a bad signature, an untrusted key, or a claim mismatch.
+  if (verdict.exit_code === 1) {
+    return digests ? { ...verdict, sidecar_digests: digests } : verdict;
+  }
   if (digestMismatch) {
     return {
       ...verdict,
@@ -148,9 +157,6 @@ export function applySidecarVerdict(
       next_step: null,
       sidecar_digests: digests ?? undefined,
     };
-  }
-  if (verdict.exit_code === 1) {
-    return digests ? { ...verdict, sidecar_digests: digests } : verdict;
   }
   // A passing signature is enough to name the sidecar report. The key window
   // may still be unchecked offline. Exit 0 is rewritten so this lane never

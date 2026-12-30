@@ -11,7 +11,7 @@
  *   2 = COULD_NOT_CHECK
  */
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
@@ -698,14 +698,14 @@ export async function runCli(): Promise<number> {
   let sidecarResponseBytes: Buffer | null = null;
   if (args.requestFile) {
     try {
-      sidecarRequestBytes = readFileSync(args.requestFile);
+      sidecarRequestBytes = readSidecarDigestFile(args.requestFile);
     } catch {
       return lockedError(args.json, 1, 'The request file could not be read.', 'sidecar_digest_mismatch');
     }
   }
   if (args.responseFile) {
     try {
-      sidecarResponseBytes = readFileSync(args.responseFile);
+      sidecarResponseBytes = readSidecarDigestFile(args.responseFile);
     } catch {
       return lockedError(args.json, 1, 'The response file could not be read.', 'sidecar_digest_mismatch');
     }
@@ -1062,6 +1062,24 @@ function printWithMpp(verdict: VerifyVerdict, json: boolean, receipt: unknown, r
   for (const line of mppEvidenceLines(report)) console.log(line);
   console.log('The MPP evidence is separate from the receipt. The receipt does not vouch for it.');
   return combined;
+}
+
+/** Local sidecar digest input. Symlinks, directories, and oversized files are refused. */
+const SIDECAR_DIGEST_FILE_MAX = 8 * 1024 * 1024;
+
+function readSidecarDigestFile(file: string): Buffer {
+  const stat = lstatSync(file);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error('sidecar digest input must be a regular file');
+  }
+  if (stat.size > SIDECAR_DIGEST_FILE_MAX) {
+    throw new Error('sidecar digest input is too large');
+  }
+  const bytes = readFileSync(file);
+  if (bytes.length > SIDECAR_DIGEST_FILE_MAX) {
+    throw new Error('sidecar digest input is too large');
+  }
+  return bytes;
 }
 
 function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' | 'packet' | 'mpp' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {

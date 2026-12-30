@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, sign } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +13,9 @@ import { tempDir } from './tmp-dirs.mjs';
 
 const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(pkgDir, 'dist', 'cli.js');
-const { verifyReceipt, diffOuterClaims } = await import('../dist/index.js');
+const { verifyReceipt, diffOuterClaims, verdictFromVerification } = await import('../dist/index.js');
 const { checkReceiptInput } = await import('../dist/check-input.js');
-const { sidecarDigestHex, signedClaimsAreSidecar, SIDECAR_REQUEST_DOMAIN, SIDECAR_RESPONSE_DOMAIN } = await import('../dist/sidecar-receipt.js');
+const { sidecarDigestHex, signedClaimsAreSidecar, sidecarSaltBytes, checkSidecarDigests, SIDECAR_REQUEST_DOMAIN, SIDECAR_RESPONSE_DOMAIN } = await import('../dist/sidecar-receipt.js');
 const { verdictCopy } = await import('../dist/verdict.js');
 
 const key = syntheticIssuerKey();
@@ -186,6 +186,7 @@ test('offline sidecar check stays local and reported', async () => {
   assert.equal(checked.verdict.reason, 'sidecar_reported');
   assert.notEqual(checked.verdict.result, 'verified');
   assert.notEqual(checked.verdict.result, 'verified_public');
+  assert.equal(checked.lines.some((line) => /Try the check again/.test(line)), false);
 });
 
 test('deleting sidecar usage keys is claim_mismatch exit 1', async () => {
@@ -228,6 +229,14 @@ test('local sidecar digests match or exit 1, and nothing is fetched', async () =
   assert.equal(matched.verdict.reason, 'sidecar_reported');
   assert.equal(matched.verdict.exit_code, 2);
   assert.deepEqual(matched.sidecar_digests, { request: 'match', response: 'match' });
+  const matchedCheck = checkSidecarDigests(claimsOf(receipt), {
+    requestBytes: REQUEST_BYTES,
+    requestSalt: REQUEST_SALT,
+    responseBytes: RESPONSE_BYTES,
+    responseSalt: RESPONSE_SALT,
+  });
+  assert.equal(matchedCheck.mismatch, false);
+  assert.equal(matchedCheck.incomplete, false);
   assert.deepEqual(matched.verdict.sidecar_digests, { request: 'match', response: 'match' });
 
   const receiptFile = path.join(dir, 'receipt.json');
@@ -257,6 +266,7 @@ test('local sidecar digests match or exit 1, and nothing is fetched', async () =
     },
   });
   assert.equal(bad.verdict.exit_code, 1);
+  assert.equal(bad.verdict.result, 'invalid');
   assert.equal(bad.verdict.reason, 'sidecar_digest_mismatch');
   assert.equal(bad.overall, 'failed');
   assert.equal(bad.errors.includes('sidecar_digest_mismatch'), true);
@@ -285,7 +295,9 @@ test('local sidecar digests match or exit 1, and nothing is fetched', async () =
     sidecarResponseSalt: RESPONSE_SALT,
   });
   assert.equal(checkedBad.verdict.exit_code, 1);
+  assert.equal(checkedBad.verdict.result, 'invalid');
   assert.equal(checkedBad.verdict.reason, 'sidecar_digest_mismatch');
+  assert.match(checkedBad.verdict.message, /does not match the signed digest/);
 
   const expected = createHash('sha256')
     .update(Buffer.from('chit402.sidecar.request.v1', 'utf8'))
@@ -294,6 +306,25 @@ test('local sidecar digests match or exit 1, and nothing is fetched', async () =
     .update(REQUEST_BYTES)
     .digest('hex');
   assert.equal(claimsOf(receipt).reported.request_digest, expected);
+  const expectedResponse = createHash('sha256')
+    .update(Buffer.from('chit402.sidecar.response.v1', 'utf8'))
+    .update(Buffer.from([0x00]))
+    .update(Buffer.from(RESPONSE_SALT, 'hex'))
+    .update(RESPONSE_BYTES)
+    .digest('hex');
+  assert.equal(claimsOf(receipt).reported.response_bytes_digest, expectedResponse);
+  assert.equal(SIDECAR_REQUEST_DOMAIN, 'chit402.sidecar.request.v1');
+  assert.equal(SIDECAR_RESPONSE_DOMAIN, 'chit402.sidecar.response.v1');
+
+  const requestOnly = await verifyReceipt(receipt, {
+    ...sidecarOpts,
+    sidecarDigests: {
+      requestBytes: REQUEST_BYTES,
+      requestSalt: REQUEST_SALT,
+    },
+  });
+  assert.equal(requestOnly.verdict.reason, 'sidecar_reported');
+  assert.deepEqual(requestOnly.sidecar_digests, { request: 'match', response: null });
 
   const cliMatch = spawnSync(process.execPath, [
     cli, receiptFile, '--offline', '--json',
@@ -381,6 +412,76 @@ test('deleting a nested key on a holder receipt is claim_mismatch at each depth'
   assert.equal(skipped.some((row) => row.field === 'route' || row.field.startsWith('route.')), false);
 });
 
+test('an unverified signature does not turn a digest mismatch into a digest failure', async () => {
+  const receipt = sidecarReceipt();
+  const unverified = { offline: true, skipIssuerHistory: true };
+  const before = await verifyReceipt(receipt, unverified);
+  const result = await verifyReceipt(receipt, {
+    ...unverified,
+    sidecarDigests: {
+      requestBytes: Buffer.from('tampered'),
+      requestSalt: REQUEST_SALT,
+      responseBytes: RESPONSE_BYTES,
+      responseSalt: RESPONSE_SALT,
+    },
+  });
+  assert.notEqual(result.issuer_signature.valid, true);
+  assert.equal(result.verdict.exit_code, 1);
+  assert.equal(result.verdict.reason, 'key untrusted');
+  assert.equal(result.verdict.exit_code, before.verdict.exit_code);
+  assert.equal(result.verdict.reason, before.verdict.reason);
+  assert.equal((result.errors || []).includes('sidecar_digest_mismatch'), false);
+  assert.equal(result.sidecar_digests == null || (result.sidecar_digests.request == null && result.sidecar_digests.response == null), true);
+});
+
+test('an earlier sidecar failure stays ahead of a digest mismatch', async () => {
+  const receipt = sidecarReceipt();
+  deletePath(receipt, 'usage.prompt_tokens');
+  const result = await verifyReceipt(receipt, {
+    ...sidecarOpts,
+    sidecarDigests: {
+      requestBytes: Buffer.from('tampered'),
+      requestSalt: REQUEST_SALT,
+      responseBytes: RESPONSE_BYTES,
+      responseSalt: RESPONSE_SALT,
+    },
+  });
+  assert.equal(result.verdict.exit_code, 1);
+  assert.equal(result.verdict.reason, 'claim_mismatch');
+  assert.notEqual(result.verdict.reason, 'sidecar_digest_mismatch');
+});
+
+test('an outer sidecar label does not fail a v11 receipt', async () => {
+  const receipt = sidecarReceipt();
+  const claims = claimsOf(receipt);
+  delete claims.payload_version;
+  delete claims.kind;
+  delete claims.source;
+  delete claims.evidence;
+  delete claims.reported;
+  delete claims.usage;
+  delete claims.verification;
+  claims.v = 11;
+  claims.issuer_root = { kid: key.kid };
+  const v11 = {
+    ...receipt,
+    ...claims,
+    v: 11,
+    source: 'sidecar',
+    kind: 'sidecar',
+    evidence: 'sidecar_reported',
+    issuer_signature: {
+      ...receipt.issuer_signature,
+      payload_version: 11,
+      jws: signClaims(claims),
+    },
+  };
+  delete v11.payload_version;
+  const result = await verifyReceipt(v11, sidecarOpts);
+  assert.equal(result.issuer_signature.valid, true);
+  assert.equal((result.errors || []).includes('sidecar_v11_unsupported'), false);
+});
+
 test('a sidecar receipt is refused on the issuer-root v11 path', async () => {
   const receipt = sidecarReceipt();
   const claims = claimsOf(receipt);
@@ -413,6 +514,8 @@ test('sidecar recognition uses each signed signal, and verdict copy names the la
   assert.equal(signedClaimsAreSidecar({ evidence: 'sidecar_reported' }), true);
   assert.equal(signedClaimsAreSidecar({ verification: { status: 'unverified', reason: 'sidecar_reported' } }), true);
   assert.equal(signedClaimsAreSidecar({ source: 'gateway', kind: 'chat' }), false);
+  assert.equal(signedClaimsAreSidecar(null), false);
+  assert.equal(signedClaimsAreSidecar(undefined), false);
   const copy = verdictCopy('sidecar_reported', 'could_not_check');
   assert.match(copy.message, /sidecar-reported call, not a payment/);
   assert.match(copy.message, /Nothing was collected/);
@@ -434,6 +537,211 @@ test('a top-level signed key omitted from the outer receipt is still not a copy'
   delete omitted[top];
   const mismatches = diffOuterClaims(omitted, claims);
   assert.equal(mismatches.some((row) => row.field === top), false);
+});
+
+test('deleting the whole sidecar usage or reported object is claim_mismatch', async () => {
+  for (const keyName of ['usage', 'reported', 'evidence', 'source', 'verification']) {
+    const receipt = sidecarReceipt();
+    delete receipt[keyName];
+    const result = await verifyReceipt(receipt, sidecarOpts);
+    assert.equal(result.verdict.exit_code, 1, keyName);
+    assert.equal(result.verdict.reason, 'claim_mismatch', keyName);
+    assert.ok(result.claim_mismatches.some((row) => row.field === keyName), keyName);
+  }
+});
+
+test('verdictFromVerification never returns VERIFIED for a sidecar receipt', () => {
+  const receipt = sidecarReceipt();
+  const claims = claimsOf(receipt);
+  const mapped = verdictFromVerification({
+    errors: [],
+    issuer_signature: { valid: true, checked: true, key_trusted: true, payload: claims },
+    issuer_history: { checked: true, ok: true, reason: null, document: {} },
+    binding: { expected: null, matches: true },
+    claim_mismatches: [],
+    payer: { checked: true, valid: true, outcome: 'pass' },
+  }, { version: '0.5.8', payerRequired: true, logInclusion: 'pass', anchor: 'pass' });
+  assert.equal(mapped.exit_code, 2);
+  assert.equal(mapped.result, 'could_not_check');
+  assert.equal(mapped.reason, 'sidecar_reported');
+  assert.notEqual(mapped.result, 'verified');
+  assert.notEqual(mapped.result, 'verified_public');
+});
+
+test('a version 5 copy may omit output.hash even when payment is present', () => {
+  const claims = {
+    payload_version: 5,
+    payment: { rail: 'usdc', gross_amount: '2000' },
+    route: { model: 'example/model' },
+    output: { hash: '0xabc' },
+  };
+  const outer = {
+    payload_version: 5,
+    payment: { rail: 'usdc', gross_amount: '2000' },
+    route: { model: 'example/model' },
+    output: { kind: 'committed' },
+  };
+  assert.deepEqual(diffOuterClaims(outer, claims), []);
+});
+
+test('stripping payment, route and output.hash from a modern receipt fails', async () => {
+  const house = JSON.parse(readFileSync(path.join(pkgDir, 'test/fixtures/public/chit-39af100b.json'), 'utf8'));
+  const tampered = clone(house);
+  delete tampered.payment;
+  delete tampered.route;
+  tampered.output = { kind: 'committed' };
+  const result = await verifyReceipt(tampered, { skipIssuerHistory: true, offline: true });
+  assert.equal(result.verdict.exit_code, 1);
+  assert.equal(result.verdict.reason, 'claim_mismatch');
+  assert.ok(result.claim_mismatches.some((row) => row.field === 'output.hash'));
+});
+
+test('sidecar salt and digest inputs fail closed', async () => {
+  assert.equal(sidecarSaltBytes(REQUEST_SALT)?.length, 32);
+  assert.equal(sidecarSaltBytes('11'.repeat(31)), null);
+  assert.equal(sidecarSaltBytes('zz'.repeat(32)), null);
+  assert.equal(sidecarSaltBytes('11'.repeat(32) + 'aa'), null);
+  assert.equal(sidecarSaltBytes('11'.repeat(32) + 'zz'), null);
+  assert.equal(Buffer.from('11'.repeat(32) + 'zz', 'hex').length, 32);
+  const receipt = sidecarReceipt();
+  const claims = claimsOf(receipt);
+  const missingSalt = checkSidecarDigests(claims, {
+    requestBytes: REQUEST_BYTES,
+    requestSalt: 'not-hex',
+  });
+  assert.equal(missingSalt.mismatch, true);
+  assert.equal(missingSalt.incomplete, true);
+  assert.equal(missingSalt.report.request, 'mismatch');
+  const missingBytes = checkSidecarDigests(claims, {
+    requestSalt: REQUEST_SALT,
+  });
+  assert.equal(missingBytes.mismatch, true);
+  const missingExpected = checkSidecarDigests({ ...claims, reported: { ...claims.reported, request_digest: 'nope' } }, {
+    requestBytes: REQUEST_BYTES,
+    requestSalt: REQUEST_SALT,
+  });
+  assert.equal(missingExpected.mismatch, true);
+  const missingResponse = checkSidecarDigests(claims, {
+    responseBytes: RESPONSE_BYTES,
+    responseSalt: 'not-hex',
+  });
+  assert.equal(missingResponse.mismatch, true);
+  assert.equal(missingResponse.incomplete, true);
+  assert.equal(missingResponse.report.response, 'mismatch');
+  const missingResponseBytes = checkSidecarDigests(claims, {
+    responseSalt: RESPONSE_SALT,
+  });
+  assert.equal(missingResponseBytes.mismatch, true);
+  assert.equal(missingResponseBytes.report.response, 'mismatch');
+  const missingResponseExpected = checkSidecarDigests({ ...claims, reported: { ...claims.reported, response_bytes_digest: 'nope' } }, {
+    responseBytes: RESPONSE_BYTES,
+    responseSalt: RESPONSE_SALT,
+  });
+  assert.equal(missingResponseExpected.mismatch, true);
+  const uncheckedClaims = checkSidecarDigests(null, {
+    requestBytes: REQUEST_BYTES,
+    requestSalt: REQUEST_SALT,
+  });
+  assert.equal(uncheckedClaims.mismatch, true);
+  const idle = checkSidecarDigests(claims, {
+    requestSalt: '',
+    responseSalt: '',
+  });
+  assert.equal(idle.mismatch, false);
+
+  const dir = tempDir('sidecar-file-');
+  const receiptFile = path.join(dir, 'receipt.json');
+  const requestFile = path.join(dir, 'request.bin');
+  writeFileSync(receiptFile, JSON.stringify(receipt));
+  writeFileSync(requestFile, REQUEST_BYTES);
+  const shortSalt = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', requestFile, '--request-salt', '11'.repeat(31),
+  ], { encoding: 'utf8' });
+  assert.equal(shortSalt.status, 1);
+  assert.match(shortSalt.stderr + shortSalt.stdout, /64 hex/);
+
+  const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--request-file <file>/);
+  assert.match(help.stdout, /--response-file <file>/);
+  assert.match(help.stdout, /32-byte salt as 64 hex characters, used with --request-file/);
+  assert.match(help.stdout, /32-byte salt as 64 hex characters, used with --response-file/);
+
+  const missingPath = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json', '--request-file',
+  ], { encoding: 'utf8' });
+  assert.equal(missingPath.status, 1);
+  assert.match(missingPath.stderr + missingPath.stdout, /--request-file needs a file/);
+
+  const missingResponseFile = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--response-file', path.join(dir, 'missing-response.bin'), '--response-salt', RESPONSE_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(missingResponseFile.status, 1);
+  assert.equal(JSON.parse(missingResponseFile.stdout).reason, 'sidecar_digest_mismatch');
+  assert.match(JSON.parse(missingResponseFile.stdout).message, /response file could not be read/);
+
+  const responseFile = path.join(dir, 'response.bin');
+  const responseLink = path.join(dir, 'response.link');
+  writeFileSync(responseFile, RESPONSE_BYTES);
+  symlinkSync(responseFile, responseLink);
+  const linkedResponse = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--response-file', responseLink, '--response-salt', RESPONSE_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(linkedResponse.status, 1);
+  assert.equal(JSON.parse(linkedResponse.stdout).reason, 'sidecar_digest_mismatch');
+  const followedResponse = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--response-file', responseFile, '--response-salt', RESPONSE_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(JSON.parse(followedResponse.stdout).reason, 'key untrusted');
+
+  const link = path.join(dir, 'request.link');
+  symlinkSync(requestFile, link);
+  const linked = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', link, '--request-salt', REQUEST_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(linked.status, 1);
+  assert.equal(JSON.parse(linked.stdout).reason, 'sidecar_digest_mismatch');
+  const followed = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', requestFile, '--request-salt', REQUEST_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(followed.status, 1);
+  assert.equal(JSON.parse(followed.stdout).reason, 'key untrusted');
+  assert.notEqual(JSON.parse(linked.stdout).reason, JSON.parse(followed.stdout).reason);
+
+  const folder = path.join(dir, 'request-dir');
+  mkdirSync(folder);
+  const directory = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', folder, '--request-salt', REQUEST_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(directory.status, 1);
+  assert.equal(JSON.parse(directory.stdout).reason, 'sidecar_digest_mismatch');
+
+  const huge = path.join(dir, 'request.huge');
+  writeFileSync(huge, Buffer.alloc(8 * 1024 * 1024 + 1));
+  const oversized = spawnSync(process.execPath, [
+    cli, receiptFile, '--offline', '--json',
+    '--request-file', huge, '--request-salt', REQUEST_SALT,
+  ], { encoding: 'utf8' });
+  assert.equal(oversized.status, 1);
+  assert.equal(JSON.parse(oversized.stdout).reason, 'sidecar_digest_mismatch');
+});
+
+test('a could_not_check receipt that is not a sidecar report still asks for a retry', async () => {
+  const house = JSON.parse(readFileSync(path.join(pkgDir, 'test/fixtures/public/chit-39af100b.json'), 'utf8'));
+  const dir = tempDir('sidecar-retry-');
+  const file = path.join(dir, 'receipt.json');
+  writeFileSync(file, JSON.stringify(house));
+  const checked = await checkReceiptInput(file, { offline: true, checkPayer: false });
+  assert.equal(checked.verdict.result, 'could_not_check');
+  assert.notEqual(checked.verdict.reason, 'sidecar_reported');
+  assert.equal(checked.lines.some((line) => /re-run|Try the check again/.test(line)), true);
 });
 
 test('published receipts that omit a signed null or a legacy output hash stay unmatched', async () => {

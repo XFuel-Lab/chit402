@@ -9,6 +9,7 @@ import type { IdentityReport } from './identity-rows.js';
 import type { LineageReport } from './lineage-rows.js';
 import { payerCheckOutcome } from './payer.js';
 import { sessionAdvisoryLine, type NotCoveredBySignature } from './session-coverage.js';
+import { applySidecarVerdict, type SidecarDigestReport } from './sidecar-receipt.js';
 
 export type CheckState = 'pass' | 'fail' | 'could_not_check';
 
@@ -545,7 +546,8 @@ export function buildVerifyVerdict(input: VerdictInput): VerifyVerdict {
 export interface VerificationVerdictSource {
   errors: string[];
   receipt_version?: number | null;
-  issuer_signature: { valid: boolean; checked: boolean; key_trusted?: boolean };
+  issuer_signature: { valid: boolean; checked: boolean; key_trusted?: boolean; payload?: unknown };
+  sidecar_digests?: SidecarDigestReport | null;
   issuer_history: { checked: boolean; ok: boolean; reason: string | null; document?: unknown; unreachable?: boolean };
   preimages?: { unreachable?: string[] };
   binding: { expected: string | null; matches: boolean };
@@ -596,7 +598,7 @@ export function verdictFromVerification(
   };
   const signatureValid = result.issuer_signature.valid === true
     && result.issuer_signature.key_trusted !== false;
-  return buildVerifyVerdict({
+  const verdict = buildVerifyVerdict({
     version: ctx.version,
     receiptId: ctx.receiptId ?? null,
     displayId: ctx.receiptId ?? null,
@@ -627,6 +629,20 @@ export function verdictFromVerification(
     log: ctx.log ?? null,
     failureReason: ctx.failureReason ?? null,
   });
+  // A sidecar report is never VERIFIED, including when a library caller maps
+  // the check through this function and does not apply the sidecar lane itself.
+  const payload = result.issuer_signature.valid === true
+    && result.issuer_signature.payload
+    && typeof result.issuer_signature.payload === 'object'
+    && !Array.isArray(result.issuer_signature.payload)
+    ? result.issuer_signature.payload as Record<string, unknown>
+    : null;
+  return applySidecarVerdict(
+    verdict,
+    payload,
+    result.sidecar_digests ?? null,
+    (result.errors || []).includes('sidecar_digest_mismatch'),
+  );
 }
 
 /**
