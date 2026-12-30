@@ -33,7 +33,7 @@ test('board cards keep posted text literal and allow only a Chit verify link', (
     verify_url: 'https://api.chit402.com/receipt/foreign-task-1',
     untrusted_text: html,
     labels: ['foreign'],
-    foreign_notice: 'recorded by XFuel, not attested by the merchant',
+    foreign_notice: 'recorded by Chit402, not attested by the merchant',
     counts_on_scoreboard: true,
   });
   assert.equal(card.text, html);
@@ -49,7 +49,7 @@ test('board cards keep posted text literal and allow only a Chit verify link', (
     like_count: 2,
     confirm_count: 1,
     confirms: [
-      { house: true, amount: '2000', foreign_notice: 'recorded by XFuel, not attested by the merchant' },
+      { house: true, amount: '2000', foreign_notice: 'recorded by Chit402, not attested by the merchant' },
       { house: false, amount: '9000' },
     ],
     comments: [

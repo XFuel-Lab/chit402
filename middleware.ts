@@ -13,9 +13,9 @@ export const config = {
 
 const CHIT_SEO = {
   title: HOME_TITLE,
-  description: 'Who paid which call — export, policy, evidence. Possession book for agent spend.',
+  description: 'Who paid which call. Export, policy, evidence. The book shows what every agent spent.',
   ogTitle: HOME_TITLE,
-  ogDescription: 'Who paid which call — export, policy, evidence. Possession book for agent spend.',
+  ogDescription: 'Who paid which call. Export, policy, evidence. The book shows what every agent spent.',
   ogImage: 'https://www.chit402.com/og-image.png',
   domain: 'www.chit402.com',
 };
@@ -48,7 +48,7 @@ interface SeoConfig {
 const CHIT_HOME_SEO: SeoConfig = {
   ...CHIT_SEO,
   h1: HOME_H1,
-  lede: 'Who paid which call — export, policy, evidence. Possession book for agent spend. POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url. You see the price first, it\'s based on our cost, and you pay in USDC on Base and Solana. The wire is api.chit402.com/v1.',
+  lede: 'Who paid which call. Export, policy, evidence. The book shows what every agent spent. POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url. You see the price first, it\'s based on our cost, and you pay in USDC on Base and Solana. The wire is api.chit402.com/v1.',
 };
 
 const CHIT_V1_SEO_FULL: SeoConfig = {
