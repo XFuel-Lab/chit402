@@ -145,6 +145,16 @@ export async function start(options = {}) {
   }
 
   async function handle(req, res) {
+    let settleOnThrow = null;
+    try {
+      await handleRecorded(req, res, (settle) => { settleOnThrow = settle; });
+    } catch (err) {
+      if (settleOnThrow) settleOnThrow();
+      throw err;
+    }
+  }
+
+  async function handleRecorded(req, res, trackSettle) {
     const pairs = headerPairs(req.rawHeaders);
     if (req.method === 'CONNECT' || req.headers.upgrade) {
       sendLocal(res, 400, 'bad_request', { close: true });
@@ -206,20 +216,27 @@ export async function start(options = {}) {
       recordTicket.done = true;
       pendingRecords.delete(recordTicket);
     };
+    trackSettle(settleRecord);
     const releaseUpload = () => {
+      if (uploadClosed) return;
       uploadClosed = true;
       try { req.resume(); } catch { /* ignore */ }
+      if (!reqEnded) {
+        try { upstream.destroy(); } catch { /* ignore */ }
+      }
     };
 
     const outHeaders = pairsToOutgoing(stripHeaders(pairs, { replaceHost: config.upstream.host }));
     let upstream;
     try {
+      if (options.failUpstreamCreate) throw new Error('upstream_create_failed');
       upstream = upstreamRequest(upstreamUrl, {
         method: req.method,
         headers: outHeaders,
         timeoutMs: options.upstreamTimeoutMs ?? 60_000,
       });
     } catch {
+      if (options.failLocalWrite) throw new Error('local_write_failed');
       sendLocal(res, 502, 'upstream_unreachable');
       settleRecord();
       return;
@@ -398,6 +415,12 @@ export async function start(options = {}) {
       releaseUpload();
       try { upstream.destroy(); } catch { /* ignore */ }
     });
+    upstream.on('abort', () => {
+      releaseUpload();
+    });
+    upstream.on('close', () => {
+      releaseUpload();
+    });
 
     upstream.on('response', (up) => {
       headersSent = true;
@@ -425,6 +448,9 @@ export async function start(options = {}) {
       }
       const clientPairs = stripHeaders(upPairs);
       writeResponseHeaders(res, up.statusCode || 502, clientPairs);
+      res.on('finish', () => {
+        releaseUpload();
+      });
       let truncated = false;
       up.on('data', (chunk) => {
         if (observer) observer.pushCompressed(chunk);
@@ -433,6 +459,7 @@ export async function start(options = {}) {
       res.on('drain', () => up.resume());
       up.on('end', () => {
         completed = true;
+        releaseUpload();
         res.end();
         finishRecord({
           httpStatus: up.statusCode || 0,
@@ -446,6 +473,7 @@ export async function start(options = {}) {
         if (completed) return;
         truncated = true;
         completed = true;
+        releaseUpload();
         try { res.destroy(); } catch { /* ignore */ }
         finishRecord({
           httpStatus: up.statusCode || 0,
@@ -458,6 +486,7 @@ export async function start(options = {}) {
       up.on('error', drop);
       up.on('aborted', drop);
       up.on('close', () => {
+        releaseUpload();
         if (!completed) drop();
       });
     });
@@ -481,7 +510,12 @@ export async function start(options = {}) {
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch(() => {
-      try { sendLocal(res, 502, 'upstream_unreachable'); } catch { /* ignore */ }
+      try {
+        if (options.failLocalWrite) throw new Error('local_write_failed');
+        sendLocal(res, 502, 'upstream_unreachable');
+      } catch {
+        try { res.destroy(); } catch { /* ignore */ }
+      }
     });
   });
   server.on('upgrade', (req, socket) => {
@@ -522,15 +556,9 @@ export async function start(options = {}) {
       return proxy;
     },
     async close() {
-      if (!fatalStarted) {
-        detachSafety();
-        detachSignals();
-      }
       await drain();
-      if (fatalStarted) {
-        detachSafety();
-        detachSignals();
-      }
+      detachSafety();
+      detachSignals();
     },
     flush() {
       return sync.forceFlush();
@@ -538,6 +566,8 @@ export async function start(options = {}) {
   };
 
   let fatalStarted = false;
+  let signalDrainStarted = false;
+  let forceLogged = false;
   let safetyHandlers = null;
   let signalsInstalled = false;
 
@@ -618,7 +648,24 @@ export async function start(options = {}) {
     exitProcess(1);
   }
 
+  function forceSignalExit() {
+    if (!forceLogged) {
+      forceLogged = true;
+      try { log.error('shutdown_forced'); } catch { /* ignore */ }
+    }
+    if (pendingRecords.size) abandonPendingRecords();
+    try { store.close(); } catch { /* ignore */ }
+    detachSafety();
+    detachSignals();
+    exitProcess(1);
+  }
+
   const onSignal = () => {
+    if (signalDrainStarted || closing) {
+      forceSignalExit();
+      return;
+    }
+    signalDrainStarted = true;
     proxy.close().then(() => exitProcess(0)).catch(() => exitProcess(0));
   };
   if (options.signals) {

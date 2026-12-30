@@ -27,6 +27,7 @@ import {
 } from './helpers.mjs';
 import { parseUpstream } from '../src/config.js';
 import { pairsToOutgoing, tlsServername, stripHeaders } from '../src/forward.js';
+import { currentObserveMemory } from '../src/observe.js';
 
 test('LAN http upstreams accept range interiors and reject boundaries', () => {
   for (const url of [
@@ -446,6 +447,84 @@ test('early upstream close resumes a paused 8 MB upload', async () => {
   }
 });
 
+function uploadBody(size) {
+  if (size === 0) return Buffer.alloc(0);
+  const prefix = '{"model":"demo","messages":[{"role":"user","content":"';
+  const suffix = '"}]}';
+  const pad = size - Buffer.byteLength(prefix) - Buffer.byteLength(suffix);
+  const body = Buffer.from(prefix + 'a'.repeat(pad) + suffix);
+  assert.equal(body.length, size);
+  return body;
+}
+
+async function assertEarlyCloseReleases(mode, size) {
+  const upstream = http.createServer((req, res) => {
+    req.socket.pause();
+    res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': 2 });
+    res.end('{}', () => {
+      if (mode === 'fin') req.socket.end();
+      else req.socket.destroy();
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const gateway = await startGateway(defaultGatewayHandler);
+  let boot;
+  let socket;
+  try {
+    boot = await bootProxy({
+      upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+      gateway: gateway.origin,
+      dataDir: tmpDir(),
+    });
+    const body = uploadBody(size);
+    socket = net.connect(boot.port, '127.0.0.1');
+    await new Promise((resolve) => socket.once('connect', resolve));
+    const firstWait = readHttpMessage(socket, 1000);
+    socket.write(
+      `POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${boot.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nAuthorization: ${FAKE_PROVIDER}\r\n\r\n`,
+    );
+    if (body.length) socket.write(body);
+    const first = await firstWait;
+    assert.equal(first.timedOut, false);
+    assert.equal(first.closed, false);
+    assert.equal(first.status > 0, true);
+    await waitFor(() => (currentObserveMemory() === 0 ? true : null), { timeout: 1000 });
+    assert.equal(currentObserveMemory(), 0);
+    assert.equal(socket.destroyed, false);
+
+    const secondBody = Buffer.from('{"model":"demo","messages":[{"role":"user","content":"hi"}]}');
+    const started = Date.now();
+    const secondWait = readHttpMessage(socket, 1000);
+    socket.write(
+      `POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${boot.port}\r\nContent-Type: application/json\r\nContent-Length: ${secondBody.length}\r\nAuthorization: ${FAKE_PROVIDER}\r\n\r\n`,
+    );
+    socket.write(secondBody);
+    const second = await secondWait;
+    assert.equal(second.timedOut, false);
+    assert.equal(second.closed, false);
+    assert.equal(second.status > 0, true);
+    assert.equal(Date.now() - started < 1000, true);
+    assert.equal(currentObserveMemory(), 0);
+  } finally {
+    if (socket) socket.destroy();
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream);
+    await closeServer(gateway.server);
+  }
+}
+
+test('clean upstream FIN releases a paused upload and keeps the socket reusable', async () => {
+  for (const size of [0, 64 * 1024, 8 * 1024 * 1024, 9 * 1024 * 1024]) {
+    await assertEarlyCloseReleases('fin', size);
+  }
+});
+
+test('upstream RST releases a paused upload and keeps the socket reusable', async () => {
+  for (const size of [0, 64 * 1024, 8 * 1024 * 1024, 9 * 1024 * 1024]) {
+    await assertEarlyCloseReleases('rst', size);
+  }
+});
+
 test('close detaches SIGINT and SIGTERM across repeated starts', async () => {
   const upstream = await startUpstream((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -636,6 +715,140 @@ test('SIGTERM persists a row whose decode is still running', async () => {
     await closeServer(upstream);
     await closeServer(gateway.server);
   }
+});
+
+test('second SIGTERM during drain releases the lock and exits 1', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const upstream = await startUpstream(async (req, res) => {
+    await held;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  let child;
+  let boot;
+  try {
+    if (process.platform === 'win32') {
+      const exits = [];
+      boot = await bootProxy({
+        upstream: `${upstream.origin}/v1`,
+        gateway: gateway.origin,
+        dataDir,
+        options: {
+          signals: true,
+          exit(code) { exits.push(code); },
+        },
+      });
+      const beforeTerm = process.listenerCount('SIGTERM');
+      const pending = postChat(boot.port).catch(() => null);
+      await delay(30);
+      const listeners = process.listeners('SIGTERM');
+      listeners[listeners.length - 1]();
+      await delay(40);
+      assert.equal(process.listenerCount('SIGTERM'), beforeTerm);
+      listeners[listeners.length - 1]();
+      assert.deepEqual(exits, [1]);
+      assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
+      release();
+      await pending;
+      const rows = readQueue(dataDir).length;
+      const unrecorded = readCounters(dataDir).unrecorded || 0;
+      assert.equal(rows === 1 || unrecorded >= 1, true);
+      if (rows !== 1) {
+        assert.equal(boot.logs.text().split('shutdown_unrecorded').length - 1, 1);
+      }
+    } else {
+      child = spawn(process.execPath, [
+        path.join(root, 'bin', 'chit402-proxy.mjs'),
+        '--upstream', `${upstream.origin}/v1`,
+        '--agent-id', AGENT_ID,
+        '--port', '0',
+        '--data-dir', dataDir,
+        '--gateway', gateway.origin,
+      ], {
+        cwd: root,
+        env: { ...process.env, CHIT402_SIDECAR_KEY: FAKE_SIDECAR },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      const port = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('listen_timeout')), 4000);
+        const check = () => {
+          const match = /:(\d+)\/v1/.exec(stdout);
+          if (!match) return;
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        };
+        child.stdout.on('data', check);
+        check();
+      });
+      const pending = postChat(port).catch(() => null);
+      await delay(40);
+      child.kill('SIGTERM');
+      await delay(40);
+      child.kill('SIGTERM');
+      const exitCode = await new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+      release();
+      await pending;
+      assert.equal(exitCode, 1);
+      assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
+      const rows = readQueue(dataDir).length;
+      const unrecorded = readCounters(dataDir).unrecorded || 0;
+      assert.equal(rows === 1 || unrecorded >= 1, true);
+      if (rows !== 1) {
+        assert.equal(`${stdout}\n${stderr}`.split('shutdown_unrecorded').length - 1, 1);
+      }
+      assert.equal(stderr.split('shutdown_forced').length - 1, 1);
+    }
+  } finally {
+    release();
+    if (child && child.exitCode == null) child.kill('SIGKILL');
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
+async function assertTicketSettled(options) {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+      options,
+    });
+    const result = await postChat(boot.port).catch(() => null);
+    if (options.failLocalWrite) assert.equal(result, null);
+    else assert.equal(result.status, 502);
+    const started = Date.now();
+    await boot.rawClose();
+    assert.equal(Date.now() - started < 1000, true);
+    assert.equal(readQueue(dataDir).length, 0);
+    assert.equal(readCounters(dataDir).unrecorded || 0, 0);
+    assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
+  } finally {
+    if (boot) await boot.proxy.close();
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+}
+
+test('failed upstream creation settles the shutdown ticket', async () => {
+  await assertTicketSettled({ failUpstreamCreate: true });
+  await assertTicketSettled({ failUpstreamCreate: true, failLocalWrite: true });
 });
 
 

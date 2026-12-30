@@ -79,7 +79,7 @@ The proof archive keeps acknowledged rows, salts, and receipt ids so a call can 
 
 ## Supervisor
 
-Run the process under a supervisor such as systemd or launchd. The proxy is meant to be restarted by that supervisor, and a restart takes well under a second. On `SIGINT` or `SIGTERM` the proxy stops accepting calls, finishes or closes active work within a short bound, waits for completed rows to persist, and exits. If that bound expires first, unfinished rows are counted as unrecorded and the timeout is logged once. An uncaught exception or unhandled rejection logs a fixed code, stops new connections, lets in-flight calls finish for up to 2 seconds, releases the store lock, and exits 1 so the supervisor can restart it. A successful final upload is not required.
+Run the process under a supervisor such as systemd or launchd. The proxy is meant to be restarted by that supervisor, and a restart takes well under a second. On `SIGINT` or `SIGTERM` the proxy stops accepting calls, finishes or closes active work within a short bound, waits for completed rows to persist, and exits. A second termination signal during that drain releases the store lock and exits 1. If that bound expires first, unfinished rows are counted as unrecorded and the timeout is logged once. An uncaught exception or unhandled rejection logs a fixed code, stops new connections, lets in-flight calls finish for up to 2 seconds, releases the store lock, and exits 1 so the supervisor can restart it. A successful final upload is not required.
 
 ## Fail open
 

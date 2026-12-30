@@ -2,7 +2,15 @@
   "about": "Mutation list for chit402-proxy. A mutant is killed only by ERR_ASSERTION.",
     "equivalents": [
     { "id": "origin_check", "reason": "mapUpstreamUrl always builds the upstream URL from the configured origin, so the origin equality check cannot observe a different origin on the current mapping path." },
-    { "id": "persist_late_save", "reason": "store.close sets recording false before the lock is released, so a late persistRow cannot write even if the abandon check is removed." }
+    { "id": "persist_late_save", "reason": "store.close sets recording false before the lock is released, so a late persistRow cannot write even if the abandon check is removed." },
+    { "id": "upload_error_release", "reason": "upstream close always follows upstream error, and the close handler also calls releaseUpload." },
+    { "id": "upload_release_once", "reason": "a second release only resumes the client request and destroys an already finished upstream request, which does not change the response or the next keep-alive call." },
+    { "id": "upload_end_release", "reason": "a finished upstream response also emits response finish and response close, and both of those handlers call releaseUpload." },
+    { "id": "upload_drop_release", "reason": "response close calls releaseUpload before drop, so removing the drop call still releases the upload." },
+    { "id": "upload_up_close_release", "reason": "response end, response finish, and upstream close also call releaseUpload on the paths that finish or drop a response." },
+    { "id": "upload_req_close_release", "reason": "upstream close is paired with response finish, response close, timeout, or upstream error, and each of those paths also calls releaseUpload." },
+    { "id": "upload_abort_release", "reason": "the upstream ClientRequest does not emit abort on FIN, RST, destroy, or connection refusal, and close still releases the upload." },
+    { "id": "upload_finish_release", "reason": "response end and response close also call releaseUpload after the client response finishes." }
   ],
   "mutants": [
     { "id": "req_domain", "file": "src/observe.js", "find": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v1';", "replace": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v0';", "note": "request digest domain" },
@@ -103,6 +111,22 @@
     { "id": "signal_detach_term", "file": "src/index.js", "find": "process.off('SIGTERM', onSignal);", "replace": "process.on('SIGTERM', onSignal);", "note": "close detaches SIGTERM" },
     { "id": "signal_detach_int", "file": "src/index.js", "find": "process.off('SIGINT', onSignal);", "replace": "process.on('SIGINT', onSignal);", "note": "close detaches SIGINT" },
     { "id": "drain_timer_clear", "file": "src/index.js", "find": "if (timer != null) timers.clearTimeout(timer);", "replace": "if (timer != null) void timer;", "note": "close clears the drain timer" },
-    { "id": "store_stop_recording", "file": "src/store.js", "find": "state.recording = false;\n      if (state.lockFd != null) {", "replace": "state.recording = true;\n      if (state.lockFd != null) {", "note": "close stops recording before unlock" }
+    { "id": "store_stop_recording", "file": "src/store.js", "find": "state.recording = false;\n      if (state.lockFd != null) {", "replace": "state.recording = true;\n      if (state.lockFd != null) {", "note": "close stops recording before unlock" },
+    { "id": "signal_keep_during_drain", "file": "src/index.js", "find": "await drain();\n      detachSafety();\n      detachSignals();", "replace": "detachSignals();\n      await drain();\n      detachSafety();\n      detachSignals();", "note": "signal handlers stay installed until drain finishes" },
+    { "id": "signal_second_exit", "file": "src/index.js", "find": "if (signalDrainStarted || closing) {\n      forceSignalExit();\n      return;\n    }", "replace": "if (false && (signalDrainStarted || closing)) {\n      forceSignalExit();\n      return;\n    }", "note": "second signal forces exit" },
+    { "id": "signal_force_lock", "file": "src/index.js", "find": "if (pendingRecords.size) abandonPendingRecords();\n    try { store.close(); } catch { /* ignore */ }", "replace": "if (pendingRecords.size) abandonPendingRecords();\n    try { void store; } catch { /* ignore */ }", "note": "forced signal exit releases the lock" },
+    { "id": "signal_force_log", "file": "src/index.js", "find": "try { log.error('shutdown_forced'); } catch { /* ignore */ }", "replace": "try { log.error('shutdown_other'); } catch { /* ignore */ }", "note": "forced signal log once" },
+    { "id": "signal_force_code", "file": "src/index.js", "find": "detachSignals();\n    exitProcess(1);\n  }\n\n  const onSignal", "replace": "detachSignals();\n    exitProcess(0);\n  }\n\n  const onSignal", "note": "forced signal exit code" },
+    { "id": "ticket_create_settle", "file": "src/index.js", "find": "sendLocal(res, 502, 'upstream_unreachable');\n      settleRecord();\n      return;", "replace": "sendLocal(res, 502, 'upstream_unreachable');\n      void settleRecord;\n      return;", "note": "upstream creation failure settles the ticket" },
+    { "id": "ticket_throw_settle", "file": "src/index.js", "find": "if (settleOnThrow) settleOnThrow();", "replace": "if (false && settleOnThrow) settleOnThrow();", "note": "handler throw settles the ticket" },
+    { "id": "ticket_catch_write", "file": "src/index.js", "find": "if (options.failLocalWrite) throw new Error('local_write_failed');\n        sendLocal(res, 502, 'upstream_unreachable');", "replace": "if (false && options.failLocalWrite) throw new Error('local_write_failed');\n        sendLocal(res, 502, 'upstream_unreachable');", "note": "handler catch write can throw" },
+    { "id": "upload_release_once", "file": "src/index.js", "find": "if (uploadClosed) return;\n      uploadClosed = true;", "replace": "if (false && uploadClosed) return;\n      uploadClosed = true;", "note": "releaseUpload stays idempotent" },
+    { "id": "upload_end_release", "file": "src/index.js", "find": "completed = true;\n        releaseUpload();\n        res.end();", "replace": "completed = true;\n        void releaseUpload;\n        res.end();", "note": "upstream end releases a paused upload" },
+    { "id": "upload_drop_release", "file": "src/index.js", "find": "completed = true;\n        releaseUpload();\n        try { res.destroy(); }", "replace": "completed = true;\n        void releaseUpload;\n        try { res.destroy(); }", "note": "upstream drop releases a paused upload" },
+    { "id": "upload_up_close_release", "file": "src/index.js", "find": "up.on('close', () => {\n        releaseUpload();", "replace": "up.on('close', () => {\n        void releaseUpload;", "note": "upstream response close releases a paused upload" },
+    { "id": "upload_req_close_release", "file": "src/index.js", "find": "upstream.on('close', () => {\n      releaseUpload();\n    });", "replace": "upstream.on('close', () => {\n      void releaseUpload;\n    });", "note": "upstream request close releases a paused upload" },
+    { "id": "upload_abort_release", "file": "src/index.js", "find": "upstream.on('abort', () => {\n      releaseUpload();\n    });", "replace": "upstream.on('abort', () => {\n      void releaseUpload;\n    });", "note": "upstream abort releases a paused upload" },
+    { "id": "upload_finish_release", "file": "src/index.js", "find": "res.on('finish', () => {\n        releaseUpload();\n      });", "replace": "res.on('finish', () => {\n        void releaseUpload;\n      });", "note": "response finish releases a paused upload" },
+    { "id": "upload_early_destroy", "file": "src/index.js", "find": "if (!reqEnded) {\n        try { upstream.destroy(); } catch { /* ignore */ }\n      }", "replace": "if (false && !reqEnded) {\n        try { upstream.destroy(); } catch { /* ignore */ }\n      }", "note": "early release drops an unfinished upstream request" }
   ]
 }
