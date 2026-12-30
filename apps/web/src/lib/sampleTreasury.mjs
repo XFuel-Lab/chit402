@@ -7,6 +7,8 @@ import { BOOK_EVIDENCE, formatUsd, resolveRowEvidence } from './agentBookCore.mj
 const LIVE_RECEIPT_TASK_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
 const LIVE_RECEIPT_PAYMENT_REF = 'base:0x731e…116f';
+/** inclusion.leaf_hash on the public receipt for LIVE_RECEIPT_TASK_ID. */
+export const LIVE_RECEIPT_LEAF_HASH = 'dbb7229f29b2fafc9bd4699dea8c8dcdac226e26ddad948d9312a0d12d99a006';
 
 export const SAMPLE_TREASURY_BANNER = 'Viewing sample treasury';
 export const SAMPLE_TREASURY_NOTE = 'Sample treasury. Not live money.';
@@ -73,6 +75,7 @@ export function sampleTreasuryEntries(now = Date.now()) {
       route: { hub: 'chit402', model: 'receipt' },
       payment: { rail: 'base', ref: LIVE_RECEIPT_PAYMENT_REF, amount: LIVE_RECEIPT_AMOUNT_ATOMIC },
       payee: 'Chit402',
+      row_hash: LIVE_RECEIPT_LEAF_HASH,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: LIVE_RECEIPT_AMOUNT_ATOMIC, rail: 'base', verified: true },
       ],

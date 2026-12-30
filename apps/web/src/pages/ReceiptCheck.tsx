@@ -479,6 +479,7 @@ export default function ReceiptCheck() {
             <div className="pack-check-result" aria-live="polite">
               {packView.error && <p className="pack-check-note">{packView.error}</p>}
               {packView.summary && <p className="pack-check-summary">{packView.summary}</p>}
+              {packView.sampleNote && <p className="pack-check-note">{packView.sampleNote}</p>}
               {packView.spend && <p className="pack-check-total">Checked spend {packView.spend}</p>}
               {packView.refunds && <p className="pack-check-total">{packView.refunds}</p>}
               {packView.coverage && <p className="pack-check-note">{packView.coverage}</p>}

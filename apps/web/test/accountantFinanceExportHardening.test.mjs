@@ -654,8 +654,9 @@ test('weekly report shows a green check only on rows that were checked and paid'
   assert.match(files['weekly-report.html'], /white-space: nowrap/);
   assert.match(files['weekly-report.html'], /@media \(max-width: 768px\)/);
   assert.match(files['weekly-report.html'], /td\.receipt-cell \{ min-width: 16rem; \}/);
-  assert.match(files['weekly-report.html'], /\.short-code, \.receipt-link \{ overflow-wrap: anywhere; \}/);
-  assert.equal(files['weekly-report.html'].includes('.receipt-cell, .short-code, .receipt-link { overflow-wrap: anywhere; }'), false);
+  assert.match(files['weekly-report.html'], /\.short-code, \.receipt-link \{ display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/);
+  assert.equal(files['weekly-report.html'].includes('overflow-wrap: anywhere'), false);
+  assert.match(files['weekly-report.html'], /@media \(max-width: 768px\) \{[\s\S]*\.short-code, \.receipt-link, \.verified-link \{ max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; \}/);
   assert.match(files['weekly-report.html'], /@media print \{[\s\S]*td\.receipt-cell \{ min-width: 0; \}/);
   assert.match(files['weekly-report.html'], /@media print \{[\s\S]*grid-template-areas: "time amount" "payee payee" "trust trust" "call call" "rail rail" "receipt receipt"/);
   assert.match(files['weekly-report.html'], /@media print/);

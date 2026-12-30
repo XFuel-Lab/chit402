@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  LIVE_RECEIPT_LEAF_HASH,
   LIVE_RECEIPT_TASK_ID,
   SAMPLE_AGENTS,
   SAMPLE_PACK_NOTE,
@@ -63,6 +64,7 @@ import { retainBookSearch } from '../src/lib/weeklyBook.mjs';
 import { bookCredentialsReady } from '../src/lib/bookStorageCore.mjs';
 
 const PUBLIC_RECEIPT_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const PUBLIC_RECEIPT = JSON.parse(readFileSync(new URL('./fixtures/public-receipt.json', import.meta.url), 'utf8'));
 const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
 
 const NOW = Date.parse('2026-12-27T12:00:00.000Z');
@@ -98,6 +100,9 @@ test('the live receipt sample row matches the public receipt facts', () => {
   assert.match(live.what_bought, /\$0\.002/);
   assert.match(live.what_bought, /Base/);
   assert.equal(live.payee, 'Chit402');
+  assert.equal(live.row_hash, LIVE_RECEIPT_LEAF_HASH);
+  assert.equal(live.row_hash, PUBLIC_RECEIPT.inclusion.leaf_hash);
+  assert.equal(live.payment.amount, PUBLIC_RECEIPT.amount_settled);
   const reused = rows.filter((row) => row.task_id === LIVE_RECEIPT_TASK_ID);
   assert.equal(reused.length, 1);
   assert.equal(rows.filter((row) => row.task_id !== LIVE_RECEIPT_TASK_ID).every((row) => String(row.task_id).startsWith('chit-sample-')), true);

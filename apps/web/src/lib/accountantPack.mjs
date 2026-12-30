@@ -981,7 +981,7 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   td[data-label="Time"], td[data-label="Rail"] { white-space: nowrap; }
   td[data-label="Amount"] { white-space: nowrap; font-variant-numeric: tabular-nums; }
   td.receipt-cell { min-width: 16rem; }
-  .short-code, .receipt-link { overflow-wrap: anywhere; }
+  .short-code, .receipt-link { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; word-break: normal; vertical-align: bottom; }
   .sample-note { overflow-wrap: normal; word-break: normal; }
   .amount-unknown, .sample-note, .hash-note { color: #6b7280; }
   .hash-note { margin-left: 0.35rem; font-size: 12px; white-space: nowrap; }
@@ -991,9 +991,9 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   .short-code { color: #333; font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
   a { color: #007a96; text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .verified-link { margin-right: 0.4rem; }
+  .verified-link { display: inline-block; max-width: 100%; margin-right: 0.4rem; overflow: hidden; vertical-align: bottom; }
   .receipt-cell { max-width: 22rem; }
-  .receipt-link { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+  .receipt-link { display: inline-block; max-width: 100%; }
   .legend { margin-top: 1rem; color: #6b7280; font-size: 0.82rem; }
   @media (max-width: 768px) {
     body { padding: 1rem 0.75rem 1.5rem; }
@@ -1009,6 +1009,7 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
     td[data-label="Receipt"] { grid-area: receipt; }
     td[data-label="Call"], td[data-label="Rail"] { display: none; }
     .receipt-cell { max-width: 100%; }
+    .short-code, .receipt-link, .verified-link { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   }
   @media print {
     html, body { overflow: visible; background: #fff; color: #000; width: auto; max-width: none; }
@@ -1027,7 +1028,7 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
     td[data-label="Rail"] { grid-area: rail; }
     td[data-label="Receipt"] { grid-area: receipt; }
     td.receipt-cell { min-width: 0; }
-    .receipt-cell, .receipt-link { max-width: none; white-space: normal; }
+    .receipt-cell, .receipt-link, .short-code { max-width: none; white-space: normal; overflow: visible; text-overflow: clip; }
   }
 </style>
 </head>
