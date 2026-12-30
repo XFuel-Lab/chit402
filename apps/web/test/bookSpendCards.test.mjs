@@ -271,11 +271,12 @@ test('phone card seller line rewrites the cap total to $4.20', async () => {
   assert.equal(desktopHtml.includes('$4.20'), false);
 });
 
-function refundSpacingFixture(css) {
+function refundSpacingFixture(css, width) {
+  const cardWidth = width - 82;
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     ${css}
     body { margin: 0; background: #000; }
-    .book-spend-card { width: 100%; }
+    .book-spend-card { width: ${cardWidth}px; }
   </style></head><body>
     <article class="book-spend-card is-open is-refund" id="refund-card">
       <div class="book-spend-card-panel"><div class="book-spend-card-panel-inner">
@@ -283,9 +284,9 @@ function refundSpacingFixture(css) {
           <span class="book-seller-cap" id="refund-cap">Final total: $0.00 (within your $80.00 cap)</span>
         </div>
         <div class="book-refund-chip"><span id="refund-label">Linked to the original charge</span></div>
+        <p class="book-muted book-spend-card-note" id="refund-note">Sample row</p>
         <div class="book-row-actions book-spend-card-actions" id="refund-actions">
           <a class="book-ghost-action" id="charge" href="/receipt/chit-sample-base-weekly-plan">Original charge</a>
-          <span class="book-muted" id="sample">Sample row</span>
           <button type="button" class="book-ghost-action" id="copy">Copy link</button>
           <button type="button" class="book-ghost-action" id="details">Details</button>
         </div>
@@ -296,6 +297,7 @@ function refundSpacingFixture(css) {
         <div class="book-seller-line">
           <span class="book-seller-cap" id="normal-cap">Final total: $4.20 (within your $18.00 daily cap)</span>
         </div>
+        <p class="book-muted book-spend-card-note" id="normal-note">Sample row</p>
         <div class="book-row-actions book-spend-card-actions" id="normal-actions">
           <a class="book-ghost-action" id="normal-verify" href="#verify">Verify</a>
           <button type="button" class="book-ghost-action" id="normal-copy">Copy link</button>
@@ -307,7 +309,7 @@ function refundSpacingFixture(css) {
 }
 
 async function measureRefundSpacing(css, width) {
-  return withChromePage(refundSpacingFixture(css), { width, height: 844 }, async (send) => {
+  return withChromePage(refundSpacingFixture(css, width), { width, height: 844 }, async (send) => {
     const evaluated = await send('Runtime.evaluate', {
       expression: `(() => {
         const textRect = (el) => {
@@ -345,8 +347,11 @@ async function measureRefundSpacing(css, width) {
         }
         const refundActions = document.getElementById('refund-actions').getBoundingClientRect();
         const normalActions = document.getElementById('normal-actions').getBoundingClientRect();
-        const refundLabel = textRect(document.getElementById('refund-label'));
-        const normalCap = textRect(document.getElementById('normal-cap'));
+        const refundNote = textRect(document.getElementById('refund-note'));
+        const normalNote = textRect(document.getElementById('normal-note'));
+        const actionRow = document.getElementById('refund-actions');
+        const actionText = actionRow.textContent.replace(/\\s+/g, ' ').trim();
+        const tops = ids.map((id) => document.getElementById(id).offsetTop);
         const card = document.getElementById('refund-card');
         const clipped = ids.some((id) => {
           const el = document.getElementById(id);
@@ -356,8 +361,14 @@ async function measureRefundSpacing(css, width) {
           href: document.getElementById('charge').getAttribute('href'),
           label: document.getElementById('charge').textContent.trim(),
           firstAction: document.getElementById('refund-actions').firstElementChild.id,
-          detailGap: refundActions.top - refundLabel.bottom,
-          normalGap: normalActions.top - normalCap.bottom,
+          detailGap: refundActions.top - refundNote.bottom,
+          normalGap: normalActions.top - normalNote.bottom,
+          sameLine: tops.every((top) => top === tops[0]),
+          actionText,
+          nonAction: [...actionRow.childNodes].some((node) => {
+            if (node.nodeType === Node.TEXT_NODE) return node.textContent.trim() !== '';
+            return !(node.matches && node.matches('a, button'));
+          }),
           charge: box('charge'),
           copy: box('copy'),
           details: box('details'),
@@ -382,7 +393,7 @@ async function measureRefundSpacing(css, width) {
 
 test('refund original-charge action has the charge href and a 44px target', async () => {
   const css = read('src/index.css');
-  for (const width of [360, 390]) {
+  for (const width of [360, 390, 430]) {
     const measured = await measureRefundSpacing(css, width);
     assert.equal(measured.label, 'Original charge');
     assert.equal(measured.href, '/receipt/chit-sample-base-weekly-plan');
@@ -397,12 +408,18 @@ test('refund original-charge action has the charge href and a 44px target', asyn
     assert.equal(measured.scrollWidth <= measured.clientWidth, true);
     assert.equal(measured.pageScroll <= measured.pageClient, true);
     assert.equal(measured.clipped, false);
+    assert.equal(measured.sameLine, true);
+    assert.equal(measured.nonAction, false);
+    assert.equal(measured.actionText, 'Original charge Copy link Details');
+    assert.equal(measured.charge.width >= 44, true);
+    assert.equal(measured.copy.width >= 44, true);
+    assert.equal(measured.details.width >= 44, true);
   }
 });
 
 test('refund detail line sits within 16px of the action row', async () => {
   const css = read('src/index.css');
-  for (const width of [360, 390]) {
+  for (const width of [360, 390, 430]) {
     const measured = await measureRefundSpacing(css, width);
     assert.equal(measured.detailGap <= 16, true);
     assert.equal(Math.abs(measured.detailGap - measured.normalGap) <= 2, true);

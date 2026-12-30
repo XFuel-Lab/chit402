@@ -305,6 +305,11 @@ export default function BookSpendFeed({
                       <span>{refund.label}</span>
                     </div>
                   ) : null}
+                  {hideReceipt ? (
+                    <p className="book-muted book-spend-card-note">No receipt</p>
+                  ) : (canVerify && !canVerify(row.task_id)) ? (
+                    <p className="book-muted book-spend-card-note">Sample row</p>
+                  ) : null}
                   <div className="book-row-actions book-spend-card-actions">
                     {refund.kind === 'refund' && refund.originalId ? (
                       <a
@@ -336,9 +341,7 @@ export default function BookSpendFeed({
                         Refund
                       </a>
                     ) : null}
-                    {hideReceipt ? (
-                      <span className="book-muted">No receipt</span>
-                    ) : (!canVerify || canVerify(row.task_id)) ? (
+                    {!hideReceipt && (!canVerify || canVerify(row.task_id)) ? (
                       <a
                         className="book-ghost-action"
                         href={verifyHref(row.task_id)}
@@ -348,9 +351,7 @@ export default function BookSpendFeed({
                       >
                         Verify
                       </a>
-                    ) : (
-                      <span className="book-muted">Sample row</span>
-                    )}
+                    ) : null}
                     {!hideReceipt ? <CompactCopy url={shareHref(row.task_id)} /> : null}
                     <button
                       type="button"
