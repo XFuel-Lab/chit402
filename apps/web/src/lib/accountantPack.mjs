@@ -789,6 +789,27 @@ function clipMemoField(text, max) {
   return `${value.slice(0, max - 1)}…`;
 }
 
+function clipMemoBody(seller, costCenter, room) {
+  if (!costCenter) return clipMemoField(seller, room);
+  const body = `${seller} cost center ${costCenter}`;
+  if (body.length <= room) return body;
+  if (seller.length + ' cost center '.length < room) {
+    const centerRoom = room - seller.length - ' cost center '.length;
+    return `${seller} cost center ${clipMemoField(costCenter, centerRoom)}`;
+  }
+  return clipMemoField(seller, room);
+}
+
+function fitQuickbooksDescription(head, seller, costCenter, tail) {
+  const body = `${seller}${costCenter ? ` cost center ${costCenter}` : ''}`;
+  const full = `${head}${body}${tail}`;
+  if (full.length <= QB_DESCRIPTION_MAX) return full;
+  const room = QB_DESCRIPTION_MAX - head.length - tail.length;
+  if (room < 0) return null;
+  const clipped = `${head}${clipMemoBody(seller, costCenter, room)}${tail}`;
+  return clipped.length <= QB_DESCRIPTION_MAX ? clipped : null;
+}
+
 function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } = {}) {
   const seller = financeSellerName(row);
   const costCenter = financeCostCenter(row, book);
@@ -799,28 +820,19 @@ function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } =
   if (url) parts.push(url);
   const memo = parts.join(' ');
   if (!includeRef) return memo;
-  const suffix = ` (Chit receipt ${financeRowRef(row)})`;
-  const tail = `${url ? ` ${url}` : ''}${suffix}`;
+  const ref = financeRowRef(row);
+  const wrapped = ` (Chit receipt ${ref})`;
   const head = `${kind} `;
-  if (`${head}${seller}${costCenter ? ` cost center ${costCenter}` : ''}${tail}`.length <= QB_DESCRIPTION_MAX) {
-    return `${head}${seller}${costCenter ? ` cost center ${costCenter}` : ''}${tail}`;
+  const withUrl = fitQuickbooksDescription(head, seller, costCenter, `${url ? ` ${url}` : ''}${wrapped}`);
+  if (withUrl) return withUrl;
+  if (url) {
+    const withoutUrl = fitQuickbooksDescription(head, seller, costCenter, wrapped);
+    if (withoutUrl) return withoutUrl;
   }
-  const room = Math.max(0, QB_DESCRIPTION_MAX - head.length - tail.length);
-  let flexible = seller;
-  if (costCenter) {
-    const sellerBudget = Math.max(0, room - ` cost center ${costCenter}`.length);
-    if (seller.length <= sellerBudget && (`${seller} cost center ${costCenter}`).length <= room) {
-      flexible = `${seller} cost center ${costCenter}`;
-    } else if (seller.length + ' cost center '.length < room) {
-      const centerRoom = room - seller.length - ' cost center '.length;
-      flexible = `${seller} cost center ${clipMemoField(costCenter, centerRoom)}`;
-    } else {
-      flexible = clipMemoField(seller, room);
-    }
-  } else {
-    flexible = clipMemoField(seller, room);
-  }
-  return `${head}${flexible}${tail}`;
+  const refTail = ref.length + 1 <= QB_DESCRIPTION_MAX ? ` ${ref}` : ref;
+  const keptRef = fitQuickbooksDescription(head, seller, costCenter, refTail);
+  if (keptRef && keptRef.includes(ref)) return keptRef;
+  return ref.slice(0, QB_DESCRIPTION_MAX);
 }
 
 function financeExportRows(entries, book, apiHost, receiptUrlFor) {
@@ -914,11 +926,14 @@ function verifiedCheckHtml(row, url) {
   const mark = checked
     ? `<span class="verified-check" aria-hidden="true">&#10003;</span>`
     : `<span class="unchecked-mark" aria-hidden="true">–</span>`;
-  const body = `<span class="mark-col">${mark}</span><small class="short-code">${esc(ref)}</small>`;
+  const missingHash = ref.endsWith(':none');
+  const shownRef = missingHash ? ref.slice(0, -':none'.length) : ref;
+  const hashNote = missingHash ? '<span class="hash-note">no log hash</span>' : '';
+  const body = `<span class="mark-col">${mark}</span><small class="short-code">${esc(shownRef)}</small>${hashNote}`;
   if (url) {
-    return `<a class="verified-link" href="${esc(url)}" title="${esc(ref)}">${body}</a>`;
+    return `<a class="verified-link" href="${esc(url)}" title="${esc(shownRef)}">${body}</a>`;
   }
-  return `<span class="verified-link" title="${esc(ref)}">${body}</span>`;
+  return `<span class="verified-link" title="${esc(shownRef)}">${body}</span>`;
 }
 
 function receiptLinkHtml(url) {
@@ -968,7 +983,8 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   td.receipt-cell { min-width: 16rem; }
   .short-code, .receipt-link { overflow-wrap: anywhere; }
   .sample-note { overflow-wrap: normal; word-break: normal; }
-  .amount-unknown, .sample-note { color: #6b7280; }
+  .amount-unknown, .sample-note, .hash-note { color: #6b7280; }
+  .hash-note { margin-left: 0.35rem; font-size: 12px; white-space: nowrap; }
   .mark-col { display: inline-flex; width: 1.1rem; justify-content: center; margin-right: 0.3rem; }
   .verified-check { color: #0a7a32; font-weight: 700; }
   .unchecked-mark { color: #8a8a8a; }
@@ -997,7 +1013,7 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   @media print {
     html, body { overflow: visible; background: #fff; color: #000; width: auto; max-width: none; }
     body { margin: 0; padding: 0; }
-    a, td, th, .period, .totals, .summary-line, .coverage-note, .sample-banner, .legend, .short-code, .amount-unknown, .sample-note, .verified-check, .unchecked-mark { color: #000; background: transparent; }
+    a, td, th, .period, .totals, .summary-line, .coverage-note, .sample-banner, .legend, .short-code, .amount-unknown, .sample-note, .hash-note, .verified-check, .unchecked-mark { color: #000; background: transparent; }
     table, thead, tbody, th, td, tr { display: block; width: 100%; max-width: 100%; }
     thead { display: none; }
     tr.spend-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "time amount" "payee payee" "trust trust" "call call" "rail rail" "receipt receipt"; gap: 0.15rem 0.6rem; width: 100%; max-width: 100%; border: 1px solid #ccc; margin: 0 0 0.55rem; padding: 0.45rem 0.55rem; break-inside: avoid; }

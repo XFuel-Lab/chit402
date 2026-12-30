@@ -27,6 +27,12 @@ import {
   xeroCsv,
 } from '../src/lib/accountantPack.mjs';
 import { scanContent } from '../../../scripts/check-public-identifiers.mjs';
+import {
+  SAMPLE_PACK_NOTE,
+  sampleAccountantBook,
+  sampleReceiptUrl,
+  sampleTreasuryEntries,
+} from '../src/lib/sampleTreasury.mjs';
 
 const TASK = 'chit-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const TASK_B = 'chit-bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -1244,4 +1250,158 @@ test('QuickBooks keeps an exact 255-character description and clips only the ove
   const xeroRef = parseCsv(xeroCsv([paid({ payee: `${fitSeller}Q`, agent_name: 'Ops' })], 'https://api.chit402.com', { agent_id: 7 }))[1].split(',').at(-1);
   assert.equal(xeroRef, ref);
   assert.equal(overSeller.includes(ref), true);
+});
+
+test('weekly report mutation survivors change nano, totals, and clipping output', () => {
+  const nanoMissing = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'nano', amount: '', ref: 'nano:1' } })],
+  });
+  assert.match(nanoMissing, /Amount not checked/);
+  assert.equal(nanoMissing.includes(' nano'), false);
+
+  const badAmount = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'usdc', amount: '12.5', ref: 'base:bad' } })],
+  });
+  assert.match(badAmount, /Amount not checked/);
+  assert.equal(badAmount.includes('12.5 USDC'), false);
+
+  const empty = weeklyReportHtml({ entries: [] });
+  assert.match(empty, /Checked spend \$0\.00 USDC/);
+
+  const usdOnly = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'stripe', amount: '6400000', ref: 'stripe:1' } })],
+  });
+  assert.match(usdOnly, /Checked spend \$6\.40 USD/);
+  assert.equal(usdOnly.includes('$0.00 USDC'), false);
+
+  const usdRefundOnly = weeklyReportHtml({
+    entries: [paid({
+      act: 'refund',
+      payment: { rail: 'stripe', amount: '250000', ref: 'stripe:refund' },
+    })],
+  });
+  assert.match(usdRefundOnly, /Checked spend \$0\.00 USD · Refunds \$0\.25 USD/);
+
+  const url = 'https://www.chit402.com/r/chit-aaaaaaaa';
+  const ref = financeRowRef(paid());
+  const tail = ` ${url} (Chit receipt ${ref})`;
+  const room = 255 - 'Paid '.length - tail.length;
+  const boundarySeller = 'S'.repeat(room - ' cost center '.length);
+  const boundary = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: boundarySeller, agent_name: 'CenterNameThatIsLong' })],
+    'https://api.chit402.com',
+    {},
+  ));
+  assert.equal(boundary.includes(boundarySeller), true);
+  assert.equal(boundary.includes('cost center'), false);
+  assert.equal(boundary.includes(url), true);
+  assert.equal(boundary.endsWith(`(Chit receipt ${ref})`), true);
+
+  const noCenter = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: 'P'.repeat(room + 8), agent_name: '', agent_id: '' })],
+    'https://api.chit402.com',
+    {},
+  ));
+  assert.equal(noCenter.length <= 255, true);
+  assert.equal(noCenter.includes('…'), true);
+  assert.equal(noCenter.includes('P'.repeat(room + 8)), false);
+  assert.equal(noCenter.includes(url), true);
+  assert.equal(noCenter.endsWith(`(Chit receipt ${ref})`), true);
+
+  const zeroRoomRow = paid({ short_id: 'a'.repeat(172), payee: 'VisibleSeller', agent_name: '' , agent_id: '' });
+  const zeroRoom = quickbooksDescription(quickbooksCsv(
+    [zeroRoomRow],
+    'https://api.chit402.com',
+    {},
+  ));
+  assert.equal(zeroRoom.length, 255);
+  assert.equal(zeroRoom.includes('VisibleSeller'), false);
+  assert.equal(zeroRoom.includes(url), true);
+  assert.equal(zeroRoom.includes(financeRowRef(zeroRoomRow)), true);
+});
+
+function csvDescriptions(csv) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  const text = String(csv || '');
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch !== '\r') cell += ch;
+  }
+  if (cell || row.length) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows.slice(1).map((cols) => cols[1] || '');
+}
+
+test('every QuickBooks Description stays within 255 characters and keeps the Xero ref', () => {
+  const maxRef = paid({
+    short_id: 'a'.repeat(250),
+    payee: `Northwind ${'Seller'.repeat(40)}`,
+    agent_name: `Research ${'Center'.repeat(40)}`,
+  });
+  const fixtures = [
+    [paid()],
+    [paid({ payee: `Northwind ${'Seller'.repeat(40)}`, agent_name: `Research ${'Center'.repeat(40)}` })],
+    [paid({ task_id: 'receipt-row-with-a-long-public-id', payee: 'N'.repeat(180) })],
+    [maxRef],
+    [paid({ row_hash: '', payee: 'No hash seller' })],
+  ];
+  for (const rows of fixtures) {
+    const qb = quickbooksCsv(rows, 'https://api.chit402.com', { agent_id: 7 });
+    const xero = xeroCsv(rows, 'https://api.chit402.com', { agent_id: 7 });
+    const descriptions = csvDescriptions(qb);
+    const refs = parseCsv(xero).slice(1).map((line) => line.split(',').at(-1));
+    assert.equal(descriptions.length, rows.length);
+    descriptions.forEach((description, index) => {
+      assert.equal(description.length <= 255, true, description);
+      assert.equal(description.includes(refs[index]), true, description);
+    });
+  }
+  const dropped = csvDescriptions(quickbooksCsv([maxRef], 'https://api.chit402.com', { agent_id: 7 }))[0];
+  assert.equal(dropped.length <= 255, true);
+  assert.equal(dropped.includes(financeRowRef(maxRef)), true);
+  assert.equal(dropped.includes('https://www.chit402.com/r/chit-aaaaaaaa'), false);
+
+  const sampleNow = Date.parse('2026-12-27T12:00:00.000Z');
+  const sampleFiles = packFiles(sampleAccountantBook(sampleTreasuryEntries(sampleNow), sampleNow), {
+    summaryLine: SAMPLE_PACK_NOTE,
+    receiptUrlFor: (taskId) => sampleReceiptUrl(taskId, 'https://api.chit402.com'),
+  });
+  const sampleDescriptions = csvDescriptions(sampleFiles['quickbooks.csv']);
+  const sampleRefs = parseCsv(sampleFiles['xero.csv']).slice(1).map((line) => line.split(',').at(-1));
+  assert.equal(sampleDescriptions.length, sampleRefs.length);
+  sampleDescriptions.forEach((description, index) => {
+    assert.equal(description.length <= 255, true, description);
+    assert.equal(description.includes(sampleRefs[index]), true, description);
+  });
+});
+
+test('weekly report shows a missing log hash in plain words and leaves the CSV ref unchanged', () => {
+  const row = paid({ row_hash: '' });
+  const html = weeklyReportHtml({ entries: [row] });
+  assert.match(html, /<small class="short-code">chit:aaaaaaaa<\/small>/);
+  assert.match(html, /no log hash/);
+  assert.equal(html.includes('chit:aaaaaaaa:none'), false);
+  const files = packFiles({ agent_id: 7, entries: [row] });
+  assert.equal(files['quickbooks.csv'].includes('chit:aaaaaaaa:none'), true);
+  assert.equal(files['xero.csv'].includes('chit:aaaaaaaa:none'), true);
 });
