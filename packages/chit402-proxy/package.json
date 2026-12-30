@@ -1,0 +1,24 @@
+{
+  "name": "chit402-proxy",
+  "version": "0.1.0",
+  "description": "Local drop-in proxy that forwards OpenAI-compatible calls and reports salted digests and metadata to Chit402.",
+  "type": "module",
+  "private": true,
+  "license": "Apache-2.0",
+  "bin": {
+    "chit402-proxy": "bin/chit402-proxy.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "mutants": "node scripts/run-mutants.mjs"
+  }
+}

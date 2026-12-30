@@ -245,6 +245,38 @@ jobs:
         working-directory: packages/cdp-spend-store
         run: npm install --no-audit --no-fund && npm test
 
+  # ── Chit402 local proxy ──────────────────────────────────
+  chit402-proxy:
+    name: Chit402 proxy (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '20'
+          - os: ubuntu-latest
+            node: '22'
+          - os: windows-latest
+            node: '22'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install gateway deps
+        working-directory: services/gateway
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Test chit402-proxy
+        working-directory: packages/chit402-proxy
+        run: npm test
+
   # ── chit402-verify ───────────────────────────────────────
   # Two tests fail only on Windows (ESM file URL for --import, and process
   # exit while undici sockets are closing). Publish is workflow_dispatch in
