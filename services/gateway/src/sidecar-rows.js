@@ -19,6 +19,7 @@ import {
   baseUrlFromReq,
   REPORTED_ATTESTED_BY,
 } from './receipt.js';
+import { issuerRootActive } from './issuer-root.js';
 import { sidecarRowsEnabled } from './x402-flags.js';
 import {
   appendSidecarRecords,
@@ -132,6 +133,7 @@ const dailyBatches = new Map();
 const dailySigns = new Map();
 /** @type {Map<string, Promise<void>>} */
 const agentLocks = new Map();
+let signChain = Promise.resolve();
 
 let persistDir = null;
 let persistKeys = false;
@@ -362,6 +364,7 @@ export function resetSidecarRowsForTests() {
   dailyBatches.clear();
   dailySigns.clear();
   agentLocks.clear();
+  signChain = Promise.resolve();
   minuteLimiter.reset();
   persistDir = null;
   persistKeys = false;
@@ -420,6 +423,16 @@ function withAgentLock(agentId, fn) {
   return prev.catch(() => {}).then(fn).finally(() => {
     release();
     if (agentLocks.get(key) === tail) agentLocks.delete(key);
+  });
+}
+
+function withSignLock(fn) {
+  const prev = signChain;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  signChain = prev.catch(() => {}).then(() => gate);
+  return prev.catch(() => {}).then(fn).finally(() => {
+    release();
   });
 }
 
@@ -894,11 +907,14 @@ export async function ingestSidecarBatch(agentId, body, deps = {}) {
   if (!sidecarRowsEnabled(env)) return fail(404, 'not_found', 'Not found.');
   const parsed = parseSidecarBatch(body);
   if (!parsed.ok) return parsed;
-  return withAgentLock(agentId, () => ingestSidecarBatchLocked(agentId, parsed.rows, deps, env));
+  return withAgentLock(agentId, () => withSignLock(() => ingestSidecarBatchLocked(agentId, parsed.rows, deps, env)));
 }
 
 async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
   const now = deps.now || new Date();
+  if (issuerRootActive()) {
+    return fail(503, 'unavailable', 'Sidecar signing is unavailable.');
+  }
   if (countDaily(agentId, now) >= sidecarDailyBatchCap(env)) {
     return fail(429, 'rate_limited', 'Too many sidecar requests. Try again later.');
   }
@@ -923,7 +939,10 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
       || agentUsed + newSigns > sidecarSignCapPerAgentPerDay(env)) {
       return fail(429, 'rate_limited', 'Too many sidecar requests. Try again later.');
     }
+    bumpSigns('all', newSigns, now);
+    bumpSigns(String(agentId), newSigns, now);
   }
+  bumpDaily(agentId, now);
   for (const row of rows) {
     const prior = existing.get(idempotencyTuple(row));
     if (prior) {
@@ -962,10 +981,7 @@ async function ingestSidecarBatchLocked(agentId, rows, deps, env) {
       logger.error({ code: err?.code || 'persist_failed' }, 'sidecar rows persist failed');
       return fail(503, 'unavailable', 'Sidecar store is unavailable.');
     }
-    bumpSigns('all', toStore.length, now);
-    bumpSigns(String(agentId), toStore.length, now);
   }
-  bumpDaily(agentId, now);
   return {
     ok: true,
     status: 200,

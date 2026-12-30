@@ -81,9 +81,23 @@ export const LOG_REDACT = {
 
 const SIDECAR_KEY_HEADER = 'x-chit-sidecar-key';
 
+function sidecarKeyPresent(value, seen = new WeakSet()) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof Error || value instanceof Date || Buffer.isBuffer(value)) return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some((item) => sidecarKeyPresent(item, seen));
+  for (const key of Object.keys(value)) {
+    if (key.toLowerCase() === SIDECAR_KEY_HEADER) return true;
+    if (sidecarKeyPresent(value[key], seen)) return true;
+  }
+  return false;
+}
+
 /** Copy a log object and redact x-chit-sidecar-key in any letter case. */
 export function redactSidecarKeyFields(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object') return value;
+  if (value instanceof Error || value instanceof Date || Buffer.isBuffer(value)) return value;
   if (seen.has(value)) return value;
   seen.add(value);
   if (Array.isArray(value)) return value.map((item) => redactSidecarKeyFields(item, seen));
@@ -99,7 +113,7 @@ export function redactSidecarKeyFields(value, seen = new WeakSet()) {
 /** Direct pino calls can pass these hooks so mixed-case sidecar keys are redacted. */
 export const LOG_HOOKS = {
   logMethod(args, method) {
-    if (args.length && args[0] && typeof args[0] === 'object') {
+    if (args.length && args[0] && typeof args[0] === 'object' && sidecarKeyPresent(args[0])) {
       args[0] = redactSidecarKeyFields(args[0]);
     }
     return method.apply(this, args);

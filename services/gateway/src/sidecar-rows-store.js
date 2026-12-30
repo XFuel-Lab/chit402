@@ -112,6 +112,24 @@ function dropTornTail(file) {
   }
   if (!text || text.endsWith('\n')) return;
   const cut = text.lastIndexOf('\n');
+  const tail = cut === -1 ? text : text.slice(cut + 1);
+  let complete = false;
+  try {
+    const row = JSON.parse(tail);
+    complete = !!row && typeof row === 'object' && !Array.isArray(row);
+  } catch {
+    complete = false;
+  }
+  if (complete) {
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      fs.writeSync(fd, '\n', null, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return;
+  }
   const kept = cut === -1 ? '' : text.slice(0, cut + 1);
   const fd = fs.openSync(file, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {

@@ -463,6 +463,17 @@ test('persist failure answers 503 and returns no receipt', async () => {
   assert.equal(posted.body.receipts, undefined);
   assert.equal(storedCount(book.agent_id), 0);
   setSidecarPersistFailForTests(false);
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY = '1';
+  const cappedBook = newBook();
+  const cappedKey = (await mint(cappedBook)).body.sidecar_key;
+  setSidecarPersistFailForTests(true);
+  const failed = await ingest(cappedBook, [validRow({ call_id: 'persist-cap' })], cappedKey);
+  assert.equal(failed.status, 503);
+  setSidecarPersistFailForTests(false);
+  const retried = await ingest(cappedBook, [validRow({ call_id: 'persist-cap-2' })], cappedKey);
+  assert.equal(retried.status, 429);
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
 });
 
 test('stored receipt is issuer-signed, reported, and unpaid', async () => {
@@ -620,9 +631,24 @@ test('LOG_REDACT redacts x-chit-sidecar-key in the same forms as the ingest key'
   const mixedText = mixed.join('');
   assert.equal(mixedText.includes(key), false, mixedText);
   assert.match(mixedText, /Redacted/);
+
+  const errLines = [];
+  const errStream = new Writable({
+    write(chunk, _enc, cb) {
+      errLines.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  const errLog = pino({ redact: LOG_REDACT, hooks: LOG_HOOKS }, errStream);
+  errLog.error({ err: new Error('sidecar-log-boom'), reqId: 'r-err' }, 'sidecar failed');
+  const errText = errLines.join('');
+  assert.match(errText, /sidecar-log-boom/);
+  const kept = redactSidecarKeyFields({ err: new Error('keep-error'), 'X-Chit-Sidecar-Key': key });
+  assert.equal(kept.err.message, 'keep-error');
+  assert.equal(kept['X-Chit-Sidecar-Key'], '[Redacted]');
 });
 
-test('torn tail stays readable and a later append does not join it', () => {
+test('torn tail stays readable and a later append does not join it', async () => {
   const book = newBook();
   const file = storeFile(book.agent_id);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -635,6 +661,19 @@ test('torn tail stays readable and a later append does not join it', () => {
   const records = readSidecarRecords(book.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
   assert.equal(records.length, 1);
   assert.equal(records[0].receipt_id, 'sidecar-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+  const keptBook = newBook();
+  const keptKey = (await mint(keptBook)).body.sidecar_key;
+  const kept = await ingest(keptBook, [validRow({ call_id: 'kept-line' })], keptKey);
+  assert.equal(kept.status, 200, kept.text);
+  const keptFile = storeFile(keptBook.agent_id);
+  const keptText = fs.readFileSync(keptFile, 'utf8');
+  assert.equal(keptText.endsWith('\n'), true);
+  fs.writeFileSync(keptFile, keptText.slice(0, -1), 'utf8');
+  assert.equal(readSidecarRecords(keptBook.agent_id, { env: process.env, ledgerDir: process.env.AGENTS_DIR }).length, 1);
+  const later = await ingest(keptBook, [validRow({ call_id: 'after-kept' })], keptKey);
+  assert.equal(later.status, 200, later.text);
+  assert.equal(storedCount(keptBook.agent_id), 2);
 });
 
 test('parser and key helpers pin each rejection with an exact status', () => {
@@ -1280,6 +1319,20 @@ test('sign caps, key symlink refusal, and corrupt complete lines fail closed', a
   assert.equal(agentCapped.status, 429);
   delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_AGENT_PER_DAY;
 
+  resetSidecarSignCountsForTests();
+  process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY = '1';
+  const leftBook = newBook();
+  const rightBook = newBook();
+  const leftKey = (await mint(leftBook)).body.sidecar_key;
+  const rightKey = (await mint(rightBook)).body.sidecar_key;
+  const raced = await Promise.all([
+    ingest(leftBook, [validRow({ call_id: 'race-left' })], leftKey),
+    ingest(rightBook, [validRow({ call_id: 'race-right' })], rightKey),
+  ]);
+  assert.equal(raced.filter((row) => row.status === 200).length, 1);
+  assert.equal(raced.filter((row) => row.status === 429).length, 1);
+  delete process.env.CHIT_SIDECAR_SIGN_CAP_PER_DAY;
+
   const keysDir = fs.mkdtempSync(path.join(tmp, 'key-link-'));
   const target = path.join(keysDir, 'target.json');
   fs.writeFileSync(target, 'keep-key\n', 'utf8');
@@ -1353,6 +1406,34 @@ test('flag off continues to the next matching route', async () => {
     process.env.CHIT_SIDECAR_ROWS_ENABLED = prev;
     if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
     await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('issuer-root signing refuses sidecar receipts instead of omitting reported fields', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  const saved = {
+    ISSUER_ROOT_ENABLED: process.env.ISSUER_ROOT_ENABLED,
+    ISSUER_ROOT_REGISTRY: process.env.ISSUER_ROOT_REGISTRY,
+    ISSUER_ROOT_SEQ: process.env.ISSUER_ROOT_SEQ,
+    ISSUER_ROOT_HASH: process.env.ISSUER_ROOT_HASH,
+    ISSUER_PRIVATE_KEY: process.env.ISSUER_PRIVATE_KEY,
+  };
+  process.env.ISSUER_ROOT_ENABLED = 'true';
+  process.env.ISSUER_ROOT_REGISTRY = '0x9373499645292715a2275A78eD65B14215C41c06';
+  process.env.ISSUER_ROOT_SEQ = '1';
+  process.env.ISSUER_ROOT_HASH = `0x${'11'.repeat(32)}`;
+  process.env.ISSUER_PRIVATE_KEY = 'sidecar-test-issuer-key';
+  try {
+    const refused = await ingest(book, [validRow({ call_id: 'v11-refuse' })], key);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.error, 'unavailable');
+    assert.equal(storedCount(book.agent_id), 0);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value == null) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
 });
 
