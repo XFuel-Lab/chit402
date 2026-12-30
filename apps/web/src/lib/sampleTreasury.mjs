@@ -492,14 +492,28 @@ export function withoutLiveSample(row) {
   return rest;
 }
 
+function liveLabelText(value) {
+  return value == null ? '' : String(value).trim();
+}
+
+function liveWhatBought(hub, model) {
+  const hubText = liveLabelText(hub);
+  const modelText = liveLabelText(model);
+  if (!modelText) return hubText;
+  if (!hubText) return modelText;
+  if (modelText.toLowerCase() === hubText.toLowerCase()) return modelText;
+  if (modelText.toLowerCase().startsWith(`${hubText.toLowerCase()}/`)) return modelText;
+  return `${hubText} ${modelText}`;
+}
+
 export function liveEntriesToTreasuryRows(entries, agentId) {
   const id = agentId != null ? String(agentId) : 'live';
   return (Array.isArray(entries) ? entries : []).map((row) => {
     const live = withoutLiveSample(row);
-    const hub = live?.route?.hub || live?.payee || 'Paid call';
-    const model = live?.route?.model;
+    const hub = liveLabelText(live?.route?.hub) || liveLabelText(live?.payee) || 'Paid call';
+    const model = liveLabelText(live?.route?.model);
     const what = live?.what_bought
-      || (model ? `${hub} ${model}` : String(hub));
+      || liveWhatBought(hub, model);
     return {
       ...live,
       agent_id: live?.agent_id != null ? String(live.agent_id) : id,

@@ -4,6 +4,11 @@
  * Nothing here is a signed receipt field.
  */
 import { formatUsd, resolveRowEvidence } from './agentBookCore.mjs';
+import {
+  SIDECAR_SELLER_NOTE,
+  isSidecarReportedRow,
+  sidecarHostOf,
+} from './bookSidecar.mjs';
 
 export const HOUSE_SELLER_NAME = 'Chit402';
 export const HOUSE_STAMP_ATOMIC = '2000';
@@ -405,6 +410,18 @@ function unknownSeller() {
 
 export function resolveSeller(row) {
   if (!row || typeof row !== 'object') return unknownSeller();
+  if (isSidecarReportedRow(row)) {
+    const host = sidecarHostOf(row);
+    if (!host) return unknownSeller();
+    return {
+      kind: 'domain',
+      name: host,
+      display: host,
+      full: host,
+      copyValue: host,
+      isAddress: false,
+    };
+  }
   if (isOpenRouterBroadcastRow(row)) {
     return {
       kind: 'openrouter',
@@ -431,6 +448,7 @@ export function sellerMatchKey(row) {
 
 export function refundOwnerLine(row) {
   if (sellerLineHidden(row)) return '';
+  if (isSidecarReportedRow(row)) return '';
   if (isOpenRouterBroadcastRow(row)) return REFUND_THROUGH_OPENROUTER;
   return REFUND_THROUGH_SELLER;
 }
@@ -445,12 +463,14 @@ export function sellerLineModel(row) {
     };
   }
   const seller = resolveSeller(row);
-  return {
+  const model = {
     hidden: false,
     label: SELLER_LABEL,
     seller,
     refundLine: refundOwnerLine(row),
   };
+  if (isSidecarReportedRow(row)) model.sidecarNote = SIDECAR_SELLER_NOTE;
+  return model;
 }
 
 function atomicOf(value) {
@@ -593,8 +613,8 @@ export function publicReceiptOmitsPrivateMoney(markup) {
 export function serializeBookMoneyView(row, caps = null, options = {}) {
   if (sellerLineHidden(row)) return '';
   const model = sellerLineModel(row);
-  const capLine = capVsFinalLine(row, caps, options);
-  return [model.label, model.seller.display, model.refundLine, capLine].filter(Boolean).join('\n');
+  const capLine = isSidecarReportedRow(row) ? '' : capVsFinalLine(row, caps, options);
+  return [model.label, model.seller.display, model.sidecarNote, model.refundLine, capLine].filter(Boolean).join('\n');
 }
 
 function normalizeToken(value) {
