@@ -121,6 +121,7 @@ const mutants = [
   { id: 'B10', file: 'checker', find: "if (finance.rows.some((row) => !refs.has(row.ref))) notes.push('A bank row reference is missing from the manifest.');", replace: "if (false) notes.push('A bank row reference is missing from the manifest.');", note: 'a missing bank ref is ignored' },
   { id: 'B11', file: 'checker', find: 'if (weekly.rows.length !== manifest.rows.length + excludedCount || weeklySum !== total) {', replace: 'if (weeklySum !== total) {', note: 'weekly row count is ignored' },
   { id: 'B12', file: 'checker', find: "if (!bucket || bucket.sum == null || bucket.sum === '') {\n        notes.push('A manifest bucket sum is missing.');\n      }\n      excludedSum = addDecimalStrings(excludedSum, bucket?.sum || '0');", replace: "excludedSum = addDecimalStrings(excludedSum, bucket?.sum || '1');", note: 'a missing bucket sum is counted as 1' },
+  { id: 'B13', file: 'checker', find: "excludedSum = addDecimalStrings(excludedSum, bucket?.sum || '0');", replace: "excludedSum = addDecimalStrings(excludedSum, '1');", note: 'every bucket sum is replaced with 1' },
 ];
 
 function sourceFor(mut) {

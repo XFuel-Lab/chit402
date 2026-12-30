@@ -792,6 +792,13 @@ test('reconciliation uses bank and weekly row counts, missing bank refs, and mis
   const missingSum = reconcilePack({ ...files, 'manifest.json': JSON.stringify(manifest) });
   assert.equal(missingSum.match, false);
   assert.equal(missingSum.notes.some((note) => /bucket sum is missing/.test(note)), true);
+
+  const zeroManifest = JSON.parse(files['manifest.json']);
+  assert.equal(zeroManifest.excluded.refund_owed.sum, '0');
+  delete zeroManifest.excluded.refund_owed.sum;
+  const missingZero = reconcilePack({ ...files, 'manifest.json': JSON.stringify(zeroManifest) });
+  assert.deepEqual(missingZero.notes, ['A manifest bucket sum is missing.']);
+  assert.equal(missingZero.notes.some((note) => /do not match/.test(note)), false);
 });
 
 test('the summary counts amount-only rows apart from verified rows, and uppercase ref leaves verify', async () => {
