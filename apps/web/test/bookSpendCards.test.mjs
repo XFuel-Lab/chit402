@@ -21,6 +21,7 @@ import {
   spendCardToggleLabel,
   spendCardWhatBought,
   spendCardWhen,
+  formatSpendCardUsd,
 } from '../src/lib/bookSpendCards.mjs';
 import { formatSpendUsd, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
 
@@ -77,10 +78,18 @@ test('spend card labels truncate sources stay intact and refund amounts stay $0.
   const live = rows.find((row) => row.what_bought === 'Paid Chit402 receipt for $0.002 USDC on Base');
   assert.equal(spendCardAgentName(refund), 'Coordinator');
   assert.equal(spendCardWhatBought(refund), 'Refund for the weekly plan call');
-  assert.equal(spendCardAmountText(refund, false, formatSpendUsd), '$0.00');
-  assert.equal(spendCardAmountText(live, false, formatSpendUsd), '$0.002');
-  assert.equal(spendCardAmountText({ payment: { amount: null } }, true, formatSpendUsd), 'Hidden');
-  assert.equal(spendCardAmountText({ payment: { amount: null } }, false, formatSpendUsd), 'Amount unavailable');
+  assert.equal(formatSpendUsd('4200000'), '$4.2');
+  assert.equal(formatSpendCardUsd('4200000'), '$4.20');
+  assert.equal(formatSpendCardUsd('1800000'), '$1.80');
+  assert.equal(formatSpendCardUsd('12500000'), '$12.50');
+  assert.equal(formatSpendCardUsd('8600000'), '$8.60');
+  assert.equal(formatSpendCardUsd('2000'), '$0.002');
+  assert.equal(formatSpendCardUsd('0'), '$0.00');
+  assert.equal(spendCardAmountText(refund, false, formatSpendCardUsd), '$0.00');
+  assert.equal(spendCardAmountText(live, false, formatSpendCardUsd), '$0.002');
+  assert.equal(spendCardAmountText({ payment: { amount: '4200000' } }, false, formatSpendCardUsd), '$4.20');
+  assert.equal(spendCardAmountText({ payment: { amount: null } }, true, formatSpendCardUsd), 'Hidden');
+  assert.equal(spendCardAmountText({ payment: { amount: null } }, false, formatSpendCardUsd), 'Amount unavailable');
   assert.equal(spendCardAgentName({}), 'Agent');
   assert.equal(spendCardWhatBought({}), 'Paid call');
   assert.equal(spendCardAgentName({ agent_name: 'A very long specialist name that should stay one field' }).startsWith('A very long'), true);
@@ -111,6 +120,9 @@ test('desktop spend table markup stays the snapshot', () => {
   assert.equal(feed.includes('aria-expanded={expanded}'), true);
   assert.equal(feed.includes('className="book-spend-card-toggle"'), true);
   assert.equal(feed.includes('Open original charge'), true);
+  assert.equal(feed.includes('book-spend-card-full-what'), false);
+  assert.equal(feed.includes('formatSpendCardUsd'), true);
+  assert.equal(feed.includes('is-hidden'), true);
   assert.equal(feed.includes('Copy link') || feed.includes('compactCopyLabel(false)'), true);
   assert.equal(feed.includes(EM), false);
   assert.equal(read('src/lib/bookSpendCards.mjs').includes(EM), false);
@@ -136,5 +148,9 @@ test('desktop spend table CSS stays the snapshot and mobile cards start below 64
   assert.equal(mobile.includes('min-height: 44px'), true);
   assert.equal(mobile.includes('font-variant-numeric: tabular-nums'), true);
   assert.equal(mobile.includes('text-overflow: ellipsis'), true);
+  assert.equal(mobile.includes('.book-spend-card-amount.is-hidden'), true);
+  assert.equal(mobile.includes('text-align: right'), true);
   assert.equal(css.includes('.book-table thead { display: none; }'), true);
+  assert.equal(css.includes('.site-nav { display: none !important; }'), true);
+  assert.equal(css.includes('.site-nav.is-open { display: flex !important; }'), true);
 });

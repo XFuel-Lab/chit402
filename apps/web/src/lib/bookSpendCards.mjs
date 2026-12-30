@@ -3,9 +3,24 @@
  * Expand state is one open row at a time. No data or copy changes.
  */
 
+import { formatUsd } from './agentBookCore.mjs';
+
 export const SPEND_CARD_MOBILE_MAX_PX = 639;
 export const SPEND_CARD_DESKTOP_MIN_PX = 640;
 export const SPEND_CARD_TAP_MIN_PX = 44;
+
+/**
+ * Phone-card USD. Cents stay two decimals (`$4.20`). Sub-cent USDC such as
+ * `$0.002` stays as formatUsd prints it. Desktop table formatting is unchanged.
+ */
+export function formatSpendCardUsd(atomic) {
+  const raw = formatUsd(atomic);
+  const match = /^(-?)\$(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!match) return raw;
+  const frac = match[3] || '';
+  if (frac.length > 2) return raw;
+  return `${match[1]}$${match[2]}.${frac.padEnd(2, '0')}`;
+}
 
 export function isSpendCardMobileWidth(width) {
   const n = Number(width);

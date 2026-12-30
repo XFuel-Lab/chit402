@@ -2,6 +2,8 @@ export const SPEND_CARD_MOBILE_MAX_PX: number;
 export const SPEND_CARD_DESKTOP_MIN_PX: number;
 export const SPEND_CARD_TAP_MIN_PX: number;
 
+export function formatSpendCardUsd(atomic: unknown): string;
+
 export function isSpendCardMobileWidth(width: unknown): boolean;
 export function nextSpendCardExpandedId(currentId: unknown, taskId: unknown): string | null;
 export function spendCardIsExpanded(expandedId: unknown, taskId: unknown): boolean;

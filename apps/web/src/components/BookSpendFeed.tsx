@@ -14,6 +14,7 @@ import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import {
+  formatSpendCardUsd,
   nextSpendCardExpandedId,
   spendCardAgentName,
   spendCardAmountText,
@@ -255,7 +256,7 @@ export default function BookSpendFeed({
           const expanded = spendCardIsExpanded(expandedCardId, row.task_id);
           const panelId = spendCardPanelId(row.task_id);
           const sample = spendCardIsSample(row, canVerify);
-          const amountText = spendCardAmountText(row, hideAmount, formatSpendUsd);
+          const amountText = spendCardAmountText(row, hideAmount, formatSpendCardUsd);
           return (
             <article
               key={`card-${row.task_id}`}
@@ -272,7 +273,7 @@ export default function BookSpendFeed({
               >
                 <span className="book-spend-card-line1">
                   <span className="book-spend-card-agent">{spendCardAgentName(row)}</span>
-                  <span className="book-spend-card-amount">{amountText}</span>
+                  <span className={`book-spend-card-amount${hideAmount ? ' is-hidden' : ''}`}>{amountText}</span>
                 </span>
                 <span className="book-spend-card-what">{spendCardWhatBought(row)}</span>
                 <span className="book-spend-card-line3">
@@ -290,7 +291,6 @@ export default function BookSpendFeed({
                 inert={!expanded}
               >
                 <div className="book-spend-card-panel-inner">
-                  <p className="book-spend-card-full-what">{row.what_bought || 'Paid call'}</p>
                   <BookSellerLine
                     row={row}
                     caps={caps}
