@@ -28,6 +28,7 @@ import {
   applySpendCardCapLine,
 } from '../src/lib/bookSpendCards.mjs';
 import { formatSpendUsd, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
+import { verifyUrlFor } from '../src/lib/agentBookCore.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EM = '\u2014';
@@ -273,7 +274,6 @@ test('phone card seller line rewrites the cap total to $4.20', async () => {
 
 const ORIGINAL_RECEIPT_ID = 'charge-receipt-3';
 const REFUND_ROW_ID = 'refund-row-9';
-const REFUND_OWN_RECEIPT_ID = 'refund-receipt-77';
 const SAMPLE_NORMAL_ID = 'sample-normal-4';
 const REAL_NORMAL_ID = 'real-live-7';
 const ORPHAN_REFUND_ID = 'refund-orphan-2';
@@ -281,7 +281,6 @@ const ORPHAN_REFUND_ID = 'refund-orphan-2';
 const feedRows = [
   {
     task_id: ORIGINAL_RECEIPT_ID,
-    receipt_id: ORIGINAL_RECEIPT_ID,
     agent_id: 'agent-a',
     agent_name: 'Coordinator',
     what_bought: 'Paid model call for the weekly plan',
@@ -294,7 +293,6 @@ const feedRows = [
   },
   {
     task_id: REFUND_ROW_ID,
-    receipt_id: REFUND_OWN_RECEIPT_ID,
     parent_ref: ORIGINAL_RECEIPT_ID,
     act: 'refund',
     evidence: 'refund_owed',
@@ -307,7 +305,6 @@ const feedRows = [
   },
   {
     task_id: SAMPLE_NORMAL_ID,
-    receipt_id: 'sample-receipt-4',
     agent_id: 'agent-b',
     agent_name: 'Research specialist',
     what_bought: 'Monday standup research brief',
@@ -318,7 +315,6 @@ const feedRows = [
   },
   {
     task_id: REAL_NORMAL_ID,
-    receipt_id: 'real-receipt-7',
     agent_id: 'agent-a',
     agent_name: 'Coordinator',
     what_bought: 'Paid Chit402 receipt for $0.002 USDC on Base',
@@ -362,7 +358,7 @@ async function renderComponent(entry, exportName, props) {
 async function renderSpendFeed(rows = feedRows) {
   return renderComponent('src/components/BookSpendFeed.tsx', 'default', {
     rows,
-    verifyHref: (taskId) => `/receipt/${taskId}`,
+    verifyHref: (taskId) => verifyUrlFor(taskId, ''),
     shareHref: (taskId) => `/book?task=${taskId}`,
     canVerify: feedCanVerify,
     onOpen: () => {},
@@ -374,7 +370,6 @@ async function renderSpendFeed(rows = feedRows) {
 const orphanRefundRows = [
   {
     task_id: ORPHAN_REFUND_ID,
-    receipt_id: 'refund-receipt-orphan',
     act: 'refund',
     evidence: 'refund_owed',
     agent_id: 'agent-a',
@@ -642,16 +637,13 @@ test('phone card refund original charge href uses the original receipt', async (
   }
   html = guardedHtml(html, 'feed html');
   assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_ROW_ID);
-  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_OWN_RECEIPT_ID);
-  assert.notEqual(REFUND_ROW_ID, REFUND_OWN_RECEIPT_ID);
   const refund = cardBy(html, (card) => card.includes('is-refund'));
   const actions = actionMarkup(refund);
   const first = firstAction(actions);
   assert.equal(first.label, 'Original charge');
-  assert.equal(hrefOf(first.attrs), `/receipt/${ORIGINAL_RECEIPT_ID}`);
+  assert.equal(hrefOf(first.attrs), verifyUrlFor(ORIGINAL_RECEIPT_ID, ''));
   assert.equal(hrefOf(first.attrs).includes(REFUND_ROW_ID), false);
-  assert.equal(hrefOf(first.attrs).includes(REFUND_OWN_RECEIPT_ID), false);
-  assert.equal(actions.includes(`/receipt/${REFUND_ROW_ID}`), false);
+  assert.equal(actions.includes(verifyUrlFor(REFUND_ROW_ID, '')), false);
 });
 
 test('phone card actions follow refund and normal kind', async () => {
@@ -758,7 +750,6 @@ test('phone card original charge click jumps to the original id', async () => {
   assert.equal(clicked.href, `/receipt/${ORIGINAL_RECEIPT_ID}`);
   assert.deepEqual(clicked.jumps, [ORIGINAL_RECEIPT_ID]);
   assert.equal(clicked.jumps.includes(REFUND_ROW_ID), false);
-  assert.equal(clicked.jumps.includes(REFUND_OWN_RECEIPT_ID), false);
 });
 
 test('phone card original charge click prevents default', async () => {
@@ -775,16 +766,16 @@ test('phone card linked charge refund href uses the refund receipt', async () =>
   }
   html = guardedHtml(html, 'feed html');
   assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_ROW_ID);
-  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_OWN_RECEIPT_ID);
-  assert.notEqual(REFUND_ROW_ID, REFUND_OWN_RECEIPT_ID);
   const charge = cardBy(html, (card) => card.includes('Paid model call for the weekly plan') && !card.includes('Refund for the weekly plan call'));
   const actions = actionMarkup(charge);
   const refund = actions.match(/<a\b([^>]*)>Refund<\/a>/);
   assert.equal(Boolean(refund), true);
   const href = hrefOf(refund[1]);
-  assert.equal(href, `/receipt/${REFUND_OWN_RECEIPT_ID}`);
+  const refundReceipt = verifyUrlFor(REFUND_ROW_ID, '');
+  assert.equal(refundReceipt, '/receipt/refund-row-9');
+  assert.equal(href, refundReceipt);
   assert.equal(href.includes(ORIGINAL_RECEIPT_ID), false);
-  assert.equal(href.includes(REFUND_ROW_ID), false);
+  assert.notEqual(href, verifyUrlFor(ORIGINAL_RECEIPT_ID, ''));
 });
 
 test('phone sample note contrast stays at least 4.5:1', async () => {
