@@ -215,8 +215,20 @@ export async function bootProxy({
     uploadTimeoutMs: options.uploadTimeoutMs ?? 1000,
     ...options,
   });
+  const close = proxy.close.bind(proxy);
+  proxy.close = async () => {
+    try {
+      await close();
+    } finally {
+      try { proxy.server.closeAllConnections?.(); } catch { /* ignore */ }
+      await new Promise((resolve) => {
+        proxy.server.close(() => resolve());
+        setTimeout(resolve, 50);
+      });
+    }
+  };
   const addr = proxy.address();
-  return { proxy, port: addr.port, logs, dataDir };
+  return { proxy, port: addr.port, logs, dataDir, rawClose: close };
 }
 
 export function chatBody(extra = {}) {

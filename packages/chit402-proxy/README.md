@@ -35,7 +35,7 @@ Set `CHIT402_SIDECAR_KEY` or paste the key when prompted. The key is not accepte
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--upstream <url>` | required | Fixed API base URL. HTTPS is required except for loopback and private LAN addresses, which may use HTTP. Userinfo, query, and fragment are rejected. |
+| `--upstream <url>` | required | Fixed API base URL. HTTP is allowed for localhost, loopback and private LAN IP addresses; every other hostname needs https. Userinfo, query, and fragment are rejected. |
 | `--agent-id <id>` | saved config | Book to upload to. Also `CHIT402_AGENT_ID`. Flag wins over environment, then saved config. |
 | `--host <address>` | `127.0.0.1` | Listen address. |
 | `--port <port>` | `8402` | Listen port. `0` picks a free port. |
@@ -46,7 +46,7 @@ Set `CHIT402_SIDECAR_KEY` or paste the key when prompted. The key is not accepte
 | `--help` | | Show help. |
 | `--version` | | Show version. |
 
-HTTP upstreams are allowed only for loopback and private LAN addresses: RFC 1918 private IPv4 ranges, IPv6 unique local addresses, and link-local addresses. Every other host, including hostnames that are not IP literals, must use HTTPS. When the upstream uses HTTP, the proxy prints a one-line warning that traffic to the upstream is unencrypted.
+HTTP is allowed for localhost, loopback and private LAN IP addresses; every other hostname needs https. Private LAN means RFC 1918 IPv4 ranges, IPv6 unique local addresses, and link-local addresses. A trailing-dot name such as `localhost.` is rejected. When the upstream uses HTTP, the proxy prints a one-line warning that traffic to the upstream is unencrypted.
 
 A non-loopback listen address needs TLS or a private network in front of the proxy.
 
@@ -56,7 +56,7 @@ Only `POST /v1/chat/completions` is recorded, with or without a query string. Ot
 
 Each uploaded row contains salted digests and metadata only: sidecar id, call id, attempt index, optional idempotency key, upstream origin, path, requested model, reported model, stream flag, terminal state, HTTP status, finish reason, reported usage, optional reported cost, upstream generation id, timestamps, and content encoding when present.
 
-Missing usage is reported as unknown. Token counts are null when the upstream omitted them. The proxy does not estimate tokens.
+Missing usage is reported as unknown. Token counts are null when the upstream omitted them. The proxy does not estimate tokens. Chit402 accepts those null counts.
 
 Prompts, answers, salts, provider keys, and the sidecar key value inside the row are never uploaded.
 
@@ -79,7 +79,7 @@ The proof archive keeps acknowledged rows, salts, and receipt ids so a call can 
 
 ## Supervisor
 
-Run the process under a supervisor such as systemd or launchd. On `SIGINT` or `SIGTERM` the proxy stops accepting calls, finishes or closes active work within a short bound, persists completed rows, and exits. A successful final upload is not required.
+Run the process under a supervisor such as systemd or launchd. The proxy is meant to be restarted by that supervisor, and a restart takes well under a second. On `SIGINT` or `SIGTERM` the proxy stops accepting calls, finishes or closes active work within a short bound, persists completed rows, and exits. An uncaught exception or unhandled rejection logs a fixed code, stops new connections, lets in-flight calls finish for up to 2 seconds, releases the store lock, and exits 1 so the supervisor can restart it. A successful final upload is not required.
 
 ## Fail open
 

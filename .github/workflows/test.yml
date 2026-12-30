@@ -269,6 +269,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      - name: Install gateway deps
+        working-directory: services/gateway
+        run: npm install --ignore-scripts --no-audit --no-fund
+
       - name: Test chit402-proxy
         working-directory: packages/chit402-proxy
         run: npm test

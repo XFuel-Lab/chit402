@@ -68,6 +68,7 @@ export async function start(options = {}) {
   const now = options.now ?? (() => Date.now());
   const randomBytes = options.randomBytes;
   const timers = options.timers ?? { setTimeout, clearTimeout, setInterval, clearInterval };
+  const exitProcess = typeof options.exit === 'function' ? options.exit : (code) => process.exit(code);
 
   const config = options.config || await resolveConfig({ argv, env, stdin, stderr, randomBytes });
   if (config.help) {
@@ -460,8 +461,6 @@ export async function start(options = {}) {
     stderr.write('warning: upstream traffic is unencrypted\n');
   }
 
-  installProcessSafety(log);
-
   const proxy = {
     config,
     server,
@@ -489,48 +488,75 @@ export async function start(options = {}) {
       return proxy;
     },
     async close() {
-      if (closing) return;
-      closing = true;
-      sync.stop();
-      await new Promise((resolve) => {
-        server.close(() => resolve());
-        const timer = timers.setTimeout(() => {
-          try { server.closeAllConnections?.(); } catch { /* ignore */ }
-          resolve();
-        }, SHUTDOWN_MS);
-        if (timer && typeof timer.unref === 'function') timer.unref();
-      });
-      store.close();
+      if (!fatalStarted) detachSafety();
+      await drain();
+      if (fatalStarted) detachSafety();
     },
     flush() {
       return sync.forceFlush();
     },
   };
 
+  let fatalStarted = false;
+  let safetyHandlers = null;
+
+  async function drain() {
+    if (closing) {
+      try { server.close(); } catch { /* ignore */ }
+      try { server.closeAllConnections?.(); } catch { /* ignore */ }
+      store.close();
+      return;
+    }
+    closing = true;
+    sync.stop();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      const timer = timers.setTimeout(() => {
+        try { server.closeAllConnections?.(); } catch { /* ignore */ }
+        resolve();
+      }, SHUTDOWN_MS);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    });
+    store.close();
+  }
+
+  function detachSafety() {
+    if (!safetyHandlers) return;
+    process.off('uncaughtException', safetyHandlers.onUncaught);
+    process.off('unhandledRejection', safetyHandlers.onUnhandled);
+    safetyHandlers = null;
+  }
+
+  async function fatalExit(code) {
+    if (fatalStarted) {
+      exitProcess(1);
+      return;
+    }
+    fatalStarted = true;
+    try { log.error(code); } catch { /* ignore */ }
+    try { await drain(); } catch { /* ignore */ }
+    detachSafety();
+    exitProcess(1);
+  }
+
   const onSignal = () => {
-    proxy.close().then(() => process.exit(0)).catch(() => process.exit(0));
+    proxy.close().then(() => exitProcess(0)).catch(() => exitProcess(0));
   };
   if (options.signals) {
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
+    safetyHandlers = {
+      onUncaught: () => { fatalExit('uncaught_exception').catch(() => exitProcess(1)); },
+      onUnhandled: () => { fatalExit('unhandled_rejection').catch(() => exitProcess(1)); },
+    };
+    process.on('uncaughtException', safetyHandlers.onUncaught);
+    process.on('unhandledRejection', safetyHandlers.onUnhandled);
   }
   if (options.listen !== false) {
     await proxy.listen();
   }
 
   return proxy;
-}
-
-let safetyInstalled = false;
-function installProcessSafety(log) {
-  if (safetyInstalled) return;
-  safetyInstalled = true;
-  process.on('uncaughtException', () => {
-    try { log.error('uncaught_exception'); } catch { /* ignore */ }
-  });
-  process.on('unhandledRejection', () => {
-    try { log.error('unhandled_rejection'); } catch { /* ignore */ }
-  });
 }
 
 export { requestDigest, responseDigest };

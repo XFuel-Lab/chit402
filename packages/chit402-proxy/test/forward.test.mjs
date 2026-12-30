@@ -169,9 +169,11 @@ test('host, path tricks, framing, hop-by-hop, sidecar key strip', async () => {
     assert.equal(up.headers.te, undefined);
     assert.equal(up.headers.trailer, undefined);
     assert.equal(up.headers['proxy-authorization'], undefined);
+    assert.equal(up.headers.connection === 'x-client-hop', false);
     assert.equal(ok.headers['x-remove-me'], undefined);
     assert.equal(ok.headers.te, undefined);
     assert.equal(ok.headers.trailer, undefined);
+    assert.equal(ok.headers['proxy-authenticate'], undefined);
     assert.deepEqual(ok.headers['set-cookie'], ['a=1', 'b=2']);
   });
 });

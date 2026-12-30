@@ -25,6 +25,33 @@ test('default listen host is loopback', () => {
   assert.equal(DEFAULT_HOST, '127.0.0.1');
 });
 
+test('close stops accepting connections and releases the lock', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jsonCompletion()));
+  });
+  const gateway = await startGateway(defaultGatewayHandler);
+  const dataDir = tmpDir();
+  let boot;
+  try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
+    await boot.rawClose();
+    assert.equal(boot.proxy.server.listening, false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'proxy.lock')), false);
+  } finally {
+    if (boot) {
+      try { boot.proxy.server.closeAllConnections?.(); } catch { /* ignore */ }
+      try { boot.proxy.server.close(); } catch { /* ignore */ }
+    }
+    await closeServer(upstream.server);
+    await closeServer(gateway.server);
+  }
+});
+
 const root = joinRoot();
 function joinRoot() {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..');

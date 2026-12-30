@@ -380,6 +380,32 @@ function walk(dir) {
   return out;
 }
 
-test('TODO gateway follow-up: null usage tokens against live validator', { skip: 'TODO: gateway follow-up to accept null usage token counts' }, async () => {
-  assert.equal(true, true);
+test('null usage tokens pass the gateway sidecar validator', async () => {
+  const { parseSidecarBatch } = await import('../../../services/gateway/src/sidecar-rows.js');
+  await withServers((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'x', model: 'demo', choices: [{ finish_reason: 'stop' }] }));
+  }, async ({ port, dataDir, gateway, proxy }) => {
+    await postChat(port);
+    const rec = await waitFor(() => readQueue(dataDir)[0] || null);
+    assert.equal(rec.row.usage_reported.prompt_tokens, null);
+    assert.equal(rec.row.usage_reported.completion_tokens, null);
+    assert.equal(rec.row.usage_reported.total_tokens, null);
+    assert.equal(rec.row.usage_reported.source, 'upstream_reported');
+    assert.equal(validateRow(rec.row).ok, true);
+
+    const queued = parseSidecarBatch({ rows: [rec.row] });
+    assert.equal(queued.ok, true);
+    assert.equal(queued.rows[0].usage_reported.prompt_tokens, null);
+    assert.equal(queued.rows[0].usage_reported.completion_tokens, null);
+    assert.equal(queued.rows[0].usage_reported.total_tokens, null);
+
+    await proxy.flush();
+    const uploaded = await waitFor(() => gateway.seen[0] || null);
+    const parsed = parseSidecarBatch(uploaded.json);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.rows[0].usage_reported.prompt_tokens, null);
+    assert.equal(parsed.rows[0].usage_reported.completion_tokens, null);
+    assert.equal(parsed.rows[0].usage_reported.total_tokens, null);
+  });
 });

@@ -48,8 +48,11 @@ export function isPrivateLanHost(host) {
   }
   if (net.isIP(text) !== 6) return false;
   if (text === '::1') return true;
-  if (text.startsWith('fc') || text.startsWith('fd')) return true;
-  if (text.startsWith('fe8') || text.startsWith('fe9') || text.startsWith('fea') || text.startsWith('feb')) return true;
+  const first = text.startsWith(':') ? '' : text.split(':')[0];
+  if (!/^[0-9a-f]{1,4}$/.test(first)) return false;
+  const hextet = `${first.padStart(4, '0')}:`;
+  if (/^f[cd][0-9a-f]{2}:/.test(hextet)) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(hextet)) return true;
   return false;
 }
 
@@ -111,7 +114,7 @@ export function helpText() {
     'Local drop-in proxy for any OpenAI-compatible provider.',
     '',
     'Options:',
-    '  --upstream <url>       Required. HTTPS, or HTTP on loopback and private LAN.',
+    '  --upstream <url>       Required. HTTP is allowed for localhost, loopback and private LAN IP addresses; every other hostname needs https.',
     '  --agent-id <id>        Book to upload to. Also CHIT402_AGENT_ID.',
     '  --host <address>       Listen address. Default 127.0.0.1.',
     '  --port <port>          Listen port. Default 8402. 0 picks a free port.',

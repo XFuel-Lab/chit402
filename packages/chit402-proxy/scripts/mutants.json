@@ -74,6 +74,21 @@
     { "id": "secret_row_guard", "file": "src/index.js", "find": "if (rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {", "replace": "if (false && rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {", "note": "secret row guard" },
     { "id": "default_host", "file": "src/config.js", "find": "export const DEFAULT_HOST = '127.0.0.1';", "replace": "export const DEFAULT_HOST = '0.0.0.0';", "note": "default listen host" },
     { "id": "wildcard_guard", "file": "src/config.js", "find": "if (isWildcardHost(host) && args.allowedHosts.length === 0 && !(saved.allowed_hosts || []).length) {", "replace": "if (false && isWildcardHost(host) && args.allowedHosts.length === 0 && !(saved.allowed_hosts || []).length) {", "note": "wildcard host guard" },
-    { "id": "gateway_https", "file": "src/config.js", "find": "throw fail(`${label}_https_required`);", "replace": "return url;", "note": "gateway https required" }
+    { "id": "gateway_https", "file": "src/config.js", "find": "throw fail(`${label}_https_required`);", "replace": "return url;", "note": "gateway https required" },
+    { "id": "lan_10", "file": "src/config.js", "find": "if (v4[0] === 10) return true;", "replace": "if (v4[0] === 11) return true;", "note": "RFC1918 10/8" },
+    { "id": "lan_172", "file": "src/config.js", "find": "if (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) return true;", "replace": "if (v4[0] === 172 && v4[1] > 16 && v4[1] < 31) return true;", "note": "RFC1918 172.16/12" },
+    { "id": "lan_192", "file": "src/config.js", "find": "if (v4[0] === 192 && v4[1] === 168) return true;", "replace": "if (v4[0] === 192 && v4[1] === 169) return true;", "note": "RFC1918 192.168/16" },
+    { "id": "lan_ula", "file": "src/config.js", "find": "if (/^f[cd][0-9a-f]{2}:/.test(hextet)) return true;", "replace": "if (/^f[cd][0-9a-f]{1}:/.test(hextet)) return true;", "note": "IPv6 ULA first hextet" },
+    { "id": "lan_linklocal", "file": "src/config.js", "find": "if (/^fe[89ab][0-9a-f]:/.test(hextet)) return true;", "replace": "if (/^fe[89ab]:/.test(hextet)) return true;", "note": "IPv6 link-local first hextet" },
+    { "id": "http_warning", "file": "src/index.js", "find": "stderr.write('warning: upstream traffic is unencrypted\\n');", "replace": "stderr.write('warning: upstream traffic is encrypted\\n');", "note": "http upstream warning" },
+    { "id": "safety_log", "file": "src/index.js", "find": "try { log.error(code); } catch { /* ignore */ }", "replace": "try { log.error('other'); } catch { /* ignore */ }", "note": "fatal log code" },
+    { "id": "safety_exit", "file": "src/index.js", "find": "exitProcess(1);\n  }", "replace": "exitProcess(0);\n  }", "note": "fatal exit code" },
+    { "id": "safety_second", "file": "src/index.js", "find": "if (fatalStarted) {\n      exitProcess(1);\n      return;\n    }", "replace": "if (false && fatalStarted) {\n      exitProcess(1);\n      return;\n    }", "note": "second throw exits immediately" },
+    { "id": "safety_signals", "file": "src/index.js", "find": "if (options.signals) {\n    process.on('SIGINT', onSignal);", "replace": "if (true) {\n    process.on('SIGINT', onSignal);", "note": "safety handlers only with signals" },
+    { "id": "safety_detach", "file": "src/index.js", "find": "process.off('uncaughtException', safetyHandlers.onUncaught);", "replace": "process.on('uncaughtException', safetyHandlers.onUncaught);", "note": "close detaches uncaught handler" },
+    { "id": "safety_drain_close", "file": "src/index.js", "find": "closing = true;\n    sync.stop();\n    await new Promise((resolve) => {\n      server.close(() => resolve());", "replace": "closing = true;\n    sync.stop();\n    await new Promise((resolve) => {\n      resolve();", "note": "drain stops new connections" },
+    { "id": "safety_lock", "file": "src/index.js", "find": "        resolve();\n      }, SHUTDOWN_MS);\n      if (timer && typeof timer.unref === 'function') timer.unref();\n    });\n    store.close();", "replace": "        resolve();\n      }, SHUTDOWN_MS);\n      if (timer && typeof timer.unref === 'function') timer.unref();\n    });\n    void store;", "note": "drain releases store lock" },
+    { "id": "sni_ip_omit", "file": "src/forward.js", "find": "if (net.isIP(bare)) return undefined;", "replace": "if (net.isIP(bare)) return host;", "note": "omit SNI for IP literals" },
+    { "id": "null_proto_headers", "file": "src/forward.js", "find": "const headers = Object.create(null);", "replace": "const headers = {};", "note": "null prototype outgoing headers" }
   ]
 }

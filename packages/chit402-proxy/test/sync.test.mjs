@@ -56,6 +56,7 @@ test('chit402 down queues the row and later sync works after restart', async () 
   const gatewayPort = gateway.port;
   await closeServer(gateway.server);
   let boot;
+  let revivedServer;
   try {
     boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
@@ -74,7 +75,7 @@ test('chit402 down queues the row and later sync works after restart', async () 
     const revived = await startGateway(defaultGatewayHandler);
     await closeServer(revived.server);
     const http = await import('node:http');
-    const server = http.createServer((req, res) => {
+    revivedServer = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
@@ -85,8 +86,8 @@ test('chit402 down queues the row and later sync works after restart', async () 
       });
     });
     await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(gatewayPort, '127.0.0.1', resolve);
+      revivedServer.once('error', reject);
+      revivedServer.listen(gatewayPort, '127.0.0.1', resolve);
     });
     boot = await bootProxy({
       upstream: `${upstream.origin}/v1`,
@@ -95,9 +96,11 @@ test('chit402 down queues the row and later sync works after restart', async () 
     });
     await boot.proxy.flush();
     await waitFor(() => readArchive(dataDir)[0] || null);
-    await closeServer(server);
+    await closeServer(revivedServer);
+    revivedServer = null;
   } finally {
     if (boot) await boot.proxy.close();
+    if (revivedServer) await closeServer(revivedServer);
     await closeServer(upstream.server);
   }
 });

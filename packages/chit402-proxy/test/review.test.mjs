@@ -341,7 +341,9 @@ test('observe lag and memory bounds mark metadata unavailable', async () => {
 
   resetObserveMemory();
   assert.equal(reserveObserve(MAX_OBSERVE_MEMORY), true);
+  assert.equal(currentObserveMemory(), MAX_OBSERVE_MEMORY);
   assert.equal(reserveObserve(1), false);
+  assert.equal(currentObserveMemory(), MAX_OBSERVE_MEMORY);
   resetObserveMemory();
 });
 
@@ -423,10 +425,12 @@ test('401 pause stops later uploads and backoff resets after success', async () 
     mode = '401';
     await boot.proxy.flush();
     assert.equal(boot.proxy.sync.paused, true);
+    assert.equal(boot.proxy.sync._state().paused, true);
     const seen = gateway.seen.length;
     await boot.proxy.flush();
     await delay(40);
     assert.equal(gateway.seen.length, seen);
+    assert.equal(readQueue(dataDir).length, 1);
   } finally {
     if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
