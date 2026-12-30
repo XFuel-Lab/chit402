@@ -1084,11 +1084,6 @@ function readSidecarDigestFile(file: string): Buffer {
     throw new Error('sidecar digest input is too large');
   }
   const bytes = readFileSync(file);
-  // A stable file is refused by the size above. A length that changed while
-  // the file was read is not the file that was measured.
-  if (bytes.length !== stat.size) {
-    throw new Error('sidecar digest input must be a regular file');
-  }
   return bytes;
 }
 
