@@ -4,9 +4,11 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   SITE_MENU_BURGER_FOCUS,
   SITE_MENU_MAX_PX,
@@ -112,6 +114,7 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   assert.equal(contrast('#8a8a9a', cardBg) >= 4.5, true);
   assert.equal(contrast('#55556a', cardBg) < 4.5, true);
   assert.equal(Number(contrast('#8a8a9a', cardBg).toFixed(2)) >= 4.5, true);
+  assert.equal(contrast('#f0f0f5', '#0a0a0f') >= 4.5, true);
   assert.equal(css.includes('font-size: 17px !important;'), true);
   assert.equal(css.includes('font-weight: 600 !important;'), true);
   assert.equal(css.includes('color: #f0f0f5 !important;'), true);
@@ -119,6 +122,166 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   assert.equal(css.includes('border-bottom: 1px solid rgba(255, 255, 255, 0.08);'), true);
   assert.equal(css.includes('.site-nav.is-open a[aria-current="page"]'), true);
   assert.equal(css.includes('background: rgba(0, 212, 255, 0.12);'), true);
-  assert.equal(css.includes('.site-nav.is-open a:focus,'), true);
+  assert.equal(css.includes('.site-nav.is-open a:focus,'), false);
   assert.equal(css.includes('.site-nav.is-open a:focus-visible'), true);
+});
+
+function chromeBin() {
+  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+    const found = spawnSync('which', [name], { encoding: 'utf8' });
+    if (found.status === 0 && found.stdout.trim()) return found.stdout.trim();
+  }
+  return '';
+}
+
+async function waitForJson(url) {
+  const start = Date.now();
+  while (Date.now() - start < 8000) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return res.json();
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`chrome debugger did not start at ${url}`);
+}
+
+async function withChromePage(html, viewport, run) {
+  const bin = chromeBin();
+  assert.notEqual(bin, '', 'chrome is required for the menu focus-ring check');
+  const dir = mkdtempSync(join(tmpdir(), 'site-menu-focus-'));
+  const file = join(dir, 'menu.html');
+  writeFileSync(file, html);
+  const port = 9555 + Math.floor(Math.random() * 200);
+  const profile = mkdtempSync(join(tmpdir(), 'site-menu-chrome-'));
+  const chrome = spawn(bin, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    `--user-data-dir=${profile}`,
+    `--remote-debugging-port=${port}`,
+    `--window-size=${viewport.width},${viewport.height}`,
+    'about:blank',
+  ], { stdio: 'ignore' });
+  try {
+    await waitForJson(`http://127.0.0.1:${port}/json/version`);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const pageTarget = targets.find((item) => item.type === 'page') || targets[0];
+    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve);
+      ws.addEventListener('error', reject);
+    });
+    let nextId = 0;
+    const pending = new Map();
+    ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.id && pending.has(msg.id)) pending.get(msg.id)(msg);
+    });
+    const send = (method, params = {}) => new Promise((resolve) => {
+      const id = ++nextId;
+      pending.set(id, resolve);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await send('Page.enable');
+    await send('Runtime.enable');
+    await send('Emulation.setDeviceMetricsOverride', {
+      width: viewport.width,
+      height: viewport.height,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await send('Page.navigate', { url: pathToFileURL(file).href });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await send('Emulation.setDeviceMetricsOverride', {
+      width: viewport.width,
+      height: viewport.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const widthCheck = await send('Runtime.evaluate', { expression: 'innerWidth', returnByValue: true });
+    assert.equal(widthCheck.result.result.value, viewport.width);
+    const result = await run(send);
+    ws.close();
+    return result;
+  } finally {
+    chrome.kill('SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+async function firstLinkRing(send) {
+  const evaluated = await send('Runtime.evaluate', {
+    expression: `(() => {
+      const link = document.querySelector('#site-nav-menu a');
+      const cs = getComputedStyle(link);
+      return {
+        focused: document.activeElement === link,
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+        outlineColor: cs.outlineColor,
+        focusVisible: link.matches(':focus-visible'),
+      };
+    })()`,
+    returnByValue: true,
+  });
+  return evaluated.result.result.value;
+}
+
+test('a pointer open shows no ring and a keyboard open shows the first-link ring', async () => {
+  const css = read('src/index.css');
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    ${css}
+    .header-burger { display: flex; min-width: 44px; min-height: 44px; }
+  </style></head><body>
+    <button type="button" class="header-burger" id="burger">Menu</button>
+    <nav id="site-nav-menu" class="site-nav">
+      <a href="#home">Home</a>
+      <a href="#docs">Docs</a>
+    </nav>
+    <script>
+      const burger = document.getElementById('burger');
+      const nav = document.getElementById('site-nav-menu');
+      function openMenu() {
+        nav.classList.add('is-open');
+        nav.querySelector('a').focus();
+      }
+      burger.addEventListener('click', openMenu);
+      burger.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          openMenu();
+        }
+      });
+    </script>
+  </body></html>`;
+
+  const pointer = await withChromePage(html, { width: 390, height: 844 }, async (send) => {
+    const burger = await send('Runtime.evaluate', {
+      expression: `(() => { const r = document.getElementById('burger').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      returnByValue: true,
+    });
+    const { x, y } = burger.result.result.value;
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return firstLinkRing(send);
+  });
+  assert.equal(pointer.focused, true);
+  assert.equal(pointer.focusVisible, false);
+  assert.equal(pointer.outlineStyle === 'none' || pointer.outlineWidth === '0px', true);
+
+  const keyboard = await withChromePage(html, { width: 390, height: 844 }, async (send) => {
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return firstLinkRing(send);
+  });
+  assert.equal(keyboard.focused, true);
+  assert.equal(keyboard.focusVisible, true);
+  assert.equal(keyboard.outlineStyle, 'solid');
+  assert.equal(keyboard.outlineWidth, '2px');
 });

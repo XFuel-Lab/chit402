@@ -685,7 +685,6 @@ select.input {
   .site-nav.is-open a[aria-current="page"] {
     background: rgba(0, 212, 255, 0.12);
   }
-  .site-nav.is-open a:focus,
   .site-nav.is-open a:focus-visible {
     outline: 2px solid #00d4ff;
     outline-offset: -2px;
@@ -1645,8 +1644,8 @@ select.input {
   }
   .book-spend-card .book-refund-chip .book-ghost-action {
     min-height: 44px;
-    margin-top: -0.35rem;
-    margin-bottom: -0.7rem;
+    margin-top: 0;
+    margin-bottom: 0;
   }
   .book-spend-card-actions {
     display: flex;
@@ -1659,7 +1658,6 @@ select.input {
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions {
     align-items: flex-start;
-    margin-top: -0.2rem;
   }
   .book-spend-card-actions .book-muted {
     display: inline-flex;
@@ -1669,7 +1667,7 @@ select.input {
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions .book-muted {
     align-items: flex-start;
-    padding-top: 0.2rem;
+    padding-top: 0;
   }
   .book-spend-card-actions .book-ghost-action,
   .book-spend-card .book-refund-chip .book-ghost-action,
@@ -1683,13 +1681,13 @@ select.input {
   }
   .book-spend-card .book-refund-chip .book-ghost-action {
     justify-content: flex-start;
-    align-items: center;
-    padding-left: 0;
+    align-items: flex-end;
+    padding: 0;
     min-width: 0;
   }
   .book-spend-card:has(.book-refund-chip) .book-spend-card-actions .book-ghost-action {
     align-items: flex-start;
-    padding-top: 0.2rem;
+    padding-top: 0;
     padding-bottom: 0;
   }
   .book-spend-card-actions .book-ghost-action:focus-visible,
