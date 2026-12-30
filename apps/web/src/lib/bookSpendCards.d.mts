@@ -4,6 +4,10 @@ export const SPEND_CARD_TAP_MIN_PX: number;
 
 export function formatSpendCardUsd(atomic: unknown): string;
 export function spendCardRewriteUsd(text: unknown): string;
+export function applySpendCardCapLine(
+  rawCapLine: string,
+  rewriteCapLine?: ((line: string) => string) | null,
+): string;
 
 export function isSpendCardMobileWidth(width: unknown): boolean;
 export function nextSpendCardExpandedId(currentId: unknown, taskId: unknown): string | null;

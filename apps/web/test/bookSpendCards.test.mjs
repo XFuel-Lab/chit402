@@ -23,6 +23,7 @@ import {
   spendCardWhen,
   formatSpendCardUsd,
   spendCardRewriteUsd,
+  applySpendCardCapLine,
 } from '../src/lib/bookSpendCards.mjs';
 import { formatSpendUsd, sampleTreasuryEntries } from '../src/lib/sampleTreasury.mjs';
 
@@ -96,6 +97,10 @@ test('spend card labels truncate sources stay intact and refund amounts stay $0.
   assert.equal(spendCardRewriteUsd(''), '');
   assert.equal(spendCardRewriteUsd(null), '');
   assert.equal(spendCardRewriteUsd('$4.20 and $0.002'), '$4.20 and $0.002');
+  assert.equal(spendCardRewriteUsd('$4.2 and $1.8'), '$4.20 and $1.80');
+  assert.equal(applySpendCardCapLine('Final total: $4.2 (within your $18.00 cap)', spendCardRewriteUsd), 'Final total: $4.20 (within your $18.00 cap)');
+  assert.equal(applySpendCardCapLine('Final total: $4.2 (within your $18.00 cap)', null), 'Final total: $4.2 (within your $18.00 cap)');
+  assert.equal(applySpendCardCapLine('', spendCardRewriteUsd), '');
   assert.equal(formatSpendCardUsd('abc'), '$0.00');
   assert.equal(spendCardAmountText(refund, false, formatSpendCardUsd), '$0.00');
   assert.equal(spendCardAmountText(live, false, formatSpendCardUsd), '$0.002');
@@ -136,6 +141,7 @@ test('desktop spend table markup stays the snapshot', () => {
   assert.equal(feed.includes('formatSpendCardUsd'), true);
   assert.equal(feed.includes('spendCardRewriteUsd'), true);
   assert.equal(feed.includes('rewriteCapLine={spendCardRewriteUsd}'), true);
+  assert.equal(read('src/components/BookSellerLine.tsx').includes('applySpendCardCapLine(rawCapLine, rewriteCapLine)'), true);
   assert.equal(feed.includes('is-hidden'), true);
   assert.equal(feed.includes('Copy link') || feed.includes('compactCopyLabel(false)'), true);
   assert.equal(feed.includes(EM), false);
@@ -166,6 +172,10 @@ test('desktop spend table CSS stays the snapshot and mobile cards start below 64
   assert.equal(mobile.includes('text-align: right'), true);
   assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-what'), true);
   assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-amount'), true);
+  assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-agent'), true);
+  assert.equal(mobile.includes('.book-spend-card.is-open .book-spend-card-agent {\n    white-space: normal;\n    overflow: visible;\n    text-overflow: unset;\n    overflow-wrap: anywhere;\n  }'), true);
+  assert.equal(mobile.includes('.book-spend-card .book-refund-chip .book-ghost-action {\n    min-height: 44px;\n    margin-top: -0.35rem;\n    margin-bottom: -0.7rem;\n  }'), true);
+  assert.equal(mobile.includes('.book-spend-card:has(.book-refund-chip) .book-spend-card-actions'), true);
   assert.equal(css.includes('.book-table thead { display: none; }'), true);
   assert.equal(css.includes('.site-nav { display: none !important; }'), true);
   assert.equal(css.includes('.site-nav.is-open {'), true);

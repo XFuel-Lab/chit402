@@ -82,6 +82,7 @@ test('opening the menu focuses the first link and Tab wraps inside the trap', ()
   assert.equal(siteMenuTrapTabIndex(0, 4, false), 1);
   assert.equal(siteMenuTrapTabIndex(3, 4, false), 0);
   assert.equal(siteMenuTrapTabIndex(0, 4, true), 3);
+  assert.equal(siteMenuTrapTabIndex(1, 4, true), 0);
   assert.equal(siteMenuTrapTabIndex(2, 4, true), 1);
   assert.equal(siteMenuTrapTabIndex(0, 0, false), -1);
 });
@@ -107,8 +108,17 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   const mobile = css.slice(css.indexOf('@media (max-width: 639px)'));
   assert.equal(mobile.includes('.book-spend-card-when {\n    flex: 0 0 auto;\n    color: var(--text-secondary);'), true);
   assert.equal(mobile.includes('.book-spend-card .book-seller-k {\n    color: var(--text-secondary);\n  }'), true);
-  const cardBg = '#111116';
+  const cardBg = '#161616';
   assert.equal(contrast('#8a8a9a', cardBg) >= 4.5, true);
   assert.equal(contrast('#55556a', cardBg) < 4.5, true);
   assert.equal(Number(contrast('#8a8a9a', cardBg).toFixed(2)) >= 4.5, true);
+  assert.equal(css.includes('font-size: 17px !important;'), true);
+  assert.equal(css.includes('font-weight: 600 !important;'), true);
+  assert.equal(css.includes('color: #f0f0f5 !important;'), true);
+  assert.equal(css.includes('min-height: 52px;'), true);
+  assert.equal(css.includes('border-bottom: 1px solid rgba(255, 255, 255, 0.08);'), true);
+  assert.equal(css.includes('.site-nav.is-open a[aria-current="page"]'), true);
+  assert.equal(css.includes('background: rgba(0, 212, 255, 0.12);'), true);
+  assert.equal(css.includes('.site-nav.is-open a:focus,'), true);
+  assert.equal(css.includes('.site-nav.is-open a:focus-visible'), true);
 });

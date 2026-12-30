@@ -31,6 +31,11 @@ export function spendCardRewriteUsd(text) {
   });
 }
 
+/** Apply a card-only cap-line rewrite when the caller passed a function. */
+export function applySpendCardCapLine(rawCapLine, rewriteCapLine) {
+  return rawCapLine && typeof rewriteCapLine === 'function' ? rewriteCapLine(rawCapLine) : rawCapLine;
+}
+
 export function isSpendCardMobileWidth(width) {
   const n = Number(width);
   return Number.isFinite(n) && n > 0 && n < SPEND_CARD_DESKTOP_MIN_PX;

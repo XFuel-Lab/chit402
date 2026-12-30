@@ -5,6 +5,7 @@ import {
   sellerLineModel,
   type BookCapContext,
 } from '../lib/bookSeller.mjs';
+import { applySpendCardCapLine } from '../lib/bookSpendCards.mjs';
 
 export default function BookSellerLine({
   row,
@@ -23,7 +24,7 @@ export default function BookSellerLine({
 }) {
   const model = sellerLineModel(row);
   const rawCapLine = showCap ? capVsFinalLine(row, caps) : '';
-  const capLine = rawCapLine && typeof rewriteCapLine === 'function' ? rewriteCapLine(rawCapLine) : rawCapLine;
+  const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);
   const [copied, setCopied] = useState(false);
   const seller = model.seller;
   if (model.hidden) return null;
