@@ -646,7 +646,12 @@ test('weekly report shows a green check only on rows that were checked and paid'
   assert.equal(files['weekly-spend.csv'].includes('✓'), false);
   assert.equal(files['weekly-report.html'].includes('✓') || files['weekly-report.html'].includes('&#10003;'), true);
   assert.match(files['weekly-report.html'], /white-space: nowrap/);
-  assert.match(files['weekly-report.html'], /@media \(max-width: 639px\)/);
+  assert.match(files['weekly-report.html'], /@media \(max-width: 768px\)/);
+  assert.match(files['weekly-report.html'], /td\.receipt-cell \{ min-width: 16rem; \}/);
+  assert.match(files['weekly-report.html'], /\.short-code, \.receipt-link \{ overflow-wrap: anywhere; \}/);
+  assert.equal(files['weekly-report.html'].includes('.receipt-cell, .short-code, .receipt-link { overflow-wrap: anywhere; }'), false);
+  assert.match(files['weekly-report.html'], /@media print \{[\s\S]*td\.receipt-cell \{ min-width: 0; \}/);
+  assert.match(files['weekly-report.html'], /@media print \{[\s\S]*grid-template-areas: "time amount" "payee payee" "trust trust" "call call" "rail rail" "receipt receipt"/);
   assert.match(files['weekly-report.html'], /@media print/);
 });
 
@@ -961,8 +966,9 @@ test('skip-class fallbacks, invalid dates, and README completeness stay pinned',
   const checkedOwedHtml = weeklyReportHtml({
     entries: [paid({ refund_status: 'owed' })],
   }, { apiHost: 'https://api.chit402.com' });
-  assert.equal(checkedOwedHtml.includes('class="verified-check"'), false);
-  assert.match(checkedOwedHtml, /class="unchecked-mark"/);
+  assert.match(checkedOwedHtml, /class="verified-check"/);
+  assert.match(checkedOwedHtml, /\$1\.50 USDC/);
+  assert.match(checkedOwedHtml, /Checked spend \$1\.50 USDC/);
   const zeroHtml = weeklyReportHtml({
     entries: [paid({ payment: { rail: 'usdc', amount: '0', ref: 'base:0' } })],
   });
@@ -1017,21 +1023,21 @@ test('weekly report HTML uses human amounts, rails, times, and a self-contained 
   assert.match(html, /max-width: 100%/);
   assert.match(html, /Outfit, ui-sans-serif, system-ui, sans-serif/);
   assert.match(html, /"IBM Plex Mono"/);
-  assert.match(html, /#0095b8/);
+  assert.match(html, /a \{ color: #007a96;/);
   assert.match(html, /a:hover \{ text-decoration: underline; \}/);
   assert.match(html, /<svg class="brand-mark"/);
   assert.match(html, /aria-label="Chit402"/);
   assert.match(html, /\$1\.50 USDC/);
   assert.match(html, /\$4\.20 USDC/);
   assert.match(html, /\$0\.009 USDC/);
-  assert.match(html, /\$6\.40 USDC/);
+  assert.match(html, /\$6\.40 USD/);
   assert.match(html, /\$1\.80 USDC/);
-  assert.match(html, /Amount not checked/);
+  assert.match(html, /5000 nano/);
+  assert.equal(html.includes('$6.40 USDC'), false);
   assert.equal(html.includes('$1.5 '), false);
   assert.equal(html.includes('4200000'), false);
   assert.equal(html.includes('9000 reported'), false);
   assert.equal(html.includes('6400000 stripe'), false);
-  assert.equal(html.includes('5000 nano'), false);
   assert.match(html, />Base</);
   assert.match(html, />Solana</);
   assert.match(html, />Card</);
@@ -1048,7 +1054,194 @@ test('weekly report HTML uses human amounts, rails, times, and a self-contained 
   assert.equal(html.includes('>https://www.chit402.com/r/chit-aaaaaaaa<'), false);
   assert.match(html, /class="mark-col"/);
   assert.match(html, /class="legend"/);
-  assert.match(html, /Checked total \$7\.50/);
+  assert.match(html, /Checked spend \$7\.50 USDC/);
   assert.match(html, /grid-template-areas: "time amount"/);
   assert.match(html, /@media print/);
+});
+
+test('weekly report totals, noon, midnight, nano, refunds, and undated times stay exact', () => {
+  const noon = weeklyReportHtml({
+    entries: [paid({ collected_at: '2026-12-29T12:00:00.000Z' })],
+  });
+  assert.match(noon, /Dec 29, 12:00 PM UTC/);
+  assert.equal(noon.includes('12:00 AM'), false);
+  const midnight = weeklyReportHtml({
+    entries: [paid({ collected_at: '2026-12-29T00:04:00.000Z' })],
+  });
+  assert.match(midnight, /Dec 29, 12:04 AM UTC/);
+  assert.equal(midnight.includes('>0:04'), false);
+  assert.equal(midnight.includes(' 0:04 '), false);
+  const collectedFalse = weeklyReportHtml({
+    entries: [paid({ collected: false })],
+  });
+  assert.match(collectedFalse, /data-label="Trust">Checked</);
+  assert.equal(collectedFalse.includes('class="verified-check"'), false);
+  assert.match(collectedFalse, /class="unchecked-mark"/);
+  const selfReported = weeklyReportHtml({
+    entries: [paid({ evidence: 'inflow_claimed', collected: true, inflow_claim: { bucket: 'ops' } })],
+  });
+  assert.match(selfReported, /data-label="Trust">Self-reported</);
+  assert.equal(selfReported.includes('class="verified-check"'), false);
+  const nano = weeklyReportHtml({
+    entries: [paid({ payment: { rail: 'nano', amount: '123', ref: 'nano:1' } })],
+  });
+  assert.match(nano, /123 nano/);
+  assert.equal(nano.includes('Amount not checked'), false);
+  const undated = weeklyReportHtml({
+    entries: [paid({ collected_at: '' })],
+  });
+  assert.match(undated, /Time unknown/);
+  const refund = paid({
+    task_id: TASK_B,
+    row_hash: ROW_HASH_B,
+    act: 'refund',
+    parent_ref: TASK,
+    payment: { rail: 'usdc', amount: '250000', ref: 'base:refund' },
+  });
+  const mixed = weeklyReportHtml({
+    entries: [
+      paid({ payment: { rail: 'usdc', amount: '1500000', ref: 'base:1' } }),
+      paid({
+        task_id: 'card-paid',
+        evidence: 'collected',
+        collected: true,
+        payment: { rail: 'stripe', amount: '6400000', ref: 'stripe:1' },
+      }),
+      refund,
+    ],
+  });
+  assert.match(mixed, /\$6\.40 USD/);
+  assert.equal(mixed.includes('$6.40 USDC'), false);
+  assert.match(mixed, /Checked spend \$1\.50 USDC · \$6\.40 USD · Refunds \$0\.25 USDC/);
+  assert.equal(mixed.includes('Checked spend $1.75'), false);
+  const cardRefund = weeklyReportHtml({
+    entries: [
+      paid({
+        task_id: 'card-paid',
+        payment: { rail: 'stripe', amount: '6400000', ref: 'stripe:1' },
+      }),
+      paid({
+        task_id: 'card-refund',
+        row_hash: ROW_HASH_B,
+        act: 'refund',
+        payment: { rail: 'stripe', amount: '250000', ref: 'stripe:refund' },
+      }),
+    ],
+  });
+  assert.match(cardRefund, /\$6\.40 USD/);
+  assert.match(cardRefund, /Checked spend \$6\.40 USD · Refunds \$0\.25 USD/);
+  assert.equal(cardRefund.includes('Checked spend $6.65'), false);
+  assert.equal(cardRefund.includes('$0.25 USDC'), false);
+  const owedChecked = weeklyReportHtml({
+    entries: [paid({
+      task_id: 'chit-sample-base-router-call',
+      refund_status: 'owed',
+      payment: { rail: 'base', amount: '2000', ref: 'base:sample-weekly-plan' },
+    })],
+  });
+  assert.match(owedChecked, /data-label="Trust">Checked</);
+  assert.match(owedChecked, /class="verified-check"/);
+  assert.match(owedChecked, /\$0\.002 USDC/);
+  assert.match(owedChecked, /Checked spend \$0\.002 USDC/);
+});
+
+test('refund-owed clamp does not strip the minus from other skip classes', () => {
+  const refund = paid({
+    task_id: 'card-refund',
+    act: 'refund',
+    payment: { rail: 'stripe', amount: '250000', ref: 'stripe:refund' },
+  });
+  const manifest = JSON.parse(financeExportManifest({ agent_id: 7, entries: [paid(), refund] }));
+  assert.equal(manifest.excluded.other_rail.count, 1);
+  assert.equal(manifest.excluded.other_rail.sum, '-0.25');
+  assert.equal(String(manifest.excluded.other_rail.sum).startsWith('-'), true);
+  assert.equal(manifest.excluded.refund_owed.sum, '0');
+});
+
+test('QuickBooks keeps the receipt URL and the same Chit ref as Xero when fields are long', () => {
+  const row = paid({
+    payee: `Northwind ${'Seller'.repeat(40)}`,
+    agent_name: `Research ${'Center'.repeat(40)}`,
+  });
+  const ref = financeRowRef(row);
+  const qb = quickbooksCsv([row], 'https://api.chit402.com', { agent_id: 7 });
+  const xero = xeroCsv([row], 'https://api.chit402.com', { agent_id: 7 });
+  const qbLine = parseCsv(qb)[1];
+  const qbDesc = qbLine.slice(qbLine.indexOf(',') + 1, qbLine.lastIndexOf(','));
+  const unquoted = qbDesc.startsWith('"') ? qbDesc.slice(1, -1).replace(/""/g, '"') : qbDesc;
+  assert.equal(unquoted.length <= 255, true);
+  assert.equal(unquoted.includes('https://www.chit402.com/r/chit-aaaaaaaa'), true);
+  assert.equal(unquoted.endsWith(`(Chit receipt ${ref})`), true);
+  assert.equal(unquoted.includes('…'), true);
+  const xeroCells = parseCsv(xero)[1].split(',');
+  assert.equal(xeroCells[xeroCells.length - 1], ref);
+  assert.equal(unquoted.includes(ref), true);
+});
+
+function quickbooksDescription(csv) {
+  const line = parseCsv(csv)[1];
+  const cell = line.slice(line.indexOf(',') + 1, line.lastIndexOf(','));
+  return cell.startsWith('"') ? cell.slice(1, -1).replace(/""/g, '"') : cell;
+}
+
+test('QuickBooks keeps an exact 255-character description and clips only the overflowing field', () => {
+  const url = 'https://www.chit402.com/r/chit-aaaaaaaa';
+  const ref = financeRowRef(paid());
+  const suffix = ` (Chit receipt ${ref})`;
+  const tail = ` ${url}${suffix}`;
+  const head = 'Paid ';
+  const seller = 'Chit402';
+  const center = 'C'.repeat(255 - `${head}${seller} cost center `.length - tail.length);
+  const exact = quickbooksDescription(quickbooksCsv([paid({ agent_name: center })], 'https://api.chit402.com', { agent_id: 7 }));
+  assert.equal(exact.length, 255);
+  assert.equal(exact.includes(center), true);
+  assert.equal(exact.includes('…'), false);
+  assert.equal(exact.includes(url), true);
+  assert.equal(exact.endsWith(suffix), true);
+
+  const clippedCenter = quickbooksDescription(quickbooksCsv(
+    [paid({ agent_name: `${center}Z` })],
+    'https://api.chit402.com',
+    { agent_id: 7 },
+  ));
+  assert.equal(clippedCenter.length, 255);
+  assert.equal(clippedCenter.includes('…'), true);
+  assert.equal(clippedCenter.includes(`${center}Z`), false);
+  assert.equal(clippedCenter.includes(url), true);
+  assert.equal(clippedCenter.endsWith(suffix), true);
+
+  const room = 255 - head.length - tail.length;
+  const oneCharRoom = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: 'S'.repeat(room - ' cost center '.length - 1), agent_name: 'CenterNameThatIsLong' })],
+    'https://api.chit402.com',
+    { agent_id: 7 },
+  ));
+  assert.equal(oneCharRoom.includes('cost center …'), true);
+  assert.equal(oneCharRoom.includes(url), true);
+  assert.equal(oneCharRoom.endsWith(suffix), true);
+  assert.equal(oneCharRoom.length, 255);
+
+  const fitSeller = 'P'.repeat(room);
+  const fit = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: fitSeller, agent_name: 'Ops' })],
+    'https://api.chit402.com',
+    { agent_id: 7 },
+  ));
+  assert.equal(fit.includes(fitSeller), true);
+  assert.equal(fit.includes('…'), false);
+  assert.equal(fit.includes(url), true);
+  assert.equal(fit.endsWith(suffix), true);
+
+  const overSeller = quickbooksDescription(quickbooksCsv(
+    [paid({ payee: `${fitSeller}Q`, agent_name: 'Ops' })],
+    'https://api.chit402.com',
+    { agent_id: 7 },
+  ));
+  assert.equal(overSeller.includes('…'), true);
+  assert.equal(overSeller.includes(fitSeller), false);
+  assert.equal(overSeller.includes(url), true);
+  assert.equal(overSeller.endsWith(suffix), true);
+  const xeroRef = parseCsv(xeroCsv([paid({ payee: `${fitSeller}Q`, agent_name: 'Ops' })], 'https://api.chit402.com', { agent_id: 7 }))[1].split(',').at(-1);
+  assert.equal(xeroRef, ref);
+  assert.equal(overSeller.includes(ref), true);
 });

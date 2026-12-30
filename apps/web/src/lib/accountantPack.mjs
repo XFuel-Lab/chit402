@@ -191,6 +191,7 @@ function rowRail(row) {
 }
 
 const REPORT_USD_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453', 'stripe', 'card', 'cards', 'reported']);
+const REPORT_CARD_RAILS = new Set(['stripe', 'card', 'cards']);
 const REPORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function formatReportUsd(atomic) {
@@ -214,13 +215,22 @@ function reportRailLabel(row) {
   return key ? key.replace(/^\w/, (ch) => ch.toUpperCase()) : 'Unknown';
 }
 
+function reportAssetLabel(rail) {
+  const key = String(rail || '').toLowerCase();
+  if (REPORT_CARD_RAILS.has(key)) return 'USD';
+  if (REPORT_USD_RAILS.has(key)) return 'USDC';
+  return '';
+}
+
 function reportAmountHtml(row) {
   const amount = rowAmount(row);
   const rail = rowRail(row).toLowerCase();
-  if (!amount || !REPORT_USD_RAILS.has(rail) || !formatReportUsd(amount)) {
+  if (rail === 'nano' && amount) return `${esc(amount)} nano`;
+  const asset = reportAssetLabel(rail);
+  if (!amount || !asset || !formatReportUsd(amount)) {
     return '<span class="amount-unknown">Amount not checked</span>';
   }
-  return `${esc(formatReportUsd(amount))} USDC`;
+  return `${esc(formatReportUsd(amount))} ${asset}`;
 }
 
 function reportTimeLabel(iso) {
@@ -248,15 +258,30 @@ function reportPeriodLabel(book, entries) {
   return startLabel || endLabel || 'This week';
 }
 
-function reportCheckedTotal(entries) {
-  let total = 0n;
+function reportCheckedTotals(entries) {
+  const spend = { USDC: 0n, USD: 0n };
+  const refunds = { USDC: 0n, USD: 0n };
   for (const row of Array.isArray(entries) ? entries : []) {
     if (!rowShowsVerifiedCheck(row)) continue;
     const amount = integerAtomicAmount(row);
-    if (amount == null || !REPORT_USD_RAILS.has(rowRail(row).toLowerCase())) continue;
-    total += BigInt(amount);
+    const asset = reportAssetLabel(rowRail(row));
+    if (amount == null || !asset) continue;
+    if (isReturnedRefundRow(row)) refunds[asset] += BigInt(amount);
+    else spend[asset] += BigInt(amount);
   }
-  return formatReportUsd(total.toString()) || '$0.00';
+  const parts = [];
+  if (spend.USDC !== 0n || refunds.USDC !== 0n || (spend.USD === 0n && refunds.USD === 0n)) {
+    parts.push(`${formatReportUsd(spend.USDC.toString()) || '$0.00'} USDC`);
+  }
+  if (spend.USD !== 0n || refunds.USD !== 0n) {
+    parts.push(`${formatReportUsd(spend.USD.toString()) || '$0.00'} USD`);
+  }
+  let label = parts.join(' · ');
+  const refundParts = [];
+  if (refunds.USDC !== 0n) refundParts.push(`${formatReportUsd(refunds.USDC.toString())} USDC`);
+  if (refunds.USD !== 0n) refundParts.push(`${formatReportUsd(refunds.USD.toString())} USD`);
+  if (refundParts.length) label += ` · Refunds ${refundParts.join(' · ')}`;
+  return label;
 }
 
 function receiptPathLabel(url) {
@@ -681,9 +706,6 @@ function excludedOutflowDecimal(row, skip) {
 function rowShowsVerifiedCheck(row) {
   if (humanTrustLabel(evidenceOf(row)) !== 'Checked') return false;
   if (row?.collected === false) return false;
-  if (row?.evidence === 'refund_owed' || row?.refund_status === 'owed' || row?.event === 'refund_owed') {
-    return false;
-  }
   const amount = integerAtomicAmount(row);
   return amount != null && amount !== '0';
 }
@@ -759,6 +781,14 @@ function financeAmountDecimal(row) {
   return atomicToUsdcDecimal(signed);
 }
 
+function clipMemoField(text, max) {
+  const value = String(text || '');
+  if (max <= 0) return '';
+  if (value.length <= max) return value;
+  if (max === 1) return '…';
+  return `${value.slice(0, max - 1)}…`;
+}
+
 function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } = {}) {
   const seller = financeSellerName(row);
   const costCenter = financeCostCenter(row, book);
@@ -770,9 +800,27 @@ function financeMemo(row, book, apiHost, receiptUrlFor, { includeRef = false } =
   const memo = parts.join(' ');
   if (!includeRef) return memo;
   const suffix = ` (Chit receipt ${financeRowRef(row)})`;
-  const maxMemo = Math.max(0, QB_DESCRIPTION_MAX - suffix.length);
-  const clipped = memo.length > maxMemo ? memo.slice(0, maxMemo) : memo;
-  return `${clipped}${suffix}`;
+  const tail = `${url ? ` ${url}` : ''}${suffix}`;
+  const head = `${kind} `;
+  if (`${head}${seller}${costCenter ? ` cost center ${costCenter}` : ''}${tail}`.length <= QB_DESCRIPTION_MAX) {
+    return `${head}${seller}${costCenter ? ` cost center ${costCenter}` : ''}${tail}`;
+  }
+  const room = Math.max(0, QB_DESCRIPTION_MAX - head.length - tail.length);
+  let flexible = seller;
+  if (costCenter) {
+    const sellerBudget = Math.max(0, room - ` cost center ${costCenter}`.length);
+    if (seller.length <= sellerBudget && (`${seller} cost center ${costCenter}`).length <= room) {
+      flexible = `${seller} cost center ${costCenter}`;
+    } else if (seller.length + ' cost center '.length < room) {
+      const centerRoom = room - seller.length - ' cost center '.length;
+      flexible = `${seller} cost center ${clipMemoField(costCenter, centerRoom)}`;
+    } else {
+      flexible = clipMemoField(seller, room);
+    }
+  } else {
+    flexible = clipMemoField(seller, room);
+  }
+  return `${head}${flexible}${tail}`;
 }
 
 function financeExportRows(entries, book, apiHost, receiptUrlFor) {
@@ -888,13 +936,13 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
       ? `${check}${receiptLinkHtml(url)}`
       : `${check}${book?.sample ? '<span class="sample-note">Sample row. No public receipt.</span>' : ''}`;
     const iso = utcCollectedAt(row?.collected_at) || row?.collected_at || '';
-    const timeLabel = reportTimeLabel(row?.collected_at) || iso;
+    const timeLabel = reportTimeLabel(row?.collected_at) || iso || 'Time unknown';
     return `<tr class="spend-row"><td data-label="Time" title="${esc(iso)}">${esc(timeLabel)}</td><td data-label="Trust">${esc(humanTrustLabel(evidence))}</td><td data-label="Payee">${esc(rowPayee(row))}</td><td data-label="Call">${esc(row?.route?.model || '')}</td><td data-label="Amount">${reportAmountHtml(row)}</td><td data-label="Rail">${esc(reportRailLabel(row))}</td><td data-label="Receipt" class="receipt-cell">${receiptCell}</td></tr>`;
   }).join('');
   const coverageNote = packCoverageNote(book);
   const sampleBanner = book?.sample ? '<p class="sample-banner">Sample treasury. Not live money.</p>' : '';
   const periodLabel = reportPeriodLabel(book, entries);
-  const checkedTotal = reportCheckedTotal(entries);
+  const checkedTotal = reportCheckedTotals(entries);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -913,23 +961,25 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
   .period, .totals, .summary-line, .coverage-note, .sample-banner { margin: 0.15rem 0 0; color: #5a5f6b; }
   .totals { color: #16161c; font-weight: 500; }
   table { width: 100%; max-width: 100%; border-collapse: collapse; margin-top: 1.1rem; }
-  th, td { border-bottom: 1px solid #e6e8ee; padding: 0.7rem 0.55rem; text-align: left; vertical-align: top; overflow-wrap: break-word; }
+  th, td { border-bottom: 1px solid #e6e8ee; padding: 0.7rem 0.55rem; text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: normal; }
   th { font-size: 0.72rem; font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; color: #6b7280; }
   td[data-label="Time"], td[data-label="Rail"] { white-space: nowrap; }
   td[data-label="Amount"] { white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .receipt-cell, .short-code, .receipt-link { overflow-wrap: anywhere; }
+  td.receipt-cell { min-width: 16rem; }
+  .short-code, .receipt-link { overflow-wrap: anywhere; }
+  .sample-note { overflow-wrap: normal; word-break: normal; }
   .amount-unknown, .sample-note { color: #6b7280; }
   .mark-col { display: inline-flex; width: 1.1rem; justify-content: center; margin-right: 0.3rem; }
   .verified-check { color: #0a7a32; font-weight: 700; }
   .unchecked-mark { color: #8a8a8a; }
   .short-code { color: #333; font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
-  a { color: #0095b8; text-decoration: none; }
+  a { color: #007a96; text-decoration: none; }
   a:hover { text-decoration: underline; }
   .verified-link { margin-right: 0.4rem; }
   .receipt-cell { max-width: 22rem; }
   .receipt-link { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
   .legend { margin-top: 1rem; color: #6b7280; font-size: 0.82rem; }
-  @media (max-width: 639px) {
+  @media (max-width: 768px) {
     body { padding: 1rem 0.75rem 1.5rem; }
     table, thead, tbody, th, td, tr { display: block; width: 100%; max-width: 100%; }
     thead { display: none; }
@@ -948,9 +998,20 @@ export function weeklyReportHtml(book, { summaryLine, apiHost, receiptUrlFor } =
     html, body { overflow: visible; background: #fff; color: #000; width: auto; max-width: none; }
     body { margin: 0; padding: 0; }
     a, td, th, .period, .totals, .summary-line, .coverage-note, .sample-banner, .legend, .short-code, .amount-unknown, .sample-note, .verified-check, .unchecked-mark { color: #000; background: transparent; }
-    table { width: 100%; }
+    table, thead, tbody, th, td, tr { display: block; width: 100%; max-width: 100%; }
+    thead { display: none; }
+    tr.spend-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "time amount" "payee payee" "trust trust" "call call" "rail rail" "receipt receipt"; gap: 0.15rem 0.6rem; width: 100%; max-width: 100%; border: 1px solid #ccc; margin: 0 0 0.55rem; padding: 0.45rem 0.55rem; break-inside: avoid; }
+    td { display: block; border: none; padding: 0; min-width: 0; max-width: 100%; }
+    td::before { content: attr(data-label); display: block; font-size: 0.68rem; letter-spacing: 0.04em; text-transform: uppercase; color: #444; }
+    td[data-label="Time"] { grid-area: time; white-space: normal; }
+    td[data-label="Amount"] { grid-area: amount; text-align: right; white-space: normal; }
+    td[data-label="Payee"] { grid-area: payee; }
+    td[data-label="Trust"] { grid-area: trust; }
+    td[data-label="Call"] { grid-area: call; }
+    td[data-label="Rail"] { grid-area: rail; }
+    td[data-label="Receipt"] { grid-area: receipt; }
+    td.receipt-cell { min-width: 0; }
     .receipt-cell, .receipt-link { max-width: none; white-space: normal; }
-    tr.spend-row { break-inside: avoid; }
   }
 </style>
 </head>
@@ -960,7 +1021,7 @@ ${REPORT_LOGO_SVG}
 <div class="brand-copy">
 <h1>Weekly spend</h1>
 <p class="period">${esc(periodLabel)}</p>
-<p class="totals">${entries.length} ${entries.length === 1 ? 'row' : 'rows'} · Checked total ${esc(checkedTotal)}</p>
+<p class="totals">${entries.length} ${entries.length === 1 ? 'row' : 'rows'} · Checked spend ${esc(checkedTotal)}</p>
 </div>
 </header>
 ${sampleBanner}

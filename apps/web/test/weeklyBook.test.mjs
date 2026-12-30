@@ -210,9 +210,9 @@ test('Accountant Pack ZIP has the pack files, CSV formula safety, and no session
   const nanoHtml = weeklyReportHtml({
     entries: [row({ payment: { rail: 'nano', amount: '5000', ref: 'nano:1' } })],
   });
-  assert.match(nanoHtml, /Amount not checked/);
-  assert.equal(nanoHtml.includes('5000 nano'), false);
+  assert.match(nanoHtml, /5000 nano/);
   assert.equal(nanoHtml.includes('$0.005'), false);
+  assert.equal(nanoHtml.includes('Amount not checked'), false);
   const truncatedPack = buildAccountantPack({
     ...book,
     coverage: { truncated: true, universe_count: 250 },

@@ -359,6 +359,15 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
   assert.match(files['book-audit.json'], /"sample": true/);
   assert.match(files['weekly-report.html'], /Sample row. No public receipt./);
   assert.match(files['weekly-report.html'], /\$4\.20 USDC/);
+  assert.match(files['weekly-report.html'], /\$12\.50 USD/);
+  assert.equal(files['weekly-report.html'].includes('$12.50 USDC'), false);
+  assert.match(files['weekly-report.html'], /chit:sample-base-router-call:/);
+  const routerCall = files['weekly-report.html'].split('<tr class="spend-row">').find((row) => row.includes('sample-base-router-call')) || '';
+  assert.match(routerCall, /data-label="Trust">Checked</);
+  assert.match(routerCall, /class="verified-check"/);
+  assert.match(routerCall, /\$0\.002 USDC/);
+  assert.equal(routerCall.includes('>–<') || routerCall.includes('>–</'), false);
+  assert.match(files['weekly-report.html'], /Checked spend \$15\.504 USDC · \$28\.30 USD/);
   assert.equal(files['weekly-report.html'].includes('4200000'), false);
   assert.equal(files['weekly-report.html'].includes('fonts.googleapis'), false);
   assert.equal(files['weekly-report.html'].includes('chit:chit-sample-'), false);
