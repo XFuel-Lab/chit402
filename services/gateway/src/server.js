@@ -216,6 +216,10 @@ import { checkVoucherSweep, sweepHttpStatus } from './voucher-sweep-check.js';
 import { mppAdapterEnabled, mppDuplicateNames, projectMppBookFields } from './mpp-evidence.js';
 import { readMppEvidenceRows, submitMppEvidence } from './mpp-evidence-store.js';
 import {
+  configureSidecarRows,
+  registerSidecarRows,
+} from './sidecar-rows.js';
+import {
   unsettledClosureEnabled,
   evaluateUnsettledClosure,
   SCHEMA_ID as UNSETTLED_CLOSURE_SCHEMA,
@@ -1547,6 +1551,10 @@ export async function createApp(options = {}) {
     configureStampWaiverPersistence({ file: path.join(agentsDir, 'stamp-waiver.json') });
   }
   configureOpenRouterBroadcast({
+    dir: agentsDir,
+    persist: !!config.taskStore?.persist && !!agentsDir,
+  });
+  configureSidecarRows({
     dir: agentsDir,
     persist: !!config.taskStore?.persist && !!agentsDir,
   });
@@ -7306,6 +7314,17 @@ export async function createApp(options = {}) {
   registerOpenRouterBroadcast(app, {
     ledger: usageSettled,
     registry: agentRegistry,
+    signingSecret: config.receipts?.signingSecret,
+    coSignerSecret: config.receipts?.coSignerSecret,
+    publicBaseUrl: config.service.publicBaseUrl,
+    publicHosts: config.service.publicHosts,
+  });
+
+  registerSidecarRows(app, {
+    verifyBook,
+    claimFromRequest,
+    isDemoKey,
+    ledgerDir: usageSettled.dir || agentsDir || null,
     signingSecret: config.receipts?.signingSecret,
     coSignerSecret: config.receipts?.coSignerSecret,
     publicBaseUrl: config.service.publicBaseUrl,
