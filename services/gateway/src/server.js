@@ -608,7 +608,7 @@ Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completion
 
 ## Paid door (USDC / x402)
 
-- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Real USDC.
+- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. ${LLMS_FUNDS_LINE}
 - Networks: ${LLMS_RAIL_PHRASE}.
   ${LLMS_FUNDS_LINE}
   The 402 challenge lists the enabled rails; your wallet picks the network.

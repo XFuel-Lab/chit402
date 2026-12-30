@@ -435,7 +435,7 @@ test('401 hint is referenced at the book, export, and lineage link sites; llms f
   const llms = src.slice(start, end + 2);
   assert.equal(
     createHash('sha256').update(llms).digest('hex'),
-    '5aa45cf3be4d468729309504b049c61062f4762b448260149754c1ce598a79b8',
+    '6f3f7cbca5dd9cf23e7a91d672865283d324c2d00f7012eda924a7a1bc68ab21',
   );
   const apiLlms = readFileSync(new URL('../../../api/llms.txt.ts', import.meta.url));
   const apiSha = createHash('sha256').update(apiLlms).digest('hex');

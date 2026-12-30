@@ -766,6 +766,15 @@ test('static doc copy keeps the approved literal strings', async () => {
   );
   assert.equal(llms.includes('- Networks: USDC on Base or Solana.'), true);
   assert.equal(llms.includes('Paying this host is real mainnet USDC.'), true);
+  assert.equal(
+    llms.includes('- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Paying this host is real mainnet USDC.'),
+    true,
+  );
+  assert.equal(llms.includes('Real USDC.'), false);
+  assert.equal(
+    llms.includes('The 402 challenge lists the enabled rails; your wallet picks the network.'),
+    true,
+  );
   assert.equal(llms.includes('amount a third party can check'), true);
   assert.equal(llms.includes('a stranger can check'), false);
   assert.equal(EM.test(llms), false);
@@ -816,6 +825,11 @@ test('gateway llms.txt follows an all-testnet rail config', () => {
   assert.equal(got.status, 200);
   assert.equal(got.body.includes('- Networks: USDC on Base Sepolia or Solana Devnet.'), true);
   assert.equal(got.body.includes('Test network: no real funds.'), true);
+  assert.equal(
+    got.body.includes('- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Test network: no real funds.'),
+    true,
+  );
+  assert.equal(got.body.includes('Real USDC.'), false);
   assert.equal(got.body.includes('Paying this host is real mainnet USDC.'), false);
   assert.equal(got.body.includes('Base mainnet'), false);
   assert.equal(got.body.includes('Solana mainnet'), false);
@@ -835,4 +849,45 @@ test('gateway llms.txt labels a mixed rail config per network', () => {
   assert.equal(got.body.includes('Paying this host is real mainnet USDC.'), false);
   assert.equal(got.body.includes('Test network: no real funds.'), false);
   assert.equal(got.body.includes('Base mainnet'), false);
+});
+
+test('gateway llms.txt task-request funds line follows all-mainnet, all-testnet, and unknown configs', async () => {
+  const mainnetRes = await fetch(`${base}/llms.txt`);
+  assert.equal(mainnetRes.status, 200);
+  const mainnet = await mainnetRes.text();
+  assert.equal(
+    mainnet.includes('- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Paying this host is real mainnet USDC.'),
+    true,
+  );
+  assert.equal(mainnet.includes('Real USDC.'), false);
+
+  const testnet = fetchLlmsWithEnv({
+    X402_NETWORK: 'base-sepolia',
+    X402_SOLANA_ENABLED: 'true',
+    X402_SOLANA_PAY_TO: SOL_PAY_TO,
+    X402_SOLANA_NETWORK: 'solana-devnet',
+  });
+  assert.equal(testnet.status, 200);
+  assert.equal(
+    testnet.body.includes('- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Test network: no real funds.'),
+    true,
+  );
+  assert.equal(testnet.body.includes('Real USDC.'), false);
+  assert.equal(testnet.body.includes('Paying this host is real mainnet USDC.'), false);
+
+  const unknown = fetchLlmsWithEnv({
+    X402_NETWORK: 'eip155:1',
+    X402_SOLANA_ENABLED: 'false',
+    X402_SOLANA_PAY_TO: '',
+    X402_SOLANA_NETWORK: 'solana',
+  });
+  assert.equal(unknown.status, 200);
+  assert.equal(
+    unknown.body.includes('- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. eip155:1: network not recognized.'),
+    true,
+  );
+  assert.equal(unknown.body.includes('eip155:1: network not recognized.'), true);
+  assert.equal(unknown.body.includes('Real USDC.'), false);
+  assert.equal(unknown.body.includes('Paying this host is real mainnet USDC.'), false);
+  assert.equal(unknown.body.includes('Test network: no real funds.'), false);
 });
