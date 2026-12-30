@@ -629,7 +629,8 @@ select.input {
 }
 .book-sidecar-note,
 .book-sidecar-dup,
-.book-sidecar-total {
+.book-sidecar-total,
+.book-sidecar-unavailable {
   margin: 0 0 0.65rem;
   color: var(--text-secondary);
   font-size: 0.86rem;
@@ -637,6 +638,10 @@ select.input {
 }
 .book-sidecar-dup { color: var(--text-muted); }
 .book-sidecar-total { margin: 0.35rem 0 0.85rem; }
+.book-sidecar-unavailable {
+  margin: 0.35rem 0 0.85rem;
+  color: var(--text-muted);
+}
 .book-seller-double {
   color: #f5d08a;
 }

@@ -19,9 +19,11 @@ import {
   sidecarCostLabel,
   sidecarHostOf,
   sidecarRowsToTreasuryRows,
+  sidecarStatusPresentation,
   sidecarTokenLabel,
   sidecarUsageUnknown,
   generationIdOfOpenRouterRow,
+  SIDECAR_UNAVAILABLE,
 } from '../src/lib/bookSidecar.mjs';
 import {
   refundOwnerLine,
@@ -74,16 +76,21 @@ test('sidecar helpers keep unknown tokens and missing cost distinct from zero', 
   assert.equal(sidecarTokenLabel(null), 'Unknown');
   assert.equal(sidecarTokenLabel(undefined), 'Unknown');
   assert.equal(sidecarTokenLabel(0), '0');
-  assert.equal(sidecarCostLabel(null), 'Unknown');
-  assert.equal(sidecarCostLabel({ amount: '1.25', currency: 'USD' }), '1.25 USD');
+  assert.equal(sidecarCostLabel(null), 'Not reported');
+  assert.equal(sidecarCostLabel({ amount: '1.25', currency: 'USD' }), '$1.25');
+  assert.equal(sidecarCostLabel({ amount: '0.0042', currency: 'USD' }), '$0.0042');
+  assert.equal(sidecarCostLabel({ amount: '2', currency: 'EUR' }), '2 EUR');
   const incomplete = reportedSidecarTotalLabel({
     count: 2,
     tokens_reported: { total_tokens: null, complete: false },
-    cost_reported_by_currency: { USD: '1.25' },
+    cost_reported_by_currency: { USD: '0.0042' },
     cost_complete: false,
-  });
-  assert.match(incomplete, /Reported by your sidecar/);
-  assert.match(incomplete, /tokens reported: unknown/);
+  }, [
+    { cost_reported: { amount: '0.0042', currency: 'USD' } },
+    { cost_reported: null },
+  ]);
+  assert.equal(incomplete, 'Your sidecar reported 2 calls. Known cost $0.0042. 1 call had no cost reported.');
+  assert.equal(incomplete.includes('tokens'), false);
   assert.equal(incomplete.includes('0 tokens'), false);
 });
 
@@ -148,9 +155,9 @@ test('hostile reported strings stay text in the book UI sources', () => {
   for (const src of [feed, drawer, seller, book]) {
     assert.equal(src.includes('dangerouslySetInnerHTML'), false);
   }
-  assert.equal(feed.includes('SIDECAR_CHIP'), true);
-  assert.equal(feed.includes('book-reported-chip'), true);
-  assert.equal((feed.match(/book-reported-chip/g) || []).length, 1);
+  assert.equal(feed.includes('sidecarStatusPresentation'), true);
+  assert.equal(feed.includes('book-reported-chip') || feed.includes('sidecarStatus.className'), true);
+  assert.equal((feed.match(/book-reported-chip/g) || []).length, 0);
   assert.equal(drawer.includes('SIDECAR_DRAWER_NOTE'), true);
   assert.equal(drawer.includes('SIDECAR_OPENROUTER_NOTE'), true);
   assert.equal(drawer.includes('Requested model'), true);
@@ -162,6 +169,11 @@ test('hostile reported strings stay text in the book UI sources', () => {
   assert.equal(seller.includes('model.refundLine ?'), true);
   assert.equal(book.includes('mergeLiveBookRows'), true);
   assert.equal(book.includes('reportedSidecarTotalLabel'), true);
+  assert.equal(book.includes('SIDECAR_UNAVAILABLE'), true);
+  assert.equal(book.includes('book-sidecar-unavailable'), true);
+  assert.equal(book.includes('{sidecarUnavailable ? ('), true);
+  assert.equal(book.includes('{false && sidecarUnavailable ? ('), false);
+  assert.equal(SIDECAR_UNAVAILABLE, 'Sidecar rows are unavailable right now.');
   assert.equal(book.includes('paymentRows'), true);
   assert.equal(book.includes('railsInEntries(paymentRows)'), true);
   assert.equal(book.includes('sparklineBuckets(paymentRows'), true);
@@ -229,9 +241,9 @@ test('sidecar helpers pin host, detection, totals, and mapping branches', () => 
   assert.equal(sidecarTokenLabel(12), '12');
   assert.equal(sidecarTokenLabel(1.5), 'Unknown');
   assert.equal(sidecarTokenLabel(-1), 'Unknown');
-  assert.equal(sidecarCostLabel({ amount: '', currency: 'USD' }), 'Unknown');
-  assert.equal(sidecarCostLabel({ amount: '1.25', currency: '' }), 'Unknown');
-  assert.equal(sidecarCostLabel({ amount: 1.25, currency: 'USD' }), 'Unknown');
+  assert.equal(sidecarCostLabel({ amount: '', currency: 'USD' }), 'Not reported');
+  assert.equal(sidecarCostLabel({ amount: '1.25', currency: '' }), 'Not reported');
+  assert.equal(sidecarCostLabel({ amount: 1.25, currency: 'USD' }), 'Not reported');
   assert.equal(sidecarUsageUnknown(null), true);
   assert.equal(sidecarUsageUnknown({ prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }), false);
   assert.equal(sidecarUsageUnknown({ prompt_tokens: 1, completion_tokens: null, total_tokens: 1 }), true);
@@ -320,37 +332,63 @@ test('sidecar helpers pin host, detection, totals, and mapping branches', () => 
     tokens_reported: { total_tokens: 8, complete: true },
     cost_reported_by_currency: { USD: '1.25', EUR: '2' },
     cost_complete: true,
-  });
-  assert.equal(complete, 'Reported by your sidecar: 1 calls, 8 tokens reported, 2 EUR, 1.25 USD');
+  }, [{ cost_reported: { amount: '1.25', currency: 'USD' } }]);
+  assert.equal(complete, 'Your sidecar reported 1 call. 8 tokens reported. Known cost 2 EUR and $1.25.');
   const missingCost = reportedSidecarTotalLabel({
     count: 1,
     tokens_reported: { total_tokens: 8, complete: true },
     cost_reported_by_currency: {},
-    cost_complete: true,
-  });
-  assert.match(missingCost, /cost unknown/);
+    cost_complete: false,
+  }, [{ cost_reported: null }]);
+  assert.equal(missingCost, 'Your sidecar reported 1 call. 8 tokens reported. 1 call had no cost reported.');
   const partialCost = reportedSidecarTotalLabel({
     count: 2,
     tokens_reported: { total_tokens: 8, complete: true },
     cost_reported_by_currency: { USD: '1.25' },
     cost_complete: false,
-  });
-  assert.match(partialCost, /some costs unknown/);
+  }, [
+    { cost_reported: { amount: '1.25', currency: 'USD' } },
+    { cost_reported: null },
+  ]);
+  assert.equal(partialCost, 'Your sidecar reported 2 calls. 8 tokens reported. Known cost $1.25. 1 call had no cost reported.');
   const incompleteKnown = reportedSidecarTotalLabel({
     count: 1,
     tokens_reported: { total_tokens: 8, complete: false },
     cost_reported_by_currency: { USD: '1.25' },
     cost_complete: true,
-  });
-  assert.match(incompleteKnown, /tokens reported: unknown/);
+  }, [{ cost_reported: { amount: '1.25', currency: 'USD' } }]);
+  assert.equal(incompleteKnown.includes('tokens'), false);
   const completeNull = reportedSidecarTotalLabel({
     count: 1,
     tokens_reported: { total_tokens: null, complete: true },
     cost_reported_by_currency: { USD: '1.25' },
     cost_complete: true,
-  });
-  assert.match(completeNull, /tokens reported: unknown/);
-  assert.equal(sidecarCostLabel(null), 'Unknown');
+  }, [{ cost_reported: { amount: '1.25', currency: 'USD' } }]);
+  assert.equal(completeNull.includes('tokens'), false);
+  assert.equal(sidecarCostLabel(null), 'Not reported');
+});
+
+test('reported sidecar rows never render Verified or a green chip', () => {
+  const mapped = sidecarRowsToTreasuryRows([sidecarRow()], 7)[0];
+  assert.equal(mapped.evidence, 'sidecar_reported');
+  assert.equal(mapped.label, 'Recorded by your sidecar (reported)');
+  assert.equal(mapped.trust_tier, 'reported_unverified');
+  const view = sidecarStatusPresentation(mapped);
+  assert.equal(view.label, 'Reported');
+  assert.equal(view.label.includes('Verified'), false);
+  assert.equal(view.className.includes('badge-green'), false);
+  assert.equal(view.className.includes('book-reported-chip'), true);
+  const feed = read('src/components/BookSpendFeed.tsx');
+  const drawer = read('src/components/BookDetailDrawer.tsx');
+  assert.equal(feed.includes("sidecar ? SIDECAR_CHIP : spendStatusLabel(row)"), false);
+  assert.equal(feed.includes('sidecarStatusPresentation'), true);
+  assert.equal(drawer.includes('sidecarStatusPresentation'), true);
+  assert.equal(feed.includes("verified ? 'badge-green'"), true);
+  assert.match(feed, /sidecarStatus \? sidecarStatus\.className : `badge \$\{verified \? 'badge-green'/);
+  assert.equal(drawer.includes("status === 'Verified' ? 'badge-green'"), true);
+  assert.equal(drawer.includes('sidecarStatus ? sidecarStatus.className'), true);
+  assert.equal(drawer.includes('sidecarStatus.className}>{sidecarStatus.label}'), true);
+  assert.equal(feed.includes('sidecarStatus?.className'), true);
 });
 
 test('public sample book stays free of sidecar rows and reported copy', () => {

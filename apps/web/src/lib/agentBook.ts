@@ -219,6 +219,7 @@ export interface AgentBookResponse {
   spent: string;
   remaining: string | null;
   sidecar_rows?: Array<Record<string, unknown>>;
+  sidecar_status?: 'unavailable';
   totals_by_trust?: {
     reported_sidecar_total?: {
       count: number;

@@ -42,9 +42,9 @@ const {
   attachSidecarBookFields,
   projectSidecarBookRow,
   sidecarTrustTotals,
-  SIDECAR_BOOK_UNAVAILABLE,
 } = await import('../src/sidecar-rows-book.js');
 const { totalsByTrust } = await import('../../../packages/mcp/shared/book-read.mjs');
+const logger = (await import('../src/logger.js')).default;
 
 const FLAG = 'CHIT_SIDECAR_ROWS_ENABLED';
 const DIGEST = 'a'.repeat(64);
@@ -422,7 +422,53 @@ test('costs in multiple currencies stay separate and exact', async () => {
   assert.equal(0.1 + 0.2 === 0.3, false);
 });
 
-test('time windows, limits, torn final line, and corrupt middle line', async () => {
+async function captureSidecarLogs(run) {
+  const lines = [];
+  const original = logger.warn.bind(logger);
+  logger.warn = (...args) => {
+    lines.push(JSON.stringify(args));
+    return original(...args);
+  };
+  try {
+    const result = await run();
+    return { result, lines };
+  } finally {
+    logger.warn = original;
+  }
+}
+
+function sidecarUnavailableLogs(lines) {
+  return (Array.isArray(lines) ? lines : [])
+    .filter((line) => String(line).includes('sidecar rows unavailable'));
+}
+
+async function assertFailSoftBook(book, file, expectedCode) {
+  pushPaid(book);
+  process.env.CHIT_SIDECAR_ROWS_ENABLED = 'false';
+  const off = await readBook(book);
+  assert.equal(off.status, 200, off.text);
+  process.env.CHIT_SIDECAR_ROWS_ENABLED = 'true';
+  const captured = await captureSidecarLogs(() => readBook(book));
+  const read = captured.result;
+  assert.equal(read.status, 200, read.text);
+  assert.equal(JSON.stringify(read.body.entries), JSON.stringify(off.body.entries));
+  assert.equal(
+    JSON.stringify(read.body.totals_by_trust ?? null),
+    JSON.stringify(off.body.totals_by_trust ?? null),
+  );
+  assert.equal('sidecar_rows' in read.body, false);
+  assert.equal(read.body.sidecar_status, 'unavailable');
+  assert.equal('reported_sidecar_total' in (read.body.totals_by_trust || {}), false);
+  const logs = sidecarUnavailableLogs(captured.lines);
+  assert.equal(logs.length, 1, captured.lines.join('\n'));
+  assert.equal(logs[0].includes(expectedCode), true, logs[0]);
+  assert.equal(logs[0].includes(file), false, logs[0]);
+  assert.equal(logs[0].includes('sidecar-rows'), false, logs[0]);
+  assert.equal(logs[0].includes(path.basename(file)), false, logs[0]);
+  assert.equal(read.text.includes(file), false);
+}
+
+test('time windows, limits, and a torn final line', async () => {
   const book = newBook();
   const key = (await mint(book)).body.sidecar_key;
   assert.equal((await ingest(book, [
@@ -466,20 +512,142 @@ test('time windows, limits, torn final line, and corrupt middle line', async () 
   });
   assert.equal(torn.status, 200, torn.text);
   assert.equal(torn.body.sidecar_rows.length, 2);
+});
 
+test('a corrupt middle line fails soft and keeps the paid book', async () => {
   const mid = newBook();
   const midKey = (await mint(mid)).body.sidecar_key;
   assert.equal((await ingest(mid, [validRow({ call_id: 'keep-me' })], midKey)).status, 200);
   const midFile = storeFile(mid.agent_id);
   const midText = fs.readFileSync(midFile, 'utf8');
   fs.writeFileSync(midFile, `${midText}not-json\n{"receipt_id":"sidecar-x"}\n`, 'utf8');
-  const corrupt = await readBook(mid);
-  assert.equal(corrupt.status, 503);
-  assert.deepEqual(corrupt.body, SIDECAR_BOOK_UNAVAILABLE);
-  assert.equal(corrupt.text.includes(midFile), false);
-  assert.equal(corrupt.text.includes('not-json'), false);
-  assert.equal(corrupt.text.includes('keep-me'), false);
-  assert.equal('sidecar_rows' in (corrupt.body || {}), false);
+  await assertFailSoftBook(mid, midFile, 'sidecar_corrupt');
+  const read = await readBook(mid);
+  assert.equal(read.text.includes('not-json'), false);
+  assert.equal(read.text.includes('keep-me'), false);
+});
+
+test('an unreadable sidecar file fails soft and keeps the paid book', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('chmod 000 is not reliable on Windows');
+    return;
+  }
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  assert.equal((await ingest(book, [validRow({ call_id: 'locked-row' })], key)).status, 200);
+  const file = storeFile(book.agent_id);
+  fs.chmodSync(file, 0o000);
+  let denied = false;
+  try {
+    fs.readFileSync(file);
+  } catch (err) {
+    denied = err.code === 'EACCES' || err.code === 'EPERM';
+  }
+  if (!denied) {
+    fs.chmodSync(file, 0o600);
+    t.skip('this process can still read a mode-000 file');
+    return;
+  }
+  try {
+    await assertFailSoftBook(book, file, 'EACCES');
+  } finally {
+    fs.chmodSync(file, 0o600);
+  }
+});
+
+test('trust labels stay the reported literals', () => {
+  const projected = projectSidecarBookRow({
+    receipt_id: 'sidecar-trust',
+    stored_at: '2026-12-30T03:00:02.000Z',
+    row: validRow(),
+  });
+  assert.equal(projected.evidence, 'sidecar_reported');
+  assert.equal(projected.label, 'Recorded by your sidecar (reported)');
+  assert.equal(projected.trust_tier, 'reported_unverified');
+});
+
+test('inclusive window edges keep a row exactly at from and exactly at to', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  assert.equal((await ingest(book, [
+    validRow({
+      call_id: 'edge-from',
+      started_at: '2026-12-30T03:00:00.000Z',
+      finished_at: '2026-12-30T03:00:00.000Z',
+    }),
+    validRow({
+      call_id: 'edge-to',
+      started_at: '2026-12-30T04:00:00.000Z',
+      finished_at: '2026-12-30T04:00:00.000Z',
+    }),
+    validRow({
+      call_id: 'before-from',
+      started_at: '2026-12-30T02:59:59.000Z',
+      finished_at: '2026-12-30T02:59:59.000Z',
+    }),
+  ], key)).status, 200);
+  const read = await readBook(book, {
+    from: '2026-12-30T03:00:00.000Z',
+    to: '2026-12-30T04:00:00.000Z',
+  });
+  assert.deepEqual(read.body.sidecar_rows.map((row) => row.call_id), ['edge-from', 'edge-to']);
+});
+
+test('limit keeps the newest call when appends are out of order', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  assert.equal((await ingest(book, [
+    validRow({
+      call_id: 'newer-first',
+      started_at: '2026-12-30T05:00:00.000Z',
+      finished_at: '2026-12-30T05:00:01.000Z',
+    }),
+    validRow({
+      call_id: 'older-second',
+      started_at: '2026-12-30T04:00:00.000Z',
+      finished_at: '2026-12-30T04:00:01.000Z',
+    }),
+  ], key)).status, 200);
+  const limited = await readBook(book, { limit: 1 });
+  assert.equal(limited.body.sidecar_rows.length, 1);
+  assert.equal(limited.body.sidecar_rows[0].call_id, 'newer-first');
+});
+
+test('an unparseable from or to leaves that side unbounded', async () => {
+  const book = newBook();
+  const key = (await mint(book)).body.sidecar_key;
+  assert.equal((await ingest(book, [
+    validRow({
+      call_id: 'dated-row',
+      started_at: '2026-12-30T03:00:00.000Z',
+      finished_at: '2026-12-30T03:00:01.000Z',
+    }),
+  ], key)).status, 200);
+  const file = storeFile(book.agent_id);
+  const stored = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  stored.push({
+    receipt_id: 'sidecar-undated',
+    stored_at: 'not-a-date',
+    agent_id: book.agent_id,
+    row: {
+      ...validRow({ call_id: 'undated-row' }),
+      started_at: 'not-a-date',
+      finished_at: 'not-a-date',
+    },
+  });
+  fs.writeFileSync(file, `${stored.map((row) => JSON.stringify(row)).join('\n')}\n`);
+
+  const badFrom = attachSidecarBookFields(book.agent_id, {
+    entries: [],
+    coverage: { scope: { from: 'not-a-date' } },
+  }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+  assert.deepEqual(badFrom.sidecar_rows.map((row) => row.call_id).sort(), ['dated-row', 'undated-row']);
+
+  const badTo = attachSidecarBookFields(book.agent_id, {
+    entries: [],
+    coverage: { scope: { to: 'also-bad' } },
+  }, { env: process.env, ledgerDir: process.env.AGENTS_DIR });
+  assert.deepEqual(badTo.sidecar_rows.map((row) => row.call_id).sort(), ['dated-row', 'undated-row']);
 });
 
 test('sidecar and MPP flags together keep both sets of totals', async () => {

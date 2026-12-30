@@ -90,7 +90,7 @@ import {
   type SampleAgent,
   type TreasuryRow,
 } from '../lib/sampleTreasury.mjs';
-import { isSidecarReportedRow, mergeLiveBookRows, reportedSidecarTotalLabel } from '../lib/bookSidecar.mjs';
+import { SIDECAR_UNAVAILABLE, isSidecarReportedRow, mergeLiveBookRows, reportedSidecarTotalLabel } from '../lib/bookSidecar.mjs';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type TreasuryTab = 'overview' | 'rows' | 'tree';
@@ -651,9 +651,13 @@ function PrincipalBook({ active }: { active: boolean }) {
   const liveBookEmpty = liveReady
     && book.entries.length === 0
     && liveSidecarCount === 0
+    && book.sidecar_status !== 'unavailable'
     && (book.coverage?.filtered_out_count ?? 0) === 0
     && (book.totals?.count ?? 0) === 0;
-  const liveEmpty = liveReady && book.entries.length === 0 && liveSidecarCount === 0;
+  const liveEmpty = liveReady
+    && book.entries.length === 0
+    && liveSidecarCount === 0
+    && book.sidecar_status !== 'unavailable';
   const sampleMode = loadState !== 'error' && ((!liveReady && !liveLoading) || (liveBookEmpty && showSampleOnEmpty));
   const sampleRows = useMemo(() => sampleTreasuryEntries(sampleNow), [sampleNow]);
   const liveRows = useMemo(
@@ -667,8 +671,9 @@ function PrincipalBook({ active }: { active: boolean }) {
     [book],
   );
   const reportedSidecarLabel = !sampleMode && book
-    ? reportedSidecarTotalLabel(book.totals_by_trust?.reported_sidecar_total)
+    ? reportedSidecarTotalLabel(book.totals_by_trust?.reported_sidecar_total, book.sidecar_rows)
     : '';
+  const sidecarUnavailable = !sampleMode && book?.sidecar_status === 'unavailable';
   const sourceRows = sampleMode ? sampleRows : liveRows;
   const visibleRows = useMemo(
     () => (sampleMode
@@ -1033,6 +1038,9 @@ function PrincipalBook({ active }: { active: boolean }) {
         />
         {reportedSidecarLabel ? (
           <p className="book-sidecar-total" role="status">{reportedSidecarLabel}</p>
+        ) : null}
+        {sidecarUnavailable ? (
+          <p className="book-sidecar-unavailable" role="status">{SIDECAR_UNAVAILABLE}</p>
         ) : null}
         {windowError && (
           <p className="book-empty-teach" role="alert">{windowError}</p>

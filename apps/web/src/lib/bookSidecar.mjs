@@ -8,6 +8,7 @@ export const SIDECAR_DRAWER_NOTE = 'Recorded by your sidecar. Reported, not a ch
 export const SIDECAR_SELLER_NOTE = 'Billed by your provider. Reported by your sidecar.';
 export const SIDECAR_OPENROUTER_NOTE = 'also reported via OpenRouter Broadcast';
 export const SIDECAR_LABEL = 'Recorded by your sidecar (reported)';
+export const SIDECAR_UNAVAILABLE = 'Sidecar rows are unavailable right now.';
 
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
@@ -42,11 +43,16 @@ export function sidecarTokenLabel(value) {
   return 'Unknown';
 }
 
+function formatReportedCost(amount, currency) {
+  if (currency === 'USD') return `$${amount}`;
+  return `${amount} ${currency}`;
+}
+
 export function sidecarCostLabel(cost) {
-  if (!isPlainObject(cost)) return 'Unknown';
-  if (typeof cost.amount !== 'string' || cost.amount === '') return 'Unknown';
-  if (typeof cost.currency !== 'string' || cost.currency === '') return 'Unknown';
-  return `${cost.amount} ${cost.currency}`;
+  if (!isPlainObject(cost)) return 'Not reported';
+  if (typeof cost.amount !== 'string' || cost.amount === '') return 'Not reported';
+  if (typeof cost.currency !== 'string' || cost.currency === '') return 'Not reported';
+  return formatReportedCost(cost.amount, cost.currency);
 }
 
 export function sidecarUsageUnknown(usage) {
@@ -54,6 +60,14 @@ export function sidecarUsageUnknown(usage) {
   return usage.prompt_tokens == null
     || usage.completion_tokens == null
     || usage.total_tokens == null;
+}
+
+export function sidecarStatusPresentation(row) {
+  if (!isSidecarReportedRow(row)) return null;
+  return {
+    label: SIDECAR_CHIP,
+    className: 'badge badge-secondary book-reported-chip',
+  };
 }
 
 export function generationIdOfOpenRouterRow(row) {
@@ -124,16 +138,30 @@ export function mergeLiveBookRows(entries, sidecarRows, agentId) {
   return [...live, ...sidecar];
 }
 
-export function reportedSidecarTotalLabel(total) {
+function missingCostCount(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  return list.filter((row) => !isPlainObject(row?.cost_reported)).length;
+}
+
+export function reportedSidecarTotalLabel(total, rows) {
   if (!isPlainObject(total) || !Number.isInteger(total.count) || total.count <= 0) return '';
+  const callWord = total.count === 1 ? 'call' : 'calls';
+  const parts = [`Your sidecar reported ${total.count} ${callWord}.`];
   const tokens = isPlainObject(total.tokens_reported) ? total.tokens_reported : {};
-  const tokenText = tokens.complete === true && tokens.total_tokens != null
-    ? `${tokens.total_tokens} tokens reported`
-    : 'tokens reported: unknown';
+  if (tokens.complete === true && tokens.total_tokens != null) {
+    parts.push(`${tokens.total_tokens} tokens reported.`);
+  }
   const costs = isPlainObject(total.cost_reported_by_currency) ? total.cost_reported_by_currency : {};
-  const costParts = Object.keys(costs).sort().map((currency) => `${costs[currency]} ${currency}`);
-  const costText = total.cost_complete === false
-    ? (costParts.length ? `${costParts.join(', ')}; some costs unknown` : 'cost unknown')
-    : (costParts.length ? costParts.join(', ') : 'cost unknown');
-  return `Reported by your sidecar: ${total.count} calls, ${tokenText}, ${costText}`;
+  const costParts = Object.keys(costs).sort().map((currency) => (
+    formatReportedCost(costs[currency], currency)
+  ));
+  if (costParts.length) parts.push(`Known cost ${costParts.join(' and ')}.`);
+  const missing = missingCostCount(rows);
+  if (missing > 0) {
+    const missingWord = missing === 1 ? 'call' : 'calls';
+    parts.push(`${missing} ${missingWord} had no cost reported.`);
+  } else if (total.cost_complete === false) {
+    parts.push('Some calls had no cost reported.');
+  }
+  return parts.join(' ');
 }

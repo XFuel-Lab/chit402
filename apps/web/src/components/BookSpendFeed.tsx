@@ -14,9 +14,9 @@ import { downloadDisputePackForReceipt } from '../lib/bookDisputePack';
 import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import {
-  SIDECAR_CHIP,
   isSidecarReportedRow,
   sidecarCostLabel,
+  sidecarStatusPresentation,
 } from '../lib/bookSidecar.mjs';
 import BookSellerLine from './BookSellerLine';
 
@@ -125,7 +125,8 @@ export default function BookSpendFeed({
         <tbody>
           {rows.map((row) => {
             const sidecar = isSidecarReportedRow(row);
-            const status = sidecar ? SIDECAR_CHIP : spendStatusLabel(row);
+            const sidecarStatus = sidecar ? sidecarStatusPresentation(row) : null;
+            const status = sidecarStatus ? sidecarStatus.label : spendStatusLabel(row);
             const verified = status === 'Verified';
             const hideAmount = rowHidesAmount(row);
             const hideReceipt = sidecar || rowHidesReceipt(row);
@@ -178,7 +179,13 @@ export default function BookSpendFeed({
                 </td>
                 <td data-label="Amount & rail">
                   {sidecar
-                    ? sidecarCostLabel(row.cost_reported)
+                    ? (
+                      <>
+                        {sidecarCostLabel(row.cost_reported)}
+                        {' '}
+                        <span className={sidecarStatus?.className}>{sidecarStatus?.label}</span>
+                      </>
+                    )
                     : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}
                   {sidecar ? null : (
                     <>
@@ -188,7 +195,7 @@ export default function BookSpendFeed({
                   )}
                 </td>
                 <td data-label="Status">
-                  <span className={`badge ${sidecar ? 'badge-secondary book-reported-chip' : (verified ? 'badge-green' : 'badge-orange')}`}>{status}</span>
+                  <span className={sidecarStatus ? sidecarStatus.className : `badge ${verified ? 'badge-green' : 'badge-orange'}`}>{status}</span>
                 </td>
                 <td data-label="When">{compactWhen(row.collected_at)}</td>
                 <td data-label="Actions">

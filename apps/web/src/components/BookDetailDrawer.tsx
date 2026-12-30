@@ -36,12 +36,12 @@ import { doubleChargeIds, type BookCapContext } from '../lib/bookSeller.mjs';
 import { bookReviewControlsEnabled, bookReviewSurface } from '../lib/bookReviewSwitch.mjs';
 import { signBuyerTypedData } from '../lib/bookAcceptanceSign';
 import {
-  SIDECAR_CHIP,
   SIDECAR_DRAWER_NOTE,
   SIDECAR_OPENROUTER_NOTE,
   isSidecarReportedRow,
   sidecarAlsoReportedViaOpenRouter,
   sidecarCostLabel,
+  sidecarStatusPresentation,
   sidecarTokenLabel,
 } from '../lib/bookSidecar.mjs';
 import BookSellerLine from './BookSellerLine';
@@ -131,7 +131,8 @@ export default function BookDetailDrawer({
   const sidecar = isSidecarReportedRow(row);
   const receiptId = row.task_id;
   const hops = lineageForRow(row);
-  const status = sidecar ? SIDECAR_CHIP : spendStatusLabel(row);
+  const sidecarStatus = sidecar ? sidecarStatusPresentation(row) : null;
+  const status = sidecarStatus ? sidecarStatus.label : spendStatusLabel(row);
   const hideAmount = rowHidesAmount(row);
   const hideReceipt = sidecar || rowHidesReceipt(row);
   const openRouterDup = sidecar && sidecarAlsoReportedViaOpenRouter(row, rows);
@@ -351,7 +352,7 @@ export default function BookDetailDrawer({
               <div>
                 <dt>Status</dt>
                 <dd>
-                  <span className="badge badge-secondary book-reported-chip">{SIDECAR_CHIP}</span>
+                  <span className={sidecarStatus?.className}>{sidecarStatus?.label}</span>
                   {row.http_status != null ? ` ${row.http_status}` : ''}
                 </dd>
               </div>
@@ -533,7 +534,15 @@ export default function BookDetailDrawer({
           </div>
           <div>
             <dt>Amount</dt>
-            <dd>{sidecar ? sidecarCostLabel(row.cost_reported) : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}</dd>
+            <dd>
+              {sidecar ? sidecarCostLabel(row.cost_reported) : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}
+              {sidecarStatus ? (
+                <>
+                  {' '}
+                  <span className={sidecarStatus.className}>{sidecarStatus.label}</span>
+                </>
+              ) : null}
+            </dd>
           </div>
           {sidecar ? null : (
           <div>
@@ -544,7 +553,7 @@ export default function BookDetailDrawer({
           <div>
             <dt>Status</dt>
             <dd>
-              <span className={`badge ${sidecar ? 'badge-secondary book-reported-chip' : (status === 'Verified' ? 'badge-green' : 'badge-orange')}`}>{status}</span>
+              <span className={sidecarStatus ? sidecarStatus.className : `badge ${status === 'Verified' ? 'badge-green' : 'badge-orange'}`}>{status}</span>
             </dd>
           </div>
           <div>
