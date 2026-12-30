@@ -10,7 +10,7 @@ import {
   newSalt,
   requestDigest,
   responseDigest,
-  parseContentEncoding,
+  parseContentEncodingHeaders,
   readRequestMeta,
   buildUploadRow,
   validateRow,
@@ -116,7 +116,6 @@ export async function start(options = {}) {
     }
     const raw = String(values[0]);
     const valid = /^[A-Za-z0-9._:-]{1,128}$/.test(raw);
-    const key = valid ? raw : `h_${randomId('', randomBytes).slice(0, 0)}${Buffer.from(raw).toString('hex').slice(0, 64)}`;
     const mapKey = valid ? raw : `invalid:${raw}`;
     let entry = groups.get(mapKey);
     if (!entry || entry.attempt_index >= 10_000) {
@@ -183,6 +182,7 @@ export async function start(options = {}) {
     const recorded = isRecordedPath(req.method, localPath) && store.recording;
     const startedAt = nowIso(now);
     const secrets = collectSecrets(pairs);
+    log.setProviderSecrets(secrets);
     for (const secret of secrets) log.addSecret(secret);
 
     const reqSalt = recorded ? newSalt(randomBytes) : null;
@@ -192,7 +192,9 @@ export async function start(options = {}) {
     let reqCaptureLen = 0;
     let reqOverflow = false;
     const ids = recorded ? assignCall(pairs) : null;
-    const reqEncoding = parseContentEncoding(headerValues(pairs, 'content-encoding')[0]);
+    const reqEncoding = parseContentEncodingHeaders(headerValues(pairs, 'content-encoding'));
+    let reqEnded = false;
+    let reqHashClosed = false;
 
     const outHeaders = pairsToOutgoing(stripHeaders(pairs, { replaceHost: config.upstream.host }));
     let upstream;
@@ -221,6 +223,7 @@ export async function start(options = {}) {
       if (completed) return;
       clientAborted = true;
       try { upstream.destroy(); } catch { /* ignore */ }
+      if (pendingInfo) finishRecord(pendingInfo).catch(() => {});
     };
     req.on('aborted', abortUpstream);
     res.on('close', () => {
@@ -228,33 +231,45 @@ export async function start(options = {}) {
     });
 
     req.on('data', (chunk) => {
-      if (reqHash) {
-        reqHash.update(chunk);
-        if (reqCaptureLen < MAX_REQUEST_CAPTURE) {
-          const room = MAX_REQUEST_CAPTURE - reqCaptureLen;
-          reqCapture.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
-          reqCaptureLen += Math.min(chunk.length, room);
-          if (chunk.length > room) reqOverflow = true;
-        } else {
-          reqOverflow = true;
+      try {
+        if (reqHash && !reqHashClosed) {
+          reqHash.update(chunk);
+          if (reqCaptureLen < MAX_REQUEST_CAPTURE) {
+            const room = MAX_REQUEST_CAPTURE - reqCaptureLen;
+            reqCapture.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+            reqCaptureLen += Math.min(chunk.length, room);
+            if (chunk.length > room) reqOverflow = true;
+          } else {
+            reqOverflow = true;
+          }
         }
+        if (!upstream.destroyed && !upstream.write(chunk)) req.pause();
+      } catch {
+        log.error('request_stream_failed');
       }
-      if (!upstream.write(chunk)) req.pause();
     });
     upstream.on('drain', () => req.resume());
     req.on('end', () => {
+      reqEnded = true;
       try { upstream.end(); } catch { /* ignore */ }
+      if (pendingInfo) finishRecord(pendingInfo).catch(() => {});
     });
     req.on('error', () => {
       try { upstream.destroy(); } catch { /* ignore */ }
     });
 
     let recordedOnce = false;
+    let pendingInfo = null;
     const finishRecord = async (info) => {
       if (!recorded || recordedOnce) return;
+      if (info) pendingInfo = info;
+      if (!pendingInfo) return;
+      if (!reqEnded && !clientAborted) return;
       recordedOnce = true;
+      const done = pendingInfo;
       try {
-        if (reqOverflow) {
+        const observed = observer ? await observer.finish() : { unavailable: true };
+        if (!reqEnded || reqOverflow) {
           store.incrementUnrecorded();
           log.info('unrecorded_request');
           return;
@@ -266,16 +281,15 @@ export async function start(options = {}) {
           log.info('unrecorded_request');
           return;
         }
-        const observed = observer ? await observer.finish() : { unavailable: true };
         let terminal = 'done';
-        let httpStatus = info.httpStatus;
-        if (clientAborted) terminal = 'client_abort';
-        else if (info.noResponse) {
+        let httpStatus = done.httpStatus;
+        if (observed.unavailable) terminal = 'metadata_unavailable';
+        else if (clientAborted) terminal = 'client_abort';
+        else if (done.noResponse) {
           terminal = 'upstream_error';
           httpStatus = 0;
-        } else if (observed.unavailable) terminal = 'metadata_unavailable';
-        else if (httpStatus < 200 || httpStatus >= 300) terminal = 'upstream_error';
-        else if (info.truncated) terminal = 'truncated';
+        } else if (httpStatus < 200 || httpStatus >= 300) terminal = 'upstream_error';
+        else if (done.truncated) terminal = 'truncated';
         else if (observed.sse) {
           if (observed.sawDone) terminal = 'done';
           else if (observed.finishReason) terminal = 'done';
@@ -290,7 +304,10 @@ export async function start(options = {}) {
           idempotency_key: ids.idempotency_key,
           upstream_origin: config.upstream.origin,
           path: upstreamUrl.pathname,
-          request_digest: reqHash.digest('hex'),
+          request_digest: (() => {
+            reqHashClosed = true;
+            return reqHash.digest('hex');
+          })(),
           requested_model: meta.model,
           response_model_reported: observed.meta ? observed.meta.model : null,
           stream: meta.stream,
@@ -303,14 +320,11 @@ export async function start(options = {}) {
           finished_at: finishIso(startedAt, now),
           cost_reported: observed.meta ? observed.meta.cost : undefined,
         };
-        if (reqEncoding.value && reqEncoding.value.length <= 64 && observed) {
-          /* request encoding is not content_encoding */
-        }
-        if (info.contentEncoding && info.contentEncoding.length >= 1 && info.contentEncoding.length <= 64) {
-          fields.content_encoding = info.contentEncoding;
+        if (done.contentEncoding && done.contentEncoding.length >= 1 && done.contentEncoding.length <= 64) {
+          fields.content_encoding = done.contentEncoding;
         }
         if (terminal !== 'metadata_unavailable') {
-          if (info.noResponse || (clientAborted && !info.gotResponse)) {
+          if (done.noResponse || (clientAborted && !done.gotResponse)) {
             fields.response_bytes_digest = responseDigest(resSalt, Buffer.alloc(0));
             fields.response_bytes_len = 0;
           } else {
@@ -340,6 +354,9 @@ export async function start(options = {}) {
         sync.notify();
       } catch {
         log.error('record_failed');
+        if (observer) {
+          try { observer.release(); } catch { /* ignore */ }
+        }
       }
     };
 
@@ -351,8 +368,9 @@ export async function start(options = {}) {
     upstream.on('response', (up) => {
       headersSent = true;
       const upPairs = headerPairs(up.rawHeaders);
-      const contentEncoding = headerValues(upPairs, 'content-encoding')[0] || null;
-      const encoding = parseContentEncoding(contentEncoding);
+      const encodingValues = headerValues(upPairs, 'content-encoding');
+      const encoding = parseContentEncodingHeaders(encodingValues);
+      const contentEncoding = encoding.value || (encodingValues.length ? encodingValues.join(', ') : null);
       if (observer) {
         observer.encoding = encoding.kind === 'unknown' || (contentEncoding && String(contentEncoding).length > 64)
           ? { kind: 'unknown' }
@@ -408,7 +426,6 @@ export async function start(options = {}) {
       up.on('close', () => {
         if (!completed) drop();
       });
-      void truncated;
     });
 
     upstream.on('error', (err) => {
@@ -438,6 +455,12 @@ export async function start(options = {}) {
   server.on('connect', (req, socket) => {
     socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
   });
+
+  if (config.upstream.protocol === 'http:') {
+    stderr.write('warning: upstream traffic is unencrypted\n');
+  }
+
+  installProcessSafety(log);
 
   const proxy = {
     config,
@@ -496,6 +519,18 @@ export async function start(options = {}) {
   }
 
   return proxy;
+}
+
+let safetyInstalled = false;
+function installProcessSafety(log) {
+  if (safetyInstalled) return;
+  safetyInstalled = true;
+  process.on('uncaughtException', () => {
+    try { log.error('uncaught_exception'); } catch { /* ignore */ }
+  });
+  process.on('unhandledRejection', () => {
+    try { log.error('unhandled_rejection'); } catch { /* ignore */ }
+  });
 }
 
 export { requestDigest, responseDigest };

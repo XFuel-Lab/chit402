@@ -11,23 +11,56 @@ const HEADER_RE = new RegExp(
   'gi',
 );
 
-export function createLogger({ stdout = process.stdout, stderr = process.stderr, secrets = [] } = {}) {
-  const known = new Set();
-  for (const value of secrets) addSecret(value);
+const MAX_RECENT_SECRETS = 64;
 
-  function addSecret(value) {
+export function createLogger({ stdout = process.stdout, stderr = process.stderr, secrets = [] } = {}) {
+  const pinned = new Set();
+  const providerPinned = new Set();
+  const recent = [];
+
+  function remember(setOrList, value) {
     if (typeof value !== 'string') return;
     const text = value.trim();
     if (!text) return;
-    known.add(text);
+    if (setOrList instanceof Set) setOrList.add(text);
+    else if (!setOrList.includes(text)) setOrList.push(text);
     const space = text.indexOf(' ');
-    if (space > 0 && space < text.length - 1) known.add(text.slice(space + 1).trim());
+    if (space > 0 && space < text.length - 1) {
+      const token = text.slice(space + 1).trim();
+      if (!token) return;
+      if (setOrList instanceof Set) setOrList.add(token);
+      else if (!setOrList.includes(token)) setOrList.push(token);
+    }
+  }
+
+  function addSecret(value, { pin = false, provider = false } = {}) {
+    if (pin) {
+      remember(pinned, value);
+      return;
+    }
+    if (provider) {
+      remember(providerPinned, value);
+      return;
+    }
+    remember(recent, value);
+    while (recent.length > MAX_RECENT_SECRETS) recent.shift();
+  }
+
+  function setProviderSecrets(values) {
+    providerPinned.clear();
+    for (const value of values || []) addSecret(value, { provider: true });
+  }
+
+  for (const value of secrets) addSecret(value, { pin: true });
+
+  function knownSecrets() {
+    return [...pinned, ...providerPinned, ...recent];
   }
 
   function redactString(input) {
     let text = String(input);
     text = text.replace(HEADER_RE, (_, name, sep) => `${name}${sep}[redacted]`);
-    for (const secret of known) {
+    for (const secret of knownSecrets()) {
       if (!secret) continue;
       if (text.includes(secret)) text = text.split(secret).join('[redacted]');
     }
@@ -61,6 +94,7 @@ export function createLogger({ stdout = process.stdout, stderr = process.stderr,
 
   return {
     addSecret,
+    setProviderSecrets,
     redact,
     redactString,
     info(code, extra) {

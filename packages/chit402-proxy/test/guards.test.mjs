@@ -102,12 +102,13 @@ test('upstream host is replaced and /api/v1 mapping is used', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/api/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     assert.equal(upstream.seen[0].url, '/api/v1/chat/completions');
@@ -115,7 +116,7 @@ test('upstream host is replaced and /api/v1 mapping is used', async () => {
     const row = readQueue(dataDir)[0].row;
     assert.equal(row.path, '/api/v1/chat/completions');
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -128,12 +129,13 @@ test('absolute-form request is refused over HTTP', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     const abs = await new Promise((resolve, reject) => {
       import('node:http').then(({ default: http }) => {
         const req = http.request({
@@ -153,7 +155,7 @@ test('absolute-form request is refused over HTTP', async () => {
     assert.equal(abs, 400);
     assert.equal(upstream.seen.length, 0);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -190,12 +192,13 @@ test('400 does not block later rows and Retry-After holds the queue', async () =
     defaultGatewayHandler(req, res, entry);
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
@@ -216,7 +219,7 @@ test('400 does not block later rows and Retry-After holds the queue', async () =
     await delay(1600);
     assert.equal(gateway.seen.length, before);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -251,19 +254,20 @@ test('incomplete receipt list is not treated as success', async () => {
     }));
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
     await delay(40);
     assert.equal(readQueue(dataDir).length, 1);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }

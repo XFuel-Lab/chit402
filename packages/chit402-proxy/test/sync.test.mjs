@@ -55,20 +55,21 @@ test('chit402 down queues the row and later sync works after restart', async () 
   const gatewayOrigin = gateway.origin;
   const gatewayPort = gateway.port;
   await closeServer(gateway.server);
-  let boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gatewayOrigin,
     dataDir,
     options: { uploadTimeoutMs: 200, flushMs: 50 },
   });
-  try {
     const started = Date.now();
     const res = await postChat(boot.port);
     const elapsed = Date.now() - started;
     assert.equal(res.status, 200);
     assert.ok(elapsed < 1000);
     await waitFor(() => readQueue(dataDir)[0] || null);
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
 
     const revived = await startGateway(defaultGatewayHandler);
     await closeServer(revived.server);
@@ -96,7 +97,7 @@ test('chit402 down queues the row and later sync works after restart', async () 
     await waitFor(() => readArchive(dataDir)[0] || null);
     await closeServer(server);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
   }
 });
@@ -108,18 +109,19 @@ test('disk write failure still forwards', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
     options: { failWrite: true },
   });
-  try {
     const res = await postChat(boot.port);
     assert.equal(res.status, 200);
     assert.equal(res.body.toString('utf8').includes('demo'), true);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -167,13 +169,14 @@ test('429 and 503 keep rows; 401 pauses; 404 retries; 400 does not block', async
     defaultGatewayHandler(req, res, entry);
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
     options: { flushMs: 30 },
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
@@ -199,7 +202,7 @@ test('429 and 503 keep rows; 401 pauses; 404 retries; 400 does not block', async
     assert.equal(still.status, 200);
     assert.ok(readQueue(dataDir).length >= 1);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -234,13 +237,14 @@ test('identical retry after lost response accepts idempotent true', async () => 
     res.end(JSON.stringify({ ok: true, receipts, pilot_free: true, stamp_charged: false }));
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
     options: { flushMs: 40 },
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
@@ -249,7 +253,7 @@ test('identical retry after lost response accepts idempotent true', async () => 
     await waitFor(() => readArchive(dataDir)[0] || null);
     assert.equal(gateway.seen.length >= 2, true);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -265,19 +269,20 @@ test('malformed 200 leaves rows queued', async () => {
     res.end(JSON.stringify({ ok: true, receipts: [] }));
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
     await delay(50);
     assert.equal(readQueue(dataDir).length, 1);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -290,12 +295,13 @@ test('uploads contain only allowlisted fields', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
     await boot.proxy.flush();
@@ -312,7 +318,7 @@ test('uploads contain only allowlisted fields', async () => {
     for (const key of Object.keys(payload.rows[0])) assert.equal(allowed.has(key), true, key);
     assert.equal(JSON.stringify(payload).includes('payment'), false);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -382,15 +388,16 @@ test('destination mismatch is not uploaded', async () => {
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir)[0] || null);
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     const other = await startGateway(defaultGatewayHandler);
     const boot2 = await bootProxy({
       upstream: `${upstream.origin}/v1`,
@@ -407,7 +414,7 @@ test('destination mismatch is not uploaded', async () => {
       await closeServer(other.server);
     }
   } finally {
-    try { await boot.proxy.close(); } catch { /* closed */ }
+    try { if (boot) await boot.proxy.close(); } catch { /* closed */ }
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -429,12 +436,13 @@ test('413 splits a batch', async () => {
     defaultGatewayHandler(req, res, entry);
   });
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port);
     await postChat(boot.port);
     await waitFor(() => readQueue(dataDir).length >= 2 || null);
@@ -442,7 +450,7 @@ test('413 splits a batch', async () => {
     await waitFor(() => readArchive(dataDir).length >= 2 || null);
     assert.ok(calls >= 2);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }

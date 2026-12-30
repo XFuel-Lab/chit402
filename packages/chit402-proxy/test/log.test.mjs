@@ -34,3 +34,19 @@ test('redacts credential headers in any letter case and nested values', () => {
   assert.equal(nestedText.includes('FAKE_GOOG_KEY_VALUE_444'), false);
   assert.equal(nestedText.includes('FAKE_SIDECAR_VALUE_555'), false);
 });
+
+test('secret tracking keeps pinned keys and at most 64 recent secrets', () => {
+  const log = createLogger({
+    stdout: { write() { return true; } },
+    stderr: { write() { return true; } },
+    secrets: ['chit_sc_DUMMY_SIDECAR_KEY_xyz'],
+  });
+  log.setProviderSecrets(['Bearer DUMMY_PROVIDER_KEY_abc', 'DUMMY_PROVIDER_KEY_abc']);
+  for (let i = 0; i < 70; i += 1) log.addSecret(`DUMMY_RECENT_SECRET_${String(i).padStart(3, '0')}`);
+  const kept = log.redactString('chit_sc_DUMMY_SIDECAR_KEY_xyz DUMMY_PROVIDER_KEY_abc DUMMY_RECENT_SECRET_069');
+  assert.equal(kept.includes('chit_sc_DUMMY_SIDECAR_KEY_xyz'), false);
+  assert.equal(kept.includes('DUMMY_PROVIDER_KEY_abc'), false);
+  assert.equal(kept.includes('DUMMY_RECENT_SECRET_069'), false);
+  const evicted = log.redactString('DUMMY_RECENT_SECRET_000');
+  assert.equal(evicted.includes('DUMMY_RECENT_SECRET_000'), true);
+});

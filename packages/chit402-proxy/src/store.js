@@ -42,6 +42,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
       rejected: 0,
     },
     lockFd: null,
+    queuedBytes: 0,
   };
 
   function file(name) {
@@ -147,7 +148,11 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
   }
 
   function queueBytes() {
-    return state.records.reduce((sum, record) => sum + recordBytes(record), 0);
+    return state.queuedBytes;
+  }
+
+  function recomputeQueuedBytes() {
+    state.queuedBytes = state.records.reduce((sum, record) => sum + recordBytes(record), 0);
   }
 
   function archiveBytes() {
@@ -157,7 +162,8 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
   function dropOldestUntilFits(extra) {
     let droppedNow = 0;
     while (state.records.length && queueBytes() + extra > state.queueMaxBytes) {
-      state.records.shift();
+      const gone = state.records.shift();
+      state.queuedBytes = Math.max(0, state.queuedBytes - recordBytes(gone));
       droppedNow += 1;
     }
     if (droppedNow) {
@@ -183,6 +189,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
     loadCounters();
     state.records = readJsonl(QUEUE_FILE);
     state.archive = readJsonl(ARCHIVE_FILE);
+    recomputeQueuedBytes();
     writeJsonl(QUEUE_FILE, state.records);
     persistCounters();
   }
@@ -209,6 +216,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
         return false;
       }
       state.records.push(record);
+      state.queuedBytes += extra;
       const line = `${JSON.stringify(record)}\n`;
       const target = file(QUEUE_FILE);
       assertNotSymlink(target);
@@ -249,6 +257,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
         }
       }
       state.records = remain;
+      recomputeQueuedBytes();
       writeJsonl(ARCHIVE_FILE, state.archive);
       writeJsonl(QUEUE_FILE, state.records);
       trimArchive();
@@ -267,6 +276,7 @@ export function openStore({ dataDir, queueMaxBytes, archiveMaxBytes = ARCHIVE_MA
         }
       }
       state.records = remain;
+      recomputeQueuedBytes();
       persistCounters();
       writeJsonl(ARCHIVE_FILE, state.archive);
       writeJsonl(QUEUE_FILE, state.records);

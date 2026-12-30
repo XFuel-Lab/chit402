@@ -1,17 +1,16 @@
 {
   "about": "Mutation list for chit402-proxy. A mutant is killed only by ERR_ASSERTION.",
   "equivalents": [
-    { "id": "origin_check", "reason": "mapUpstreamUrl always builds the upstream URL from the configured origin, so the origin equality check cannot observe a different origin on the current mapping path." },
-    { "id": "backoff_reset", "reason": "Resetting backoffAttempt after success only changes the delay of a later failure. Current tests assert queue drain and Retry-After hold, not the numeric delay after a reset." }
+    { "id": "origin_check", "reason": "mapUpstreamUrl always builds the upstream URL from the configured origin, so the origin equality check cannot observe a different origin on the current mapping path." }
   ],
   "mutants": [
     { "id": "req_domain", "file": "src/observe.js", "find": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v1';", "replace": "export const REQUEST_DOMAIN = 'chit402.sidecar.request.v0';", "note": "request digest domain" },
     { "id": "res_domain", "file": "src/observe.js", "find": "export const RESPONSE_DOMAIN = 'chit402.sidecar.response.v1';", "replace": "export const RESPONSE_DOMAIN = 'chit402.sidecar.response.v0';", "note": "response digest domain" },
     { "id": "domain_sep", "file": "src/observe.js", "find": "hash.update(Buffer.from([0x00]));", "replace": "hash.update(Buffer.from([0x01]));", "note": "digest domain separator" },
     { "id": "salt_raw", "file": "src/observe.js", "find": "hash.update(salt);", "replace": "hash.update(Buffer.from(salt).toString('hex'));", "note": "salt must be raw bytes" },
-    { "id": "gunzip", "file": "src/observe.js", "find": "if (kind === 'gzip') return zlib.createGunzip();", "replace": "if (kind === 'gzip') return null;", "note": "response decompression gzip" },
-    { "id": "inflate", "file": "src/observe.js", "find": "if (kind === 'deflate') return zlib.createInflate();", "replace": "if (kind === 'deflate') return null;", "note": "response decompression deflate" },
-    { "id": "brotli", "file": "src/observe.js", "find": "if (kind === 'br') return zlib.createBrotliDecompress();", "replace": "if (kind === 'br') return null;", "note": "response decompression br" },
+    { "id": "gunzip", "file": "src/observe.js", "find": "if (kind === 'gzip') return zlib.createGunzip(opts);", "replace": "if (kind === 'gzip') return null;", "note": "response decompression gzip" },
+    { "id": "inflate", "file": "src/observe.js", "find": "if (kind === 'deflate') return zlib.createInflate(opts);", "replace": "if (kind === 'deflate') return null;", "note": "response decompression deflate" },
+    { "id": "brotli", "file": "src/observe.js", "find": "if (kind === 'br') return zlib.createBrotliDecompress(opts);", "replace": "if (kind === 'br') return null;", "note": "response decompression br" },
     { "id": "max_decomp", "file": "src/observe.js", "find": "export const MAX_DECOMPRESSED = 16 * 1024 * 1024;", "replace": "export const MAX_DECOMPRESSED = 16;", "note": "decompressed bound" },
     { "id": "validate_schema", "file": "src/observe.js", "find": "if (row.schema !== SCHEMA) return { ok: false, error: 'invalid_row' };", "replace": "if (false && row.schema !== SCHEMA) return { ok: false, error: 'invalid_row' };", "note": "schema check" },
     { "id": "validate_salted", "file": "src/observe.js", "find": "if (row.request_digest_salted !== true) return { ok: false, error: 'invalid_row' };", "replace": "if (false && row.request_digest_salted !== true) return { ok: false, error: 'invalid_row' };", "note": "salted flag" },
@@ -68,6 +67,13 @@
     { "id": "build_schema", "file": "src/observe.js", "find": "schema: SCHEMA,", "replace": "schema: 'other',", "note": "row schema" },
     { "id": "finish_before", "file": "src/observe.js", "find": "if (finished.ms < started.ms) return { ok: false, error: 'invalid_row' };", "replace": "if (false && finished.ms < started.ms) return { ok: false, error: 'invalid_row' };", "note": "time order" },
     { "id": "forbidden_keys", "file": "src/observe.js", "find": "if (hasForbidden(row)) return { ok: false, error: 'content_rejected' };", "replace": "if (false && hasForbidden(row)) return { ok: false, error: 'content_rejected' };", "note": "forbidden keys" },
-    { "id": "attempt_max", "file": "src/observe.js", "find": "if (!Number.isInteger(row.attempt_index) || row.attempt_index < 0 || row.attempt_index > 10_000) {", "replace": "if (!Number.isInteger(row.attempt_index) || row.attempt_index < 0 || row.attempt_index > 10_001) {", "note": "attempt bound" }
+    { "id": "attempt_max", "file": "src/observe.js", "find": "if (!Number.isInteger(row.attempt_index) || row.attempt_index < 0 || row.attempt_index > 10_000) {", "replace": "if (!Number.isInteger(row.attempt_index) || row.attempt_index < 0 || row.attempt_index > 10_001) {", "note": "attempt bound" },
+    { "id": "dup_host", "file": "src/index.js", "find": "if (countHeader(pairs, 'host') !== 1) {", "replace": "if (false && countHeader(pairs, 'host') !== 1) {", "note": "duplicate Host" },
+    { "id": "lag_bound", "file": "src/observe.js", "find": "if (this.compressedQueue > MAX_OBSERVE_LAG) {", "replace": "if (false && this.compressedQueue > MAX_OBSERVE_LAG) {", "note": "observe lag bound" },
+    { "id": "mem_reserve", "file": "src/observe.js", "find": "if (observeMemory + bytes > MAX_OBSERVE_MEMORY) return false;", "replace": "if (false && observeMemory + bytes > MAX_OBSERVE_MEMORY) return false;", "note": "observe memory reserve" },
+    { "id": "secret_row_guard", "file": "src/index.js", "find": "if (rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {", "replace": "if (false && rowContainsSecret(row, secrets.concat([config.sidecarKey]))) {", "note": "secret row guard" },
+    { "id": "default_host", "file": "src/config.js", "find": "export const DEFAULT_HOST = '127.0.0.1';", "replace": "export const DEFAULT_HOST = '0.0.0.0';", "note": "default listen host" },
+    { "id": "wildcard_guard", "file": "src/config.js", "find": "if (isWildcardHost(host) && args.allowedHosts.length === 0 && !(saved.allowed_hosts || []).length) {", "replace": "if (false && isWildcardHost(host) && args.allowedHosts.length === 0 && !(saved.allowed_hosts || []).length) {", "note": "wildcard host guard" },
+    { "id": "gateway_https", "file": "src/config.js", "find": "throw fail(`${label}_https_required`);", "replace": "return url;", "note": "gateway https required" }
   ]
 }

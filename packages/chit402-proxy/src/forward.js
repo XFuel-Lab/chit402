@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { URL } from 'node:url';
 import { stripTrailingSlashPath } from './config.js';
 
@@ -63,17 +64,23 @@ export function stripHeaders(pairs, { replaceHost = null } = {}) {
 }
 
 export function pairsToOutgoing(pairs) {
-  const headers = {};
+  const headers = Object.create(null);
   for (const [name, value] of pairs) {
-    const key = name;
-    if (Object.prototype.hasOwnProperty.call(headers, key)) {
-      const prev = headers[key];
-      headers[key] = Array.isArray(prev) ? prev.concat(value) : [prev, value];
+    if (Object.prototype.hasOwnProperty.call(headers, name)) {
+      const prev = headers[name];
+      headers[name] = Array.isArray(prev) ? prev.concat(value) : [prev, value];
     } else {
-      headers[key] = value;
+      headers[name] = value;
     }
   }
   return headers;
+}
+
+export function tlsServername(hostname) {
+  const host = String(hostname || '');
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (net.isIP(bare)) return undefined;
+  return host;
 }
 
 function hasControl(text) {
@@ -230,7 +237,7 @@ export function upstreamRequest(url, { method, headers, timeoutMs = 60_000 }) {
     method,
     headers,
     timeout: timeoutMs,
-    servername: url.hostname,
+    servername: tlsServername(url.hostname),
   });
   req.setTimeout(timeoutMs);
   return req;

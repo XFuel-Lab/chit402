@@ -171,17 +171,37 @@ export function parseContentEncoding(raw) {
   if (!text) return { kind: 'identity' };
   if (text.length > 64) return { kind: 'unknown' };
   const parts = text.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
-  if (parts.length !== 1) return { kind: 'unknown' };
+  if (parts.length !== 1) return { kind: 'unknown', value: text };
   const enc = parts[0];
   if (enc === 'identity') return { kind: 'identity', value: text };
   if (enc === 'gzip' || enc === 'deflate' || enc === 'br') return { kind: enc, value: text };
   return { kind: 'unknown', value: text };
 }
 
+export function parseContentEncodingHeaders(values) {
+  const lines = Array.isArray(values) ? values : (values == null || values === '' ? [] : [values]);
+  const parts = [];
+  let combined = '';
+  for (const raw of lines) {
+    const text = String(raw ?? '').trim();
+    if (!text) continue;
+    combined = combined ? `${combined}, ${text}` : text;
+    for (const part of text.split(',')) {
+      const token = part.trim();
+      if (token) parts.push(token);
+    }
+  }
+  if (!parts.length) return { kind: 'identity' };
+  if (combined.length > 64) return { kind: 'unknown', value: combined.slice(0, 64) };
+  if (parts.length !== 1) return { kind: 'unknown', value: combined };
+  return parseContentEncoding(parts[0]);
+}
+
 export function createDecompressor(kind) {
-  if (kind === 'gzip') return zlib.createGunzip();
-  if (kind === 'deflate') return zlib.createInflate();
-  if (kind === 'br') return zlib.createBrotliDecompress();
+  const opts = { maxOutputLength: MAX_DECOMPRESSED + 1 };
+  if (kind === 'gzip') return zlib.createGunzip(opts);
+  if (kind === 'deflate') return zlib.createInflate(opts);
+  if (kind === 'br') return zlib.createBrotliDecompress(opts);
   return null;
 }
 
@@ -600,6 +620,9 @@ export class ResponseObserver {
     this.reason = reason;
     this.copy = [];
     this.copyLen = 0;
+    if (this.decoder) {
+      try { this.decoder.destroy(); } catch { /* ignore */ }
+    }
   }
 
   setContentType(value) {
@@ -671,10 +694,15 @@ export class ResponseObserver {
           resolve();
         };
         this.decoder.on('end', done);
+        this.decoder.on('close', done);
         this.decoder.on('error', () => {
           this.fail('corrupt');
           done();
         });
+        if (this.unavailable) {
+          done();
+          return;
+        }
         this.decoder.end();
       });
     } else if (this.decoder && this.unavailable) {

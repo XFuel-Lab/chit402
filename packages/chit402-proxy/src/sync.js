@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { tupleKey } from './store.js';
+import { tlsServername } from './forward.js';
 
 const MAX_BATCH_ROWS = 100;
 const MAX_BATCH_BYTES = 900_000;
@@ -10,18 +11,22 @@ const FLUSH_MS = 5_000;
 const BACKOFF_START_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 const MAX_TIMER = 2_147_483_647;
+const RETRY_AFTER_MAX_MS = 60 * 60 * 1000;
 
 export function parseRetryAfter(value, nowMs) {
   if (value == null || value === '') return null;
   const text = String(value).trim();
+  let ms = null;
   if (/^[0-9]+$/.test(text)) {
     const sec = Number(text);
     if (!Number.isFinite(sec) || sec < 0) return null;
-    return sec * 1000;
+    ms = sec * 1000;
+  } else {
+    const parsed = Date.parse(text);
+    if (!Number.isFinite(parsed)) return null;
+    ms = Math.max(0, parsed - nowMs);
   }
-  const ms = Date.parse(text);
-  if (!Number.isFinite(ms)) return null;
-  return Math.max(0, ms - nowMs);
+  return Math.min(RETRY_AFTER_MAX_MS, ms);
 }
 
 export function nextBackoffMs(attempt, random = Math.random) {
@@ -34,9 +39,11 @@ function schedule(timers, fn, ms) {
   const wait = Math.max(0, ms);
   if (wait <= MAX_TIMER) {
     const id = timers.setTimeout(fn, wait);
+    if (id && typeof id.unref === 'function') id.unref();
     return id;
   }
   const id = timers.setTimeout(() => schedule(timers, fn, wait - MAX_TIMER), MAX_TIMER);
+  if (id && typeof id.unref === 'function') id.unref();
   return id;
 }
 
@@ -70,7 +77,16 @@ function gatewayRequest(gateway, { path, key, body, timeoutMs }) {
   const url = new URL(path, gateway);
   const lib = url.protocol === 'https:' ? https : http;
   const payload = Buffer.from(body);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const settle = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer != null) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
     const req = lib.request({
       protocol: url.protocol,
       hostname: url.hostname,
@@ -83,35 +99,48 @@ function gatewayRequest(gateway, { path, key, body, timeoutMs }) {
         'x-chit-sidecar-key': key,
       },
       timeout: timeoutMs,
-      servername: url.hostname,
+      servername: tlsServername(url.hostname),
     }, (res) => {
       const chunks = [];
       let size = 0;
-      let overflow = false;
+      let ended = false;
       res.on('data', (chunk) => {
         size += chunk.length;
         if (size > MAX_GATEWAY_BODY) {
-          overflow = true;
-          req.destroy();
+          try { req.destroy(); } catch { /* ignore */ }
+          try { res.destroy(); } catch { /* ignore */ }
+          settle(new Error('gateway_body_overflow'));
           return;
         }
         chunks.push(chunk);
       });
       res.on('end', () => {
-        resolve({
+        ended = true;
+        settle(null, {
           status: res.statusCode || 0,
           headers: res.headers,
-          body: overflow ? '' : Buffer.concat(chunks).toString('utf8'),
-          overflow,
+          body: Buffer.concat(chunks).toString('utf8'),
         });
       });
+      const drop = () => {
+        if (ended) return;
+        settle(new Error('gateway_response_disconnect'));
+      };
+      res.on('aborted', drop);
+      res.on('error', drop);
+      res.on('close', drop);
     });
+    timer = setTimeout(() => {
+      try { req.destroy(); } catch { /* ignore */ }
+      settle(new Error('gateway_timeout'));
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
     req.on('timeout', () => {
-      req.destroy();
-      resolve({ status: 0, error: 'timeout' });
+      try { req.destroy(); } catch { /* ignore */ }
+      settle(new Error('gateway_timeout'));
     });
     req.on('error', () => {
-      resolve({ status: 0, error: 'network' });
+      settle(new Error('gateway_network'));
     });
     req.end(payload);
   });
@@ -184,6 +213,7 @@ export function createSync({
       waitTimer = null;
       tick().catch(() => {});
     }, ms);
+    if (waitTimer && typeof waitTimer.unref === 'function') waitTimer.unref();
   }
 
   function waiting() {
@@ -212,10 +242,6 @@ export function createSync({
 
   async function handleResult(records, result) {
     const tuples = records.map((item) => tupleKey(item.row));
-    if (result.overflow) {
-      applyBackoff(null);
-      return;
-    }
     if (result.status === 200) {
       let parsed = null;
       try { parsed = JSON.parse(result.body); } catch { parsed = null; }

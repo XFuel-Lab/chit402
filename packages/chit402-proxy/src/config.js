@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -19,9 +20,41 @@ export function defaultDataDir() {
   return path.join(os.homedir(), '.chit402', 'proxy');
 }
 
+export function bareHostname(host) {
+  const text = String(host || '').trim().toLowerCase();
+  if (text.startsWith('[') && text.endsWith(']')) return text.slice(1, -1);
+  return text;
+}
+
 export function isLoopbackHost(host) {
-  const text = String(host || '').toLowerCase();
+  const text = bareHostname(host);
   return LOOPBACK_HOSTS.has(text) || text === '::1';
+}
+
+function ipv4Octets(host) {
+  if (net.isIP(host) !== 4) return null;
+  return host.split('.').map((part) => Number(part));
+}
+
+export function isPrivateLanHost(host) {
+  const text = bareHostname(host);
+  const v4 = ipv4Octets(text);
+  if (v4) {
+    if (v4[0] === 10) return true;
+    if (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) return true;
+    if (v4[0] === 192 && v4[1] === 168) return true;
+    if (v4[0] === 169 && v4[1] === 254) return true;
+    return false;
+  }
+  if (net.isIP(text) !== 6) return false;
+  if (text === '::1') return true;
+  if (text.startsWith('fc') || text.startsWith('fd')) return true;
+  if (text.startsWith('fe8') || text.startsWith('fe9') || text.startsWith('fea') || text.startsWith('feb')) return true;
+  return false;
+}
+
+export function allowsHttpUpstream(host) {
+  return isLoopbackHost(host) || isPrivateLanHost(host);
 }
 
 export function isWildcardHost(host) {
@@ -78,7 +111,7 @@ export function helpText() {
     'Local drop-in proxy for any OpenAI-compatible provider.',
     '',
     'Options:',
-    '  --upstream <url>       Required. Fixed http or https API base URL.',
+    '  --upstream <url>       Required. HTTPS, or HTTP on loopback and private LAN.',
     '  --agent-id <id>        Book to upload to. Also CHIT402_AGENT_ID.',
     '  --host <address>       Listen address. Default 127.0.0.1.',
     '  --port <port>          Listen port. Default 8402. 0 picks a free port.',
@@ -94,7 +127,7 @@ export function helpText() {
   ].join('\n');
 }
 
-export function parseHttpUrl(raw, { allowHttpLoopback = false, label = 'url' } = {}) {
+export function parseHttpUrl(raw, { allowHttp = false, allowHttpHost = null, label = 'url' } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) throw fail(`${label}_required`);
   let url;
   try {
@@ -107,21 +140,28 @@ export function parseHttpUrl(raw, { allowHttpLoopback = false, label = 'url' } =
   if (url.hash) throw fail(`${label}_fragment`);
   if (url.protocol === 'https:') return url;
   if (url.protocol === 'http:') {
-    if (allowHttpLoopback && isLoopbackHost(url.hostname)) return url;
-    if (!allowHttpLoopback) return url;
+    if (allowHttp && (!allowHttpHost || allowHttpHost(url.hostname))) return url;
     throw fail(`${label}_https_required`);
   }
   throw fail(`${label}_protocol`);
 }
 
 export function parseUpstream(raw) {
-  const url = parseHttpUrl(raw, { allowHttpLoopback: true, label: 'upstream' });
+  const url = parseHttpUrl(raw, {
+    allowHttp: true,
+    allowHttpHost: allowsHttpUpstream,
+    label: 'upstream',
+  });
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw fail('upstream_protocol');
   return url;
 }
 
 export function parseGateway(raw) {
-  return parseHttpUrl(raw, { allowHttpLoopback: true, label: 'gateway' });
+  return parseHttpUrl(raw, {
+    allowHttp: true,
+    allowHttpHost: isLoopbackHost,
+    label: 'gateway',
+  });
 }
 
 export function parseAgentId(raw) {
@@ -315,10 +355,8 @@ export async function resolveConfig({
   else throw fail('agent_id_required');
 
   let sidecarKey = null;
-  let keyFromEnv = false;
   if (env.CHIT402_SIDECAR_KEY) {
     sidecarKey = parseSidecarKey(env.CHIT402_SIDECAR_KEY);
-    keyFromEnv = true;
   } else if (saved.sidecar_key) {
     sidecarKey = parseSidecarKey(saved.sidecar_key);
   } else if (stdin && stdin.isTTY) {
@@ -347,7 +385,6 @@ export async function resolveConfig({
     persisted.gateway = gatewayUrl.origin;
   }
   saveConfig(dataDir, persisted);
-  void keyFromEnv;
 
   return {
     help: false,

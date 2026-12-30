@@ -35,7 +35,7 @@ Set `CHIT402_SIDECAR_KEY` or paste the key when prompted. The key is not accepte
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--upstream <url>` | required | Fixed http or https API base URL. Userinfo, query, and fragment are rejected. |
+| `--upstream <url>` | required | Fixed API base URL. HTTPS is required except for loopback and private LAN addresses, which may use HTTP. Userinfo, query, and fragment are rejected. |
 | `--agent-id <id>` | saved config | Book to upload to. Also `CHIT402_AGENT_ID`. Flag wins over environment, then saved config. |
 | `--host <address>` | `127.0.0.1` | Listen address. |
 | `--port <port>` | `8402` | Listen port. `0` picks a free port. |
@@ -45,6 +45,8 @@ Set `CHIT402_SIDECAR_KEY` or paste the key when prompted. The key is not accepte
 | `--allowed-host <host>` | none | Required Host value when listening on a wildcard address. Repeatable. |
 | `--help` | | Show help. |
 | `--version` | | Show version. |
+
+HTTP upstreams are allowed only for loopback and private LAN addresses: RFC 1918 private IPv4 ranges, IPv6 unique local addresses, and link-local addresses. Every other host, including hostnames that are not IP literals, must use HTTPS. When the upstream uses HTTP, the proxy prints a one-line warning that traffic to the upstream is unencrypted.
 
 A non-loopback listen address needs TLS or a private network in front of the proxy.
 

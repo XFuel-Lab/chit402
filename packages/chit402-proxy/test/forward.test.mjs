@@ -22,15 +22,16 @@ async function withServers(handler, fn) {
   const upstream = await startUpstream(handler);
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
-    upstream: `${upstream.origin}/v1`,
-    gateway: gateway.origin,
-    dataDir,
-  });
+  let boot;
   try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
     await fn({ upstream, gateway, dataDir, ...boot });
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -91,6 +92,8 @@ test('host, path tricks, framing, hop-by-hop, sidecar key strip', async () => {
       'Content-Type': 'application/json',
       Connection: 'keep-alive, x-remove-me',
       'Keep-Alive': 'timeout=5',
+      TE: 'trailers',
+      Trailer: 'X-Resp-Trailer',
       'X-Remove-Me': 'gone',
       'Set-Cookie': ['a=1', 'b=2'],
     });
@@ -153,6 +156,8 @@ test('host, path tricks, framing, hop-by-hop, sidecar key strip', async () => {
         'X-Client-Hop': 'nope',
         'X-Chit-Sidecar-Key': 'chit_sc_DUMMY_SHOULD_NOT_FORWARD',
         'Keep-Alive': 'timeout=5',
+        TE: 'trailers',
+        'Proxy-Authorization': 'Bearer DUMMY_PROXY',
       },
     });
     assert.equal(ok.status, 200);
@@ -161,7 +166,12 @@ test('host, path tricks, framing, hop-by-hop, sidecar key strip', async () => {
     assert.equal(up.headers['x-chit-sidecar-key'], undefined);
     assert.equal(up.headers['x-client-hop'], undefined);
     assert.equal(up.headers['keep-alive'], undefined);
+    assert.equal(up.headers.te, undefined);
+    assert.equal(up.headers.trailer, undefined);
+    assert.equal(up.headers['proxy-authorization'], undefined);
     assert.equal(ok.headers['x-remove-me'], undefined);
+    assert.equal(ok.headers.te, undefined);
+    assert.equal(ok.headers.trailer, undefined);
     assert.deepEqual(ok.headers['set-cookie'], ['a=1', 'b=2']);
   });
 });

@@ -28,15 +28,16 @@ async function withServers(handler, fn, gatewayHandler = defaultGatewayHandler) 
   const upstream = await startUpstream(handler);
   const gateway = await startGateway(gatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
-    upstream: `${upstream.origin}/v1`,
-    gateway: gateway.origin,
-    dataDir,
-  });
+  let boot;
   try {
+    boot = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
     await fn({ upstream, gateway, dataDir, ...boot });
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -208,12 +209,13 @@ test('recompute digests and proof archive survives restart', async () => {
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
   const reqBody = Buffer.from(chatBody());
-  let boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: `${upstream.origin}/v1`,
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     await postChat(boot.port, { body: reqBody });
     const rec = await waitFor(() => readQueue(dataDir)[0] || null);
     assert.equal(rec.row.request_digest, requestDigest(decodeSalt(rec.request_salt), reqBody));
@@ -223,7 +225,7 @@ test('recompute digests and proof archive survives restart', async () => {
     const archived = readArchive(dataDir)[0];
     assert.equal(typeof archived.receipt_id, 'string');
     assert.ok(archived.receipt_id.length > 0);
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     boot = await bootProxy({
       upstream: `${upstream.origin}/v1`,
       gateway: gateway.origin,
@@ -234,7 +236,7 @@ test('recompute digests and proof archive survives restart', async () => {
     assert.equal(again.request_salt, archived.request_salt);
     assert.equal(readQueue(dataDir).length, 0);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
@@ -283,19 +285,20 @@ test('client abort, upstream 500, connection refused', async () => {
 
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const boot = await bootProxy({
+  let boot;
+  try {
+    boot = await bootProxy({
     upstream: 'http://127.0.0.1:1/v1',
     gateway: gateway.origin,
     dataDir,
   });
-  try {
     const res = await postChat(boot.port);
     assert.equal(res.status, 502);
     const rec = await waitFor(() => readQueue(dataDir)[0] || null);
     assert.equal(rec.row.terminal, 'upstream_error');
     assert.equal(rec.row.http_status, 0);
   } finally {
-    await boot.proxy.close();
+    if (boot) await boot.proxy.close();
     await closeServer(gateway.server);
   }
 });

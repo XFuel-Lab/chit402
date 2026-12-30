@@ -19,6 +19,11 @@ import {
   waitFor,
   readQueue,
 } from './helpers.mjs';
+import { DEFAULT_HOST } from '../src/config.js';
+
+test('default listen host is loopback', () => {
+  assert.equal(DEFAULT_HOST, '127.0.0.1');
+});
 
 const root = joinRoot();
 function joinRoot() {
@@ -176,9 +181,17 @@ test('pack install help version and listen', async () => {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
+  let stderr = '';
+  let exited = false;
   child.stdout.on('data', (c) => { stdout += c; });
+  child.stderr.on('data', (c) => { stderr += c; });
+  child.on('exit', () => { exited = true; });
   try {
-    await waitFor(() => /Sidecar listening on http:\/\/127\.0\.0\.1:\d+\/v1/.test(stdout), { timeout: 8000 });
+    await waitFor(() => {
+      if (/Sidecar listening on http:\/\/127\.0\.0\.1:\d+\/v1/.test(stdout)) return true;
+      if (exited) assert.fail(stderr || 'proxy exited before listen');
+      return null;
+    }, { timeout: 8000 });
   } finally {
     killTree(child);
     await new Promise((resolve) => {
@@ -208,12 +221,13 @@ test('config persistence, sidecar id, modes, mapping, non-chat path', async () =
   });
   const gateway = await startGateway(defaultGatewayHandler);
   const dataDir = tmpDir();
-  const first = await bootProxy({
-    upstream: `${upstream.origin}/v1`,
-    gateway: gateway.origin,
-    dataDir,
-  });
+  let first;
   try {
+    first = await bootProxy({
+      upstream: `${upstream.origin}/v1`,
+      gateway: gateway.origin,
+      dataDir,
+    });
     const cfgPath = path.join(dataDir, 'config.json');
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.equal(typeof cfg.sidecar_id, 'string');
@@ -246,7 +260,7 @@ test('config persistence, sidecar id, modes, mapping, non-chat path', async () =
       await second.proxy.close();
     }
   } finally {
-    try { await first.proxy.close(); } catch { /* already closed */ }
+    try { if (first) await first.proxy.close(); } catch { /* already closed */ }
     await closeServer(upstream.server);
     await closeServer(gateway.server);
   }
