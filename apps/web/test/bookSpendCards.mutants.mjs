@@ -69,6 +69,7 @@ const mutants = [
                             onJumpToTask(refund.originalId as string);
                           }` },
   { id: 'F10_refund_href_charge', file: 'feed', find: 'href={verifyHref(refund.refundId as string)}', replace: 'href={verifyHref(row.task_id)}' },
+  { id: 'F10_refund_href_original', file: 'feed', find: 'href={verifyHref(refund.refundId as string)}', replace: 'href={verifyHref(refund.originalId as string)}' },
   { id: 'C_note_muted', file: 'css', find: `  .book-spend-card .book-spend-card-note {
     margin: 0.16rem 0 0;
     color: var(--text-secondary);`, replace: `  .book-spend-card .book-spend-card-note {

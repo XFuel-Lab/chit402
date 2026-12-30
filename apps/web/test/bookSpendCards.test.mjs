@@ -272,6 +272,7 @@ test('phone card seller line rewrites the cap total to $4.20', async () => {
   assert.equal(desktopHtml.includes('$4.20'), false);
 });
 
+const CHARGE_TASK_ID = 'charge-row-3';
 const ORIGINAL_RECEIPT_ID = 'charge-receipt-3';
 const REFUND_ROW_ID = 'refund-row-9';
 const SAMPLE_NORMAL_ID = 'sample-normal-4';
@@ -280,7 +281,7 @@ const ORPHAN_REFUND_ID = 'refund-orphan-2';
 
 const feedRows = [
   {
-    task_id: ORIGINAL_RECEIPT_ID,
+    task_id: CHARGE_TASK_ID,
     agent_id: 'agent-a',
     agent_name: 'Coordinator',
     what_bought: 'Paid model call for the weekly plan',
@@ -765,17 +766,20 @@ test('phone card linked charge refund href uses the refund receipt', async () =>
     assert.fail(`BookSpendFeed render threw ${err && err.message}`);
   }
   html = guardedHtml(html, 'feed html');
-  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_ROW_ID);
+  const chargeRow = feedRows.find((row) => row.what_bought === 'Paid model call for the weekly plan');
+  const refundRow = feedRows.find((row) => row.task_id === REFUND_ROW_ID);
+  assert.equal(Boolean(chargeRow), true);
+  assert.equal(Boolean(refundRow), true);
+  const chargeTaskId = chargeRow.task_id;
+  const refundTaskId = refundRow.task_id;
+  const originalId = refundRow.parent_ref;
+  assert.equal(new Set([refundTaskId, chargeTaskId, originalId]).size, 3);
   const charge = cardBy(html, (card) => card.includes('Paid model call for the weekly plan') && !card.includes('Refund for the weekly plan call'));
   const actions = actionMarkup(charge);
   const refund = actions.match(/<a\b([^>]*)>Refund<\/a>/);
   assert.equal(Boolean(refund), true);
   const href = hrefOf(refund[1]);
-  const refundReceipt = verifyUrlFor(REFUND_ROW_ID, '');
-  assert.equal(refundReceipt, '/receipt/refund-row-9');
-  assert.equal(href, refundReceipt);
-  assert.equal(href.includes(ORIGINAL_RECEIPT_ID), false);
-  assert.notEqual(href, verifyUrlFor(ORIGINAL_RECEIPT_ID, ''));
+  assert.equal(href, verifyUrlFor(refundTaskId, ''));
 });
 
 test('phone sample note contrast stays at least 4.5:1', async () => {
