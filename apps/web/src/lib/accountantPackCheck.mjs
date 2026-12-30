@@ -36,7 +36,8 @@ const STATUS_ORDER = [
 
 const USDC_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453']);
 const USD_RAILS = new Set(['stripe', 'card', 'cards']);
-const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{16})$/;
+const REF_RE = /^chit:([A-Za-z0-9._-]+):(none|[0-9a-f]{16})$/i;
+const REF_SHAPE_RE = /^chit:([A-Za-z0-9._-]+):([A-Za-z0-9]+)$/i;
 const FULL_ID_RE = /(?:chit|xfuel)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const ATOMIC_RE = /^(0|[1-9][0-9]*)$/;
 const DECIMAL_RE = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?$/;
@@ -102,20 +103,36 @@ export function parsePackRef(value) {
   const raw = textCell(value).trim();
   const match = raw.match(REF_RE);
   if (!match) return null;
+  const leaf = match[2].toLowerCase();
   return {
     ref: raw,
     shortId: match[1],
-    leaf: match[2],
-    missingHash: match[2] === 'none',
+    leaf,
+    missingHash: leaf === 'none',
   };
+}
+
+export function packRefReadable(value) {
+  const raw = textCell(value).trim();
+  if (!raw) return true;
+  if (parsePackRef(raw)) return true;
+  return !REF_SHAPE_RE.test(raw);
 }
 
 export function refFromQuickbooksDescription(description) {
   const text = textCell(description);
-  const wrapped = text.match(/\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\)\s*$/);
+  const wrapped = text.match(/\(Chit receipt (chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\)\s*$/i);
   if (wrapped) return parsePackRef(wrapped[1]);
-  const bare = text.match(/(?:^|\s)(chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\s*$/);
+  const bare = text.match(/(?:^|\s)(chit:[A-Za-z0-9._-]+:(?:none|[0-9a-f]{16}))\s*$/i);
   return bare ? parsePackRef(bare[1]) : null;
+}
+
+function rawQuickbooksRef(description) {
+  const text = textCell(description);
+  const wrapped = text.match(/\(Chit receipt (chit:[^)]+)\)\s*$/i);
+  if (wrapped) return wrapped[1].trim();
+  const bare = text.match(/(?:^|\s)(chit:\S+)\s*$/i);
+  return bare ? bare[1].trim() : '';
 }
 
 export function receiptIdFromUrl(url) {
@@ -197,7 +214,7 @@ export function parseQuickbooksCsv(text) {
       rail: 'usdc',
       receiptUrl: '',
       receiptId: '',
-      ref: parsedRef ? parsedRef.ref : '',
+      ref: parsedRef ? parsedRef.ref : rawQuickbooksRef(row[1]),
       parsedRef,
       refund: amount !== '' && !amount.startsWith('-'),
     });
@@ -228,7 +245,7 @@ export function parseXeroCsv(text) {
       rail: 'usdc',
       receiptUrl: '',
       receiptId: '',
-      ref: parsedRef ? parsedRef.ref : '',
+      ref: parsedRef ? parsedRef.ref : textCell(row[4]).trim(),
       parsedRef,
       refund: amount !== '' && !amount.startsWith('-'),
     });
@@ -363,7 +380,10 @@ export function sellerCheck(receipt, row) {
   const packWallet = walletId(row?.payee);
   const receiptPayee = receiptWallet(receipt);
   if (packWallet && receiptPayee) {
-    return { checked: true, match: packWallet === receiptPayee, file: row.payee, receipt: receipt.pay_to || receipt.payee };
+    return { checked: true, match: packWallet === receiptPayee, file: row.payee, receipt: receipt.pay_to || receipt.payee, kind: 'wallet' };
+  }
+  if (packWallet && !receiptPayee) {
+    return { checked: false, match: true, file: row.payee, receipt: '', kind: 'wallet' };
   }
   const receiptName = receiptSeller(receipt);
   if (receiptName && row?.payee && !packWallet) {
@@ -416,6 +436,9 @@ export function reconcilePack(files) {
     let excludedSum = '0';
     for (const bucket of Object.values(excluded)) {
       excludedCount += Number(bucket?.count || 0);
+      if (!bucket || bucket.sum == null || bucket.sum === '') {
+        notes.push('A manifest bucket sum is missing.');
+      }
       excludedSum = addDecimalStrings(excludedSum, bucket?.sum || '0');
     }
     const recon = manifest.reconciliation || {};
@@ -710,6 +733,9 @@ export async function fetchPublicReceipt(row, {
 
 export function classifyRow(row, fetchResult, { sample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
+  if (!parsed && row?.ref && !packRefReadable(row.ref)) {
+    return { status: STATUS_UNKNOWN, note: 'Reference not readable' };
+  }
   if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
     return { status: STATUS_NO_RECEIPT, note: 'No public receipt' };
   }
@@ -733,7 +759,7 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
   if (parsed?.leaf === 'weekly') notes.push(WEEKLY_ID_ONLY_NOTE);
   const seller = sellerCheck(fetchResult.receipt, row);
   if (!seller.checked) {
-    notes.push(SELLER_UNCHECKED_NOTE);
+    notes.push(seller.kind === 'wallet' ? "Seller wallet isn't on the receipt, not checked" : SELLER_UNCHECKED_NOTE);
     return { status: STATUS_VERIFIED_AMOUNT, note: notes.join(' ') };
   }
   return { status: STATUS_CHECKED, note: notes.join(' ') };
@@ -746,12 +772,14 @@ export function statusSummary(rows, { sample = false } = {}) {
   }
   const count = (status) => list.filter((row) => row.status === status).length;
   const parts = [];
-  const checked = count(STATUS_CHECKED) + count(STATUS_VERIFIED_AMOUNT);
+  const checked = count(STATUS_CHECKED);
+  const amountOnly = count(STATUS_VERIFIED_AMOUNT);
   const mismatch = count(STATUS_MISMATCH);
   const unknown = count(STATUS_UNKNOWN);
   if (mismatch) parts.push(`${mismatch} mismatch`);
   if (unknown) parts.push(`${unknown} unknown`);
   if (checked) parts.push(`${checked} verified`);
+  if (amountOnly) parts.push(`${amountOnly} amount only`);
   return parts.join(' · ') || SAMPLE_PACK_NOTE;
 }
 
