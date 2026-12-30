@@ -276,6 +276,7 @@ const REFUND_ROW_ID = 'refund-row-9';
 const REFUND_OWN_RECEIPT_ID = 'refund-receipt-77';
 const SAMPLE_NORMAL_ID = 'sample-normal-4';
 const REAL_NORMAL_ID = 'real-live-7';
+const ORPHAN_REFUND_ID = 'refund-orphan-2';
 
 const feedRows = [
   {
@@ -358,14 +359,129 @@ async function renderComponent(entry, exportName, props) {
   }
 }
 
-async function renderSpendFeed() {
+async function renderSpendFeed(rows = feedRows) {
   return renderComponent('src/components/BookSpendFeed.tsx', 'default', {
-    rows: feedRows,
+    rows,
     verifyHref: (taskId) => `/receipt/${taskId}`,
     shareHref: (taskId) => `/book?task=${taskId}`,
     canVerify: feedCanVerify,
     onOpen: () => {},
+    onJumpToTask: () => {},
     caps: { dailyCapAtomic: '80000000' },
+  });
+}
+
+const orphanRefundRows = [
+  {
+    task_id: ORPHAN_REFUND_ID,
+    receipt_id: 'refund-receipt-orphan',
+    act: 'refund',
+    evidence: 'refund_owed',
+    agent_id: 'agent-a',
+    agent_name: 'Coordinator',
+    what_bought: 'Refund with no linked charge',
+    collected: false,
+    payment: { rail: 'base', amount: '0', ref: 'base:orphan-2' },
+    payee: 'Chit402',
+  },
+];
+
+let feedBundle = '';
+
+async function bookSpendFeedBundle() {
+  if (feedBundle) return feedBundle;
+  const require = createRequire(new URL('../package.json', import.meta.url));
+  const { build } = require('esbuild');
+  const outfile = join(root, 'test', `.book-feed-app-${process.pid}-${Date.now()}.js`);
+  try {
+    await build({
+      absWorkingDir: root,
+      stdin: {
+        contents: `
+          import React from 'react';
+          import { createRoot } from 'react-dom/client';
+          import BookSpendFeed from './src/components/BookSpendFeed.tsx';
+          const jumps = [];
+          window.__jumps = jumps;
+          window.__mount = (rows) => {
+            createRoot(document.getElementById('root')).render(React.createElement(BookSpendFeed, {
+              rows,
+              verifyHref: (taskId) => '/receipt/' + taskId,
+              shareHref: (taskId) => '/book?task=' + taskId,
+              canVerify: (taskId) => taskId === ${JSON.stringify(REAL_NORMAL_ID)},
+              onOpen: () => {},
+              onJumpToTask: (taskId) => { jumps.push(taskId); },
+              caps: { dailyCapAtomic: '80000000' },
+            }));
+          };
+        `,
+        resolveDir: root,
+        loader: 'js',
+      },
+      bundle: true,
+      format: 'iife',
+      platform: 'browser',
+      outfile,
+      jsx: 'automatic',
+      logLevel: 'silent',
+    });
+    feedBundle = readFileSync(outfile, 'utf8').replace(/<\/script/gi, '<\\/script');
+    return feedBundle;
+  } finally {
+    rmSync(outfile, { force: true });
+  }
+}
+
+async function mountedFeedPage(rows = feedRows) {
+  const bundle = await bookSpendFeedBundle();
+  return `<!doctype html><html><head><meta charset="utf-8"></head><body>
+    <div id="root"></div>
+    <script>${bundle}</script>
+    <script>window.__mount(${JSON.stringify(rows)});</script>
+  </body></html>`;
+}
+
+async function waitForValue(send, expression) {
+  for (let i = 0; i < 40; i += 1) {
+    const evaluated = await send('Runtime.evaluate', { expression, returnByValue: true });
+    if (evaluated.result && evaluated.result.result && evaluated.result.result.value) {
+      return evaluated.result.result.value;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`timed out waiting for ${expression}`);
+}
+
+async function clickOriginalCharge() {
+  const page = await mountedFeedPage();
+  return withChromePage(page, { width: 390, height: 844 }, async (send) => {
+    await waitForValue(send, `Boolean(document.querySelector('.book-spend-card.is-refund'))`);
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const refund = document.querySelector('.book-spend-card.is-refund');
+        const toggle = refund.querySelector('.book-spend-card-toggle');
+        if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+        return true;
+      })()`,
+      returnByValue: true,
+    });
+    assert.equal(evaluated.result.result.value, true);
+    await waitForValue(send, `document.querySelector('.book-spend-card.is-refund .book-spend-card-toggle').getAttribute('aria-expanded') === 'true'`);
+    const clicked = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const refund = document.querySelector('.book-spend-card.is-refund');
+        const link = [...refund.querySelectorAll('.book-spend-card-actions a')].find((el) => el.textContent.trim() === 'Original charge');
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+        link.dispatchEvent(event);
+        return {
+          href: link.getAttribute('href'),
+          jumps: window.__jumps.slice(),
+          prevented: event.defaultPrevented,
+        };
+      })()`,
+      returnByValue: true,
+    });
+    return clicked.result.result.value;
   });
 }
 
@@ -576,32 +692,151 @@ test('phone card sample note stays a detail line', async () => {
   assert.equal(real.includes('book-spend-card-note'), false);
 });
 
+function parseCssColor(value) {
+  const match = String(value).match(/rgba?\(([^)]+)\)/);
+  assert.equal(Boolean(match), true, value);
+  const parts = match[1].split(',').map((part) => Number(part.trim()));
+  return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+}
+
+function compositeColor(fg, bg) {
+  const alpha = fg.a;
+  return {
+    r: fg.r * alpha + bg.r * (1 - alpha),
+    g: fg.g * alpha + bg.g * (1 - alpha),
+    b: fg.b * alpha + bg.b * (1 - alpha),
+    a: 1,
+  };
+}
+
 function contrastRatio(fg, bg) {
   const lin = (channel) => {
     const c = channel / 255;
     return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
   };
-  const luminance = (hex) => {
-    const n = hex.replace('#', '');
-    const rgb = [0, 2, 4].map((i) => lin(parseInt(n.slice(i, i + 2), 16)));
-    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-  };
+  const luminance = (color) => 0.2126 * lin(color.r) + 0.7152 * lin(color.g) + 0.0722 * lin(color.b);
   const a = luminance(fg);
   const b = luminance(bg);
   const [hi, lo] = a > b ? [a, b] : [b, a];
   return (hi + 0.05) / (lo + 0.05);
 }
 
-test('phone sample note contrast stays at least 4.5:1', () => {
+test('phone card refund with no original id omits Original charge', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed(orphanRefundRows);
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'orphan feed html');
+  const refund = cardBy(html, (card) => card.includes('Refund with no linked charge'));
+  const actions = actionMarkup(refund);
+  assert.deepEqual(actionLabels(actions), ['Copy link', 'Details']);
+  assert.equal(actions.includes('Original charge'), false);
   const css = read('src/index.css');
-  const mobile = css.slice(css.indexOf('@media (max-width: 639px)'));
-  const note = extractCssBlock(mobile, '.book-spend-card .book-spend-card-note {');
-  assert.equal(note.includes('color: var(--text-secondary);'), true);
-  assert.equal(note.includes('var(--text-muted)'), false);
-  assert.equal(css.includes('--text-secondary: #8a8a9a;'), true);
-  const cardBg = '#161616';
-  assert.equal(contrastRatio('#8a8a9a', cardBg) >= 4.5, true);
-  assert.equal(contrastRatio('#55556a', cardBg) < 4.5, true);
+  const measured = await withChromePage(phoneFixture(css, 360, cardsSection(openCards(html))), { width: 360, height: 844 }, async (send) => {
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const row = document.querySelector('.book-spend-card-actions');
+        const actions = [...row.querySelectorAll('a, button')];
+        return {
+          labels: actions.map((el) => el.textContent.trim()),
+          tops: actions.map((el) => el.offsetTop),
+        };
+      })()`,
+      returnByValue: true,
+    });
+    return evaluated.result.result.value;
+  });
+  assert.deepEqual(measured.labels, ['Copy link', 'Details']);
+  assert.equal(measured.tops.length, 2);
+  assert.equal(measured.tops[0], measured.tops[1]);
+});
+
+test('phone card original charge click jumps to the original id', async () => {
+  const clicked = await clickOriginalCharge();
+  assert.equal(clicked.href, `/receipt/${ORIGINAL_RECEIPT_ID}`);
+  assert.deepEqual(clicked.jumps, [ORIGINAL_RECEIPT_ID]);
+  assert.equal(clicked.jumps.includes(REFUND_ROW_ID), false);
+  assert.equal(clicked.jumps.includes(REFUND_OWN_RECEIPT_ID), false);
+});
+
+test('phone card original charge click prevents default', async () => {
+  const clicked = await clickOriginalCharge();
+  assert.equal(clicked.prevented, true);
+});
+
+test('phone card linked charge refund href uses the refund receipt', async () => {
+  let html = '';
+  try {
+    html = await renderSpendFeed();
+  } catch (err) {
+    assert.fail(`BookSpendFeed render threw ${err && err.message}`);
+  }
+  html = guardedHtml(html, 'feed html');
+  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_ROW_ID);
+  assert.notEqual(ORIGINAL_RECEIPT_ID, REFUND_OWN_RECEIPT_ID);
+  assert.notEqual(REFUND_ROW_ID, REFUND_OWN_RECEIPT_ID);
+  const charge = cardBy(html, (card) => card.includes('Paid model call for the weekly plan') && !card.includes('Refund for the weekly plan call'));
+  const actions = actionMarkup(charge);
+  const refund = actions.match(/<a\b([^>]*)>Refund<\/a>/);
+  assert.equal(Boolean(refund), true);
+  const href = hrefOf(refund[1]);
+  assert.equal(href, `/receipt/${REFUND_OWN_RECEIPT_ID}`);
+  assert.equal(href.includes(ORIGINAL_RECEIPT_ID), false);
+  assert.equal(href.includes(REFUND_ROW_ID), false);
+});
+
+test('phone sample note contrast stays at least 4.5:1', async () => {
+  const css = read('src/index.css');
+  const html = openCards(await renderSpendFeed());
+  const fixture = phoneFixture(css, 390, `<div class="book-treasury">${cardsSection(html)}</div>`);
+  const measured = await withChromePage(fixture, { width: 390, height: 844 }, async (send) => {
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const parse = (value) => {
+          const match = String(value).match(/rgba?\\(([^)]+)\\)/);
+          const parts = match[1].split(',').map((part) => Number(part.trim()));
+          return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+        };
+        const stack = (el) => {
+          const layers = [];
+          let node = el;
+          while (node && node.nodeType === 1) {
+            layers.push(parse(getComputedStyle(node).backgroundColor));
+            node = node.parentElement;
+          }
+          layers.push(parse(getComputedStyle(document.body).backgroundColor));
+          return layers;
+        };
+        const sample = [...document.querySelectorAll('.book-spend-card')].find((card) => (card.textContent || '').includes('Monday standup research brief'));
+        const refund = document.querySelector('.book-spend-card.is-refund');
+        return {
+          sampleNote: getComputedStyle(sample.querySelector('.book-spend-card-note')).color,
+          refundNote: getComputedStyle(refund.querySelector('.book-spend-card-note')).color,
+          sampleCard: getComputedStyle(sample).backgroundColor,
+          refundCard: getComputedStyle(refund).backgroundColor,
+          sampleStack: stack(sample),
+          refundStack: stack(refund),
+        };
+      })()`,
+      returnByValue: true,
+    });
+    return evaluated.result.result.value;
+  });
+  const flatten = (layers) => {
+    let bg = { r: 0, g: 0, b: 0, a: 1 };
+    for (let i = layers.length - 1; i >= 0; i -= 1) bg = compositeColor(layers[i], bg);
+    return bg;
+  };
+  const sampleBg = flatten(measured.sampleStack);
+  const refundBg = flatten(measured.refundStack);
+  const sampleFg = parseCssColor(measured.sampleNote);
+  const refundFg = parseCssColor(measured.refundNote);
+  assert.equal(measured.sampleCard.includes('0.03') || measured.sampleCard.includes('rgba'), true);
+  assert.equal(measured.refundCard.includes('245') || measured.refundCard.includes('0.05'), true);
+  assert.equal(contrastRatio(sampleFg, sampleBg) >= 4.5, true);
+  assert.equal(contrastRatio(refundFg, refundBg) >= 4.5, true);
 });
 
 test('phone card refund original-charge action has the charge href and a 44px target', async () => {
@@ -657,6 +892,16 @@ test('phone agent controls stay on one row', async () => {
         paused: false,
         status: 'Active',
         pct: 4,
+      }, {
+        id: 'agent-b',
+        name: 'Research specialist',
+        agentId: '2',
+        rail: 'solana',
+        spentAtomic: '4200000',
+        capAtomic: '18000000',
+        paused: true,
+        status: 'Paused',
+        pct: 23,
       }],
     });
   } catch (err) {
@@ -666,47 +911,16 @@ test('phone agent controls stay on one row', async () => {
   assert.equal(html.includes('New cap'), true);
   assert.equal(html.includes('Set cap'), true);
   assert.equal(html.includes('Pause'), true);
+  assert.equal(html.includes('Resume'), true);
   for (const width of [360, 390, 430]) {
     const measured = await withChromePage(phoneFixture(css, width, html), { width, height: 844 }, async (send) => {
       const evaluated = await send('Runtime.evaluate', {
         expression: `(() => {
-          const row = document.querySelector('.book-agent-controls');
-          const input = row.querySelector('input');
-          const buttons = [...row.querySelectorAll('button')];
-          const items = [input, ...buttons];
-          items.forEach((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
-          const tops = items.map((el) => el.offsetTop);
-          return {
-            sameLine: tops.every((top) => top === tops[0]),
-            tops,
-            heights: items.map((el) => el.getBoundingClientRect().height),
-            widths: buttons.map((el) => el.getBoundingClientRect().width),
-            clipped: buttons.some((el) => {
-              const range = document.createRange();
-              range.selectNodeContents(el);
-              const text = range.getBoundingClientRect();
-              const box = el.getBoundingClientRect();
-              return text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.width < 1;
-            }),
-            labels: buttons.map((el) => el.textContent.trim()),
-            inputFlex: input.getBoundingClientRect().width > 0,
-            rowScroll: row.scrollWidth,
-            rowClient: row.clientWidth,
-            pad: getComputedStyle(buttons[0]).paddingLeft,
-          };
-        })()`,
-        returnByValue: true,
-        awaitPromise: false,
-      });
-      let value = evaluated.result.result.value;
-      for (let i = 0; i < 8 && value && value.pad !== '10.4px'; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        const again = await send('Runtime.evaluate', {
-          expression: `(() => {
-            const row = document.querySelector('.book-agent-controls');
+          const rows = [...document.querySelectorAll('.book-agent-controls')].map((row) => {
             const input = row.querySelector('input');
             const buttons = [...row.querySelectorAll('button')];
             const items = [input, ...buttons];
+            items.forEach((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
             const tops = items.map((el) => el.offsetTop);
             return {
               sameLine: tops.every((top) => top === tops[0]),
@@ -726,6 +940,42 @@ test('phone agent controls stay on one row', async () => {
               rowClient: row.clientWidth,
               pad: getComputedStyle(buttons[0]).paddingLeft,
             };
+          });
+          return { rows, pad: rows[0] && rows[0].pad };
+        })()`,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      let value = evaluated.result.result.value;
+      for (let i = 0; i < 8 && value && value.pad !== '10.4px'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const again = await send('Runtime.evaluate', {
+          expression: `(() => {
+            const rows = [...document.querySelectorAll('.book-agent-controls')].map((row) => {
+              const input = row.querySelector('input');
+              const buttons = [...row.querySelectorAll('button')];
+              const items = [input, ...buttons];
+              const tops = items.map((el) => el.offsetTop);
+              return {
+                sameLine: tops.every((top) => top === tops[0]),
+                tops,
+                heights: items.map((el) => el.getBoundingClientRect().height),
+                widths: buttons.map((el) => el.getBoundingClientRect().width),
+                clipped: buttons.some((el) => {
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  const text = range.getBoundingClientRect();
+                  const box = el.getBoundingClientRect();
+                  return text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.width < 1;
+                }),
+                labels: buttons.map((el) => el.textContent.trim()),
+                inputFlex: input.getBoundingClientRect().width > 0,
+                rowScroll: row.scrollWidth,
+                rowClient: row.clientWidth,
+                pad: getComputedStyle(buttons[0]).paddingLeft,
+              };
+            });
+            return { rows, pad: rows[0] && rows[0].pad };
           })()`,
           returnByValue: true,
         });
@@ -733,12 +983,15 @@ test('phone agent controls stay on one row', async () => {
       }
       return value;
     });
-    assert.equal(measured.sameLine, true);
-    assert.equal(measured.heights.every((height) => height >= 44), true);
-    assert.equal(measured.widths.every((widthPx) => widthPx >= 44), true);
-    assert.equal(measured.clipped, false);
-    assert.deepEqual(measured.labels, ['Set cap', 'Pause']);
-    assert.equal(measured.inputFlex, true);
-    assert.equal(measured.rowScroll <= measured.rowClient + 1, true);
+    assert.equal(measured.rows.length, 2);
+    assert.deepEqual(measured.rows.map((row) => row.labels), [['Set cap', 'Pause'], ['Set cap', 'Resume']]);
+    for (const row of measured.rows) {
+      assert.equal(row.sameLine, true);
+      assert.equal(row.heights.every((height) => height >= 44), true);
+      assert.equal(row.widths.every((widthPx) => widthPx >= 44), true);
+      assert.equal(row.clipped, false);
+      assert.equal(row.inputFlex, true);
+      assert.equal(row.rowScroll <= row.rowClient + 1, true);
+    }
   }
 });

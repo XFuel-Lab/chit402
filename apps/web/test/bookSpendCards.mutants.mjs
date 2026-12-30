@@ -54,6 +54,21 @@ const mutants = [
                       <span className="book-muted">Sample row</span>
                     ) : null}` },
   { id: 'F9_href_refund', file: 'feed', find: 'href={verifyHref(refund.originalId as string)}', replace: 'href={verifyHref(refund.refundId as string)}' },
+  { id: 'F2_null_original', file: 'feed', find: "{refund.kind === 'refund' && refund.originalId ? (", replace: "{refund.kind === 'refund' ? (" },
+  { id: 'F4_jump_refund_row', file: 'feed', find: `                          if (onJumpToTask) {
+                            event.preventDefault();
+                            onJumpToTask(refund.originalId as string);
+                          }`, replace: `                          if (onJumpToTask) {
+                            event.preventDefault();
+                            onJumpToTask(row.task_id);
+                          }` },
+  { id: 'F5_skip_prevent', file: 'feed', find: `                          if (onJumpToTask) {
+                            event.preventDefault();
+                            onJumpToTask(refund.originalId as string);
+                          }`, replace: `                          if (onJumpToTask) {
+                            onJumpToTask(refund.originalId as string);
+                          }` },
+  { id: 'F10_refund_href_charge', file: 'feed', find: 'href={verifyHref(refund.refundId as string)}', replace: 'href={verifyHref(row.task_id)}' },
   { id: 'C_note_muted', file: 'css', find: `  .book-spend-card .book-spend-card-note {
     margin: 0.16rem 0 0;
     color: var(--text-secondary);`, replace: `  .book-spend-card .book-spend-card-note {
