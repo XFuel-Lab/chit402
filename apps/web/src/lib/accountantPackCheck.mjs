@@ -9,10 +9,13 @@ import {
   readZipEntries,
 } from './accountantPack.mjs';
 import { receiptSeller, verifyPublicPackReceipt } from './packReceiptVerify.mjs';
+import { SHIPPED_SAMPLE_LIVE_ROW, SHIPPED_SAMPLE_ROWS } from './sampleTreasury.mjs';
 
 export const PACK_CHECK_FILES = ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json'];
 export const COMPLETENESS_NOTE = 'Completeness is not checked. This proves the rows shown, not that nothing is missing.';
 export const SAMPLE_PACK_NOTE = 'This is the sample pack. Sample rows have no public receipts.';
+export const SAMPLE_ROWS_NOTE = "Sample rows aren't checked.";
+export const SAMPLE_CLAIM_NOTE = "This file says it's a sample pack.";
 export const STATUS_CHECKED = 'Verified';
 export const STATUS_VERIFIED_AMOUNT = 'Receipt verified, amount matches';
 export const STATUS_MISMATCH = 'Mismatch';
@@ -22,6 +25,7 @@ export const STATUS_UNKNOWN = 'Unknown';
 export const STATUS_UNREADABLE = STATUS_UNKNOWN;
 export const STATUS_UNREACHABLE = STATUS_UNKNOWN;
 export const STATUS_NO_RECEIPT = STATUS_UNKNOWN;
+export const STATUS_SAMPLE = 'Sample row, not checked';
 export const VERIFY_FAIL_NOTE = "The signature or proof doesn't verify.";
 export const SELLER_UNCHECKED_NOTE = "Seller name isn't on the receipt, not checked.";
 export const SELLER_WALLET_UNCHECKED_NOTE = "Seller wallet isn't on the receipt, not checked.";
@@ -34,6 +38,7 @@ const STATUS_ORDER = [
   STATUS_UNKNOWN,
   STATUS_VERIFIED_AMOUNT,
   STATUS_CHECKED,
+  STATUS_SAMPLE,
 ];
 
 const USDC_RAILS = new Set(['usdc', 'base', 'solana', 'sol', 'eip155:8453']);
@@ -402,6 +407,49 @@ function rowWasChecked(status) {
   return status === STATUS_CHECKED || status === STATUS_VERIFIED_AMOUNT;
 }
 
+function rowSampleId(row, parsed) {
+  if (parsed?.shortId) return String(parsed.shortId);
+  const receiptId = String(row?.receiptId || '').trim();
+  if (!receiptId) return '';
+  const uuid = receiptId.match(/(?:chit|xfuel)-([0-9a-f]{8})/i);
+  if (uuid) return uuid[1].toLowerCase();
+  return receiptId.replace(/^chit-/i, '');
+}
+
+function shippedRowMatch(list, row, parsed, used) {
+  const id = rowSampleId(row, parsed);
+  const seller = String(row?.payee || '');
+  const amount = String(row?.amountAtomic || '');
+  const index = list.findIndex((item, itemIndex) => {
+    if (used?.has(itemIndex)) return false;
+    if (item.seller !== seller || item.amountAtomic !== amount) return false;
+    if (item.packId) return id === item.packId;
+    return !id;
+  });
+  if (index < 0) return null;
+  used?.add(index);
+  return list[index];
+}
+
+export function shippedSampleRow(row, used) {
+  const parsed = row?.parsedRef || parsePackRef(row?.ref);
+  return shippedRowMatch(SHIPPED_SAMPLE_ROWS, row, parsed, used);
+}
+
+function shippedLiveRow(row, parsed) {
+  const id = rowSampleId(row, parsed);
+  return id === SHIPPED_SAMPLE_LIVE_ROW.packId
+    && String(row?.payee || '') === SHIPPED_SAMPLE_LIVE_ROW.seller
+    && String(row?.amountAtomic || '') === SHIPPED_SAMPLE_LIVE_ROW.amountAtomic
+    && !!parsed
+    && !parsed.missingHash
+    && String(parsed.leaf || '').toLowerCase() === SHIPPED_SAMPLE_LIVE_ROW.leaf;
+}
+
+function sampleRowSkipped(sample, row, parsed, shippedSample) {
+  return sample === true && shippedSample === true && (!parsed || parsed.missingHash || row?.card || isCardRail(row?.rail));
+}
+
 export function checkedTotals(rows) {
   const spend = { USDC: '0', USD: '0' };
   const refunds = { USDC: '0', USD: '0' };
@@ -741,12 +789,18 @@ export async function fetchPublicReceipt(row, {
   }
 }
 
-export function classifyRow(row, fetchResult, { sample = false } = {}) {
+export function classifyRow(row, fetchResult, { sample = false, shippedSample = false } = {}) {
   const parsed = row.parsedRef || parsePackRef(row.ref);
   if (!parsed && row?.ref && !packRefReadable(row.ref)) {
     return { status: STATUS_UNKNOWN, note: 'Reference not readable.' };
   }
-  if (sample || row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
+  if (fetchResult?.kind === 'ok' && receiptBodyReadable(fetchResult.receipt) && fetchResult.verified === false) {
+    return { status: STATUS_MISMATCH, note: VERIFY_FAIL_NOTE };
+  }
+  if (sampleRowSkipped(sample, row, parsed, shippedSample)) {
+    return { status: STATUS_SAMPLE, note: '' };
+  }
+  if (row?.card || isCardRail(row?.rail) || parsed?.missingHash || !parsed) {
     return { status: STATUS_NO_RECEIPT, note: 'No public receipt.' };
   }
   if (!fetchResult || fetchResult.kind === 'missing') {
@@ -777,20 +831,21 @@ export function classifyRow(row, fetchResult, { sample = false } = {}) {
 
 export function statusSummary(rows, { sample = false } = {}) {
   const list = Array.isArray(rows) ? rows : [];
-  if (sample && list.length && list.every((row) => row.status === STATUS_NO_RECEIPT)) {
-    return SAMPLE_PACK_NOTE;
-  }
   const count = (status) => list.filter((row) => row.status === status).length;
   const parts = [];
   const checked = count(STATUS_CHECKED);
   const amountOnly = count(STATUS_VERIFIED_AMOUNT);
   const mismatch = count(STATUS_MISMATCH);
   const unknown = count(STATUS_UNKNOWN);
+  const sampleSkipped = count(STATUS_SAMPLE);
   if (mismatch) parts.push(`${mismatch} mismatch`);
   if (unknown) parts.push(`${unknown} unknown`);
   if (checked) parts.push(`${checked} verified`);
   if (amountOnly) parts.push(`${amountOnly} amount only`);
-  return parts.join(' · ') || SAMPLE_PACK_NOTE;
+  if (sampleSkipped === 1) parts.push('1 sample row not checked');
+  if (sampleSkipped > 1) parts.push(`${sampleSkipped} sample rows not checked`);
+  if (parts.length) return parts.join(' · ');
+  return sample ? SAMPLE_ROWS_NOTE : SAMPLE_PACK_NOTE;
 }
 
 export function orderPackRows(rows) {
@@ -828,6 +883,8 @@ export function packCoverageNote(files, rows) {
   if (shown !== weekly.rows.length) {
     return `${shown} of ${weekly.rows.length} weekly-spend.csv rows are listed.`;
   }
+  const cardRows = (Array.isArray(rows) ? rows : []).filter((row) => row?.card || isCardRail(row?.rail));
+  if (cardRows.length && cardRows.every((row) => row.status === STATUS_SAMPLE)) return '';
   if (cardCount === 1) return '1 card row has no onchain receipt.';
   if (cardCount > 1) return `${cardCount} card rows have no onchain receipt.`;
   return '';
@@ -883,11 +940,15 @@ export async function checkPackFiles(files, opts = {}) {
   const sample = reconciliation.manifest?.sample === true;
   const sourceRows = collectCheckRows(loaded.files);
   const rows = [];
+  const usedSamples = new Set();
+  let unmatchedSampleClaim = false;
   for (const row of sourceRows) {
     const parsed = row.parsedRef || parsePackRef(row.ref);
     const card = !!row.card || isCardRail(row.rail);
+    const shippedSample = !!shippedSampleRow({ ...row, parsedRef: parsed }, usedSamples);
+    if (!shippedSample && !shippedLiveRow({ ...row, parsedRef: parsed }, parsed)) unmatchedSampleClaim = true;
     let fetched = null;
-    if (!sample && !card && parsed && !parsed.missingHash) {
+    if (!card && parsed && !parsed.missingHash) {
       fetched = await fetchPublicReceipt({ ...row, parsedRef: parsed }, opts);
       if (fetched?.kind === 'ok') {
         if (!receiptBodyReadable(fetched.receipt)) {
@@ -905,7 +966,7 @@ export async function checkPackFiles(files, opts = {}) {
         }
       }
     }
-    const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample });
+    const verdict = classifyRow({ ...row, parsedRef: parsed, card }, fetched, { sample, shippedSample });
     const asset = row.asset || assetForRail(row.rail) || 'USDC';
     rows.push({
       ref: parsed?.ref || row.ref || '',
@@ -935,6 +996,8 @@ export async function checkPackFiles(files, opts = {}) {
     completeness: COMPLETENESS_NOTE,
     totals,
     sample,
+    sampleNote: ordered.some((row) => row.status === STATUS_SAMPLE) ? SAMPLE_ROWS_NOTE : '',
+    sampleClaim: sample && unmatchedSampleClaim ? SAMPLE_CLAIM_NOTE : '',
   };
 }
 
@@ -974,6 +1037,8 @@ export function packCheckView(result) {
     refunds: refundParts.length ? `Refunds ${refundParts.join(' · ')}` : '',
     completeness: result?.completeness || COMPLETENESS_NOTE,
     coverage: result?.coverage || '',
+    sampleNote: result?.sampleNote || '',
+    sampleClaim: result?.sampleClaim || '',
     excluded: result?.excluded || EXCLUDED_ROW_NOTE,
     reconciliation: result?.reconciliation?.notes || [],
     rows: Array.isArray(result?.rows) ? result.rows : [],

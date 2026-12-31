@@ -20,6 +20,7 @@ const child = spawn(process.execPath, [
   '--test',
   '--test-reporter=tap',
   '--test-concurrency=1',
+  '--test-timeout=8000',
   ...files,
 ], {
   cwd: root,

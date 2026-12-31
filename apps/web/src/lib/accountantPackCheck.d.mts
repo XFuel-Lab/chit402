@@ -1,7 +1,10 @@
 export const PACK_CHECK_FILES: string[];
 export const COMPLETENESS_NOTE: string;
 export const SAMPLE_PACK_NOTE: string;
+export const SAMPLE_ROWS_NOTE: string;
+export const SAMPLE_CLAIM_NOTE: string;
 export const STATUS_CHECKED: string;
+export const STATUS_SAMPLE: string;
 export const STATUS_MISMATCH: string;
 export const STATUS_COULD_NOT: string;
 export const STATUS_UNVERIFIED: string;
@@ -88,6 +91,8 @@ export function checkPackFiles(
     refunds: { USDC: string; USD: string };
   };
   sample?: boolean;
+  sampleNote?: string;
+  sampleClaim?: string;
 }>;
 export function packCheckView(result: unknown): {
   summary: string;
@@ -95,6 +100,8 @@ export function packCheckView(result: unknown): {
   refunds: string;
   completeness: string;
   coverage: string;
+  sampleNote: string;
+  sampleClaim: string;
   excluded: string;
   reconciliation: string[];
   rows: Array<{
