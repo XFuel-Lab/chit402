@@ -1213,7 +1213,7 @@ export async function setX402PaymentResponseHeaders(res, settle) {
  * @param {boolean} [p.includeBazaar=true]  include the bazaar discovery extension
  * @param {Object} [p.solana]           Solana payment config (optional, second network)
  * @param {boolean} [p.solana.enabled]  whether to include Solana accepts entry
- * @param {string} [p.solana.payTo]     Solana USDC treasury (ATA address)
+ * @param {string} [p.solana.payTo]     Solana recipient wallet address that owns the USDC ATA, not the ATA itself
  * @param {string} [p.solana.network]   solana | solana-devnet (default: solana)
  * @param {Object} [opts]
  * @param {ChallengeStore|null} [opts.store]  store to record into (default module store; null to skip)

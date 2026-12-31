@@ -111,8 +111,8 @@ const config = {
     // Solana payments route to PayAI; Base payments stay on CDP. Fail closed.
     solana: {
       enabled: process.env.X402_SOLANA_ENABLED === 'true',
-      // Solana USDC treasury address (SPL token account). REQUIRED when solana.enabled=true.
-      // This is the Associated Token Account (ATA) that receives USDC, not a wallet address.
+      // Solana recipient wallet address that owns the USDC ATA. REQUIRED when solana.enabled=true.
+      // This is the recipient wallet address that owns the USDC ATA, not the ATA itself.
       payTo: process.env.X402_SOLANA_PAY_TO || null,
       // PayAI facilitator URL. Default: https://facilitator.payai.network
       facilitatorUrl: process.env.X402_SOLANA_FACILITATOR_URL || 'https://facilitator.payai.network',
