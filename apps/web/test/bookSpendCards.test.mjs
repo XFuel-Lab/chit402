@@ -140,17 +140,29 @@ test('spend card labels truncate sources stay intact and refund amounts stay $0.
     'Collapse spend details for Coordinator: ' + spendCardWhatBought(refund) + ', Hidden, Pending, 5h ago, Base',
   );
   const feed = read('src/components/BookSpendFeed.tsx');
-  assert.equal(feed.includes('amount: amountText'), true);
-  assert.equal(feed.includes('status,'), true);
-  assert.equal(feed.includes('when: spendCardWhen(row.collected_at)'), true);
-  assert.equal(feed.includes("rail: sidecar ? '' : railLabel(row.payment?.rail)"), true);
-  assert.equal(feed.includes('sample,'), true);
+  assert.ok(/amount:\s*amountText/.test(feed));
+  assert.ok(/status,/.test(feed));
+  assert.ok(/when:\s*spendCardWhen\(row\.collected_at\)/.test(feed));
+  assert.ok(/rail:\s*sidecar \? '' : railLabel\(row\.payment\?\.rail\)/.test(feed));
+  assert.ok(/sample,/.test(feed));
   const now = Date.parse('2026-12-30T12:00:00.000Z');
   assert.equal(spendCardWhen(new Date(now - 20 * 1000).toISOString(), now), 'Just now');
   assert.equal(spendCardWhen(new Date(now - 18 * 60 * 1000).toISOString(), now), '18m ago');
   assert.equal(spendCardWhen(new Date(now - 3 * 60 * 60 * 1000).toISOString(), now), '3h ago');
   assert.equal(spendCardWhen(new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(), now), '2d ago');
   assert.equal(spendCardWhen('', now), 'Unknown time');
+});
+
+test('spend card labels name amount, status, time, rail, and Sample', async () => {
+  const rendered = await withChromePage(await mountedFeedPage(), { width: 390, height: 844 }, async (send) => {
+    await waitForValue(send, `Boolean(document.querySelector('.book-spend-card-sample'))`);
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => { const card = document.querySelector('.book-spend-card-sample').closest('.book-spend-card'); return { label: card.querySelector('.book-spend-card-toggle').getAttribute('aria-label') || '', amount: card.querySelector('.book-spend-card-amount').textContent.trim(), status: card.querySelector('.badge').textContent.trim(), when: card.querySelector('.book-spend-card-when').textContent.trim(), rail: card.querySelector('.book-rail-chip').textContent.trim() }; })()`,
+      returnByValue: true,
+    });
+    return evaluated.result.result.value;
+  });
+  for (const part of [rendered.amount, rendered.status, rendered.when, rendered.rail, 'Sample']) assert.equal(rendered.label.includes(part), true);
 });
 
 test('desktop spend table markup stays the snapshot', () => {

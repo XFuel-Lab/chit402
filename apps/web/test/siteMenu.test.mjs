@@ -123,8 +123,8 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   assert.equal(css.includes('background: rgba(0, 212, 255, 0.12);'), true);
   assert.equal(css.includes('.site-nav.is-open a:focus,'), false);
   assert.equal(css.includes('.site-nav.is-open a:focus-visible'), true);
-  assert.equal(css.includes('max-height: calc(100dvh - 64px);'), true);
-  assert.equal(css.includes('overflow-y: auto;'), true);
+  assert.ok(/max-height:\s*calc\(100dvh - 64px\);/.test(css));
+  assert.ok(/overflow-y:\s*auto;/.test(css));
 });
 
 test('a short phone viewport can scroll the open menu to the last link', async () => {
@@ -157,6 +157,7 @@ test('a short phone viewport can scroll the open menu to the last link', async (
         const after = last.getBoundingClientRect();
         return {
           overflowY: getComputedStyle(nav).overflowY,
+          overscrollBehaviorY: getComputedStyle(nav).overscrollBehaviorY,
           scrollHeight: nav.scrollHeight,
           clientHeight: nav.clientHeight,
           lastBottomBefore: before.bottom,
@@ -169,6 +170,7 @@ test('a short phone viewport can scroll the open menu to the last link', async (
     return evaluated.result.result.value;
   });
   assert.equal(result.overflowY, 'auto');
+  assert.equal(result.overscrollBehaviorY, 'contain');
   assert.equal(result.scrollHeight > result.clientHeight, true);
   assert.equal(result.lastBottomBefore > result.innerHeight, true);
   assert.equal(result.lastBottomAfter <= result.innerHeight, true);
