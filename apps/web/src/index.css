@@ -736,6 +736,10 @@ select.input {
   .site-nav-layer .site-nav.is-open {
     z-index: 201;
     animation: site-nav-slide 0.18s ease;
+    max-height: calc(100dvh - 64px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
   }
   .book-budget-strip { grid-template-columns: 1fr; }
   .book-kpi-strip { grid-template-columns: repeat(2, 1fr); }

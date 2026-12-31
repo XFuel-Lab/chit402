@@ -85,11 +85,17 @@ export function spendCardPanelId(taskId) {
   return `book-spend-card-panel-${safe}`;
 }
 
-export function spendCardToggleLabel(row, expanded) {
+export function spendCardToggleLabel(row, expanded, detail = {}) {
   const agent = spendCardAgentName(row);
   const what = spendCardWhatBought(row);
   const action = expanded ? 'Collapse' : 'Expand';
-  return `${action} spend details for ${agent}: ${what}`;
+  const parts = [`${action} spend details for ${agent}: ${what}`];
+  if (detail.amount) parts.push(String(detail.amount));
+  if (detail.status) parts.push(String(detail.status));
+  if (detail.when) parts.push(String(detail.when));
+  if (detail.rail) parts.push(String(detail.rail));
+  if (detail.sample) parts.push('Sample');
+  return parts.join(', ');
 }
 
 export function spendCardWhen(iso, now = Date.now()) {

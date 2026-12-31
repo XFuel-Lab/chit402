@@ -286,7 +286,13 @@ export default function BookSpendFeed({
                 className="book-spend-card-toggle"
                 aria-expanded={expanded}
                 aria-controls={panelId}
-                aria-label={spendCardToggleLabel(row, expanded)}
+                aria-label={spendCardToggleLabel(row, expanded, {
+                  amount: amountText,
+                  status,
+                  when: spendCardWhen(row.collected_at),
+                  rail: sidecar ? '' : railLabel(row.payment?.rail),
+                  sample,
+                })}
                 onClick={() => setExpandedCardId((current) => nextSpendCardExpandedId(current, row.task_id))}
               >
                 <span className="book-spend-card-line1">

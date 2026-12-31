@@ -125,6 +125,26 @@ test('spend card labels truncate sources stay intact and refund amounts stay $0.
   assert.equal(spendCardPanelId('chit-sample-base-weekly-refund'), 'book-spend-card-panel-chit-sample-base-weekly-refund');
   assert.match(spendCardToggleLabel(refund, false), /^Expand spend details for Coordinator:/);
   assert.match(spendCardToggleLabel(refund, true), /^Collapse spend details for Coordinator:/);
+  assert.equal(
+    spendCardToggleLabel(refund, false, {
+      amount: '$4.20',
+      status: 'Verified',
+      when: '4h ago',
+      rail: 'Base',
+      sample: true,
+    }),
+    'Expand spend details for Coordinator: ' + spendCardWhatBought(refund) + ', $4.20, Verified, 4h ago, Base, Sample',
+  );
+  assert.equal(
+    spendCardToggleLabel(refund, true, { amount: 'Hidden', status: 'Pending', when: '5h ago', rail: 'Base' }),
+    'Collapse spend details for Coordinator: ' + spendCardWhatBought(refund) + ', Hidden, Pending, 5h ago, Base',
+  );
+  const feed = read('src/components/BookSpendFeed.tsx');
+  assert.equal(feed.includes('amount: amountText'), true);
+  assert.equal(feed.includes('status,'), true);
+  assert.equal(feed.includes('when: spendCardWhen(row.collected_at)'), true);
+  assert.equal(feed.includes("rail: sidecar ? '' : railLabel(row.payment?.rail)"), true);
+  assert.equal(feed.includes('sample,'), true);
   const now = Date.parse('2026-12-30T12:00:00.000Z');
   assert.equal(spendCardWhen(new Date(now - 20 * 1000).toISOString(), now), 'Just now');
   assert.equal(spendCardWhen(new Date(now - 18 * 60 * 1000).toISOString(), now), '18m ago');
