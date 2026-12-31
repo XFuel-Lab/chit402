@@ -1,0 +1,134 @@
+<table className="book-table book-spend-feed">
+        <thead>
+          <tr>
+            <th>Agent</th>
+            <th>What it bought</th>
+            <th>Amount & rail</th>
+            <th>Status</th>
+            <th>When</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => {
+            const sidecar = isSidecarReportedRow(row);
+            const sidecarStatus = sidecar ? sidecarStatusPresentation(row) : null;
+            const status = sidecarStatus ? sidecarStatus.label : spendStatusLabel(row);
+            const verified = status === 'Verified';
+            const hideAmount = rowHidesAmount(row);
+            const hideReceipt = sidecar || rowHidesReceipt(row);
+            const refund = sidecar ? { kind: 'none' as const, label: '' } : linkedRefundInfo(row, rows);
+            return (
+              <tr
+                key={row.task_id}
+                className={sidecar ? 'book-spend-row book-spend-row-sidecar' : 'book-spend-row'}
+                onClick={() => onOpen(row)}
+              >
+                <td data-label="Agent">{row.agent_name || row.agent_id || 'Agent'}</td>
+                <td data-label="What it bought">
+                  {row.what_bought || 'Paid call'}
+                  <BookSellerLine
+                    row={row}
+                    caps={caps}
+                    showCap
+                    compact
+                    doubleCharge={Boolean(row.task_id) && flaggedIds.has(String(row.task_id))}
+                  />
+                  {refund.kind !== 'none' ? (
+                    <div className="book-refund-chip">
+                      <span>{refund.label}</span>
+                      {refund.kind === 'charge' && refund.refundId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.refundId as string);
+                          }}
+                        >
+                          Open refund
+                        </button>
+                      ) : null}
+                      {refund.kind === 'refund' && refund.originalId && onJumpToTask ? (
+                        <button
+                          type="button"
+                          className="book-ghost-action"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onJumpToTask(refund.originalId as string);
+                          }}
+                        >
+                          Open original charge
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </td>
+                <td data-label="Amount & rail">
+                  {sidecar
+                    ? sidecarCostLabel(row.cost_reported)
+                    : (hideAmount ? 'Hidden' : (row.payment?.amount ? formatSpendUsd(row.payment.amount) : 'Amount unavailable'))}
+                  {sidecar ? null : (
+                    <>
+                      {' '}
+                      <span className="book-rail-chip">{railLabel(row.payment?.rail)}</span>
+                    </>
+                  )}
+                </td>
+                <td data-label="Status">
+                  <span className={sidecarStatus ? sidecarStatus.className : `badge ${verified ? 'badge-green' : 'badge-orange'}`}>{status}</span>
+                </td>
+                <td data-label="When">{compactWhen(row.collected_at)}</td>
+                <td data-label="Actions">
+                  <div className="book-row-actions">
+                    {hideReceipt ? (
+                      <span className="book-muted">No receipt</span>
+                    ) : (!canVerify || canVerify(row.task_id)) ? (
+                      <a
+                        className="book-ghost-action"
+                        href={verifyHref(row.task_id)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        Verify
+                      </a>
+                    ) : (
+                      <span className="book-muted">Sample row</span>
+                    )}
+                    {!hideReceipt ? <CompactCopy url={shareHref(row.task_id)} /> : null}
+                    <button
+                      type="button"
+                      className="book-ghost-action"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onOpen(row);
+                      }}
+                    >
+                      Details
+                    </button>
+                    {bookReviewSurface({
+                      enabled: bookReviewControlsEnabled(),
+                      sampleOnly,
+                      live,
+                      hideReceipt,
+                    }).showDisputePack && agentId > 0 && session ? (
+                      <button
+                        type="button"
+                        className="book-ghost-action"
+                        disabled={Boolean(packBusyId)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleDownloadPack(row);
+                        }}
+                      >
+                        {packBusyId === row.task_id ? 'Preparing' : 'Download Dispute Pack'}
+                      </button>
+                    ) : null}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
