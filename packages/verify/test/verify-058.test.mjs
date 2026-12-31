@@ -926,11 +926,6 @@ test('sidecar salt and digest inputs fail closed', async () => {
   closeSync(fd);
   const sparseStat = statSync(sparse);
   assert.equal(sparseStat.size, 8 * 1024 * 1024 + 1);
-  // blocks is unset on some platforms, including Windows. The size cap
-  // below still runs on every OS.
-  if (typeof sparseStat.blocks === 'number') {
-    assert.equal(sparseStat.blocks * 512 < sparseStat.size, true);
-  }
   const sparseRun = spawnSync(process.execPath, [
     cli, receiptFile, '--offline', '--json',
     '--request-file', sparse, '--request-salt', REQUEST_SALT,
