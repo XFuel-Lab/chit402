@@ -123,6 +123,58 @@ test('card time and seller label contrast tokens stay at least 4.5:1', () => {
   assert.equal(css.includes('background: rgba(0, 212, 255, 0.12);'), true);
   assert.equal(css.includes('.site-nav.is-open a:focus,'), false);
   assert.equal(css.includes('.site-nav.is-open a:focus-visible'), true);
+  assert.ok(/max-height:\s*calc\(100dvh - 64px\);/.test(css));
+  assert.ok(/overflow-y:\s*auto;/.test(css));
+});
+
+test('a short phone viewport can scroll the open menu to the last link', async () => {
+  const css = read('src/index.css');
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    ${css}
+    .header-burger { display: flex; min-width: 44px; min-height: 44px; }
+  </style></head><body>
+    <div class="site-nav-layer">
+      <nav id="site-nav-menu" class="site-nav is-open" style="display:flex;position:fixed;top:64px;left:0;right:0;flex-direction:column;padding:1.5rem;gap:0.5rem;">
+        <a href="#home">Home</a>
+        <a href="#docs">Docs</a>
+        <a href="#doors">Doors</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#security">Security</a>
+        <a href="#audit">Audit</a>
+        <a href="#trust">Trust</a>
+      </nav>
+    </div>
+  </body></html>`;
+
+  const result = await withChromePage(html, { width: 390, height: 375 }, async (send) => {
+    const evaluated = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const nav = document.getElementById('site-nav-menu');
+        const links = [...nav.querySelectorAll('a')];
+        const last = links[links.length - 1];
+        const before = last.getBoundingClientRect();
+        nav.scrollTop = nav.scrollHeight;
+        const after = last.getBoundingClientRect();
+        return {
+          overflowY: getComputedStyle(nav).overflowY,
+          overscrollBehaviorY: getComputedStyle(nav).overscrollBehaviorY,
+          scrollHeight: nav.scrollHeight,
+          clientHeight: nav.clientHeight,
+          lastBottomBefore: before.bottom,
+          lastBottomAfter: after.bottom,
+          innerHeight: window.innerHeight,
+        };
+      })()`,
+      returnByValue: true,
+    });
+    return evaluated.result.result.value;
+  });
+  assert.equal(result.overflowY, 'auto');
+  assert.equal(result.overscrollBehaviorY, 'contain');
+  assert.equal(result.scrollHeight > result.clientHeight, true);
+  assert.equal(result.lastBottomBefore > result.innerHeight, true);
+  assert.equal(result.lastBottomAfter <= result.innerHeight, true);
+  assert.equal(result.lastBottomAfter > 64, true);
 });
 
 async function firstLinkRing(send) {

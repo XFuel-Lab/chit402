@@ -24,5 +24,15 @@ export function spendCardIsSample(
   canVerify?: ((taskId: string) => boolean) | null,
 ): boolean;
 export function spendCardPanelId(taskId: unknown): string;
-export function spendCardToggleLabel(row: unknown, expanded: boolean): string;
+export function spendCardToggleLabel(
+  row: unknown,
+  expanded: boolean,
+  detail?: {
+    amount?: string;
+    status?: string;
+    when?: string;
+    rail?: string;
+    sample?: boolean;
+  },
+): string;
 export function spendCardWhen(iso: unknown, now?: number): string;
