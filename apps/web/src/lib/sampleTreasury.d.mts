@@ -2,6 +2,9 @@ export const SAMPLE_TREASURY_BANNER: string;
 export const SAMPLE_TREASURY_NOTE: string;
 export const SAMPLE_PACK_NOTE: string;
 export const LIVE_RECEIPT_TASK_ID: string;
+export const LIVE_RECEIPT_LEAF_HASH: string;
+export const SHIPPED_SAMPLE_ROWS: Array<{ id: string; packId: string; taskId: string; seller: string; amountAtomic: string }>;
+export const SHIPPED_SAMPLE_LIVE_ROW: { id: string; packId: string; taskId: string; seller: string; amountAtomic: string; leaf: string };
 export const SAMPLE_ROOT_CAP_ATOMIC: string;
 
 export interface SampleAgent {
