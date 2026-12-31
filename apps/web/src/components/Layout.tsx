@@ -1,7 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Outlet, NavLink, useLocation } from 'react-router-dom';
 import { HOME_TITLE } from '../content/homeContent.mjs';
 import { getHostConfig, isChitHost } from '../hostConfig';
+import {
+  SITE_NAV_ID,
+  nextSiteMenuOpen,
+  siteMenuAriaExpanded,
+  siteMenuKeyResult,
+  siteMenuOpenFocusIndex,
+  siteMenuShouldLockScroll,
+  siteMenuTrapTabIndex,
+} from '../lib/siteMenu.mjs';
 import SeoHead from './SeoHead';
 
 type NavItem = { to: string; label: string; external?: boolean };
@@ -26,6 +36,7 @@ const chitNavLinks: NavItem[] = [
 
 export default function Layout() {
   const [menuOpen, setMenuOpen] = useState(false);
+  const burgerRef = useRef<HTMLButtonElement | null>(null);
   const { pathname } = useLocation();
   const config = getHostConfig();
   const isChit = isChitHost();
@@ -34,10 +45,105 @@ export default function Layout() {
     ? [...chitNavLinks, { to: config.githubUrl, label: 'GitHub', external: true }]
     : xfuelNavLinks;
 
+  function closeMenu(action: string, restoreBurger = false) {
+    setMenuOpen((open) => nextSiteMenuOpen(open, action));
+    if (restoreBurger) burgerRef.current?.focus();
+  }
+
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 768px)');
+    const onChange = () => {
+      if (!media.matches) setMenuOpen((open) => nextSiteMenuOpen(open, 'resize'));
+    };
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!siteMenuShouldLockScroll(menuOpen)) return undefined;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const nav = document.getElementById(SITE_NAV_ID);
+    const links = nav ? [...nav.querySelectorAll<HTMLElement>('a')] : [];
+    const first = siteMenuOpenFocusIndex(links.length);
+    if (first >= 0) links[first]?.focus();
+
+    const onKey = (event: KeyboardEvent) => {
+      const result = siteMenuKeyResult(true, event.key);
+      if (result.restoreFocus) {
+        event.preventDefault();
+        setMenuOpen(result.open);
+        burgerRef.current?.focus();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const trap = [
+        burgerRef.current,
+        ...(document.getElementById(SITE_NAV_ID)?.querySelectorAll<HTMLElement>('a') || []),
+      ].filter((node): node is HTMLElement => Boolean(node));
+      if (!trap.length) return;
+      const index = trap.indexOf(document.activeElement as HTMLElement);
+      const next = siteMenuTrapTabIndex(index < 0 ? 0 : index, trap.length, event.shiftKey);
+      if (next < 0) return;
+      event.preventDefault();
+      trap[next]?.focus();
+    };
+
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [menuOpen]);
+
+  const nav = (
+    <nav
+      id={SITE_NAV_ID}
+      className={menuOpen ? 'site-nav is-open' : 'site-nav'}
+      style={{ ...styles.nav, ...(menuOpen ? styles.navOpen : {}) }}
+    >
+      {navLinks.map(({ to, label, external }) => (
+        external ? (
+          <a
+            key={label}
+            href={to}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => closeMenu('link')}
+            style={{ ...styles.navLink, color: '#8a8a9a' }}
+          >
+            {label}
+          </a>
+        ) : (
+          <NavLink
+            key={to}
+            to={to}
+            end={to === '/'}
+            onClick={() => closeMenu('link')}
+            style={({ isActive }) => ({
+              ...styles.navLink,
+              color: isActive ? '#00d4ff' : '#8a8a9a',
+            })}
+          >
+            {label}
+          </NavLink>
+        )
+      ))}
+    </nav>
+  );
+
   return (
     <>
       <SeoHead title={homeSeoTitle} />
-      <header style={styles.header}>
+      <header style={{ ...styles.header, zIndex: menuOpen ? 220 : 100 }}>
         <div className="container" style={styles.headerInner}>
           <NavLink to="/" style={styles.logo}>
             <img
@@ -50,41 +156,16 @@ export default function Layout() {
             <span>{config.name}</span>
           </NavLink>
 
-          <nav style={{ ...styles.nav, ...(menuOpen ? styles.navOpen : {}) }}>
-            {navLinks.map(({ to, label, external }) => (
-              external ? (
-                <a
-                  key={label}
-                  href={to}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={() => setMenuOpen(false)}
-                  style={{ ...styles.navLink, color: '#8a8a9a' }}
-                >
-                  {label}
-                </a>
-              ) : (
-                <NavLink
-                  key={to}
-                  to={to}
-                  end={to === '/'}
-                  onClick={() => setMenuOpen(false)}
-                  style={({ isActive }) => ({
-                    ...styles.navLink,
-                    color: isActive ? '#00d4ff' : '#8a8a9a',
-                  })}
-                >
-                  {label}
-                </NavLink>
-              )
-            ))}
-          </nav>
+          {menuOpen ? null : nav}
 
           <button
+            ref={burgerRef}
             className="header-burger"
             style={styles.hamburger}
-            onClick={() => setMenuOpen(!menuOpen)}
+            onClick={() => setMenuOpen((open) => nextSiteMenuOpen(open, 'toggle'))}
             aria-label="Toggle menu"
+            aria-expanded={siteMenuAriaExpanded(menuOpen)}
+            aria-controls={SITE_NAV_ID}
           >
             <span style={{ ...styles.hamburgerLine, ...(menuOpen ? { transform: 'rotate(45deg) translate(4px, 4px)' } : {}) }} />
             <span style={{ ...styles.hamburgerLine, ...(menuOpen ? { opacity: 0 } : {}) }} />
@@ -92,6 +173,21 @@ export default function Layout() {
           </button>
         </div>
       </header>
+
+      {menuOpen && typeof document !== 'undefined'
+        ? createPortal(
+          <div className="site-nav-layer">
+            <button
+              type="button"
+              className="site-nav-backdrop"
+              aria-label="Close menu"
+              onClick={() => closeMenu('backdrop', true)}
+            />
+            {nav}
+          </div>,
+          document.body,
+        )
+        : null}
 
       {!isChit && (
         <div
@@ -178,12 +274,12 @@ const styles: Record<string, React.CSSProperties> = {
   },
   navOpen: {
     display: 'flex',
-    position: 'fixed' as const, top: '64px', left: 0, right: 0, bottom: 0,
+    position: 'fixed' as const, top: '64px', left: 0, right: 0,
     flexDirection: 'column' as const,
-    background: 'rgba(10, 10, 15, 0.98)',
+    background: 'transparent',
     padding: '1.5rem',
     gap: '0.5rem',
-    zIndex: 99,
+    zIndex: 201,
   },
   navLink: {
     padding: '0.5rem 0.75rem',
