@@ -57,7 +57,7 @@ Create that file only on a host that has never settled. Do not write a new one o
 
 ```
 X402_SOLANA_ENABLED=true
-X402_SOLANA_PAY_TO=<Solana_USDC_ATA>
+X402_SOLANA_PAY_TO=<Solana_recipient_wallet_address>
 X402_SOLANA_FACILITATOR_URL=https://facilitator.payai.network
 X402_SOLANA_NETWORK=solana
 ```
@@ -67,7 +67,7 @@ Solana payments are verified and settled via PayAI. Base remains the default net
 
 - Network identifiers: `solana` (short) or `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` (CAIP-2)
 - Asset: Solana USDC mint `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`
-- `X402_SOLANA_PAY_TO` must be an Associated Token Account (ATA) for USDC
+- X402_SOLANA_PAY_TO must be the recipient wallet address that owns the USDC associated token account (ATA), not the ATA itself. The gateway advertises this wallet address as payTo, and the x402 client derives the wallet's USDC ATA as the transfer destination. Setting it to the ATA derives another token account, and payments sent there may be unrecoverable.
 
 ## Flow
 

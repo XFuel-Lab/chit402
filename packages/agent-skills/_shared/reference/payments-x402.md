@@ -173,7 +173,7 @@ and `docs/X402_ADAPTER.md`.
 | `ZAN_X402_GATEWAY_URL` / `ZAN_X402_API_KEY` | Optional ZAN facilitator (only when `X402_FACILITATOR_PROVIDER=zan`). |
 | `X402_PAY_TO` / `X402_ASSET` | Base treasury + asset defaults. |
 | `X402_SOLANA_ENABLED` | Enable Solana as a second payment network (PayAI facilitator). |
-| `X402_SOLANA_PAY_TO` | Solana USDC treasury ATA address. Required when Solana is enabled. |
+| `X402_SOLANA_PAY_TO` | Recipient wallet address that owns the USDC ATA, not the ATA itself. Required when Solana is enabled. |
 | `X402_SOLANA_FACILITATOR_URL` | PayAI facilitator URL. Default: `https://facilitator.payai.network`. |
 | `X402_SOLANA_NETWORK` | Solana network. Default: `solana` (mainnet). |
 
