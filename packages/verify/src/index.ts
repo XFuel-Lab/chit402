@@ -132,6 +132,13 @@ import {
   type VerifyVerdict,
 } from './verdict.js';
 import {
+  applySidecarVerdict,
+  checkSidecarDigests,
+  signedClaimsAreSidecar,
+  type SidecarDigestInput,
+  type SidecarDigestReport,
+} from './sidecar-receipt.js';
+import {
   blockingDuplicateKeys,
   coverOuterOnlyField,
   jwsPayloadText,
@@ -424,6 +431,8 @@ export interface ReceiptVerification {
    * Omitted when nothing qualifies. Not a signature check. Does not change exit.
    */
   not_covered_by_signature?: NotCoveredBySignature[];
+  /** Present when a local sidecar digest check ran. */
+  sidecar_digests?: SidecarDigestReport;
   /** Overall covers signed claims and the checks named in `errors`. */
   verified_scope: 'signed_claims';
   /**
@@ -1294,11 +1303,50 @@ function claimShown(path: string, value: unknown): string | null {
   return formatClaim(value);
 }
 
+/** Sidecar receipts publish these signed top-level keys. Omitting one is a mismatch. */
+const SIDECAR_TOP_LEVEL = new Set(['usage', 'reported', 'evidence', 'source', 'verification']);
+
+/**
+ * Whether a missing outer `output.hash` is allowed is decided only from the
+ * signed claims. The outer copy is not consulted.
+ *
+ * Exempt when the signed claims carry no `output.hash`, when the signed
+ * version is missing or at most 5, and when the signed version is 10.
+ * A present `payload_version` that is not an integer is not a missing
+ * version, so a string such as "8" does not take the exemption.
+ * Version 10 issuance copies publish `output.kind` and leave the signed hash
+ * off the outer document. Versions 6 through 9 must carry the signed hash.
+ * Stripping `output.hash` from one of those receipts is a mismatch, including
+ * when `payment` and `route` are stripped with it.
+ */
+function legacyOutputOmitsHash(
+  path: string,
+  signedValue: unknown,
+  signedVersion: number | null,
+  versionMissing: boolean,
+): boolean {
+  if (path !== 'output.hash') return false;
+  if (typeof signedValue !== 'string' || signedValue.length === 0) return true;
+  if (signedVersion === null) return versionMissing;
+  if (signedVersion <= 5) return true;
+  return signedVersion === 10;
+}
+
+function signedPayloadVersion(claims: Record<string, unknown>): number | null {
+  if (claims.v === 11 && !Object.prototype.hasOwnProperty.call(claims, 'payload_version')) return 11;
+  const version = claims.payload_version;
+  return typeof version === 'number' && Number.isInteger(version) ? version : null;
+}
+
 function compareSignedNode(
   signed: unknown,
   outer: unknown,
   prefix: string,
   mismatches: ClaimMismatch[],
+  receipt: Record<string, unknown>,
+  sidecar: boolean,
+  signedVersion: number | null,
+  versionMissing: boolean,
 ): void {
   if (!isPlain(signed)) return;
   if (!isPlain(outer)) {
@@ -1312,11 +1360,24 @@ function compareSignedNode(
   for (const key of Object.keys(signed)) {
     const path = prefix ? `${prefix}.${key}` : key;
     if (schemaIsNotACopy(path)) continue;
-    if (!Object.prototype.hasOwnProperty.call(outer, key)) continue;
     const sv = signed[key];
+    if (!Object.prototype.hasOwnProperty.call(outer, key)) {
+      // Other top-level omissions stay as they were: a missing outer key is not a copy.
+      // A sidecar receipt publishes usage, reported, evidence, source and verification.
+      // Once the outer receipt carries a signed object, every signed key on
+      // that copy must be present. Sidecar copies keep null token counts, so a
+      // deleted null is a mismatch there. Other receipts historically omitted
+      // signed nulls on the public copy.
+      if (sidecar && prefix === '' && SIDECAR_TOP_LEVEL.has(key)) {
+        mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
+      } else if (prefix !== '' && (sidecar || sv !== null) && !legacyOutputOmitsHash(path, sv, signedVersion, versionMissing)) {
+        mismatches.push({ field: path, outer: null, signed: claimShown(path, sv) });
+      }
+      continue;
+    }
     const ov = outer[key];
     if (isPlain(sv) && isPlain(ov)) {
-      compareSignedNode(sv, ov, path, mismatches);
+      compareSignedNode(sv, ov, path, mismatches, receipt, sidecar, signedVersion, versionMissing);
       continue;
     }
     if (!sameLeaf(sv, ov)) {
@@ -1325,11 +1386,6 @@ function compareSignedNode(
   }
 }
 
-/**
- * Walk every signed claim. When the outer receipt has the same path, the
- * values must match, including null against a filled-in outer copy. A path
- * the outer receipt omits is not a copy, so it is not a mismatch.
- */
 /** Signed receipt id. `task_id` wins. v11 signs `receipt_id` and has no task id. */
 export function signedReceiptId(payload: Record<string, unknown> | null | undefined): string | null {
   if (!payload) return null;
@@ -1364,7 +1420,7 @@ export function outerClaimReport(
 ): OuterClaimReport {
   if (!claims) return { mismatches: [], notCovered: [] };
   const mismatches: ClaimMismatch[] = [];
-  compareSignedNode(claims, receipt, '', mismatches);
+  compareSignedNode(claims, receipt, '', mismatches, receipt as unknown as Record<string, unknown>, signedClaimsAreSidecar(claims), signedPayloadVersion(claims), !Object.prototype.hasOwnProperty.call(claims, 'payload_version'));
   // `receipt_id` is not a v10 signed key. When the outer document names one,
   // it has to be the signed task id. A missing outer key is not a copy.
   if (!Object.prototype.hasOwnProperty.call(claims, 'receipt_id')
@@ -1791,6 +1847,11 @@ export interface VerifyReceiptOptions {
     routing?: string | null;
     refusal?: string | null;
   } | null;
+  /**
+   * Optional local sidecar digest inputs. Bytes are hashed as given.
+   * Nothing is fetched.
+   */
+  sidecarDigests?: SidecarDigestInput | null;
 }
 
 function normalizeBoundRoot(root: unknown): string | null {
@@ -2170,13 +2231,18 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
   // version the verifier does not support keeps exit 1 here and names
   // unsupported_version, so the verdict carries the upgrade next step.
   const unsupported = (result.errors || []).includes('unsupported_version');
+  const digestMismatch = (result.errors || []).includes('sidecar_digest_mismatch');
   const bindingInvalid = result.payer_binding?.checked === true && result.payer_binding.valid === false;
+  // A digest mismatch names the verdict only when it is the failure. Any
+  // other library error, including one that is not a named check, stays
+  // the reported reason.
+  const earlierFailure = (result.errors || []).some((e) => e !== 'sidecar_digest_mismatch');
   const failureReason = failed
-    ? (unsupported ? 'unsupported_version' : (bindingInvalid ? 'payer_binding_invalid' : 'invalid'))
+    ? (unsupported ? 'unsupported_version' : digestMismatch && !earlierFailure ? 'sidecar_digest_mismatch' : (bindingInvalid ? 'payer_binding_invalid' : 'invalid'))
     : null;
   // A trusted detached legacy signature is still a signature check. A
   // document with neither is the CLI's unsigned path.
-  const full = hasCompactJws(receipt) || trusted
+  const mapped = hasCompactJws(receipt) || trusted
     ? verdictFromVerification(result, {
       version: verifierPackageVersion(),
       receiptId: result.receipt_id,
@@ -2184,6 +2250,15 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
       failureReason,
     })
     : unsignedDocumentVerdict({ version: verifierPackageVersion(), failureReason });
+  const signed = result.issuer_signature.valid === true
+    ? (result.issuer_signature.payload as Record<string, unknown> | undefined) ?? null
+    : null;
+  const full = applySidecarVerdict(
+    mapped,
+    signed,
+    result.sidecar_digests ?? null,
+    (result.errors || []).includes('sidecar_digest_mismatch'),
+  );
   stampSessionCoverage(full, result.not_covered_by_signature);
   // `overall` is read from the shared verdict. Only exit 0 is verified.
   // Exit 1 is failed. Exit 2 is partial: some check did not run.
@@ -2200,6 +2275,7 @@ function withLibraryVerdict(receipt: XFuelReceipt, result: ReceiptVerification):
     reason: full.reason,
     checks: full.checks,
     ...(full.not_covered_by_signature ? { not_covered_by_signature: full.not_covered_by_signature } : {}),
+    ...(full.sidecar_digests ? { sidecar_digests: full.sidecar_digests } : {}),
   };
   return result;
 }
@@ -2268,6 +2344,13 @@ async function verifyReceiptChecks(
       const issued = (v11.issuer_signature.payload as Record<string, unknown> | undefined)?.issued_at;
       const window = checkSignedTime('v11', issued, versionWindows);
       if (!window.ok) applyVersionWindowFailure(v11, window.reason);
+    }
+    const v11Claims = v11.issuer_signature?.valid === true
+      ? (v11.issuer_signature.payload || {}) as Record<string, unknown>
+      : null;
+    if (signedClaimsAreSidecar(v11Claims)) {
+      v11.errors = [...(v11.errors || []), 'sidecar_v11_unsupported'];
+      v11.overall = 'failed';
     }
     return Object.assign(v11, { receipt_version: 11, version_source: 'signed' as const });
   }
@@ -2675,16 +2758,32 @@ async function verifyReceiptChecks(
   );
   const signatureUnchecked = hasIssuerSig && !issuer_signature.checked;
 
+  // Digest inputs are compared only with claims from a verified signature.
+  // An unchecked or invalid JWS stays unchecked.
+  const sidecarClaims = (verifiedClaims ?? null) as Record<string, unknown> | null;
+  const sidecarDigest = issuer_signature.valid === true && signedClaimsAreSidecar(sidecarClaims)
+    ? checkSidecarDigests(sidecarClaims, options.sidecarDigests)
+    : { report: { request: null, response: null }, mismatch: false, incomplete: false };
+  const sidecarDigestReport = sidecarDigest.report.request || sidecarDigest.report.response
+    ? sidecarDigest.report
+    : null;
+  if (sidecarDigest.mismatch) {
+    errors.push('sidecar_digest_mismatch');
+  }
+
   let overall: 'verified' | 'partial' | 'failed' | 'verified_carried_forward';
   const preimageFailed = !preimages.ok;
   const historyFailed = issuer_history.checked && !issuer_history.ok && !issuer_history.unreachable;
-  if (signatureFailed || mismatchFailed || bindingFailed || payerFailed || transferIxFailed || nullifierFailed || claimRefused || headMissing || headMismatch || sizeMismatch || headTrustFailed || inclusionFailed || preimageFailed || historyFailed || canonicalPreimageFailed) {
+  if (signatureFailed || mismatchFailed || bindingFailed || payerFailed || transferIxFailed || nullifierFailed || claimRefused || headMissing || headMismatch || sizeMismatch || headTrustFailed || inclusionFailed || preimageFailed || historyFailed || canonicalPreimageFailed || sidecarDigest.mismatch) {
     overall = 'failed';
   } else if (signatureUnchecked) {
     overall = 'partial';
   } else if (!trustedSignature) {
     // No trusted issuer signature is never verified, whatever the unsigned
     // fields say. The CLI gives the same document exit 2.
+    overall = 'partial';
+  } else if (signedClaimsAreSidecar(sidecarClaims)) {
+    // A sidecar report is not a payment. It is never overall verified.
     overall = 'partial';
   } else if (
     (binding.matches || !binding.expected)
@@ -2804,6 +2903,7 @@ async function verifyReceiptChecks(
     ...versionStamp,
     overall,
     errors,
+    ...(sidecarDigestReport ? { sidecar_digests: sidecarDigestReport } : {}),
   };
 }
 

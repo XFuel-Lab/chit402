@@ -3,6 +3,18 @@
 All notable changes to the Chit402 offline verifier are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.8 - 2026-12-30
+
+### Fixed: a deleted nested signed key is a claim mismatch
+- When the outer receipt carries a copy of a signed object, every signed key on that copy must be present. Deleting a nested key, including a sidecar usage token, is exit 1 `claim_mismatch`. A sidecar receipt must also carry the signed top-level keys `usage`, `reported`, `evidence`, `source` and `verification`. Other top-level omissions stay not a copy. Published receipts that omit a signed null keep their previous result. A missing outer `output.hash` is allowed only from the signed claims: when those claims carry no hash, when the signed version is missing or at most 5, and when the signed version is 10. Version 10 issuance copies publish `output.kind` and leave the signed hash off the outer document. Versions 6 through 9 must carry the signed hash. Stripping `output.hash` from one of those receipts is exit 1, including when `payment` and `route` are stripped with it.
+
+### Added: sidecar-reported receipts
+- A receipt whose signed claims are a sidecar report is `could_not_check`, exit 2, reason `sidecar_reported`. The verdict says it is a sidecar-reported call, not a payment: the issuer signed it, usage and model are as the upstream provider reported, and nothing was collected. It is never `VERIFIED` or `VERIFIED_PUBLIC`. Signed `source` `sidecar` alone enters this lane, matching the gateway. `verdictFromVerification` applies the same lane. Tamper stays exit 1. `--offline` checks a sidecar receipt locally.
+- `--request-file` with `--request-salt`, and `--response-file` with `--response-salt`, recompute the local SHA-256 digest: domain string, one `0x00` byte, the 32-byte salt, then the file bytes. The salt is 64 hex characters. Each file must be a regular file, not a symlink, and at most 8 MiB. A symlink, a directory, or a larger file is exit 1 and names that refusal. A match is reported. A mismatch is exit 1. Nothing is fetched. The digest check runs only after the issuer signature verifies. An earlier exit 1 stays that failure, including an untrusted key, a claim mismatch, or another library failure that is not a named check.
+
+### Compatibility
+- Existing `0.5.7` receipts stay backward-compatible. `@xfuel/verify` 0.5.8 depends on exactly `chit402-verify` 0.5.8. Not published.
+
 ## 0.5.7 - 2026-12-29
 
 ### Added: acceptance evidence packet verifier

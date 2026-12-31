@@ -24,6 +24,7 @@ import {
   type XFuelReceipt,
   type RefusalDocument,
 } from './index.js';
+import { applySidecarVerdict, signedClaimsAreSidecar } from './sidecar-receipt.js';
 import {
   verifyAnchoredRoot,
   verifyMerkleInclusion,
@@ -1286,6 +1287,11 @@ export interface CheckReceiptOptions {
   env?: NodeJS.ProcessEnv;
   /** Do not open a socket. A check that needs the network is not checked. */
   offline?: boolean;
+  /** Local sidecar request bytes. Hashed with `--request-salt`. Nothing is fetched. */
+  sidecarRequestBytes?: Buffer | null;
+  sidecarRequestSalt?: string | null;
+  sidecarResponseBytes?: Buffer | null;
+  sidecarResponseSalt?: string | null;
 }
 
 export interface CheckReceiptOutcome {
@@ -1705,6 +1711,12 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     rpcUrl: options.rpcUrl || process.env.BASE_RPC_URL || BASE_RPC_URL,
     solanaRpcUrl: options.solanaRpcUrl || process.env.SOLANA_RPC_URL || SOLANA_RPC_URL,
     rawText,
+    sidecarDigests: {
+      requestBytes: options.sidecarRequestBytes ?? null,
+      requestSalt: options.sidecarRequestSalt ?? null,
+      responseBytes: options.sidecarResponseBytes ?? null,
+      responseSalt: options.sidecarResponseSalt ?? null,
+    },
     ...historyOptions(resolved),
   }));
 
@@ -1714,7 +1726,11 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
   let logReason: string | null = null;
   let log: VerifyVerdict['log'] = null;
   const signatureOk = result.issuer_signature.valid === true && !resolved.invalid && !unsupported;
-  const logHostOk = typeof receipt.verify_url === 'string' && historyHostAllowed(receipt.verify_url, { loopback: !publicInput });
+  const sidecarClaims = signatureOk && result.issuer_signature.payload
+    ? result.issuer_signature.payload as Record<string, unknown>
+    : null;
+  const sidecarReceipt = signedClaimsAreSidecar(sidecarClaims);
+  const logHostOk = !sidecarReceipt && typeof receipt.verify_url === 'string' && historyHostAllowed(receipt.verify_url, { loopback: !publicInput });
   let fixedHeadInvalid: string | null = null;
   if (signatureOk && result.issuer_history.ok && logHostOk) {
     // Same pins as the receipt signature. The CLI never sets trustedKids, so
@@ -1742,7 +1758,7 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
   const signedId = result.issuer_signature.valid === true
     ? signedReceiptId(result.issuer_signature.payload)
     : null;
-  const verdict = verdictFromVerification(result, {
+  let verdict = verdictFromVerification(result, {
     version: packageVersion(),
     receiptId: signedId,
     history: {
@@ -1778,6 +1794,12 @@ async function checkReceiptInputNow(raw: string, options: CheckReceiptOptions = 
     verdict.prints = [...(verdict.prints ?? []), 'transfer_ix_signed_not_chain_checked'];
   }
   stampSessionCoverage(verdict, result.not_covered_by_signature);
+  verdict = applySidecarVerdict(
+    verdict,
+    sidecarClaims,
+    result.sidecar_digests ?? null,
+    (result.errors || []).includes('sidecar_digest_mismatch'),
+  );
   let verified = result.issuer_signature.valid === true;
   let signedPayload = verified && result.issuer_signature.payload
     ? result.issuer_signature.payload

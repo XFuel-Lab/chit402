@@ -11,7 +11,7 @@
  *   2 = COULD_NOT_CHECK
  */
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { checkReceiptInput, classifyReceiptInput, packageVersion, readCliStdin } from './check-input.js';
 import { evaluateIdentity, identityTrustHistory } from './identity-rows.js';
 import { evaluateLineage } from './lineage-rows.js';
@@ -68,6 +68,10 @@ Flags:
   --released <file>         Released v13 receipt beside a pending statement
   --served-response <file>  Saved response JSON for a served record
   --served-salt <hex>       64 hex characters from the served salt header
+  --request-file <file>     Local request bytes for a sidecar digest check. Needs --request-salt.
+  --request-salt <hex>      32-byte salt as 64 hex characters, used with --request-file.
+  --response-file <file>    Local response bytes for a sidecar digest check. Needs --response-salt.
+  --response-salt <hex>     32-byte salt as 64 hex characters, used with --response-file.
   --identity-rows <file>    Identity rows (JSON array or x402.identity_bundle.v1). Checked only when this flag or a bundle is passed.
   --identity-policy <file>  chit402.identity_policy.v1. Without it, rows are informational. With it, the policy is enforced.
   --lineage <file>          x402.lineage_bundle.v1. Checked only when this flag is passed. A receipt file, when given, must appear in the bundle.
@@ -127,6 +131,20 @@ function removedFlagMessage(argv: string[]): string | null {
       const value = argv[i + 1];
       if (!value || value.startsWith('-') || !/^[0-9a-f]{64}$/.test(value)) {
         return '--served-salt needs 64 hex characters';
+      }
+      i += 1;
+      continue;
+    }
+    if (arg === '--request-file' || arg === '--response-file') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) return `${arg} needs a file`;
+      i += 1;
+      continue;
+    }
+    if (arg === '--request-salt' || arg === '--response-salt') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-') || !/^[0-9a-fA-F]{64}$/.test(value)) {
+        return `${arg} needs 64 hex characters`;
       }
       i += 1;
       continue;
@@ -201,6 +219,10 @@ function parseLocked(argv: string[]): {
   releasedFile: string | null;
   servedResponseFile: string | null;
   servedSalt: string | null;
+  requestFile: string | null;
+  requestSalt: string | null;
+  responseFile: string | null;
+  responseSalt: string | null;
   identityRowsFile: string | null;
   identityPolicyFile: string | null;
   lineageFile: string | null;
@@ -221,6 +243,10 @@ function parseLocked(argv: string[]): {
     releasedFile: null as string | null,
     servedResponseFile: null as string | null,
     servedSalt: null as string | null,
+    requestFile: null as string | null,
+    requestSalt: null as string | null,
+    responseFile: null as string | null,
+    responseSalt: null as string | null,
     identityRowsFile: null as string | null,
     identityPolicyFile: null as string | null,
     lineageFile: null as string | null,
@@ -246,6 +272,14 @@ function parseLocked(argv: string[]): {
       parsed.servedResponseFile = argv[++i];
     } else if (arg === '--served-salt' && argv[i + 1]) {
       parsed.servedSalt = argv[++i];
+    } else if (arg === '--request-file' && argv[i + 1]) {
+      parsed.requestFile = argv[++i];
+    } else if (arg === '--request-salt' && argv[i + 1]) {
+      parsed.requestSalt = argv[++i];
+    } else if (arg === '--response-file' && argv[i + 1]) {
+      parsed.responseFile = argv[++i];
+    } else if (arg === '--response-salt' && argv[i + 1]) {
+      parsed.responseSalt = argv[++i];
     } else if (arg === '--identity-rows' && argv[i + 1]) {
       parsed.identityRowsFile = argv[++i];
     } else if (arg === '--identity-policy' && argv[i + 1]) {
@@ -384,6 +418,10 @@ export async function runCli(): Promise<number> {
 
   const args = parseLocked(argv);
   if (args.offline) setOffline(true);
+  if ((args.requestFile && !args.requestSalt) || (!args.requestFile && args.requestSalt)
+    || (args.responseFile && !args.responseSalt) || (!args.responseFile && args.responseSalt)) {
+    return lockedError(args.json, 1, 'A sidecar digest check needs both the file and the salt.', 'sidecar_digest_mismatch');
+  }
   if (args.version) {
     console.log(`chit402-verify ${packageVersion()}`);
     console.log(formatSupportedReceiptVersions());
@@ -656,12 +694,32 @@ export async function runCli(): Promise<number> {
   const env = loopback
     ? { ...process.env, BASE_RPC_URL: loopback[0] }
     : process.env;
+  let sidecarRequestBytes: Buffer | null = null;
+  let sidecarResponseBytes: Buffer | null = null;
+  if (args.requestFile) {
+    try {
+      sidecarRequestBytes = readSidecarDigestFile(args.requestFile);
+    } catch (err) {
+      return lockedError(args.json, 1, sidecarDigestFileError(err, 'The request file could not be read.'), 'sidecar_digest_mismatch');
+    }
+  }
+  if (args.responseFile) {
+    try {
+      sidecarResponseBytes = readSidecarDigestFile(args.responseFile);
+    } catch (err) {
+      return lockedError(args.json, 1, sidecarDigestFileError(err, 'The response file could not be read.'), 'sidecar_digest_mismatch');
+    }
+  }
   const outcome = await checkReceiptInput(local.receiptArg, {
     issuerHistoryBytes,
     releasedPath: args.releasedFile,
     servedResponseText,
     servedResponseDefect,
     servedSalt: args.servedSalt,
+    sidecarRequestBytes,
+    sidecarRequestSalt: args.requestSalt,
+    sidecarResponseBytes,
+    sidecarResponseSalt: args.responseSalt,
     rpcUrls: loopback ?? undefined,
     env,
   });
@@ -1004,6 +1062,29 @@ function printWithMpp(verdict: VerifyVerdict, json: boolean, receipt: unknown, r
   for (const line of mppEvidenceLines(report)) console.log(line);
   console.log('The MPP evidence is separate from the receipt. The receipt does not vouch for it.');
   return combined;
+}
+
+/** Local sidecar digest input. Symlinks, directories, and oversized files are refused. */
+const SIDECAR_DIGEST_FILE_MAX = 8 * 1024 * 1024;
+
+function sidecarDigestFileError(err: unknown, fallback: string): string {
+  const message = err instanceof Error ? err.message : '';
+  if (message === 'sidecar digest input must be a regular file' || message === 'sidecar digest input is too large') {
+    return message;
+  }
+  return fallback;
+}
+
+function readSidecarDigestFile(file: string): Buffer {
+  const stat = lstatSync(file);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error('sidecar digest input must be a regular file');
+  }
+  if (stat.size > SIDECAR_DIGEST_FILE_MAX) {
+    throw new Error('sidecar digest input is too large');
+  }
+  const bytes = readFileSync(file);
+  return bytes;
 }
 
 function readCapped(path: string, max: number, kind: 'identity' | 'lineage' | 'signed-head' | 'voucher' | 'acceptance' | 'packet' | 'mpp' = 'identity'): { ok: true; text: string } | { ok: false; reason: string; message: string } {
