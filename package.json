@@ -65,7 +65,7 @@
     "sdk:pack": "cd packages/sdk && npm run build && npm pack"
   },
   "dependencies": {
-    "@aws-sdk/client-secrets-manager": "^3.1086.0",
+    "@aws-sdk/client-secrets-manager": "^3.1199.0",
     "@cosmjs/cosmwasm-stargate": "^0.39.0",
     "@cosmjs/proto-signing": "^0.39.0",
     "@cosmjs/stargate": "^0.39.0",
@@ -116,7 +116,7 @@
     "cypress": "^15.20.0",
     "dotenv": "^17.2.3",
     "eslint": "^10.8.1",
-    "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.4.25",
     "globals": "^17.9.0",
     "hardhat": "^2.19.4",
