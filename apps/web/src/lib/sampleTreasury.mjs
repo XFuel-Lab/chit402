@@ -7,6 +7,8 @@ import { BOOK_EVIDENCE, formatUsd, resolveRowEvidence } from './agentBookCore.mj
 const LIVE_RECEIPT_TASK_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
 const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
 const LIVE_RECEIPT_PAYMENT_REF = 'base:0x731e…116f';
+/** inclusion.leaf_hash on the public receipt for LIVE_RECEIPT_TASK_ID. */
+export const LIVE_RECEIPT_LEAF_HASH = 'dbb7229f29b2fafc9bd4699dea8c8dcdac226e26ddad948d9312a0d12d99a006';
 
 export const SAMPLE_TREASURY_BANNER = 'Viewing sample treasury';
 export const SAMPLE_TREASURY_NOTE = 'Sample treasury. Not live money.';
@@ -14,6 +16,34 @@ export const SAMPLE_PACK_NOTE = 'Sample Accountant Pack. Not live money.';
 export { LIVE_RECEIPT_TASK_ID };
 
 export const SAMPLE_ROOT_CAP_ATOMIC = '250000000';
+
+/** Sample-only rows the /book pack generator ships. The checker matches these exactly. */
+export const SHIPPED_SAMPLE_ROWS = [
+  { id: 'sample-solana-standup-brief', packId: 'sample-solana-standup-brief', taskId: 'chit-sample-solana-standup-brief', seller: 'Research API', amountAtomic: '4200000' },
+  { id: 'sample-solana-rpc-quote', packId: 'sample-solana-rpc-quote', taskId: 'chit-sample-solana-rpc-quote', seller: 'Solana RPC', amountAtomic: '1800000' },
+  { id: 'sample-base-router-call', packId: 'sample-base-router-call', taskId: 'chit-sample-base-router-call', seller: 'Chit402', amountAtomic: '2000' },
+  { id: 'sample-base-weekly-refund', packId: '', taskId: 'chit-sample-base-weekly-refund', seller: 'Chit402', amountAtomic: '0' },
+  { id: 'sample-card-design-pack', packId: '', taskId: 'chit-sample-card-design-pack', seller: 'Design shop', amountAtomic: '12500000' },
+  { id: 'sample-card-stock-icons', packId: '', taskId: 'chit-sample-card-stock-icons', seller: 'Icon shop', amountAtomic: '6400000' },
+  { id: 'sample-base-eval-run', packId: '', taskId: 'chit-sample-base-eval-run', seller: 'Design shop', amountAtomic: '8600000' },
+  { id: 'sample-solana-archive', packId: 'sample-solana-archive', taskId: 'chit-sample-solana-archive', seller: 'Archive search', amountAtomic: '9500000' },
+  { id: 'sample-card-print-proof', packId: '', taskId: 'chit-sample-card-print-proof', seller: 'Print shop', amountAtomic: '7200000' },
+];
+
+export const SHIPPED_SAMPLE_LIVE_ROW = {
+  id: '3155b7d8',
+  packId: '3155b7d8',
+  taskId: LIVE_RECEIPT_TASK_ID,
+  seller: 'Chit402',
+  amountAtomic: LIVE_RECEIPT_AMOUNT_ATOMIC,
+  leaf: LIVE_RECEIPT_LEAF_HASH.slice(0, 16),
+};
+
+function shippedSample(id) {
+  const row = SHIPPED_SAMPLE_ROWS.find((item) => item.id === id);
+  if (!row) throw new Error(`missing shipped sample row ${id}`);
+  return row;
+}
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -62,7 +92,7 @@ function isoAgo(now, ms) {
 export function sampleTreasuryEntries(now = Date.now()) {
   return [
     {
-      task_id: LIVE_RECEIPT_TASK_ID,
+      task_id: SHIPPED_SAMPLE_LIVE_ROW.taskId,
       agent_id: 'agent-a',
       agent_name: 'Coordinator',
       parent_agent_id: null,
@@ -71,14 +101,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 2 * HOUR),
       route: { hub: 'chit402', model: 'receipt' },
-      payment: { rail: 'base', ref: LIVE_RECEIPT_PAYMENT_REF, amount: LIVE_RECEIPT_AMOUNT_ATOMIC },
-      payee: 'Chit402',
+      payment: { rail: 'base', ref: LIVE_RECEIPT_PAYMENT_REF, amount: SHIPPED_SAMPLE_LIVE_ROW.amountAtomic },
+      payee: SHIPPED_SAMPLE_LIVE_ROW.seller,
+      row_hash: LIVE_RECEIPT_LEAF_HASH,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: LIVE_RECEIPT_AMOUNT_ATOMIC, rail: 'base', verified: true },
       ],
     },
     {
-      task_id: 'chit-sample-solana-standup-brief',
+      task_id: shippedSample('sample-solana-standup-brief').taskId,
       agent_id: 'agent-b',
       agent_name: 'Research specialist',
       parent_agent_id: 'agent-a',
@@ -87,15 +118,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 3 * HOUR),
       route: { hub: 'akash-network', model: 'llama' },
-      payment: { rail: 'solana', ref: 'solana:sample-research-brief', amount: '4200000' },
-      payee: 'Research API',
+      payment: { rail: 'solana', ref: 'solana:sample-research-brief', amount: shippedSample('sample-solana-standup-brief').amountAtomic },
+      payee: shippedSample('sample-solana-standup-brief').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '4200000', rail: 'base', verified: true },
         { agent_id: 'agent-b', name: 'Research specialist', amount: '4200000', rail: 'solana', verified: true },
       ],
     },
     {
-      task_id: 'chit-sample-solana-rpc-quote',
+      task_id: shippedSample('sample-solana-rpc-quote').taskId,
       agent_id: 'agent-b',
       agent_name: 'Research specialist',
       parent_agent_id: 'agent-a',
@@ -104,15 +135,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 8 * HOUR),
       route: { hub: 'solana-rpc', model: 'quote' },
-      payment: { rail: 'solana', ref: 'solana:sample-rpc-quote', amount: '1800000' },
-      payee: 'Solana RPC',
+      payment: { rail: 'solana', ref: 'solana:sample-rpc-quote', amount: shippedSample('sample-solana-rpc-quote').amountAtomic },
+      payee: shippedSample('sample-solana-rpc-quote').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '1800000', rail: 'base', verified: true },
         { agent_id: 'agent-b', name: 'Research specialist', amount: '1800000', rail: 'solana', verified: true },
       ],
     },
     {
-      task_id: 'chit-sample-base-router-call',
+      task_id: shippedSample('sample-base-router-call').taskId,
       agent_id: 'agent-a',
       agent_name: 'Coordinator',
       parent_agent_id: null,
@@ -121,8 +152,8 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 20 * HOUR),
       route: { hub: 'chit402', model: 'theta/qwen3_8_flash' },
-      payment: { rail: 'base', ref: 'base:sample-weekly-plan', amount: '2000' },
-      payee: 'Chit402',
+      payment: { rail: 'base', ref: 'base:sample-weekly-plan', amount: shippedSample('sample-base-router-call').amountAtomic },
+      payee: shippedSample('sample-base-router-call').seller,
       refund_status: 'owed',
       linked_refund_id: 'chit-sample-base-weekly-refund',
       refund: { refund_status: 'owed', amount: '2000', payment_ref: 'base:sample-weekly-plan' },
@@ -131,7 +162,7 @@ export function sampleTreasuryEntries(now = Date.now()) {
       ],
     },
     {
-      task_id: 'chit-sample-base-weekly-refund',
+      task_id: shippedSample('sample-base-weekly-refund').taskId,
       agent_id: 'agent-a',
       agent_name: 'Coordinator',
       parent_agent_id: null,
@@ -142,15 +173,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: false,
       collected_at: isoAgo(now, 19 * HOUR),
       route: { hub: 'chit402', model: 'theta/qwen3_8_flash' },
-      payment: { rail: 'base', ref: 'base:sample-weekly-refund', amount: '0' },
-      payee: 'Chit402',
+      payment: { rail: 'base', ref: 'base:sample-weekly-refund', amount: shippedSample('sample-base-weekly-refund').amountAtomic },
+      payee: shippedSample('sample-base-weekly-refund').seller,
       refund_status: 'owed',
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '0', rail: 'base', verified: false },
       ],
     },
     {
-      task_id: 'chit-sample-card-design-pack',
+      task_id: shippedSample('sample-card-design-pack').taskId,
       agent_id: 'agent-c',
       agent_name: 'Design buyer',
       parent_agent_id: 'agent-a',
@@ -159,15 +190,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 2 * DAY),
       route: { hub: 'stripe', model: 'card-checkout' },
-      payment: { rail: 'stripe', ref: 'stripe:sample-design-pack', amount: '12500000' },
-      payee: 'Design shop',
+      payment: { rail: 'stripe', ref: 'stripe:sample-design-pack', amount: shippedSample('sample-card-design-pack').amountAtomic },
+      payee: shippedSample('sample-card-design-pack').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '12500000', rail: 'base', verified: true },
         { agent_id: 'agent-c', name: 'Design buyer', amount: '12500000', rail: 'stripe', verified: true },
       ],
     },
     {
-      task_id: 'chit-sample-card-stock-icons',
+      task_id: shippedSample('sample-card-stock-icons').taskId,
       agent_id: 'agent-c',
       agent_name: 'Design buyer',
       parent_agent_id: 'agent-a',
@@ -176,15 +207,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: false,
       collected_at: isoAgo(now, 3 * DAY),
       route: { hub: 'stripe', model: 'card-checkout' },
-      payment: { rail: 'stripe', ref: 'stripe:sample-icons', amount: '6400000' },
-      payee: 'Icon shop',
+      payment: { rail: 'stripe', ref: 'stripe:sample-icons', amount: shippedSample('sample-card-stock-icons').amountAtomic },
+      payee: shippedSample('sample-card-stock-icons').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '6400000', rail: 'base', verified: false },
         { agent_id: 'agent-c', name: 'Design buyer', amount: '6400000', rail: 'stripe', verified: false },
       ],
     },
     {
-      task_id: 'chit-sample-base-eval-run',
+      task_id: shippedSample('sample-base-eval-run').taskId,
       agent_id: 'agent-c',
       agent_name: 'Design buyer',
       parent_agent_id: 'agent-b',
@@ -193,8 +224,8 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 5 * DAY),
       route: { hub: 'chit402', model: 'eval' },
-      payment: { rail: 'stripe', ref: 'stripe:sample-handoff-check', amount: '8600000' },
-      payee: 'Design shop',
+      payment: { rail: 'stripe', ref: 'stripe:sample-handoff-check', amount: shippedSample('sample-base-eval-run').amountAtomic },
+      payee: shippedSample('sample-base-eval-run').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '8600000', rail: 'base', verified: true },
         { agent_id: 'agent-b', name: 'Research specialist', amount: '8600000', rail: 'solana', verified: true },
@@ -202,7 +233,7 @@ export function sampleTreasuryEntries(now = Date.now()) {
       ],
     },
     {
-      task_id: 'chit-sample-solana-archive',
+      task_id: shippedSample('sample-solana-archive').taskId,
       agent_id: 'agent-b',
       agent_name: 'Research specialist',
       parent_agent_id: 'agent-a',
@@ -211,15 +242,15 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 12 * DAY),
       route: { hub: 'archive', model: 'search' },
-      payment: { rail: 'solana', ref: 'solana:sample-archive', amount: '9500000' },
-      payee: 'Archive search',
+      payment: { rail: 'solana', ref: 'solana:sample-archive', amount: shippedSample('sample-solana-archive').amountAtomic },
+      payee: shippedSample('sample-solana-archive').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '9500000', rail: 'base', verified: true },
         { agent_id: 'agent-b', name: 'Research specialist', amount: '9500000', rail: 'solana', verified: true },
       ],
     },
     {
-      task_id: 'chit-sample-card-print-proof',
+      task_id: shippedSample('sample-card-print-proof').taskId,
       agent_id: 'agent-c',
       agent_name: 'Design buyer',
       parent_agent_id: 'agent-a',
@@ -228,8 +259,8 @@ export function sampleTreasuryEntries(now = Date.now()) {
       collected: true,
       collected_at: isoAgo(now, 22 * DAY),
       route: { hub: 'stripe', model: 'card-checkout' },
-      payment: { rail: 'stripe', ref: 'stripe:sample-print-proof', amount: '7200000' },
-      payee: 'Print shop',
+      payment: { rail: 'stripe', ref: 'stripe:sample-print-proof', amount: shippedSample('sample-card-print-proof').amountAtomic },
+      payee: shippedSample('sample-card-print-proof').seller,
       lineage: [
         { agent_id: 'agent-a', name: 'Coordinator', amount: '7200000', rail: 'base', verified: true },
         { agent_id: 'agent-c', name: 'Design buyer', amount: '7200000', rail: 'stripe', verified: true },
@@ -492,14 +523,28 @@ export function withoutLiveSample(row) {
   return rest;
 }
 
+function liveLabelText(value) {
+  return value == null ? '' : String(value).trim();
+}
+
+function liveWhatBought(hub, model) {
+  const hubText = liveLabelText(hub);
+  const modelText = liveLabelText(model);
+  if (!modelText) return hubText;
+  if (!hubText) return modelText;
+  if (modelText.toLowerCase() === hubText.toLowerCase()) return modelText;
+  if (modelText.toLowerCase().startsWith(`${hubText.toLowerCase()}/`)) return modelText;
+  return `${hubText} ${modelText}`;
+}
+
 export function liveEntriesToTreasuryRows(entries, agentId) {
   const id = agentId != null ? String(agentId) : 'live';
   return (Array.isArray(entries) ? entries : []).map((row) => {
     const live = withoutLiveSample(row);
-    const hub = live?.route?.hub || live?.payee || 'Paid call';
-    const model = live?.route?.model;
+    const hub = liveLabelText(live?.route?.hub) || liveLabelText(live?.payee) || 'Paid call';
+    const model = liveLabelText(live?.route?.model);
     const what = live?.what_bought
-      || (model ? `${hub} ${model}` : String(hub));
+      || liveWhatBought(hub, model);
     return {
       ...live,
       agent_id: live?.agent_id != null ? String(live.agent_id) : id,

@@ -8,7 +8,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  LIVE_RECEIPT_LEAF_HASH,
   LIVE_RECEIPT_TASK_ID,
+  SHIPPED_SAMPLE_LIVE_ROW,
+  SHIPPED_SAMPLE_ROWS,
   SAMPLE_AGENTS,
   SAMPLE_PACK_NOTE,
   SAMPLE_ROOT_CAP_ATOMIC,
@@ -63,6 +66,7 @@ import { retainBookSearch } from '../src/lib/weeklyBook.mjs';
 import { bookCredentialsReady } from '../src/lib/bookStorageCore.mjs';
 
 const PUBLIC_RECEIPT_ID = 'chit-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15';
+const PUBLIC_RECEIPT = JSON.parse(readFileSync(new URL('./fixtures/public-receipt.json', import.meta.url), 'utf8'));
 const LIVE_RECEIPT_AMOUNT_ATOMIC = '2000';
 
 const NOW = Date.parse('2026-12-27T12:00:00.000Z');
@@ -98,11 +102,24 @@ test('the live receipt sample row matches the public receipt facts', () => {
   assert.match(live.what_bought, /\$0\.002/);
   assert.match(live.what_bought, /Base/);
   assert.equal(live.payee, 'Chit402');
+  assert.equal(live.row_hash, LIVE_RECEIPT_LEAF_HASH);
+  assert.equal(live.row_hash, PUBLIC_RECEIPT.inclusion.leaf_hash);
+  assert.equal(live.payment.amount, PUBLIC_RECEIPT.amount_settled);
   const reused = rows.filter((row) => row.task_id === LIVE_RECEIPT_TASK_ID);
   assert.equal(reused.length, 1);
   assert.equal(rows.filter((row) => row.task_id !== LIVE_RECEIPT_TASK_ID).every((row) => String(row.task_id).startsWith('chit-sample-')), true);
   assert.equal(sampleReceiptUrl(LIVE_RECEIPT_TASK_ID, 'https://api.chit402.com'), `https://api.chit402.com/receipt/${LIVE_RECEIPT_TASK_ID}`);
   assert.equal(sampleReceiptUrl('chit-sample-solana-rpc-quote', 'https://api.chit402.com'), '');
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.taskId, LIVE_RECEIPT_TASK_ID);
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.seller, live.payee);
+  assert.equal(SHIPPED_SAMPLE_LIVE_ROW.amountAtomic, live.payment.amount);
+  const shipped = rows.filter((row) => row.task_id !== LIVE_RECEIPT_TASK_ID);
+  assert.equal(SHIPPED_SAMPLE_ROWS.length, shipped.length);
+  for (const item of SHIPPED_SAMPLE_ROWS) {
+    const row = shipped.find((entry) => entry.task_id === item.taskId);
+    assert.equal(row?.payee, item.seller);
+    assert.equal(String(row?.payment.amount), item.amountAtomic);
+  }
 });
 
 test('sample treasury period filters change the visible rows', () => {
@@ -216,12 +233,64 @@ test('live rows keep missing evidence and missing timestamps', () => {
   assert.equal(live[0].agent_name, 'Agent 187');
   assert.equal(live[0].evidence, 'collected');
   assert.equal(live[0].what_bought, 'chit402 theta/qwen3_8_flash');
+  const prefixed = liveEntriesToTreasuryRows([
+    {
+      task_id: 'live-openrouter',
+      route: { hub: 'openrouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-openrouter-case',
+      route: { hub: 'OpenRouter', model: 'openrouter/anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+    {
+      task_id: 'live-other-hub',
+      route: { hub: 'openrouter', model: 'anthropic/claude-x' },
+      payment: { rail: 'reported', amount: '9000' },
+    },
+  ], 1);
+  assert.equal(prefixed[0].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[1].what_bought, 'openrouter/anthropic/claude-x');
+  assert.equal(prefixed[2].what_bought, 'openrouter anthropic/claude-x');
   assert.equal(live[0].collected_at, null);
   assert.equal(spendStatusLabel(live[0]), 'Verified');
   assert.equal(live[1].evidence, 'policy_blocked');
   assert.equal(rowHidesAmount(live[1]), true);
   assert.equal(rowHidesReceipt(live[1]), true);
   assert.deepEqual(liveEntriesToTreasuryRows(null, 187), []);
+});
+
+function liveLabel(hub, model) {
+  return liveEntriesToTreasuryRows([{
+    task_id: 'live-label',
+    route: { hub, model },
+    payment: { rail: 'reported', amount: '9000' },
+  }], 1)[0].what_bought;
+}
+
+test('live labels match a hub prefix when the model case differs', () => {
+  assert.equal(liveLabel('openrouter', 'OPENROUTER/x'), 'OPENROUTER/x');
+});
+
+test('live labels keep the hub when the model only shares a stem', () => {
+  assert.equal(liveLabel('open', 'openrouter/x'), 'open openrouter/x');
+  assert.equal(liveLabel('openrouter', 'openrouterx/y'), 'openrouter openrouterx/y');
+});
+
+test('live labels keep the hub when the model contains the hub later', () => {
+  assert.equal(liveLabel('openrouter', 'x/openrouter/y'), 'openrouter x/openrouter/y');
+});
+
+test('live labels trim the hub and the model', () => {
+  assert.equal(liveLabel('  openrouter  ', 'openrouter/x'), 'openrouter/x');
+  assert.equal(liveLabel('openrouter', '  openrouter/x  '), 'openrouter/x');
+  assert.equal(liveLabel('   ', 'openrouter/x'), 'Paid call openrouter/x');
+});
+
+test('live labels show a hub that equals the model once', () => {
+  assert.equal(liveLabel('openrouter', 'openrouter'), 'openrouter');
+  assert.equal(liveLabel('OpenRouter', 'openrouter'), 'openrouter');
 });
 
 test('visual agent tree builds a multi-hop sample lineage without double counting', () => {
@@ -344,12 +413,13 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
     receiptUrlFor: (taskId) => sampleReceiptUrl(taskId, 'https://api.chit402.com'),
   });
   const names = listZipNames(zip);
-  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'book-audit.json', 'weekly-report.html', 'README.txt']);
+  assert.deepEqual(names, ['weekly-spend.csv', 'quickbooks.csv', 'xero.csv', 'manifest.json', 'book-audit.json', 'weekly-report.html', 'README.txt']);
   const files = Object.fromEntries(readZipEntries(zip).map((entry) => [entry.name, entry.text]));
   for (const name of names) {
-    if (name !== 'quickbooks.csv' && name !== 'xero.csv') assert.match(files[name], /Sample/);
+    if (name !== 'quickbooks.csv' && name !== 'xero.csv' && name !== 'manifest.json') assert.match(files[name], /Sample/);
     assert.equal(files[name].includes(EM), false);
   }
+  assert.match(files['manifest.json'], /"sample": true/);
   assert.match(files['quickbooks.csv'], /^Date,Description,Amount\n/);
   assert.match(files['xero.csv'], /^\*Date,\*Amount,Payee,Description,Reference\n/);
   assert.match(files['README.txt'], /quickbooks\.csv/);
@@ -357,6 +427,26 @@ test('sample accountant pack is marked sample, matches KPI spend, and skips 404 
   assert.match(files['weekly-spend.csv'], /Sample treasury/);
   assert.match(files['book-audit.json'], /"sample": true/);
   assert.match(files['weekly-report.html'], /Sample row. No public receipt./);
+  assert.match(files['weekly-report.html'], /\$4\.20 USDC/);
+  assert.match(files['weekly-report.html'], /\$12\.50 USD/);
+  assert.equal(files['weekly-report.html'].includes('$12.50 USDC'), false);
+  assert.match(files['weekly-report.html'], /chit:sample-base-router-call/);
+  assert.equal(files['weekly-report.html'].includes('chit:sample-base-router-call:none'), false);
+  assert.match(files['weekly-report.html'], /no log hash/);
+  assert.equal(files['quickbooks.csv'].includes('chit:sample-base-router-call:none'), true);
+  const routerCall = files['weekly-report.html'].split('<tr class="spend-row">').find((row) => row.includes('sample-base-router-call')) || '';
+  assert.match(routerCall, /data-label="Trust">Checked</);
+  assert.match(routerCall, /class="verified-check"/);
+  assert.match(routerCall, /\$0\.002 USDC/);
+  assert.equal(routerCall.includes('>–<') || routerCall.includes('>–</'), false);
+  assert.match(files['weekly-report.html'], /Checked spend \$15\.504 USDC · \$28\.30 USD/);
+  assert.equal(files['weekly-report.html'].includes('4200000'), false);
+  assert.equal(files['weekly-report.html'].includes('fonts.googleapis'), false);
+  assert.equal(files['weekly-report.html'].includes('chit:chit-sample-'), false);
+  assert.equal(files['quickbooks.csv'].includes('chit:chit-sample-'), false);
+  assert.equal(files['xero.csv'].includes('chit:chit-sample-'), false);
+  assert.match(files['weekly-report.html'], /chit:sample-solana-standup-brief/);
+  assert.equal(files['weekly-report.html'].includes('chit:sample-solana-standup-brief:none'), false);
   assert.equal(files['weekly-spend.csv'].includes('chit-sample-solana-rpc-quote') && files['weekly-spend.csv'].includes('/receipt/chit-sample-'), false);
   assert.match(files['weekly-spend.csv'], new RegExp(LIVE_RECEIPT_TASK_ID));
   assert.match(files['README.txt'], /Not live money/);

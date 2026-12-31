@@ -158,6 +158,10 @@ Events currently include `TaskSettled`, `A2ASettled`.
 Same server: `/v1/models`, `/v1/chat/completions`, `/llms.txt`.  
 See [CHAT_COMPLETIONS_GATEWAY.md](./CHAT_COMPLETIONS_GATEWAY.md).
 
+### Owner book sidecar rows
+
+`totals_by_trust.reported_sidecar_total` and `sidecar_rows` appear only on the owner `GET|POST /v1/agents/:agent_id/book` read when `CHIT_SIDECAR_ROWS_ENABLED` is exactly `true` or `1`. Exports, public receipts, MCP, and other book routes omit them. If the sidecar store cannot be read, the paid book still returns and the body sets `sidecar_status` to `unavailable`.
+
 ### GET /health
 
 Liveness, fee config, chains, message types. No auth.

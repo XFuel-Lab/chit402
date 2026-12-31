@@ -63,7 +63,7 @@ test('unauth POST /v1/responses with {} is 402, not 400 (x402scan probe)', async
   }
   assert.equal(
     body.resource.description,
-    'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base or Solana.',
+    'Signed receipt for who paid which call. Responses API format: send model and input, get the answer plus the same signed receipt with a public verify_url. USDC on Base Sepolia.',
   );
   const header = res.headers.get('payment-required');
   const decoded = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));

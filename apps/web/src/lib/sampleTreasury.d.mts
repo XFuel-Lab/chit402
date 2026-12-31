@@ -2,6 +2,9 @@ export const SAMPLE_TREASURY_BANNER: string;
 export const SAMPLE_TREASURY_NOTE: string;
 export const SAMPLE_PACK_NOTE: string;
 export const LIVE_RECEIPT_TASK_ID: string;
+export const LIVE_RECEIPT_LEAF_HASH: string;
+export const SHIPPED_SAMPLE_ROWS: Array<{ id: string; packId: string; taskId: string; seller: string; amountAtomic: string }>;
+export const SHIPPED_SAMPLE_LIVE_ROW: { id: string; packId: string; taskId: string; seller: string; amountAtomic: string; leaf: string };
 export const SAMPLE_ROOT_CAP_ATOMIC: string;
 
 export interface SampleAgent {
@@ -66,6 +69,27 @@ export interface TreasuryRow {
   refund_status?: string;
   linked_refund_id?: string;
   refund?: { refund_status?: string; amount?: string | null; payment_ref?: string | null };
+  trust_tier?: string;
+  label?: string;
+  requested_model?: string | null;
+  response_model_reported?: string | null;
+  terminal?: string | null;
+  http_status?: number | null;
+  finish_reason?: string | null;
+  usage_reported?: {
+    prompt_tokens?: number | null;
+    completion_tokens?: number | null;
+    total_tokens?: number | null;
+    source?: string | null;
+  };
+  cost_reported?: { amount?: string; currency?: string } | null;
+  upstream_origin?: string | null;
+  upstream_gen_id?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  stored_at?: string | null;
+  receipt_id?: string | null;
+  call_id?: string | null;
 }
 
 export const SAMPLE_AGENTS: SampleAgent[];

@@ -9,6 +9,7 @@ import type { IdentityReport } from './identity-rows.js';
 import type { LineageReport } from './lineage-rows.js';
 import { payerCheckOutcome } from './payer.js';
 import { sessionAdvisoryLine, type NotCoveredBySignature } from './session-coverage.js';
+import { applySidecarVerdict, type SidecarDigestReport } from './sidecar-receipt.js';
 
 export type CheckState = 'pass' | 'fail' | 'could_not_check';
 
@@ -123,6 +124,14 @@ export interface VerifyVerdict {
    * Absent on a receipt checked the same way as chit402-verify 0.5.1.
    */
   lineage?: LineageReport;
+  /**
+   * Present when a local sidecar digest check ran. `match` or `mismatch`.
+   * Absent when the caller did not supply request or response bytes.
+   */
+  sidecar_digests?: {
+    request: 'match' | 'mismatch' | null;
+    response: 'match' | 'mismatch' | null;
+  };
   verifier: {
     name: 'chit402-verify';
     version: string;
@@ -320,6 +329,18 @@ export function verdictCopy(reason: string | null, result: VerdictResult): { mes
   if (reason === 'claim_mismatch') {
     return {
       message: 'A field on the receipt does not match the signature.',
+      next_step: null,
+    };
+  }
+  if (reason === 'sidecar_reported') {
+    return {
+      message: 'This is a sidecar-reported call, not a payment. The issuer signed the receipt. Usage and model are as reported by the upstream provider. Nothing was collected.',
+      next_step: null,
+    };
+  }
+  if (reason === 'sidecar_digest_mismatch') {
+    return {
+      message: 'A local sidecar digest does not match the signed digest.',
       next_step: null,
     };
   }
@@ -525,7 +546,8 @@ export function buildVerifyVerdict(input: VerdictInput): VerifyVerdict {
 export interface VerificationVerdictSource {
   errors: string[];
   receipt_version?: number | null;
-  issuer_signature: { valid: boolean; checked: boolean; key_trusted?: boolean };
+  issuer_signature: { valid: boolean; checked: boolean; key_trusted?: boolean; payload?: unknown };
+  sidecar_digests?: SidecarDigestReport | null;
   issuer_history: { checked: boolean; ok: boolean; reason: string | null; document?: unknown; unreachable?: boolean };
   preimages?: { unreachable?: string[] };
   binding: { expected: string | null; matches: boolean };
@@ -576,7 +598,7 @@ export function verdictFromVerification(
   };
   const signatureValid = result.issuer_signature.valid === true
     && result.issuer_signature.key_trusted !== false;
-  return buildVerifyVerdict({
+  const verdict = buildVerifyVerdict({
     version: ctx.version,
     receiptId: ctx.receiptId ?? null,
     displayId: ctx.receiptId ?? null,
@@ -607,6 +629,20 @@ export function verdictFromVerification(
     log: ctx.log ?? null,
     failureReason: ctx.failureReason ?? null,
   });
+  // A sidecar report is never VERIFIED, including when a library caller maps
+  // the check through this function and does not apply the sidecar lane itself.
+  const payload = result.issuer_signature.valid === true
+    && result.issuer_signature.payload
+    && typeof result.issuer_signature.payload === 'object'
+    && !Array.isArray(result.issuer_signature.payload)
+    ? result.issuer_signature.payload as Record<string, unknown>
+    : null;
+  return applySidecarVerdict(
+    verdict,
+    payload,
+    result.sidecar_digests ?? null,
+    (result.errors || []).includes('sidecar_digest_mismatch'),
+  );
 }
 
 /**
@@ -973,6 +1009,8 @@ export const VERDICT_DOC_ANCHORS = [
   'intent_on_legacy_version',
   'payment_mismatch',
   'claim_mismatch',
+  'sidecar_reported',
+  'sidecar_digest_mismatch',
   'payer_unchecked',
   'log_inclusion',
   'anchor',

@@ -5,6 +5,7 @@ import {
   sellerLineModel,
   type BookCapContext,
 } from '../lib/bookSeller.mjs';
+import { applySpendCardCapLine } from '../lib/bookSpendCards.mjs';
 
 export default function BookSellerLine({
   row,
@@ -12,15 +13,18 @@ export default function BookSellerLine({
   showCap = false,
   doubleCharge = false,
   compact = false,
+  rewriteCapLine,
 }: {
   row: unknown;
   caps?: BookCapContext | null;
   showCap?: boolean;
   doubleCharge?: boolean;
   compact?: boolean;
+  rewriteCapLine?: (line: string) => string;
 }) {
   const model = sellerLineModel(row);
-  const capLine = showCap ? capVsFinalLine(row, caps) : '';
+  const rawCapLine = showCap ? capVsFinalLine(row, caps) : '';
+  const capLine = applySpendCardCapLine(rawCapLine, rewriteCapLine);
   const [copied, setCopied] = useState(false);
   const seller = model.seller;
   if (model.hidden) return null;
@@ -52,8 +56,9 @@ export default function BookSellerLine({
           </button>
         ) : null}
       </div>
-      <p className="book-seller-refund">{model.refundLine}</p>
-      {capLine ? <p className="book-seller-cap">{capLine}</p> : null}
+      {model.sidecarNote ? <p className="book-seller-sidecar">{model.sidecarNote}</p> : null}
+      {model.refundLine ? <p className="book-seller-refund">{model.refundLine}</p> : null}
+      {capLine && !model.sidecarNote ? <p className="book-seller-cap">{capLine}</p> : null}
       {doubleCharge ? <p className="book-seller-double">{DOUBLE_CHARGE_FLAG}</p> : null}
     </div>
   );

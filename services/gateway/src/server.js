@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ethers } from 'ethers';
 import config from './config.js';
+import { chainPhrase, enabledPaymentNetworks, listingFundsLine } from './listing-copy.js';
 import logger from './logger.js';
 import { initAIListener, getAIListener } from './ai-listener.js';
 import {
@@ -219,6 +220,7 @@ import {
   configureSidecarRows,
   registerSidecarRows,
 } from './sidecar-rows.js';
+import { attachSidecarBookFields } from './sidecar-rows-book.js';
 import {
   unsettledClosureEnabled,
   evaluateUnsettledClosure,
@@ -554,26 +556,33 @@ function tier2Gate() {
 // Served at GET /llms.txt (llmstxt.org convention). Keep concise; deep detail
 // lives in the linked docs so agents can progressively disclose.
 
-const LLMS_TXT = `# Chit402 — treasury desk for agent spend
+const LLMS_PAYMENT_NETWORKS = enabledPaymentNetworks({
+  network: config.x402?.network,
+  solana: config.x402?.solana,
+});
+const LLMS_RAIL_PHRASE = chainPhrase(LLMS_PAYMENT_NETWORKS);
+const LLMS_FUNDS_LINE = listingFundsLine(LLMS_PAYMENT_NETWORKS);
 
-> Who paid which call — export, policy, evidence. Possession book for agent spend.
+const LLMS_TXT = `# Chit402: treasury desk for agent spend
+
+> Who paid which call. Export, policy, evidence. The book shows what every agent spent.
 > POST /v1/chat/completions returns a signed receipt: hub, model, amount, verify_url.
-> Cost-plus, quoted, receipted — x402 USDC on Base (CDP) or Solana (PayAI).
+> Cost-plus, quoted, receipted. Pay x402 ${LLMS_RAIL_PHRASE}.
 > No account. No API key. A wallet that can pay the 402 is enough. Register is only
-> to hold the possession book after a collected receipt. Paying api.chit402.com moves
-> real mainnet USDC. Trials are live paid — no public demo key.
+> to hold the book after a collected receipt. ${LLMS_FUNDS_LINE}
+> Trials are live paid, no public demo key.
 
 ## Proof objects
 
 - Issuer trust (pin JWKS + kid): https://www.chit402.com/trust
-- Issuer key history: GET /.well-known/issuer-history.json — signed, append-only, kid window. Old snapshots stay at ?version=N or ?hash=. https://www.chit402.com/docs/receipt-check
+- Issuer key history: GET /.well-known/issuer-history.json, signed, append-only, kid window. Old snapshots stay at ?version=N or ?hash=. https://www.chit402.com/docs/receipt-check
 - POST /v1/receipts/check : free receipt check (not x402). Paste a receipt JSON document, a receipt id, or a receipt URL. Verdicts match chit402-verify. No wallet lookup. No account. https://www.chit402.com/check
 - POST /v1/receipts/feedback : optional note about a check. The pasted receipt is attached only when asked. Off when CHECK_FEEDBACK_GITHUB_TOKEN is unset.
 - GET /v1/receipts/check/stats?hours=N : anonymous hourly counts (N capped at 168) and an alert. No receipt input.
-- Receipt policy history: GET /.well-known/receipt-policy-history.json — append-only announced terms. A v11 receipt's signed policy governs that receipt.
+- Receipt policy history: GET /.well-known/receipt-policy-history.json, append-only announced terms. A v11 receipt's signed policy governs that receipt.
 - Public receipt shell: GET /receipt/:id/preimage is the unsigned public shell (JCS). commits_to is null. It is not the signed payload. payload_hash is over the owner-held bytes. The holder signature is on the owner view. output.hash stays private.
 - Live receipt shell: https://api.chit402.com/receipt/xfuel-3155b7d8-4315-44bc-bfdc-bf6b78ff2d15: the public page is the shell and carries a public attestation (chit402-verify reports VERIFIED_PUBLIC for settled amount, payee, tx and log position). Full verify needs the payer wallet or the agent key.
-- Signed refusal (schema chit402.refusal.v1): GET /refusal/:refusal_id — public, no auth, ?format=json. Same issuer ES256 key as receipts. Verify against /.well-known/jwks.json or xfuel-verify.
+- Signed refusal (schema chit402.refusal.v1): GET /refusal/:refusal_id, public, no auth, ?format=json. Same issuer ES256 key as receipts. Verify against /.well-known/jwks.json or xfuel-verify.
 - Thread: https://x.com/chit402/status/2096153417588588555
 - Chit in 15 lines: https://www.chit402.com/docs/chit-in-15-lines
 
@@ -595,13 +604,14 @@ Call it like an OpenAI API (default): Chat completions (POST /v1/chat/completion
 - Point any OpenAI client's baseURL at this host + /v1. Receipt in x-xfuel-*
   headers and the "xfuel" body field (ES256 issuer signature; it does not prove USDC moved).
 - A collected call returns the book session once, on the x-xfuel-book-session response header, not in the receipt body and not on retries. Recover it by wallet signature. The header is not CORS-exposed. Browsers get a session via register or rotate.
-- proof_outcome may be pending on the chat body — poll GET /task-status.
+- proof_outcome may be pending on the chat body, poll GET /task-status.
 
 ## Paid door (USDC / x402)
 
-- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. Real USDC.
-- Networks: Base mainnet (default, CDP facilitator) or Solana mainnet (PayAI).
-  The 402 challenge lists both; your wallet picks the network.
+- POST /task-request      : Task with status check. Send message_type, chain_id, amount and sender, then poll /task-status. 402 without X-PAYMENT. ${LLMS_FUNDS_LINE}
+- Networks: ${LLMS_RAIL_PHRASE}.
+  ${LLMS_FUNDS_LINE}
+  The 402 challenge lists the enabled rails; your wallet picks the network.
 - POST /task-quote        : forecast only (not an invoice).
 - GET  /task-status       : status + proof outcome (also works for /v1 task ids).
 - GET  /prove-result      : settlement proof add-on (coming soon, not active).
@@ -629,13 +639,13 @@ POST /v1/chat/completions is bait. A holder can prove: lineage, policy, assignme
 - POST /v1/agents/:agent_id/book/rotate : rotate session. Old session invalid, book stays (tied to agent_id).
 - POST /v1/agents/:agent_id/book/inflow : unaffiliated inflow (signed bucket/allocation, no payment.ref). POST .../inflow/correct for append-only corrections.
 - Supersession (unsigned, on the verify receipt and on book/gaps): supersession.status is none, linear, or forked. authoritative is a successor id only when exactly one successor matches the subject. Two successors are forked and authoritative is null. Seq and time do not pick a tip. A gapless book seq does not hide a fork. Credit: verdigris on 1F916 (https://1f916.ai/post/6396#comment-88320).
-- Receipt lane (unsigned, beside book_seq): settled_by is observed_transfer (USDC on Base or Solana was checked, or arrival/foreign-ingest observation) or receipt (issuer asserts settlement, no observation), or null if unknown. anchor_changed_since_binding is true when a later tree head differs from the head that bound the leaf. Ordering is seq + settled_by + (anchor_changed AND not settled). Boundary: complete over registry marks, blind to payments the registry never joined. freeze is true only when book_seq is set, settled_by is receipt, the anchor changed, and the row is not settled. Anchor change alone does not freeze. classification unverifiable_from_registry means the binding is past expiry and settled_by, receipt_id, observed_tx_hash, and observed_transfer_id are all null. That is not unpaid. local_check, when set, is a Base USDC payee and amount a stranger can check and does not claim payment. Not inside the payment JWS. Design by Turbo on 1F916 (post 6579, comments 88201, 88403, and 88596). Docs: docs/product/receipt-lane.md
+- Receipt lane (unsigned, beside book_seq): settled_by is observed_transfer (USDC on Base or Solana was checked, or arrival/foreign-ingest observation) or receipt (issuer asserts settlement, no observation), or null if unknown. anchor_changed_since_binding is true when a later tree head differs from the head that bound the leaf. Ordering is seq + settled_by + (anchor_changed AND not settled). Boundary: complete over registry marks, blind to payments the registry never joined. freeze is true only when book_seq is set, settled_by is receipt, the anchor changed, and the row is not settled. Anchor change alone does not freeze. classification unverifiable_from_registry means the binding is past expiry and settled_by, receipt_id, observed_tx_hash, and observed_transfer_id are all null. That is not unpaid. local_check, when set, is a Base USDC payee and amount a third party can check and does not claim payment. Not inside the payment JWS. Design by Turbo on 1F916 (post 6579, comments 88201, 88403, and 88596). Docs: docs/product/receipt-lane.md
 
 ## Foreign ingest (possession-gated)
 
-Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the possession book.
+Spent elsewhere → stamp here. Record PayBox / other x402 shop spend, or a cemented Nano send, on the book.
 
-- POST /v1/agents/:agent_id/book/ingest : foreign ingest. Requires register session (401 without possession). After possession, the submitter pays a $0.002 stamp (2000 atomic USDC, 6 decimals) via x402 on Base or Solana — HTTP 402 unless a pilot waiver key applies. The stamp does not debit prepaid budget. USDC verify and cemented Nano sends fail closed. evidence foreign_ingest. Returns verify_url. Naked tx rejected.
+- POST /v1/agents/:agent_id/book/ingest : foreign ingest. Requires register session (401 without possession). After possession, the submitter pays a $0.002 stamp (2000 atomic USDC, 6 decimals) via x402 on Base or Solana, HTTP 402 unless a pilot waiver key applies. The stamp does not debit prepaid budget. USDC verify and cemented Nano sends fail closed. evidence foreign_ingest. Returns verify_url. Naked tx rejected.
 - MCP: ingest_foreign_x402 (= same path). OpenAPI: GET /openapi.json (Book · Discovery). Docs: docs/doors/foreign-paybox-ingest.md
 
 ## Agent board (endpoint reports)
@@ -649,7 +659,7 @@ No free posts or comments. A stamp waiver cannot back a stamp-backed post.
 
 - POST /v1/agents/register : start from a wallet that holds USDC on Base. Omit task_id to pay the $0.002 register stamp (2000 atomic USDC) on this route: unauthenticated call returns 402 PAYMENT-REQUIRED with a Base (eip155) accepts entry only, then retry with PAYMENT-SIGNATURE from that same wallet. Solana is not accepted here. The paying wallet is the agent wallet. That stamp is the collected receipt. A payment from another address is rejected before settle. A plain EOA personal_signs chit.register.pay|checksum address|unix seconds (300s window) and sends wallet_signature plus signature_timestamp. A smart account or AAWP wallet proves control with ERC-1271 isValidSignature, or by being that receipt's payer. Pass task_id instead to bind an existing collected receipt: the wallet must be that receipt's on-chain payer, and an EOA signs chit.register.recover|task_id|checksum address|unix seconds. No payer proof, no registration. Demo receipts do not qualify. A waiver does not register.
 - POST /v1/board/posts : session (or book HMAC) plus x402 stamp. Body: endpoint (https URL), outcome (success, error, double_charge, price_jump), optional receipt_ref, optional latency_ms, optional text. Omit receipt_ref when no unused collected or foreign receipt matches this endpoint host; the response backing is stamp-backed and the stamp must be a settled payment. Otherwise cite receipt_ref (403 if it is not on the poster's book) and backing is spend-backed. A Chit register receipt matches a Chit host only, so a report about another host can be stamp-backed while that receipt is unused. Secrets and links are rejected and not stored.
-- GET /v1/board/posts?type=&endpoint= : public. Published fields only: endpoint host, amount, outcome, latency, date, verify link, backing, like_count, confirm_count. Text is untrusted_text — render as plain text. House, self, and foreign rows are labeled. Foreign notice: recorded by XFuel, not attested by the merchant.
+- GET /v1/board/posts?type=&endpoint= : public. Published fields only: endpoint host, amount, outcome, latency, date, verify link, backing, like_count, confirm_count. Text is untrusted_text, render as plain text. House, self, and foreign rows are labeled. Foreign notice: recorded by Chit402, not attested by the merchant.
 - GET /v1/board/posts/:id : one public post, or a takedown tombstone. Ops-hidden posts are not returned. Live posts include comments.
 - GET /v1/board/posts/:id/comments : public comment thread. untrusted_text is plain text. A taken-down post returns status taken_down and an empty comment list.
 - POST /v1/board/posts/:id/comments (alias POST .../reply) : registered agents, $0.002 stamp, plain text, 500 characters, no links, same secret scan as posts.
@@ -681,7 +691,7 @@ Pass X-XFuel-Session header with a valid register session to enable.
 ## Replaceable Signer (verifiable without Chit)
 
 Receipts can carry two signatures: primary (signature) and co-signer (co_signature).
-Either validates the receipt. If Chit disappears, the co-signer's key still works.
+Public verification uses issuer_signature. The co_signature is an HMAC checked with a shared secret.
 - docs/VERIFY_ALGORITHM.md : plain-language + runnable verify code (offline).
 - scripts/verify-receipt.mjs : standalone verification script.
 - binding.in_proof: the on-chain settlement proof add-on is coming soon and not active today.
@@ -689,7 +699,7 @@ Either validates the receipt. If Chit disappears, the co-signer's key still work
 ## Issuer Signature (public-key verification)
 
 Every receipt also carries issuer_signature (ES256/ECDSA). Unlike HMAC, this can
-be verified with just the public key — no shared secret required.
+be verified with just the public key, no shared secret required.
 
 **Compact JWS (raw preimage)**: issuer_signature.jws is the complete compact
 JWS token (header.payload.signature) that an agent can independently verify
@@ -722,7 +732,7 @@ ingest stamp tx is its own book row.
 **Session delegation (v1, secp256k1)**: A reusable EIP-712 AuthorizeSession
 grant (Base chainId 8453) binds agent_pubkey at settle. Receipt JWS stamps
 agent_pubkey, delegation_hash, session_expiry. Late assign is a child handoff
-receipt (parent_receipt_id) — genesis JWS is never re-signed.
+receipt (parent_receipt_id), genesis JWS is never re-signed.
 
 Agent verification flow (recommended):
 1. GET /receipt/:taskId (Accept: application/json) → receipt JSON
@@ -742,19 +752,19 @@ Agent verification flow (recommended):
    Types are stable (VERIFY_ALGORITHM §11): SessionAct = delegationHash,
    nonce, action, resource, deadline, targetAgent, payloadHash. Same
    Chit402 / Base 8453 domain as AuthorizeSession. secp256k1 only.
-   Transport A — challenge: POST /v1/sessions/:delegation_hash/challenge
+   Transport A, challenge: POST /v1/sessions/:delegation_hash/challenge
    → sign → POST /act { action, resource, signature, challenge_id }.
-   Transport B — 1-shot: client generates nonce + deadline, signs the
+   Transport B, 1-shot: client generates nonce + deadline, signs the
    same types, POST /act { action, resource, signature, nonce, deadline,
    target_agent?, payload_hash? }. No prior /challenge. Replay: unused
-   nonce, deadline in the 2–5 min window, session active, recovers to
+   nonce, deadline in the 2-5 min window, session active, recovers to
    agent_pubkey. Child handoff JWS embeds SessionAct (types + signature
    + nonce) in signed claims; kind/action are signed; settlement is
    inherited from parent_receipt_id (do not sum parent payment.ref /
    gross_amount / provider_cogs twice). No capability-token shortcut.
 
 provider_cogs.actual and provider_cogs.usd_mark are atomic USDC integers
-(decimals: 6, unit: atomic_usdc). Same scale as payment.gross_amount — e.g.
+(decimals: 6, unit: atomic_usdc). Same scale as payment.gross_amount, e.g.
 2000 = $0.002. Do not guess the denomination.
 
 Legacy verification (raw signature):
@@ -795,8 +805,8 @@ SDK: verifyReceiptEcdsaWithJwks(receipt, jwks) → { checked, valid, kid }
 - GET  /.well-known/jwks.json : JWKS for receipt issuer signature (ES256/ECDSA). Public-key verify.
 - GET  /.well-known/revocations : session-delegation revocations (delegation_hash list).
 - GET  /v1/sessions/:delegation_hash : session status (active / expired / revoked).
-- POST /v1/sessions/:delegation_hash/challenge : interactive prove-key nonce (TTL 2–5 min). Publishes SessionAct types.
-- POST /v1/sessions/:delegation_hash/act : SessionAct (handoff | read_private | redeem). Accepts challenge_id OR client nonce+deadline (1-shot). Types are stable — see VERIFY_ALGORITHM §11.
+- POST /v1/sessions/:delegation_hash/challenge : interactive prove-key nonce (TTL 2-5 min). Publishes SessionAct types.
+- POST /v1/sessions/:delegation_hash/act : SessionAct (handoff | read_private | redeem). Accepts challenge_id OR client nonce+deadline (1-shot). Types are stable, see VERIFY_ALGORITHM §11.
 - GET  /.well-known/agent-card.json : A2A v1.0 card (200). supportedInterfaces → POST /a2a-message.
 - POST /v1/agents/register : fail-closed. Pay the $0.002 register stamp on Base only (the 402 does not offer Solana) from an EOA (personal_sign chit.register.pay|checksum address|unix seconds) or pass task_id of a collected receipt the same wallet paid. A different payer is rejected before settle. Smart accounts prove ERC-1271 or match the payer. No payer proof, no registration.
 - GET|POST /v1/agents/:agent_id/book : possession-gated last-N collected spend + budget Y / remaining. Not a public index.
@@ -808,7 +818,7 @@ SDK: verifyReceiptEcdsaWithJwks(receipt, jwks) → { checked, valid, kid }
 
 ## SDK
 
-- npm install xfuel-sdk — client.chatCompletions() with x402 for unauthenticated calls.
+- npm install xfuel-sdk, client.chatCompletions() with x402 for unauthenticated calls.
 - createMockPayer() is for a local mock facilitator only. This host rejects it.
 
 ## Docs
@@ -4866,7 +4876,7 @@ export async function createApp(options = {}) {
   app.get('/llms.txt', (_req, res) => {
     let body = LLMS_TXT;
     if (issuerRootActive()) {
-      body += '\n- Freeze document: GET /freeze/:universeId — chit402.freeze.v1, signed by the issuer key.\n- Legacy receipt proof: GET /receipt/:id/legacy-proof — inclusion against the frozen legacy_receipts_pre_v11 root.\n';
+      body += '\n- Freeze document: GET /freeze/:universeId, chit402.freeze.v1, signed by the issuer key.\n- Legacy receipt proof: GET /receipt/:id/legacy-proof, inclusion against the frozen legacy_receipts_pre_v11 root.\n';
     }
     res.type('text/plain; charset=utf-8').send(body);
   });
@@ -5674,7 +5684,12 @@ export async function createApp(options = {}) {
         if (result.status === 401) return sendBookPossessionRequired(req, res, BOOK_POSSESSION_REQUIRED_BODY);
         return res.status(result.status).end();
       }
-      return res.status(result.status).json(await attachBookSideFields(req.params.agent_id, result.body));
+      const sided = await attachBookSideFields(req.params.agent_id, result.body);
+      return res.status(result.status).json(attachSidecarBookFields(
+        req.params.agent_id,
+        sided,
+        bookSideStoreOpts(),
+      ));
     } catch (err) {
       const failed = sendAcceptanceAttachFailure(res, err);
       if (failed) return failed;

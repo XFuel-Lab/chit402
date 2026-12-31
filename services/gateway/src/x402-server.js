@@ -37,7 +37,7 @@ import { readHeadBlock } from './x402-chain.js';
 import { arcAssetAllowed, arcRefused, evmRpcUrlFor, isArcId } from './arc-rail.js';
 import { capGate } from './issuance-cap.js';
 import { settlementProofEnabled } from './settlement-proof-flag.js';
-import { isChatCompletionsResource, LISTING_VARIANT_B } from './listing-copy.js';
+import { enabledPaymentNetworks, isChatCompletionsResource, listingVariantB } from './listing-copy.js';
 
 /**
  * Server-side x402 handshake glue for POST /task-request.
@@ -611,7 +611,10 @@ export async function runX402Handshake(req, {
       },
     };
     if (isChatCompletionsResource(resource)) {
-      challengeFields.description = LISTING_VARIANT_B;
+      challengeFields.description = listingVariantB(enabledPaymentNetworks({
+        network: cfg.network,
+        solana: challengeFields.solana,
+      }));
     }
     const { body: challengeBody } = await buildPaymentChallenge(
       challengeFields,

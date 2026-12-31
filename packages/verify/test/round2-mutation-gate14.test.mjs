@@ -527,7 +527,7 @@ const assetBad = holder({ key, taskId: 'xfuel-00000000-0000-4000-8000-00000000d0
 assert.equal((await line([good])).result, 'verified');
 assert.equal((await line([bare])).result, 'verified');
 assert.equal((await line([outerOnly])).reason, 'signature_invalid');
-assert.equal((await line([signedOnly])).result, 'verified');
+assert.equal((await line([signedOnly])).result, 'invalid');
 assert.equal((await line([badLoc])).result, 'invalid');
 assert.equal((await line([notSol])).result, 'invalid');
 assert.equal((await line([good, bare])).reason, 'lineage_disconnected_subgraph');
